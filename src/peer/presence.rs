@@ -29,6 +29,14 @@
 //! once the beacon answers. [`Registration`] says which of the two is happening, so a product can
 //! show "the beacon is not reachable" instead of looking as though nothing is wrong.
 //!
+//! Each registration is followed by one question — the address the beacon observed for this
+//! machine — and the answer is kept here: it is what the machine offers in its own candidate list,
+//! so a peer dials an address this machine vouched for. A renewal is the same round on a new
+//! session rather than a refresh on the old one: the beacon observes a machine's address on the
+//! connection it is asked over, so a refresh would report the old address. [`Presence::renew`]
+//! closes the session, which ends the loop's wait and makes it dial, and the cached appearance
+//! goes with it.
+//!
 //! No request dials. [`Presence::lookup`], [`Presence::observed_address`] and
 //! [`Presence::introduce`] ride the machine's registration, and a request that finds no session
 //! waits for one until its own bound — [`BEACON_REQUEST_TIMEOUT`] — runs out, and then answers
@@ -59,7 +67,10 @@
 //! waits for it, through `candidates` and `wait_for_candidates`. It is not delivered to a
 //! ceremony even when one waits on that peer, it does not open one, and it is not written
 //! anywhere durable: a candidate list is worth what the moment it arrived is worth, so one older
-//! than `COORDINATION_FRESH` is not read at all.
+//! than `COORDINATION_FRESH` is not read at all. The list this machine *sends* is composed by
+//! [`crate::peer::connect`], which offers the address the beacon observed for this machine first —
+//! the appearance kept here from the registration — and then what the product declared and the
+//! socket's own address, all of it inside [`crate::peer::MAX_CANDIDATES`].
 //!
 //! Anything else is *unrecognised* and is dropped: it wakes nobody, is stored nowhere and cannot
 //! end a ceremony. That is a rule rather than a courtesy. An older build ends its ceremony on any
@@ -151,6 +162,11 @@ pub enum Registration {
     /// answered lifetime. A beacon that restarted, or lost the registration, is not visible here
     /// until that round answers.
     Registered,
+    /// The session was closed on purpose — [`Presence::renew`], which is the product's news that
+    /// this machine's network moved — and a fresh registration is on its way. Nothing is
+    /// registered at this instant, so [`Self::Registered`] is not the answer: the state a person
+    /// is shown is true when it is read, in flight included.
+    Renewing,
     /// The beacon could not be reached or would not take the registration. `dials` is how many
     /// of this episode have failed and `last` is what the beacon or the transport said. Once the
     /// episode is used up the loop keeps trying at the slow re-check, and the display says the
@@ -171,6 +187,7 @@ impl fmt::Display for Registration {
         match self {
             Self::Idle => f.write_str("no answer from the beacon yet"),
             Self::Registered => f.write_str("registered with the beacon"),
+            Self::Renewing => f.write_str("registering again after this machine's network changed"),
             Self::Unreachable { dials, last, .. } => {
                 write!(f, "the beacon is not reachable ({last})")?;
                 if *dials >= RECOVERY_DIALS {
@@ -218,6 +235,7 @@ impl Presence {
             beacon,
             state: Mutex::new(Registration::Idle),
             live: Mutex::new(None),
+            observed: Mutex::new(None),
             mail: Mutex::new(Mail::default()),
             changed: Gate::default(),
             coord: Mutex::new(HashMap::new()),
@@ -274,6 +292,41 @@ impl Presence {
     /// [`BEACON_REQUEST_TIMEOUT`], or the beacon's refusal.
     pub async fn observed_address(&self) -> Result<SocketAddr, BeaconError> {
         self.session().await?.observed_address().await
+    }
+
+    /// The address the beacon last observed for this machine, and `None` when this machine has no
+    /// registration or the beacon never answered.
+    ///
+    /// It is what the registration last reported, kept so the machine can offer its own external
+    /// address in the candidate list it signs: a peer dials an address this machine vouched for
+    /// rather than one the beacon merely named. It is `None` from the moment the session it was
+    /// observed on is gone, a [`Self::renew`] included: an address observed on a connection this
+    /// machine has since closed may be exactly the one that stopped working.
+    #[must_use]
+    pub(crate) fn last_observed(&self) -> Option<SocketAddr> {
+        *self
+            .inner
+            .observed
+            .lock()
+            .expect("the observed address is not poisoned")
+    }
+
+    /// Register again now, on a fresh session.
+    ///
+    /// The beacon observes a machine's address on the connection it is asked over, so a refresh on
+    /// the old session would report the old address: this closes the session and lets the
+    /// registration loop dial a new one. The cached appearance is dropped with it, and it is
+    /// dropped rather than kept as a hint: the address the beacon observed on the closed session is
+    /// the one a network change may have invalidated, so offering it to a peer would vouch for an
+    /// address this machine no longer stands behind. The next registration's answer is what the
+    /// candidate list then opens with.
+    ///
+    /// The reported state moves to [`Registration::Renewing`] before the session goes: a product
+    /// showing [`Self::state`] at this instant must not be told the machine is registered when
+    /// nothing is, and the fresh registration may be some time coming.
+    pub fn renew(&self) {
+        self.inner.set(Registration::Renewing);
+        self.inner.clear_session(b"this machine's network changed");
     }
 
     /// Hand `payload` to `to` on the machine's registration, signed by this machine's key.
@@ -476,6 +529,9 @@ struct Inner {
     state: Mutex<Registration>,
     /// The live session, once a dial has answered and until it is found closed.
     live: Mutex<Option<Session>>,
+    /// The address the beacon last observed for this machine, asked for after each registration.
+    /// `None` while there is no registration, and dropped with the session it was observed on.
+    observed: Mutex<Option<SocketAddr>>,
     mail: Mutex<Mail>,
     /// Opened whenever the registration or the session changed, so a waiter looks again.
     changed: Gate,
@@ -689,19 +745,30 @@ impl Inner {
     /// the presence no longer holds is one the beacon still counts as this machine's registration,
     /// so a peer would be told the machine is reachable on a connection nobody reads.
     ///
-    /// No case pins this: a failed registration either leaves the beacon's memory unchanged or has
-    /// its entry replaced by the next round's, and a close sent to a beacon that is gone is lost
-    /// with it. It is worth having because the failure path then leaves nothing behind that
-    /// pretends to be a registration.
-    fn clear_session(&self) {
+    /// `why` travels to the beacon as the close's reason, so it says what actually happened: a
+    /// registration that failed and a session dropped because this machine's own network changed
+    /// are not the same event.
+    ///
+    /// The cached appearance goes with the session: the address the beacon observed was observed
+    /// on that connection, and a machine that has no registration has no appearance to report.
+    ///
+    /// No case pins the close itself: a failed registration either leaves the beacon's memory
+    /// unchanged or has its entry replaced by the next round's, and a close sent to a beacon that
+    /// is gone is lost with it. It is worth having because the failure path then leaves nothing
+    /// behind that pretends to be a registration.
+    fn clear_session(&self, why: &'static [u8]) {
         if let Some(session) = self
             .live
             .lock()
             .expect("the session is not poisoned")
             .take()
         {
-            session.close(b"this machine's registration failed on this session");
+            session.close(why);
         }
+        *self
+            .observed
+            .lock()
+            .expect("the observed address is not poisoned") = None;
     }
 
     fn set(&self, state: Registration) {
@@ -713,14 +780,7 @@ impl Inner {
     /// presence is gone.
     fn stop(&self) {
         self.stopped.store(true, Ordering::SeqCst);
-        if let Some(session) = self
-            .live
-            .lock()
-            .expect("the session is not poisoned")
-            .take()
-        {
-            session.close(b"this machine's presence was dropped");
-        }
+        self.clear_session(b"this machine's presence was dropped");
         self.changed.open();
     }
 
@@ -873,6 +933,17 @@ async fn keep(inner: Arc<Inner>) {
             Ok(lifetime) => {
                 dials = 0;
                 inner.set(Registration::Registered);
+                // What the beacon sees of this machine, asked once per refresh: the punch offers it
+                // in the list this machine signs, so a peer dials an address this machine itself
+                // vouched for. A request that fails leaves the last answer in place — the
+                // registration itself succeeded, and the old appearance is the best this machine
+                // knows until the next refresh.
+                if let Ok(address) = session.observed_address().await {
+                    *inner
+                        .observed
+                        .lock()
+                        .expect("the observed address is not poisoned") = Some(address);
+                }
                 // A session that closes ends the wait, so the next round dials instead of
                 // refreshing a connection that answers nothing.
                 timeout(
@@ -885,7 +956,7 @@ async fn keep(inner: Arc<Inner>) {
             Err(error) => {
                 // The session is what failed, not the beacon's memory of it: a registration is
                 // made over a connection, and the next round dials a new one.
-                inner.clear_session();
+                inner.clear_session(b"this machine's registration failed on this session");
                 inner.unreachable(&mut dials, &error).await;
             }
         }

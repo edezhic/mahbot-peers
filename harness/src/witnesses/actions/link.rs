@@ -35,6 +35,8 @@ use super::super::connection::Managed;
 use super::super::rights::{label, person};
 #[cfg(unix)]
 use super::super::support::Ready;
+#[cfg(unix)]
+use super::super::support::carries;
 use super::super::support::counted_dial;
 use super::super::support::{
     field, io_error, keep_findable, main_binding, pair, single_ending, socket, spawn_keeper,
@@ -628,7 +630,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
         ready
             .main
             .records()
-            .record_address(&third.peer_id(), third.addr())
+            .record_address(&third.peer_id(), third.addr(), NOW)
             .map_err(|error| error.to_string())?;
         third
             .records()
@@ -636,7 +638,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
             .map_err(|error| error.to_string())?;
         third
             .records()
-            .record_address(&ready.main.peer_id(), ready.main.addr())
+            .record_address(&ready.main.peer_id(), ready.main.addr(), NOW)
             .map_err(|error| error.to_string())?;
         let admin = label("admin")?;
         ready
@@ -1133,7 +1135,7 @@ pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
         ready
             .laptop
             .records()
-            .record_address(&ready.main.peer_id(), socket(9999))
+            .record_address(&ready.main.peer_id(), socket(9999), NOW)
             .map_err(|error| error.to_string())?;
         ready
             .laptop_managed
@@ -1187,6 +1189,12 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .map_err(io_error)?;
         // The ask is the only dialer, so what the pair does is what the ask made it do.
         ready.keeper.abort();
+        // The pair writes a word on the connection before it is closed, so its loss is a
+        // connection the pair used and leaves no failure of its own in the state: what the ask is
+        // answered with is the record fault, not a dial this case made.
+        if let Some(live) = ready.laptop_managed.connections.live(&ready.main.peer_id()) {
+            within(&sim, Duration::from_secs(10), carries(&live)).await??;
+        }
         ready
             .laptop_managed
             .connections
@@ -1260,7 +1268,12 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         // interfere: two rounds pass with the fault still on file, and a deferred read is tried
         // again rather than answered, so the ask is still running.
         let mut asked = ask(&ready, id(2));
-        let early = sim.clock().drive(2 * TRUST_POLL, &mut asked).await;
+        // Driven to one keeper round short of the moment the read gives up: the ask has not
+        // reached the dial the reservation holds back, so nothing may answer yet.
+        let early = sim
+            .clock()
+            .drive(reserved.saturating_sub(TRUST_POLL), &mut asked)
+            .await;
         if let Some(answered) = early {
             let answered =
                 answered.map_err(|error| format!("the request's task failed: {error}"))?;

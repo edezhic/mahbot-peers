@@ -444,7 +444,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
                 "the episode was used up after {dials} dials, not {RECOVERY_DIALS}"
             ));
         }
-        if !matches!(last, ConnectFailure::NoDirectPath { .. }) {
+        if !matches!(last, ConnectFailure::Ended { .. }) {
             return Err(format!(
                 "the used-up episode names `{last}`, not the connection that carried nothing"
             ));

@@ -16,8 +16,11 @@
 //! (`peer::access`'s body), `0x08` the claim (the other side's fact, byte for byte),
 //! `0x09` one pair's default marker (the assistant's label and 8 seconds), `0x0a`
 //! one right (`peer::access`'s body), `0x0b` the most recent withdrawal's moment
-//! (8), kept after a return so the action memory knows what to forget, and `0x0c` the
-//! addresses (a count and that many addresses, newest first). A field this build does not know is
+//! (8), kept after a return so the action memory knows what to forget, `0x0c` the
+//! addresses (a count and that many addresses, newest first), `0x0d` the moment each
+//! remembered address last answered where the record knows one (a count, then an address
+//! and 8 seconds per entry), and `0x0e` the addresses a handshake disproved (a count and
+//! that many addresses, newest first). A field this build does not know is
 //! kept and written back, after the fields it knows: a rewrite may move it, which changes no
 //! meaning. A right naming a capability this build does not know is kept the same way
 //! and satisfies nothing. The file is named by the 64 lowercase hex characters of the
@@ -30,7 +33,10 @@
 //! without it, so an older build's update of the single field becomes the new head. The
 //! list is a tag of its own rather than a second `0x03` because a repeated singleton
 //! field is refused as malformed — by this build and by an older one — so a second
-//! `0x03` would make the record unreadable on both sides of the upgrade.
+//! `0x03` would make the record unreadable on both sides of the upgrade. `0x0d` and
+//! `0x0e` are appended tags for the same reason: an older build ignores them, writes
+//! them back untouched, and updates only the two address fields it knows, so its
+//! rewrite degrades the age of an address to unknown rather than lying about it.
 //!
 //! # The format is a compatibility surface
 //!
@@ -52,13 +58,27 @@
 //!   empty or torn record that this build then refuses to open. The directory entry
 //!   itself is not fsynced, as the key file's is not: a power loss in the instant
 //!   after a publish can lose the record, which costs a comparison, not a wrong one.
-//! - **A write never removes a completed pairing.** Every write re-reads the file
-//!   first and merges conservatively: a pairing is never removed, a failure count
-//!   never decreases, and a writer never overwrites a peer it did not touch — one
-//!   file per peer is what makes that structural. The merge has no cross-process
-//!   lock, so it holds when a writer's publish lands before the other's re-read;
-//!   that is the order the self-update window's contract asks for. A record that
-//!   cannot be read is a typed refusal; the store does not open over it.
+//! - **A write never removes a completed pairing.** Every write takes the records directory's
+//!   one lock file, re-reads the file and merges conservatively: a pairing is never
+//!   removed, a failure count is only ever lowered by a person's reset, and a writer never
+//!   overwrites a peer it did not touch — one file per peer is what makes that structural. The
+//!   lock is `peers/lock`, held across the whole re-read and publish, so the second process a
+//!   self-update leaves on the root cannot lose or corrupt a write. It is taken before this
+//!   store's own write guard, so the store holds nothing else while it tries the lock. A person's
+//!   act, and the pairing ceremony a person's comparison drives, try the lock for a bounded time
+//!   and answer `Busy` only if another writer holds it longer than a publish takes; every other
+//!   write takes the one attempt that is not a wait — a claim, the start-up prune, the ending a
+//!   right's end is recorded with, a proof and a disproof of an address. A fact about an address
+//!   is written when it can be, and held in this store rather than waited for. It is one lock
+//!   for the directory and not one per peer because a record is removed when a ceremony with a
+//!   stranger ends, and a lock file per peer would outlive the record it was made for. A record
+//!   that cannot be read is a typed refusal; the store does not open over it.
+//! - **A person's act is locked, then recorded, then written.** `RecordStore::locked` is how
+//!   the rights layer writes one: the lock is taken first, so an act that cannot have it is
+//!   refused before anything is written; the audit entry is appended next; the record is
+//!   published last. A crash between the entry and the publish may leave a recorded act that did
+//!   not happen, which is the one direction the design accepts, and only a real fault after the
+//!   entry can produce it.
 //! - **A write never produces a file this build cannot read.** A record that would
 //!   grow past `MAX_RECORD_BYTES` is refused before anything is written, so an additive
 //!   rewrite of a record a newer build left near the cap cannot turn into a file the
@@ -69,8 +89,10 @@
 //!   and there the older one is on its way out.
 //! - **A ceremony with a stranger leaves nothing behind.** An unfinished attempt is
 //!   recorded on the peer's record so it can expire; when the attempt ends and the
-//!   record holds nothing else — no pairing, no failure, no address, no field a
-//!   newer build wrote — the file is removed. The product drops expired attempts with
+//!   record holds nothing else — no pairing, no failure, no remembered address (a
+//!   disproved one alone is nothing to keep), no field a newer build wrote — the file
+//!   is removed, and nothing named by that peer is left in `peers/`: the directory's
+//!   lock is one file for all records. The product drops expired attempts with
 //!   [`RecordStore::prune_expired`] at start-up, which removes a record left holding
 //!   nothing: a machine with a beacon session can therefore start many ceremonies but
 //!   cannot grow `peers/` one file per invented identity, and a crash leaves one
@@ -81,9 +103,13 @@
 //!   delete a record. The directory is created here, so it is hardened here before
 //!   the rule reads it — a fresh directory inherits what the platform gave it. A
 //!   record or directory reachable by anyone else is refused loudly, never trusted.
-//! - **The root must exist.** It is never created, and a `peers/` directory that is
-//!   not private is never used: a mistyped or deleted root fails loudly instead of
-//!   answering an empty set that looks like a machine which knows nobody.
+//! - **The root must exist, and a root that goes away is a fault and never a decision.**
+//!   It is never created, and a `peers/` directory that is not private is never used: a
+//!   mistyped or deleted root fails loudly at start-up instead of answering an empty set that
+//!   looks like a machine which knows nobody. A `peers/` directory that goes away under a store
+//!   that is already open is [`RecordError::Gone`] — a fault of the moment, retried, and never a
+//!   record that says the pair is not trusted. Only a present `peers/` with no record for the peer
+//!   means "not paired".
 //! - **No silent trust.** A record that cannot be read, that is insecure, or whose
 //!   bytes are not a record is a typed refusal naming the file; it never becomes a
 //!   pairing. A one-sided record is not a contradiction to be resolved here: the
@@ -93,6 +119,14 @@
 //!   caller supplies; an attempt's lifetime is recorded with the attempt, so the
 //!   expiry a record carries is the one it was made with, not one recomputed from a
 //!   configuration that may have changed since.
+//!
+//! # The self-update window
+//!
+//! A self-update leaves two processes on one root for a few seconds, and the record is what
+//! survives that window: the merge above re-reads the file under the directory's lock, so a pairing
+//! written by either process is what the other reads. A live connection does **not** survive the
+//! window: the two processes share no socket, and a record, not a connection, is what is durable —
+//! whichever process ends up running re-dials the pair.
 //!
 //! # The connection level's own rules
 //!
@@ -132,7 +166,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
 use crate::hex;
@@ -140,6 +174,7 @@ use crate::identity::access::Insecurity;
 use crate::identity::{Fingerprint, PEER_ID_LEN, PeerId};
 use crate::peer::access::{Binding, Capability, Claim, Fact, Label, Pair, Right, Standing};
 use crate::peer::address;
+use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
 use crate::private;
 use crate::tls::PeerPolicy;
@@ -175,9 +210,42 @@ pub const MAX_REMEMBERED_ADDRESSES: usize = 4;
 /// that stopped fitting would write a record this build refuses to read back.
 const _: () = assert!(MAX_REMEMBERED_ADDRESSES <= u8::MAX as usize);
 
-/// The most bytes a record may have. The machine level alone is about 250 bytes — the key, the
-/// moments, the single address an older build reads, and up to four more at the widest an address
-/// encoding goes; the connection level adds a binding, a claim, one default marker per pair
+/// How many peers' address facts this store holds in memory while a write of their record has not
+/// landed.
+///
+/// A held fact is memory rather than a file, so this is a bound on a rare and short-lived state —
+/// except when the records' directory itself is gone, or when the peer's record is never read or
+/// written again, where a fact waits for the life of the process rather than for a lock. Sixteen
+/// peers with up to four addresses each is far more than a self-update window's contention
+/// produces, and the bound is a constant rather than a count of loaded records so that it does not
+/// grow with the peers a machine knows. A fact that does not fit is dropped. A lost disproof costs
+/// one dial that meets the wrong key again. A lost proof costs more: the record keeps the moment
+/// the address already had, so a disproof newer than that moment removes an address this machine
+/// has since proved; and an address the record did not hold at all is never remembered, so the next
+/// dial has to learn it again.
+pub const MAX_HELD_PEERS: usize = 16;
+
+/// One fact about an address whose write has not landed yet.
+///
+/// Both directions are held for the same reason: a fact the file does not carry yet must still
+/// decide what this machine dials, and a fact that is newer than the file's must win when the write
+/// finally lands. A proof is held too, because a proof whose write met another writer's lock would
+/// otherwise be forgotten, and an older disproof written after it would then be believed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AddressFact {
+    /// The address the fact is about.
+    address: SocketAddr,
+    /// When the fact was learned.
+    at: Timestamp,
+    /// A completed handshake proved the address when this is set; a dial met another machine's key
+    /// there when it is clear.
+    proved: bool,
+}
+
+/// The most bytes a record may have. The machine level alone is about 400 bytes — the key, the
+/// moments, the single address an older build reads, up to four more at the widest an address
+/// encoding goes, a moment beside each remembered address, and up to four disproved addresses;
+/// the connection level adds a binding, a claim, one default marker per pair
 /// and five rights per pair, and a machine moved between assistants keeps the pairs
 /// it left. Nine pairs with every right a person can grant, every label at its own cap,
 /// still fit beside the binding and the claim — about 13.6 KiB — and a product's
@@ -206,6 +274,12 @@ mod tag {
     pub const LAST_WITHDRAWN: u8 = 0x0b;
     /// The addresses this machine remembers for the peer, newest first. Tag 0x0c, appended.
     pub const ADDRESSES: u8 = 0x0c;
+    /// The moment each remembered address last answered, in the address list's order. Tag
+    /// 0x0d, appended.
+    pub const ADDRESS_MOMENTS: u8 = 0x0d;
+    /// The addresses a handshake proved another machine's key at, newest first. Tag 0x0e,
+    /// appended.
+    pub const DISPROVED: u8 = 0x0e;
 }
 
 /// A moment the caller supplies. The library never reads a clock.
@@ -311,8 +385,19 @@ pub struct PeerRecord {
     version: u8,
     paired_at: Option<Timestamp>,
     /// The addresses this machine remembers for the peer, newest first. See
-    /// [`Self::last_address`] for what may be written here.
+    /// [`Self::last_address`] for what may be written here. An address in `disproved` is never
+    /// in this list: the two are made disjoint where they are read, so a record an older build
+    /// rewrote cannot put one back.
     addresses: Vec<SocketAddr>,
+    /// When each remembered address last answered a completed handshake, keyed by address.
+    /// Only addresses in `addresses` are kept; a moment whose address is not in the composed
+    /// list is dropped on read, so an older build's rewrite degrades the age to unknown rather
+    /// than lying.
+    learned: BTreeMap<SocketAddr, Timestamp>,
+    /// Addresses this machine was told were the peer's and which answered with another
+    /// machine's key, newest first. The record does not offer them to a dial; see
+    /// [`Self::disproved`].
+    disproved: Vec<SocketAddr>,
     failures: u8,
     attempt: Option<Attempt>,
     /// When this machine withdrew its trust in the peer. The rights the peer held
@@ -352,6 +437,8 @@ impl PeerRecord {
             version: VERSION,
             paired_at: None,
             addresses: Vec::new(),
+            learned: BTreeMap::new(),
+            disproved: Vec::new(),
             failures: 0,
             attempt: None,
             withdrawn_at: None,
@@ -386,7 +473,7 @@ impl PeerRecord {
         self.paired_at.is_some()
     }
 
-    /// The newest address this machine remembers for the peer.
+    /// The address this machine most recently proved for the peer.
     ///
     /// The rule for what may be written is *the source address of an accepted connection the
     /// tie-break kept, or the address a dial completed at when that dial is the connection the
@@ -398,23 +485,168 @@ impl PeerRecord {
     /// machine's own appearance, which says where this machine is and nothing about the peer.
     ///
     /// An address leaves the list when a handshake at it proves a key which is not the peer's:
-    /// the claim above is then disproved, so the address is dropped and the next dial does not
-    /// meet it again.
+    /// the claim above is then disproved, so the address is dropped and the record does not offer
+    /// it to a dial again. A fresh statement from the beacon, from the caller or from the peer is
+    /// new knowledge and is tried once more, and a handshake there brings the address back.
     #[must_use]
     pub fn last_address(&self) -> Option<SocketAddr> {
         self.addresses.first().copied()
     }
 
-    /// Every address this machine remembers for the peer, newest first. The first is the one an
-    /// older build reads from the single-address field.
+    /// Every address this machine remembers for the peer, the most recently proved first. The first
+    /// is the one an older build reads from the single-address field.
     ///
     /// The same rule decides what is written as for [`Self::last_address`]. The order is the order
-    /// the addresses are reported in, the order an older build's single field is taken from, and
-    /// the order they are evicted in — the newest first and the oldest last. It is not a schedule:
-    /// a dial tries every address at once.
+    /// the proofs were written in — with one clock that is newest first — and it is the order the
+    /// addresses are reported in, the order an older build's single field is taken from, and the
+    /// order they are evicted in, the last written last. It is not a schedule: a dial tries every
+    /// address at once, and [`Self::learned_at`] is what says how fresh each one is. No address in
+    /// [`Self::disproved`] is ever in this list.
     #[must_use]
     pub fn addresses(&self) -> &[SocketAddr] {
         &self.addresses
+    }
+
+    /// When a completed handshake at `address` last confirmed it, if this record knows.
+    ///
+    /// `None` means the age is unknown, not that the address is stale: an older build wrote
+    /// the record and knows nothing of the moment tag, so its record behaves as it did before
+    /// the tag existed and the manager treats an unknown age as fresh. A moment whose address
+    /// is no longer in [`Self::addresses`] is not kept.
+    #[must_use]
+    pub fn learned_at(&self, address: SocketAddr) -> Option<Timestamp> {
+        self.learned.get(&address).copied()
+    }
+
+    /// The addresses this machine was told were the peer's and which answered with another
+    /// machine's key, newest first.
+    ///
+    /// The record does not offer them to a dial: they are out of [`Self::addresses`], so no dial
+    /// reads them from memory again. A fresh statement from the beacon, from the caller or from the
+    /// peer is new knowledge and may be tried once more, and a handshake there proves the address
+    /// the peer's again, which is what brings it back.
+    ///
+    /// The list is what lets the manager say "this machine has nowhere left to dial" instead of a
+    /// generic "the beacon does not know the peer": every address this machine remembered was
+    /// disproved and the beacon knows nothing. It survives a restart once it has been written, as
+    /// long as the record holds anything else; a record left holding nothing but disproved
+    /// addresses is removed.
+    #[must_use]
+    pub fn disproved(&self) -> &[SocketAddr] {
+        &self.disproved
+    }
+
+    /// Stop remembering `address` and remember that it was disproved, answering whether that
+    /// changed anything.
+    ///
+    /// The address leaves [`Self::addresses`] with its moment and joins [`Self::disproved`],
+    /// newest first and bounded like any other remembered address. A later handshake at the
+    /// address puts it back through
+    /// [`RecordStore::record_address`](crate::peer::RecordStore::record_address). Only
+    /// [`Self::apply`] calls this, so a disproof is never applied without its moment being weighed
+    /// against the proof on file.
+    fn disprove(&mut self, address: SocketAddr) -> bool {
+        let known = self.addresses.len();
+        let disproved = self.disproved.clone();
+        self.addresses.retain(|remembered| *remembered != address);
+        self.learned.remove(&address);
+        self.disproved = address::distinct(
+            std::iter::once(address).chain(self.disproved.iter().copied()),
+            MAX_REMEMBERED_ADDRESSES,
+        );
+        self.addresses.len() != known || self.disproved != disproved
+    }
+
+    /// Remember `address` as proved at `at`, answering whether that changed anything.
+    ///
+    /// The address becomes the head of [`Self::addresses`] with `at` as its moment, and it leaves
+    /// [`Self::disproved`]. Only [`Self::apply`] calls this, and it has already refused a fact
+    /// strictly older than a proof on file, so a moment never moves backwards here.
+    fn prove(&mut self, address: SocketAddr, at: Timestamp) -> bool {
+        let addresses = address::distinct(
+            std::iter::once(address).chain(self.addresses.iter().copied()),
+            MAX_REMEMBERED_ADDRESSES,
+        );
+        let learned = addresses
+            .iter()
+            .filter_map(|remembered| {
+                let known = if *remembered == address {
+                    Some(at)
+                } else {
+                    self.learned.get(remembered).copied()
+                };
+                known.map(|known| (*remembered, known))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let disproved = self.disproved.len();
+        self.disproved.retain(|remembered| *remembered != address);
+        let changed = addresses != self.addresses
+            || learned != self.learned
+            || self.disproved.len() != disproved;
+        self.addresses = addresses;
+        self.learned = learned;
+        changed
+    }
+
+    /// Whether the record holds a proof of `address` strictly newer than `at`.
+    ///
+    /// A strictly newer proof wins whatever order the two facts arrive in: a disproof of `address`
+    /// is refused by it, and so is a proof carrying an older moment. Two facts of one whole second
+    /// are neither newer than the other, so the record keeps the one written last: a disproof
+    /// written after a proof of the same moment removes the address, and a proof written after a
+    /// disproof of the same moment brings it back. An address an older build prepended to the list
+    /// carries no moment, because that build wrote the moment tag back without knowing the address;
+    /// no proof of such an address outranks a disproof.
+    fn proves(&self, address: SocketAddr, at: Timestamp) -> bool {
+        self.learned
+            .get(&address)
+            .is_some_and(|proved| *proved > at)
+    }
+
+    /// Fold one fact in, answering whether the record changed.
+    ///
+    /// A disproof is not applied to an address a proof on file answers with a strictly newer
+    /// moment, and a proof is never dropped because an older disproof was written after it. A
+    /// disproof carries no moment of its own — the disproved list is addresses only — so a
+    /// proof always brings a disproved address back, whichever of the two was learned first.
+    fn apply(&mut self, fact: AddressFact) -> bool {
+        if self.proves(fact.address, fact.at) {
+            return false;
+        }
+        if fact.proved {
+            self.prove(fact.address, fact.at)
+        } else {
+            self.disprove(fact.address)
+        }
+    }
+
+    /// Fold in the facts this store is holding for the peer, then the fact this write is about.
+    ///
+    /// The facts are applied oldest first, so each one prepended to the record's lists leaves them
+    /// newest first. The stated fact replaces a held fact about the same address unless the held
+    /// one is strictly newer; the held set already holds one fact per address, because
+    /// [`RecordStore::hold`] keeps only the newest. Answers whether the record changed.
+    fn absorb(&mut self, stated: Option<AddressFact>, held: &[AddressFact]) -> bool {
+        let mut facts = held.to_vec();
+        if let Some(stated) = stated {
+            // A strictly newer held fact is the newer news and outranks the stated one.
+            if !held
+                .iter()
+                .any(|held| held.address == stated.address && held.at > stated.at)
+            {
+                facts.retain(|held| held.address != stated.address);
+                facts.push(stated);
+            }
+        }
+        // Oldest first, so each fact prepended to the record's lists leaves them newest first.
+        facts.sort_by_key(|fact| fact.at);
+        let mut changed = false;
+        for fact in facts {
+            if self.apply(fact) {
+                changed = true;
+            }
+        }
+        changed
     }
 
     /// How many failed comparisons this machine has counted.
@@ -552,7 +784,9 @@ impl PeerRecord {
 /// The map is a cache of the files. [`Self::get`], [`Self::is_paired`] and
 /// [`Self::is_closed`] answer from it; a caller that must
 /// see what another handle over the same root, or another process, wrote re-reads the
-/// record it is about with [`Self::reread`].
+/// record it is about with [`Self::reread`]. An address fact whose write has not landed yet
+/// enters the cache through [`Self::reread`], which merges it into its answer; [`Self::get`]
+/// then answers that merged record until the file is read again.
 #[derive(Clone)]
 pub struct RecordStore {
     inner: Arc<Inner>,
@@ -565,6 +799,11 @@ struct Inner {
     /// holds it across its re-read and publish, so two writers in one process
     /// cannot interleave.
     records: RwLock<BTreeMap<PeerId, PeerRecord>>,
+    /// The address facts whose write has not reached the file yet — one per address, the newest
+    /// this machine knows. [`RecordStore::write_fact`] is where a failed write hands them over;
+    /// [`RecordStore::hold`] keeps them and [`RecordStore::reread`] folds them into the record it
+    /// answers.
+    unpublished: Mutex<BTreeMap<PeerId, Vec<AddressFact>>>,
 }
 
 impl fmt::Debug for RecordStore {
@@ -613,6 +852,7 @@ impl RecordStore {
                 dir,
                 limits,
                 records: RwLock::new(records),
+                unpublished: Mutex::new(BTreeMap::new()),
             }),
         })
     }
@@ -632,7 +872,10 @@ impl RecordStore {
     /// This is the one operation a start-up needs a writable `peers/` for: opening
     /// and reading do not. A record that cannot be re-read or published does not
     /// stop the sweep — the rest are still pruned, and the first failure is returned
-    /// at the end.
+    /// at the end. The prune is a start-up sweep rather than a person's act, so it answers
+    /// [`RecordError::Busy`] when the other process of a self-update window is publishing; the
+    /// error is a fault of the moment, and the caller's next start-up prunes what this one did
+    /// not.
     pub fn prune_expired(&self, now: Timestamp) -> Result<(), RecordError> {
         let peers: Vec<PeerId> = self
             .records()
@@ -642,7 +885,7 @@ impl RecordStore {
             .collect();
         let mut first_error = None;
         for peer in peers {
-            let pruned = self.update_existing(&peer, |record, _| {
+            let pruned = self.update_existing(&peer, Locking::Try, |record, _| {
                 Ok(match record.attempt {
                     Some(attempt) if attempt.expired(now) => drop_attempt(record),
                     _ => Change::Nothing,
@@ -715,10 +958,19 @@ impl RecordStore {
     /// A caller that wants the whole set as the files have it — a screen listing the
     /// peers, a start-up sweep — calls this. The caller owns the moment: nothing in this
     /// crate calls it behind a caller's back. A record that has become unreadable is a
-    /// typed refusal like [`RecordStore::open`]'s.
+    /// typed refusal like [`RecordStore::open`]'s, and a record the reload does not find takes its
+    /// held facts with it, as a record a write removes does.
     pub fn reload(&self) -> Result<(), RecordError> {
         let records = load(&self.inner.dir)?;
-        *self.write_map() = records;
+        let mut map = self.write_map();
+        // A record the reload did not find is gone, and a held fact about it has no file left to be
+        // published into.
+        self.inner
+            .unpublished
+            .lock()
+            .expect("the unpublished address facts are not poisoned")
+            .retain(|peer, _| records.contains_key(peer));
+        *map = records;
         Ok(())
     }
 
@@ -731,7 +983,7 @@ impl RecordStore {
     /// restore a withdrawn trust either: the key never changed, and returning is the
     /// separate act [`crate::peer::rights::Rights::restore_trust`] records.
     pub fn record_pairing(&self, peer: &PeerId, at: Timestamp) -> Result<(), RecordError> {
-        self.update(peer, |record, limits| {
+        self.update(peer, Locking::Bounded, |record, limits| {
             if record.failures >= limits.max_failures {
                 return Err(RecordError::Closed { peer: *peer });
             }
@@ -749,53 +1001,83 @@ impl RecordStore {
         .map(drop)
     }
 
-    /// Record `address` as the newest address this machine remembers for `peer`.
+    /// Record `address` as the newest address this machine remembers for `peer`, learned at
+    /// `at`.
     ///
     /// What may be written is [`PeerRecord::last_address`]'s rule: the source address of an
-    /// accepted connection, or the address a dial completed at. A hint that did not complete is
-    /// never written, and the address is a hint that saves a beacon trip and not identity — the
-    /// key is checked on every handshake — so it is published and flushed like any other write,
-    /// and a list that did not change is not rewritten.
-    pub fn record_address(&self, peer: &PeerId, address: SocketAddr) -> Result<(), RecordError> {
-        self.update(peer, |record, _| {
-            let addresses = address::distinct(
-                std::iter::once(address).chain(record.addresses.iter().copied()),
-                MAX_REMEMBERED_ADDRESSES,
-            );
-            if addresses == record.addresses {
-                return Ok(Change::Nothing);
-            }
-            record.addresses = addresses;
-            Ok(Change::Write)
-        })
-        .map(drop)
+    /// accepted connection, or the address a dial completed at. An address that arrived only as a
+    /// hint and did not complete is never written; a proved address is published and flushed like
+    /// any other write, because it saves a beacon trip and is not identity — the key is checked
+    /// on every handshake. A write that would leave the list and every moment as they are is not
+    /// made; a handshake at the address already at the head still writes when its moment is newer,
+    /// because that moment is what tells a stale address from a fresh one.
+    ///
+    /// `at` is the moment the completed handshake proved the address, and it is kept beside the
+    /// address so a manager can tell a stale one from a fresh one.
+    ///
+    /// The fact is folded in by `PeerRecord::absorb`: a proof the merge applies makes the address
+    /// the head of the list — what an older build's single-address field reads — and takes it
+    /// out of [`PeerRecord::disproved`]. The merge refuses a fact strictly older than a proof of
+    /// the same address on file, and drops a stated fact strictly older than a held one about that
+    /// same address; `PeerRecord::proves` and `PeerRecord::absorb` are where those two rules live.
+    pub fn record_address(
+        &self,
+        peer: &PeerId,
+        address: SocketAddr,
+        at: Timestamp,
+    ) -> Result<(), RecordError> {
+        self.write_fact(
+            peer,
+            AddressFact {
+                address,
+                at,
+                proved: true,
+            },
+        )
     }
 
     /// Stop remembering `address` for `peer`, because a handshake at it proved another machine's
-    /// key.
+    /// key, and remember that it was disproved. `at` is the moment the dial met that key: a
+    /// disproof is not applied to an address a completed handshake proved strictly after it,
+    /// whether that proof is already in the file, is held in memory, or lands before this one is
+    /// published.
     ///
-    /// Nothing else about the pair changes: an address is a hint that saves a beacon trip, the
-    /// peer is still paired, and the next completed handshake writes wherever the peer answers
-    /// from. [`crate::peer::recovery::ConnectFailure::WrongPeer`] states when this is called and
-    /// what a failed write costs.
-    pub fn forget_address(&self, peer: &PeerId, address: SocketAddr) -> Result<(), RecordError> {
-        self.update(peer, |record, _| {
-            let known = record.addresses.len();
-            record.addresses.retain(|remembered| *remembered != address);
-            Ok(if record.addresses.len() == known {
-                Change::Nothing
-            } else {
-                Change::Write
-            })
-        })
-        .map(drop)
+    /// Nothing else about the pair changes: an address only saves a beacon trip, the peer is still
+    /// paired, and the next completed handshake writes wherever the peer answers from. The
+    /// disproved list is bounded at [`MAX_REMEMBERED_ADDRESSES`] and newest first, and it survives
+    /// a restart as long as the record holds anything else; a record left holding nothing but
+    /// disproved addresses is removed, because a disproved address alone is nothing to keep. A
+    /// completed handshake at the address removes it again through [`Self::record_address`].
+    /// [`crate::peer::recovery::ConnectFailure::WrongPeer`] states when this is called, and
+    /// [`MAX_HELD_PEERS`] states what a failed write costs.
+    ///
+    /// The write is tried once and never waited on, because a dial must not stall behind another
+    /// process's publish. `Ok` says only that nothing refused the write: the file may not carry the
+    /// disproof, because a proof strictly newer than `at`, on file or held in memory, refuses it. A
+    /// peer with no record and no held facts leaves nothing to write into; facts held for it are
+    /// folded into the record this write creates, so it is published when they leave something to
+    /// keep. `Err` says the write did not land.
+    pub fn forget_address(
+        &self,
+        peer: &PeerId,
+        address: SocketAddr,
+        at: Timestamp,
+    ) -> Result<(), RecordError> {
+        self.write_fact(
+            peer,
+            AddressFact {
+                address,
+                at,
+                proved: false,
+            },
+        )
     }
 
     /// Count one failed comparison for `peer`, saturating at the limit.
     ///
     /// [`RecordStore::get`] is how a caller sees whether the pair is now closed.
     pub fn record_failure(&self, peer: &PeerId) -> Result<(), RecordError> {
-        self.update(peer, |record, limits| {
+        self.update(peer, Locking::Bounded, |record, limits| {
             record.failures = record.failures.saturating_add(1).min(limits.max_failures);
             record.attempt = None;
             Ok(Change::Write)
@@ -803,50 +1085,158 @@ impl RecordStore {
         .map(drop)
     }
 
-    /// A person's reset on this machine: forget the failures and any unfinished
-    /// attempt. It does not un-pair, a peer this machine remembers nothing about is
-    /// left absent rather than given an empty record, and a record whose only facts
-    /// were the failures and the attempt is removed rather than rewritten empty.
+    /// Write one address fact, handing it to [`Self::hold`] on any failed write — a records
+    /// directory that has gone, a file that cannot be read or parsed, a publish that cannot land,
+    /// or a lock another writer holds.
     ///
-    /// This is the pairing attempt lock's storage step. The act a product calls is
-    /// [`crate::peer::rights::Rights::clear_attempt_lock`], which writes the clearing
-    /// down first; this is the unaudited half of it, and it is not public for that
-    /// reason.
-    pub(crate) fn clear(&self, peer: &PeerId) -> Result<(), RecordError> {
-        self.update_existing(peer, |record, _| {
-            if record.failures == 0 && record.attempt.is_none() {
-                return Ok(Change::Nothing);
-            }
-            record.failures = 0;
-            record.attempt = None;
-            Ok(kept(record))
-        })
-        .map(drop)
-    }
-
-    /// Re-read `peer`'s record from disk, so a decision sees what another process
-    /// wrote.
-    ///
-    /// The self-update window keeps two processes on one root, and a right withdrawn
-    /// by the other one must refuse the next question. A record that vanished is
-    /// removed from the map and answered as absent; a record that has become
-    /// unreadable is the typed refusal [`Self::open`] would give.
-    ///
-    /// A root that disappears after the store was opened is not distinguishable from
-    /// an absent record here — the read of the path answers "nothing is there" — so it
-    /// reads as absent. [`Self::open`] is where a missing root fails loudly.
-    pub fn reread(&self, peer: &PeerId) -> Result<Option<PeerRecord>, RecordError> {
-        let mut map = self.write_map();
-        let record = read_file(&path_in(&self.inner.dir, peer), peer)?;
-        match &record {
-            Some(record) => {
-                map.insert(*peer, record.clone());
-            }
-            None => {
-                map.remove(peer);
+    /// The refusal is not swallowed: the error is still answered because the file does not have the
+    /// fact yet. A disproof about a peer with no record writes nothing when the store holds nothing
+    /// for that peer: the record this write would create holds nothing but disproved addresses, and
+    /// such a record is removed rather than written. Facts held for the peer are folded into the
+    /// record this write makes, so it is written when they leave something to keep.
+    fn write_fact(&self, peer: &PeerId, fact: AddressFact) -> Result<(), RecordError> {
+        let written = self
+            .locked(peer, Locking::Try)
+            .and_then(|mut locked| locked.commit(true, Some(fact), |_, _| Ok(Change::Nothing)));
+        match written {
+            Ok(_) => Ok(()),
+            Err(error) => {
+                self.hold(peer, fact);
+                Err(error)
             }
         }
-        Ok(record)
+    }
+
+    /// The address facts whose write has not landed yet, one per address, the newest this store
+    /// knows.
+    ///
+    /// The two locks this store has are never taken in opposite orders: this one is only ever
+    /// taken while the record map's guard is already held, and nothing takes the map's guard while
+    /// holding this one, so no two tasks can wait on each other.
+    fn unpublished(&self, peer: &PeerId) -> Vec<AddressFact> {
+        self.inner
+            .unpublished
+            .lock()
+            .expect("the unpublished address facts are not poisoned")
+            .get(peer)
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Keep `fact` even though its write did not land.
+    ///
+    /// A fact is kept unless the store already holds facts for [`MAX_HELD_PEERS`] other peers, or
+    /// a fact about the same address is held whose moment the rule below prefers. A peer's list
+    /// keeps [`MAX_REMEMBERED_ADDRESSES`] facts: a fact naming an address already held replaces
+    /// that address's entry — a strictly older one changes nothing — and a fact naming a new
+    /// address evicts the one held first when the list is full. A held fact goes with the file's
+    /// newer fact about its address and with the process, because this set is memory: a read that
+    /// finds the record gone discards it, a write folds it into the record it publishes, a write
+    /// that does not create one and finds the record gone discards it, and a write that leaves
+    /// nothing to keep discards it too.
+    ///
+    /// Of two facts about one address the strictly newer moment wins, and of one moment the fact
+    /// that arrives later. The record map's guard is taken first, so a write that is already
+    /// publishing cannot snapshot this store's held facts and then publish one a newer fact has
+    /// just replaced.
+    fn hold(&self, peer: &PeerId, fact: AddressFact) {
+        let _records = self.records();
+        let mut unpublished = self
+            .inner
+            .unpublished
+            .lock()
+            .expect("the unpublished address facts are not poisoned");
+        if !unpublished.contains_key(peer) && unpublished.len() >= MAX_HELD_PEERS {
+            return;
+        }
+        let held = unpublished.entry(*peer).or_default();
+        if let Some(index) = held.iter().position(|entry| entry.address == fact.address) {
+            if held[index].at > fact.at {
+                return;
+            }
+            held.remove(index);
+        }
+        held.insert(0, fact);
+        held.truncate(MAX_REMEMBERED_ADDRESSES);
+    }
+
+    /// Stop holding the facts of `peer` that `written` names: the ones this write snapshotted and
+    /// folded in.
+    ///
+    /// One that a newer fact about the same address outranked is dropped here as well, because the
+    /// file now answers that address with the newer fact. A fact learned after the snapshot waits
+    /// for the record map's guard, so it is not in `written`.
+    fn settle(&self, peer: &PeerId, written: &[AddressFact]) {
+        let mut unpublished = self
+            .inner
+            .unpublished
+            .lock()
+            .expect("the unpublished address facts are not poisoned");
+        if let Some(held) = unpublished.get_mut(peer) {
+            held.retain(|entry| !written.contains(entry));
+            if held.is_empty() {
+                unpublished.remove(peer);
+            }
+        }
+    }
+
+    /// Stop holding anything for `peer`: its record is gone, so there is no file left to carry a
+    /// fact into.
+    fn discard(&self, peer: &PeerId) {
+        self.inner
+            .unpublished
+            .lock()
+            .expect("the unpublished address facts are not poisoned")
+            .remove(peer);
+    }
+
+    /// Re-read `peer`'s record from disk, so a decision sees what another process wrote.
+    ///
+    /// The self-update window keeps two processes on one root, and a right withdrawn by the other
+    /// one must refuse the next question. A record that vanished from a `peers/` directory that is
+    /// still there is removed from the map and answered as absent; a record that has become
+    /// unreadable is the typed refusal [`Self::open`] would give. A `peers/` directory that is not
+    /// there at this instant — a mount that went away, a directory another process is recreating —
+    /// is [`RecordError::Gone`], not an absent record: a fault of the moment is not a statement
+    /// that the peer is unpaired, and the manager retries it. [`Self::open`] is where a missing
+    /// root fails loudly.
+    ///
+    /// An address fact whose write has not landed yet — [`Self::forget_address`] or
+    /// [`Self::record_address`] that could not write — is part of the answer: a
+    /// disproved address is out of the list a dial reads and in the disproved one, and a proved one
+    /// is in the list, from the moment the fact was learned. A strictly newer proof on file still
+    /// outranks an older disproof, so a disproof is not applied to an address the file's newer
+    /// proof answers, and an address that answered with the peer's key in between is answered as
+    /// the peer's.
+    pub fn reread(&self, peer: &PeerId) -> Result<Option<PeerRecord>, RecordError> {
+        // The guard is taken before the held facts are read, as a write takes it, so a fact learned
+        // in the instant between cannot be answered as the older one.
+        let mut map = self.write_map();
+        let unpublished = self.unpublished(peer);
+        if !self.inner.dir.is_dir() {
+            return Err(RecordError::Gone {
+                path: self.inner.dir.clone(),
+            });
+        }
+        let Some(mut record) = read_file(&path_in(&self.inner.dir, peer), peer)? else {
+            // The file can be absent because the directory went away between the check above and
+            // this read: that is the same fault of the moment, not an un-pairing.
+            if !self.inner.dir.is_dir() {
+                return Err(RecordError::Gone {
+                    path: self.inner.dir.clone(),
+                });
+            }
+            map.remove(peer);
+            // A record that is gone has nothing left to carry a held fact into.
+            self.discard(peer);
+            return Ok(None);
+        };
+        // A fact whose write has not landed yet is part of what this machine knows about the peer,
+        // so every reader — the dial's address selection included — sees it: a failed write delays
+        // the file, never the fact.
+        record.absorb(None, &unpublished);
+        map.insert(*peer, record.clone());
+        Ok(Some(record))
     }
 
     /// Record the connection level this machine decided: the account on the
@@ -857,7 +1247,7 @@ impl RecordStore {
     /// the pair the machine is bound to — so nothing is inherited and nothing is
     /// unmade.
     pub(crate) fn set_binding(&self, peer: &PeerId, binding: Binding) -> Result<(), RecordError> {
-        self.update(peer, |record, _| {
+        self.update(peer, Locking::Bounded, |record, _| {
             if record.binding.as_ref() == Some(&binding) {
                 return Ok(Change::Nothing);
             }
@@ -895,7 +1285,7 @@ impl RecordStore {
                 detail: error.to_string(),
             })?
             .decided_at();
-        self.update(peer, |record, _| {
+        self.update(peer, Locking::Try, |record, _| {
             let stored = record
                 .claim
                 .as_deref()
@@ -909,125 +1299,6 @@ impl RecordStore {
             }
             record.claim = Some(fact.to_vec());
             Ok(Change::Write)
-        })
-        .map(drop)
-    }
-
-    /// Put one right on file, replacing the right for the same pair and capability.
-    ///
-    /// The store keeps one row per pair and capability: the five capabilities are
-    /// granted separately, and a grant, a widening and a restore all write the one
-    /// row the pair has for that capability.
-    pub(crate) fn put_right(&self, peer: &PeerId, right: Right) -> Result<(), RecordError> {
-        self.update(peer, |record, _| {
-            match record.rights.iter_mut().find(|stored| {
-                stored.assistant() == right.assistant() && stored.capability() == right.capability()
-            }) {
-                Some(stored) if *stored == right => return Ok(Change::Nothing),
-                Some(stored) => *stored = right,
-                None => record.rights.push(right),
-            }
-            Ok(Change::Write)
-        })
-        .map(drop)
-    }
-
-    /// Record that the default acted for `pair`, so it never acts for it again.
-    pub(crate) fn mark_default(
-        &self,
-        peer: &PeerId,
-        pair: &Pair,
-        at: Timestamp,
-    ) -> Result<(), RecordError> {
-        self.update(peer, |record, _| {
-            if record.default_spent(pair).is_some() {
-                return Ok(Change::Nothing);
-            }
-            record.defaults.push((pair.assistant().clone(), at));
-            Ok(Change::Write)
-        })
-        .map(drop)
-    }
-
-    /// Record that a right's term passed, so the ending is on file once.
-    ///
-    /// A right that is absent, or whose ending is already recorded, changes nothing.
-    pub(crate) fn mark_ended(
-        &self,
-        peer: &PeerId,
-        pair: &Pair,
-        capability: Capability,
-        at: Timestamp,
-    ) -> Result<(), RecordError> {
-        self.update_existing(peer, |record, _| {
-            let Some(right) = record.rights.iter_mut().find(|right| {
-                right.assistant() == pair.assistant() && right.capability() == capability
-            }) else {
-                return Ok(Change::Nothing);
-            };
-            // The row is read again here, so a grant that landed since the question was
-            // asked is not ended by it: only a row that still stands ended is stamped.
-            if right.ended_at().is_some() || !matches!(right.standing(at), Standing::Ended(_)) {
-                return Ok(Change::Nothing);
-            }
-            *right = right.clone().ended(at);
-            Ok(kept(record))
-        })
-        .map(drop)
-    }
-
-    /// Withdraw this machine's trust in `peer`: the flag, every right and every default
-    /// marker, in one publish.
-    ///
-    /// One publish is what makes the withdrawal one act. The flag without the removal
-    /// would be a withdrawal whose rights still stand, and a return from it would clear
-    /// the flag and find the default already spent — the person's rights back with
-    /// nobody's grant. So the two halves are one record change: either both land or
-    /// neither does, and a caller that fails here retries the whole act.
-    ///
-    /// A right a person withdrew stays on file, because its presence is what stops the
-    /// default re-creating it; a *withdrawal of trust* removes the rows, which is what
-    /// lets a return issue the default again — the plan's one exception. A right a newer
-    /// build wrote for a capability this build does not know is kept as an opaque field
-    /// and is removed too, or a newer build would resurrect what the person withdrew.
-    ///
-    /// The latest withdrawal's moment is kept: a repeated one only finishes a removal an
-    /// older build left undone. Answers whether there was a record to withdraw: `false`
-    /// is a peer whose file is gone, which the rights layer reports rather than claiming
-    /// a withdrawal that changed nothing.
-    pub(crate) fn withdraw_trust(&self, peer: &PeerId, at: Timestamp) -> Result<bool, RecordError> {
-        let record = self.update_existing(peer, |record, _| {
-            let unknown_right = record.unknown.iter().any(|(tag, _)| *tag == tag::RIGHT);
-            let last = record.last_withdrawn_at.map_or(at, |old| old.max(at));
-            if record.withdrawn_at.is_some()
-                && record.rights.is_empty()
-                && record.defaults.is_empty()
-                && !unknown_right
-                && record.last_withdrawn_at == Some(last)
-            {
-                return Ok(Change::Nothing);
-            }
-            record.withdrawn_at = Some(record.withdrawn_at.unwrap_or(at));
-            record.last_withdrawn_at = Some(last);
-            record.rights.clear();
-            record.defaults.clear();
-            record.unknown.retain(|(tag, _)| *tag != tag::RIGHT);
-            Ok(kept(record))
-        })?;
-        Ok(record.is_some())
-    }
-
-    /// Restore this machine's trust in `peer`: the same key, no new comparison.
-    ///
-    /// Nothing else is restored here. The rights layer issues the default again for
-    /// the pair the machine is bound to, and writes the return down.
-    pub(crate) fn restore_trust(&self, peer: &PeerId) -> Result<(), RecordError> {
-        self.update_existing(peer, |record, _| {
-            if record.withdrawn_at.is_none() {
-                return Ok(Change::Nothing);
-            }
-            record.withdrawn_at = None;
-            Ok(kept(record))
         })
         .map(drop)
     }
@@ -1065,7 +1336,7 @@ impl RecordStore {
             expires_at: now.plus(lifetime),
             lifetime,
         };
-        self.update(peer, |record, limits| {
+        self.update(peer, Locking::Bounded, |record, limits| {
             if record.failures >= limits.max_failures {
                 return Err(RecordError::Closed { peer: *peer });
             }
@@ -1085,7 +1356,7 @@ impl RecordStore {
     /// attempt is not rewritten. A record left holding nothing but the attempt is
     /// removed: a ceremony with a stranger leaves no file behind.
     pub fn end_attempt(&self, peer: &PeerId) -> Result<(), RecordError> {
-        self.update_existing(peer, |record, _| Ok(drop_attempt(record)))
+        self.update_existing(peer, Locking::Bounded, |record, _| Ok(drop_attempt(record)))
             .map(drop)
     }
 
@@ -1110,6 +1381,19 @@ impl RecordStore {
         path_in(&Self::dir_in(root), peer)
     }
 
+    /// The lock file a writer of this store's records holds: one file for the directory, not
+    /// one per peer.
+    ///
+    /// Public for the reason [`Self::path_for`] is: a backup or a repair must be able to tell
+    /// the file a writer locks from the records it writes — the two are told apart by their
+    /// names, and the lock is not a record. A second process names it here instead of spelling
+    /// the name. It is one lock for the directory because a record is removed when a ceremony
+    /// with a stranger ends, and a lock file beside it would outlive it.
+    #[must_use]
+    pub fn lock_path(root: &Path) -> PathBuf {
+        store::shared_lock_in(&Self::dir_in(root))
+    }
+
     fn records(&self) -> std::sync::RwLockReadGuard<'_, BTreeMap<PeerId, PeerRecord>> {
         self.inner
             .records
@@ -1117,7 +1401,7 @@ impl RecordStore {
             .expect("the record map is not poisoned")
     }
 
-    fn write_map(&self) -> std::sync::RwLockWriteGuard<'_, BTreeMap<PeerId, PeerRecord>> {
+    fn write_map(&self) -> RwLockWriteGuard<'_, BTreeMap<PeerId, PeerRecord>> {
         self.inner
             .records
             .write()
@@ -1127,11 +1411,16 @@ impl RecordStore {
     /// Read the file again, apply `change`, publish it if the record changed, and
     /// update the map. A missing file becomes an empty record: the caller is writing
     /// something about a peer it remembers nothing about.
-    fn update<F>(&self, peer: &PeerId, change: F) -> Result<Option<PeerRecord>, RecordError>
+    fn update<F>(
+        &self,
+        peer: &PeerId,
+        locking: Locking,
+        change: F,
+    ) -> Result<Option<PeerRecord>, RecordError>
     where
         F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
     {
-        self.write(peer, true, change)
+        self.write(peer, true, locking, change)
     }
 
     /// [`Self::update`] for a change that must not create the record: a missing file
@@ -1139,64 +1428,323 @@ impl RecordStore {
     fn update_existing<F>(
         &self,
         peer: &PeerId,
+        locking: Locking,
         change: F,
     ) -> Result<Option<PeerRecord>, RecordError>
     where
         F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
     {
-        self.write(peer, false, change)
+        self.write(peer, false, locking, change)
     }
 
     /// Read the file again, apply `change`, publish or remove it, and update the map.
     ///
-    /// Holding the write guard across the whole read-modify-publish is what keeps
-    /// two writers in one process from losing each other's pairing; re-reading the
-    /// file is what keeps a writer from overwriting a pairing another process
-    /// completed. The merge is conservative: `change` only ever sees the record the
-    /// file holds now, so a pairing, a failure count and an unknown field cannot be
-    /// dropped by a writer that did not touch them. `create` decides whether a
-    /// missing file becomes an empty record. `None` is a peer with no file and
-    /// nothing written: the caller asked for nothing to be written about a peer it
-    /// remembers nothing about.
+    /// Re-reading the file is what keeps a writer from overwriting a pairing another process
+    /// completed. The merge is conservative: `change` only ever sees the record the file holds
+    /// now, so a pairing, a failure count and an unknown field cannot be dropped by a writer that
+    /// did not touch them. `create` decides whether a missing file becomes an empty record. `None`
+    /// is a peer with no file and nothing written: the caller asked for nothing to be written
+    /// about a peer it remembers nothing about. The lock and the guard are [`Self::locked`]'s.
     fn write<F>(
         &self,
         peer: &PeerId,
         create: bool,
+        locking: Locking,
         change: F,
     ) -> Result<Option<PeerRecord>, RecordError>
     where
         F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
     {
-        let mut map = self.write_map();
-        let (mut record, from_file) = match read_file(&path_in(&self.inner.dir, peer), peer)? {
-            Some(record) => (record, true),
-            None if create => (PeerRecord::empty(*peer), false),
-            None => return Ok(None),
+        self.locked(peer, locking)?.change(create, change)
+    }
+
+    /// Take the records' lock for one peer, or answer [`RecordError::Busy`].
+    ///
+    /// The directory's lock file is taken first and the in-process write guard second, the guard
+    /// only inside [`Locked::change`], for the span of the change and the publish — the re-read
+    /// happens before it, so a reader of any peer's record waits only for the publish itself. That
+    /// order is the rule for every writer here: the attempt at the lock holds nothing of this
+    /// store, so a reader is never behind it, and nothing that holds the write guard ever tries the
+    /// lock. A caller that serialises its own acts — [`crate::peer::Rights`] does — holds its own
+    /// lock across the attempt, which is why the attempt is bounded and not a wait. Holding the
+    /// guard is what keeps two writers in one process from losing each other's pairing; the lock
+    /// file is held for the same span, so the second process a self-update leaves on the root
+    /// cannot lose it either. What a held lock means is the caller's: a person's act — and the
+    /// pairing ceremony a person's comparison drives — tries it for a bounded time
+    /// ([`Locking::Bounded`]) and every other write answers [`RecordError::Busy`] at once
+    /// ([`Locking::Try`]). The lock is also what a person's act holds across its entry, so the
+    /// entry that records it and the record itself are written under one lock; see [`Locked`].
+    pub(crate) fn locked(
+        &self,
+        peer: &PeerId,
+        locking: Locking,
+    ) -> Result<Locked<'_>, RecordError> {
+        let lock_path = store::shared_lock_in(&self.inner.dir);
+        let lock = match locking {
+            Locking::Bounded => Lock::take(&lock_path, LOCK_ATTEMPTS).map_err(faulted)?,
+            Locking::Try => Lock::take(&lock_path, ONE_ATTEMPT).map_err(faulted)?,
         };
-        match change(&mut record, &self.inner.limits)? {
-            Change::Write => {
-                publish(&self.inner.dir, &record)?;
-                map.insert(*peer, record.clone());
-                Ok(Some(record))
+        let Some(lock) = lock else {
+            return Err(RecordError::Busy { peer: *peer });
+        };
+        Ok(Locked {
+            store: self,
+            peer: *peer,
+            _lock: lock,
+        })
+    }
+}
+
+/// The records' lock, held across a person's act and the entry that records it.
+///
+/// A person's act is written in three steps: the lock is taken, the entry is appended, and the
+/// record is published. Taking the lock first is what makes the entry safe to write — an act
+/// that cannot have the lock is refused before anything is written — and holding it across the
+/// append keeps the second process a self-update leaves on the root from landing the same act in
+/// between. What is left is a real fault after the entry: the window in which a crash may leave a
+/// recorded act that did not happen, which is the one direction the design accepts.
+///
+/// Only the file lock is held here. This process's write guard is taken inside [`Self::change`],
+/// after the re-read and for the span of the change and the publish, so a caller's audit append
+/// never makes a reader of any peer's record wait behind it.
+///
+/// The mutations a person's act makes live here rather than on [`RecordStore`] so that none of
+/// them can be written without the lock already held.
+pub(crate) struct Locked<'a> {
+    store: &'a RecordStore,
+    peer: PeerId,
+    _lock: store::Lock,
+}
+
+impl Locked<'_> {
+    /// Every write but a proof or a disproof of an address goes through here: it sees the record
+    /// the file holds now and answers whether that record is to be published.
+    fn change<F>(&mut self, create: bool, change: F) -> Result<Option<PeerRecord>, RecordError>
+    where
+        F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
+    {
+        self.commit(create, None, change)
+    }
+
+    /// Read the file again, apply `change`, fold in the address facts, publish or remove it, and
+    /// update the map.
+    fn commit<F>(
+        &mut self,
+        create: bool,
+        fact: Option<AddressFact>,
+        change: F,
+    ) -> Result<Option<PeerRecord>, RecordError>
+    where
+        F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
+    {
+        let peer = self.peer;
+        let dir = &self.store.inner.dir;
+        let (mut record, from_file) = match read_file(&path_in(dir, &peer), &peer)? {
+            Some(record) => (record, true),
+            None if create => (PeerRecord::empty(peer), false),
+            None => {
+                // The file is gone, so the map's copy is not the file's and a held fact about the
+                // peer has no file left to be published into. The map's guard is held across the
+                // discard, as it is at every other place a held fact is touched.
+                let mut map = self.store.write_map();
+                map.remove(&peer);
+                self.store.discard(&peer);
+                return Ok(None);
             }
-            Change::Remove => {
-                let path = path_in(&self.inner.dir, peer);
-                match fs::remove_file(&path) {
-                    Ok(()) => {}
-                    // Another process removed it first: the record it held is gone
-                    // either way, and this is not an error.
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    Err(source) => return Err(RecordError::Io { path, source }),
-                }
-                map.remove(peer);
-                Ok(None)
-            }
-            Change::Nothing if from_file => {
-                map.insert(*peer, record.clone());
-                Ok(Some(record))
-            }
-            Change::Nothing => Ok(None),
+        };
+        // The write guard is taken before the held facts are read, and the file lock is already
+        // held: a fact this machine learns while this write is in flight is held under the same
+        // guard in `RecordStore::hold`, so it either enters the set before this snapshot or waits
+        // until this record is published. Without that order a write could publish a fact a newer
+        // one has already replaced.
+        let mut map = self.store.write_map();
+        let unpublished = self.store.unpublished(&peer);
+        let outcome = change(&mut record, &self.store.inner.limits)?;
+        if matches!(outcome, Change::Remove) {
+            return self.remove(&mut map);
         }
+        // The facts this machine could not publish yet are part of what this write carries, and so
+        // is the fact this write is about. They are folded in after the change, so the record this
+        // write is making is what decides which of them still stands: a proof strictly newer than a
+        // disproof wins whichever of the two was written first, and a disproof strictly newer than
+        // a proof is the newer news and is applied here.
+        let carried = record.absorb(fact, &unpublished);
+        // A record that ends up holding nothing worth keeping is removed, whatever the change
+        // answered: a disproved address alone is nothing to keep.
+        if record.is_empty() {
+            return self.remove(&mut map);
+        }
+        // A held fact is carried by any write, even one that changes nothing else: the file must
+        // not keep an address this machine has disproved, nor miss one a handshake has proved.
+        if matches!(outcome, Change::Write) || carried || !unpublished.is_empty() {
+            publish(dir, &record)?;
+            map.insert(peer, record.clone());
+            self.store.settle(&peer, &unpublished);
+            return Ok(Some(record));
+        }
+        if from_file {
+            map.insert(peer, record.clone());
+            return Ok(Some(record));
+        }
+        Ok(None)
+    }
+
+    /// Remove the peer's record file and everything held for it, answering `None`.
+    ///
+    /// A record that is gone has nothing left to carry a held fact into: the next write of this
+    /// peer creates a fresh one.
+    fn remove(
+        &self,
+        map: &mut BTreeMap<PeerId, PeerRecord>,
+    ) -> Result<Option<PeerRecord>, RecordError> {
+        let path = path_in(&self.store.inner.dir, &self.peer);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            // Another process removed it first: the record it held is gone either way, and this is
+            // not an error.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(source) => return Err(RecordError::Io { path, source }),
+        }
+        map.remove(&self.peer);
+        self.store.discard(&self.peer);
+        Ok(None)
+    }
+
+    /// Put one right on file, replacing the right for the same pair and capability.
+    ///
+    /// The store keeps one row per pair and capability: the five capabilities are granted
+    /// separately, and a grant, a widening and a restore all write the one row the pair has for
+    /// that capability.
+    pub(crate) fn put_right(&mut self, right: Right) -> Result<(), RecordError> {
+        self.change(true, |record, _| {
+            match record.rights.iter_mut().find(|stored| {
+                stored.assistant() == right.assistant() && stored.capability() == right.capability()
+            }) {
+                Some(stored) if *stored == right => return Ok(Change::Nothing),
+                Some(stored) => *stored = right,
+                None => record.rights.push(right),
+            }
+            Ok(Change::Write)
+        })
+        .map(drop)
+    }
+
+    /// Record that the default acted for `pair`, so it never acts for it again.
+    pub(crate) fn mark_default(&mut self, pair: &Pair, at: Timestamp) -> Result<(), RecordError> {
+        self.change(true, |record, _| {
+            if record.default_spent(pair).is_some() {
+                return Ok(Change::Nothing);
+            }
+            record.defaults.push((pair.assistant().clone(), at));
+            Ok(Change::Write)
+        })
+        .map(drop)
+    }
+
+    /// Record that a right's term passed, so the ending is on file once.
+    ///
+    /// A right that is absent, or whose ending is already recorded, changes nothing, and a record
+    /// that does not exist is left absent rather than created. Answers whether the row was stamped:
+    /// a right another writer re-granted since the question was asked, and one already ended, both
+    /// answer `false`.
+    pub(crate) fn mark_ended(
+        &mut self,
+        pair: &Pair,
+        capability: Capability,
+        at: Timestamp,
+    ) -> Result<bool, RecordError> {
+        let mut marked = false;
+        self.change(false, |record, _| {
+            let Some(right) = record.rights.iter_mut().find(|right| {
+                right.assistant() == pair.assistant() && right.capability() == capability
+            }) else {
+                return Ok(Change::Nothing);
+            };
+            // The row is read again here, so a grant that landed since the question was
+            // asked is not ended by it: only a row that still stands ended is stamped.
+            if right.ended_at().is_some() || !matches!(right.standing(at), Standing::Ended(_)) {
+                return Ok(Change::Nothing);
+            }
+            *right = right.clone().ended(at);
+            marked = true;
+            Ok(kept(record))
+        })?;
+        Ok(marked)
+    }
+
+    /// Withdraw this machine's trust in `peer`: the flag, every right and every default marker, in
+    /// one publish.
+    ///
+    /// One publish is what makes the withdrawal one act. The flag without the removal would be a
+    /// withdrawal whose rights still stand, and a return from it would clear the flag and find the
+    /// default already spent — the person's rights back with nobody's grant. So the two halves are
+    /// one record change: either both land or neither does, and a caller that fails here retries
+    /// the whole act.
+    ///
+    /// A right a person withdrew stays on file, because its presence is what stops the default
+    /// re-creating it; a *withdrawal of trust* removes the rows, which is what lets a return issue
+    /// the default again — the plan's one exception. A right a newer build wrote for a capability
+    /// this build does not know is kept as an opaque field and is removed too, or a newer build
+    /// would resurrect what the person withdrew.
+    ///
+    /// The latest withdrawal's moment is kept: a repeated one only finishes a removal an older
+    /// build left undone. Answers whether there was a record to withdraw: `false` is a peer whose
+    /// file is gone, which the rights layer reports rather than claiming a withdrawal that changed
+    /// nothing.
+    pub(crate) fn withdraw_trust(&mut self, at: Timestamp) -> Result<bool, RecordError> {
+        let record = self.change(false, |record, _| {
+            let unknown_right = record.unknown.iter().any(|(tag, _)| *tag == tag::RIGHT);
+            let last = record.last_withdrawn_at.map_or(at, |old| old.max(at));
+            if record.withdrawn_at.is_some()
+                && record.rights.is_empty()
+                && record.defaults.is_empty()
+                && !unknown_right
+                && record.last_withdrawn_at == Some(last)
+            {
+                return Ok(Change::Nothing);
+            }
+            record.withdrawn_at = Some(record.withdrawn_at.unwrap_or(at));
+            record.last_withdrawn_at = Some(last);
+            record.rights.clear();
+            record.defaults.clear();
+            record.unknown.retain(|(tag, _)| *tag != tag::RIGHT);
+            Ok(kept(record))
+        })?;
+        Ok(record.is_some())
+    }
+
+    /// Restore this machine's trust in `peer`: the same key, no new comparison.
+    ///
+    /// Nothing else is restored here. The rights layer issues the default again for the pair the
+    /// machine is bound to, and writes the return down.
+    pub(crate) fn restore_trust(&mut self) -> Result<(), RecordError> {
+        self.change(false, |record, _| {
+            if record.withdrawn_at.is_none() {
+                return Ok(Change::Nothing);
+            }
+            record.withdrawn_at = None;
+            Ok(kept(record))
+        })
+        .map(drop)
+    }
+
+    /// A person's reset on this machine: forget the failures and any unfinished attempt.
+    ///
+    /// It does not un-pair, a peer this machine remembers nothing about is left absent rather than
+    /// given an empty record, and a record whose only facts were the failures and the attempt is
+    /// removed rather than rewritten empty. The act a product calls is
+    /// [`crate::peer::rights::Rights::clear_attempt_lock`], which writes the clearing down first;
+    /// this is the unaudited half of it, and it is not public for that reason.
+    pub(crate) fn clear(&mut self) -> Result<(), RecordError> {
+        self.change(false, |record, _| {
+            if record.failures == 0 && record.attempt.is_none() {
+                return Ok(Change::Nothing);
+            }
+            record.failures = 0;
+            record.attempt = None;
+            Ok(kept(record))
+        })
+        .map(drop)
     }
 }
 
@@ -1250,6 +1798,20 @@ pub enum RecordError {
     /// The operating system could not read the file. Distinct from
     /// [`Self::Malformed`]: the bytes were not seen at all.
     Unreadable { path: PathBuf, source: io::Error },
+    /// The storage root, or the `peers/` directory inside it, is not there at this instant — a
+    /// mount that went away, a directory another process is recreating. This is a fault of the
+    /// moment, not a statement about any peer, and it is retried: the peer is not unpaired just
+    /// because the directory holding its record could not be reached.
+    Gone { path: PathBuf },
+    /// Another writer — the second process a self-update leaves on the root, a second store in this
+    /// one, or another task of this store — holds the records this instant, so `peer`'s was not
+    /// written. The lock is one file for the directory, so the writer may be publishing another
+    /// peer's record. It is a fault of the moment and [`Self::deferrable`] says so: a claim, the
+    /// start-up prune, an ending, a proof and a disproof answer it at once, and a person's act — a
+    /// grant, a withdrawal, a completed comparison, the binding — answers it only after trying the
+    /// lock for a bounded time, so an act is refused here only when another writer holds the
+    /// records longer than a publish takes.
+    Busy { peer: PeerId },
     /// The record is reachable by an account the rule does not allow. Distinct
     /// from every other cause: this is a refusal to trust the file, not an absence
     /// and not a parse failure.
@@ -1301,17 +1863,33 @@ pub enum Malformed {
 }
 
 impl RecordError {
-    /// Whether this is a fault of the moment rather than a state a person must look at.
+    /// Whether this is a fault of the moment that another attempt may pass, rather than a
+    /// decision a person must look at.
     ///
-    /// This is the one rule about what a retry may outlast, and the connection manager asks it
-    /// rather than classifying faults itself. The bytes were not seen at all: the
-    /// operating system refused this instant, which is [`Self::Unreadable`] — what a read of a
-    /// record answers when it could not see them. Everything else — an insecure file, a
-    /// malformed one, one over the cap, a missing root — is a state that stays until somebody
-    /// changes it, and no retry makes it pass. [`Self::Io`] is an open's and a write's, and no
-    /// caller defers it.
-    pub(crate) fn deferrable(&self) -> bool {
-        matches!(self, Self::Unreadable { .. })
+    /// This is the crate's one rule about what a retry may outlast, and a caller with a retry
+    /// loop asks it rather than classifying faults itself; the connection manager and the peer
+    /// services do. A fault of the moment is the operating system refusing a path this layer
+    /// touches, or another writer holding the file: [`Self::Gone`] — the `peers/` directory inside
+    /// the root is not there this instant; [`Self::Unreadable`] and [`Self::Io`] — the bytes could
+    /// not be read or written; and [`Self::Busy`] — another writer, the second process a
+    /// self-update leaves on the root, holds the records. A mount, a lock and a killed process all
+    /// pass, and one attempt more costs one read.
+    ///
+    /// [`Self::RootMissing`] is deliberately not here: it is [`RecordStore::open`]'s refusal of a
+    /// root that is not a directory, and a caller that retried it would retry a mistyped root for
+    /// ever. It fails loudly, once, and a root that goes away under a store that is already open is
+    /// [`Self::Gone`].
+    ///
+    /// Everything else is a decision: a file reachable by another account, bytes this build
+    /// cannot read, one over the cap ([`Self::TooLarge`]), and the states a pair can be in —
+    /// [`Self::Closed`], [`Self::AttemptInProgress`], [`Self::Claim`], [`Self::Binding`]. No
+    /// attempt changes them, so a retry only repeats the refusal.
+    #[must_use]
+    pub fn deferrable(&self) -> bool {
+        matches!(
+            self,
+            Self::Gone { .. } | Self::Unreadable { .. } | Self::Io { .. } | Self::Busy { .. }
+        )
     }
 }
 
@@ -1330,6 +1908,18 @@ impl fmt::Display for RecordError {
                     path.display()
                 )
             }
+            Self::Gone { path } => write!(
+                f,
+                "{}: the records directory is not there at this instant; this is a fault of the \
+                 moment, not a statement about any peer, and it is retried",
+                path.display()
+            ),
+            Self::Busy { peer } => write!(
+                f,
+                "{}'s record was not written: another writer holds this machine's records at \
+                 this instant, and the call is worth making again",
+                peer.fingerprint()
+            ),
             Self::Insecure { path, reason } => {
                 write!(f, "{} is not private: {reason}", path.display())?;
                 match reason.remedy(path) {
@@ -1374,6 +1964,8 @@ impl std::error::Error for RecordError {
         match self {
             Self::Unreadable { source, .. } | Self::Io { source, .. } => Some(source),
             Self::RootMissing { .. }
+            | Self::Gone { .. }
+            | Self::Busy { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
             | Self::TooLarge { .. }
@@ -1471,6 +2063,16 @@ fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
     ))
 }
 
+/// A per-peer file fault, in the record's words.
+fn faulted(fault: Fault) -> RecordError {
+    match fault {
+        Fault::RootMissing(path) => RecordError::RootMissing { path },
+        Fault::Io { path, source } => RecordError::Io { path, source },
+        Fault::Insecure { path, reason } => RecordError::Insecure { path, reason },
+        Fault::Busy(peer) => RecordError::Busy { peer },
+    }
+}
+
 /// Read one record, or `None` when nothing is at `path`.
 fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, RecordError> {
     let file = match private::open_private(path) {
@@ -1563,6 +2165,71 @@ fn publish(dir: &Path, record: &PeerRecord) -> Result<(), RecordError> {
     Ok(())
 }
 
+/// Append a record's address fields: the single address an older build reads, the list, the
+/// moment of each address still in it, and the disproved addresses.
+fn encode_addresses(
+    bytes: &mut Vec<u8>,
+    record: &PeerRecord,
+    path: &Path,
+) -> Result<(), RecordError> {
+    if let Some(head) = record.addresses.first() {
+        // The single-address field is always written beside the list: an older build reads that
+        // one and nothing else, and a rewrite by it keeps the list as a field it does not know
+        // and updates this one, so the next read puts the new address in front.
+        let mut single = Vec::with_capacity(27);
+        address::encode(&mut single, Some(*head));
+        field(bytes, tag::LAST_ADDRESS, &single, path)?;
+        let mut body = Vec::with_capacity(1 + record.addresses.len() * 27);
+        body.push(
+            u8::try_from(record.addresses.len())
+                .expect("an address list is capped at MAX_REMEMBERED_ADDRESSES, which fits a byte"),
+        );
+        for address in &record.addresses {
+            address::encode(&mut body, Some(*address));
+        }
+        field(bytes, tag::ADDRESSES, &body, path)?;
+        // Only addresses the list still holds have a moment; the tag is written only when at
+        // least one is known, in the address list's order, so a reader that walks the two side
+        // by side sees the same addresses.
+        let known: Vec<(SocketAddr, Timestamp)> = record
+            .addresses
+            .iter()
+            .filter_map(|address| {
+                record
+                    .learned
+                    .get(address)
+                    .map(|moment| (*address, *moment))
+            })
+            .collect();
+        if !known.is_empty() {
+            let mut body = Vec::with_capacity(1 + known.len() * 35);
+            body.push(
+                u8::try_from(known.len()).expect(
+                    "a moment list is capped at MAX_REMEMBERED_ADDRESSES, which fits a byte",
+                ),
+            );
+            for (address, at) in &known {
+                address::encode(&mut body, Some(*address));
+                body.extend_from_slice(&at.unix_seconds().to_be_bytes());
+            }
+            field(bytes, tag::ADDRESS_MOMENTS, &body, path)?;
+        }
+    }
+    if !record.disproved.is_empty() {
+        let mut body = Vec::with_capacity(1 + record.disproved.len() * 27);
+        body.push(
+            u8::try_from(record.disproved.len()).expect(
+                "a disproved list is capped at MAX_REMEMBERED_ADDRESSES, which fits a byte",
+            ),
+        );
+        for address in &record.disproved {
+            address::encode(&mut body, Some(*address));
+        }
+        field(bytes, tag::DISPROVED, &body, path)?;
+    }
+    Ok(())
+}
+
 /// The record's bytes, or the refusal a body too large for the field length would
 /// be. [`publish`] reports that as [`RecordError::TooLarge`] and writes nothing.
 fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
@@ -1578,23 +2245,7 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
             path,
         )?;
     }
-    if let Some(head) = record.addresses.first() {
-        // The single-address field is always written beside the list: an older build reads that
-        // one and nothing else, and a rewrite by it keeps the list as a field it does not know
-        // and updates this one, so the next read puts the new address in front.
-        let mut single = Vec::with_capacity(27);
-        address::encode(&mut single, Some(*head));
-        field(&mut bytes, tag::LAST_ADDRESS, &single, path)?;
-        let mut body = Vec::with_capacity(1 + record.addresses.len() * 27);
-        body.push(
-            u8::try_from(record.addresses.len())
-                .expect("an address list is capped at MAX_REMEMBERED_ADDRESSES, which fits a byte"),
-        );
-        for address in &record.addresses {
-            address::encode(&mut body, Some(*address));
-        }
-        field(&mut bytes, tag::ADDRESSES, &body, path)?;
-    }
+    encode_addresses(&mut bytes, record, path)?;
     field(&mut bytes, tag::FAILURES, &[record.failures], path)?;
     if let Some(attempt) = record.attempt {
         let mut body = Vec::with_capacity(12);
@@ -1680,6 +2331,8 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
                 | tag::PAIRED_AT
                 | tag::LAST_ADDRESS
                 | tag::ADDRESSES
+                | tag::ADDRESS_MOMENTS
+                | tag::DISPROVED
                 | tag::FAILURES
                 | tag::ATTEMPT
                 | tag::WITHDRAWN
@@ -1707,6 +2360,12 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
             }
             tag::ADDRESSES => {
                 listed = read_addresses(tag, body)?;
+            }
+            tag::ADDRESS_MOMENTS => {
+                record.learned = read_address_moments(tag, body)?;
+            }
+            tag::DISPROVED => {
+                record.disproved = read_addresses(tag, body)?;
             }
             tag::FAILURES => {
                 let [failures] = body else {
@@ -1753,14 +2412,32 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
     // the list is still the newest.
     record.addresses =
         address::distinct(single.into_iter().chain(listed), MAX_REMEMBERED_ADDRESSES);
+    // The two lists are disjoint where they are read, whatever a writer did: an address that
+    // answered with another machine's key is not offered to a dial again, and an older build's
+    // rewrite — which carries `0x0e` forward as a field it does not know while prepending to
+    // `0x03`/`0x0c` — must not re-seat one in the list a dial reads. Filtering here is the one
+    // place both lists are known, so no reader has to remember the rule.
+    record
+        .addresses
+        .retain(|address| !record.disproved.contains(address));
+    // A moment belongs to an address the composed list still holds. One that names an address
+    // the record no longer remembers is dropped, so an older build's rewrite — which prepends to
+    // `0x03`/`0x0c` and knows nothing of `0x0d` — degrades the age to unknown rather than
+    // keeping a moment for an address nobody dials.
+    record
+        .learned
+        .retain(|address, _| record.addresses.contains(address));
     Ok(record)
 }
 
-/// Read one `ADDRESSES` field: a count and that many addresses.
+/// Read one address-list field: a count and that many addresses.
 ///
-/// A count of zero, a count past [`MAX_REMEMBERED_ADDRESSES`], an address that does not decode
-/// and a byte after the last one are all this field being malformed: a list that does not read
-/// exactly is not a list this build may trust.
+/// Shared by [`ADDRESSES`] and [`DISPROVED`], which say the same thing in the same shape. A
+/// count of zero, a count past [`MAX_REMEMBERED_ADDRESSES`], an address that does not decode
+/// and a byte after the last one are this field being malformed: a list that does not read
+/// exactly is not a list this build may trust. A repeated address is dropped rather than
+/// refused — both lists are written through [`address::distinct`], and a reader that refused a
+/// repeat would refuse a record an older build could have left.
 fn read_addresses(tag: u8, body: &[u8]) -> Result<Vec<SocketAddr>, Malformed> {
     let (&count, mut rest) = body
         .split_first()
@@ -1782,7 +2459,46 @@ fn read_addresses(tag: u8, body: &[u8]) -> Result<Vec<SocketAddr>, Malformed> {
     if !rest.is_empty() {
         return Err(malformed(tag, "has a byte after its last address"));
     }
-    Ok(addresses)
+    Ok(address::distinct(addresses, MAX_REMEMBERED_ADDRESSES))
+}
+
+/// Read one `ADDRESS_MOMENTS` field: a count, then an address and its moment per entry.
+///
+/// A count of zero, a count past [`MAX_REMEMBERED_ADDRESSES`], an address that does not decode,
+/// a missing or extra moment, a repeated address and a byte after the last entry are all this
+/// field being malformed: a list that does not read exactly is not a list this build may trust.
+fn read_address_moments(
+    tag: u8,
+    body: &[u8],
+) -> Result<BTreeMap<SocketAddr, Timestamp>, Malformed> {
+    let (&count, mut rest) = body
+        .split_first()
+        .ok_or_else(|| malformed(tag, "has no count"))?;
+    let count = usize::from(count);
+    if count == 0 || count > MAX_REMEMBERED_ADDRESSES {
+        return Err(malformed(
+            tag,
+            format!("names {count} addresses, not one to {MAX_REMEMBERED_ADDRESSES}"),
+        ));
+    }
+    let mut moments = BTreeMap::new();
+    for _ in 0..count {
+        let (candidate, after) = address::decode(rest)
+            .ok_or_else(|| malformed(tag, "has an address that does not read"))?;
+        let address = candidate.ok_or_else(|| malformed(tag, "has a missing address"))?;
+        let (seconds, after) = after
+            .split_first_chunk::<8>()
+            .ok_or_else(|| malformed(tag, "has an address without its moment"))?;
+        let moment = Timestamp::from_unix_seconds(u64::from_be_bytes(*seconds));
+        if moments.insert(address, moment).is_some() {
+            return Err(malformed(tag, format!("repeats the address {address}")));
+        }
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return Err(malformed(tag, "has a byte after its last entry"));
+    }
+    Ok(moments)
 }
 
 /// A malformed record field, naming the tag it was found under.

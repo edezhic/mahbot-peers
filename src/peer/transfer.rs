@@ -802,6 +802,31 @@ pub enum TransferError {
     Rights(RightsError),
 }
 
+impl TransferError {
+    /// Whether this is a fault of the moment that another attempt may pass, rather than a
+    /// decision a person must act on.
+    ///
+    /// The rule is [`RecordError::deferrable`]'s, stated there once, and the match below is this
+    /// layer's list of it: the three refusals it carries defer exactly when the refusal inside
+    /// them does. A transfer has no file of its own, so there is no path of this layer's to
+    /// retry — the bytes it moves are the caller's — and everything else is a decision,
+    /// [`Self::Limit`] included: that one passes when the transfers already running finish, not
+    /// by trying this one again.
+    #[must_use]
+    pub fn deferrable(&self) -> bool {
+        match self {
+            Self::Record(error) => error.deferrable(),
+            Self::Audit(error) => error.deferrable(),
+            Self::Rights(error) => error.deferrable(),
+            Self::NotPaired { .. }
+            | Self::Withdrawn { .. }
+            | Self::Closed { .. }
+            | Self::Limit { .. }
+            | Self::Empty => false,
+        }
+    }
+}
+
 impl fmt::Display for TransferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {

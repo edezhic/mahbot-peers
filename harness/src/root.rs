@@ -156,6 +156,23 @@ impl Root {
         Ok(self.resolve(&self.record_name(peer)?)?.is_file())
     }
 
+    /// Whether anything in `peers/` is named by `peer` — its record, and nothing else: the
+    /// records' lock is one file for the directory, so no write of this peer's can leave one
+    /// behind in its name. A ceremony with a stranger must leave nothing.
+    pub(crate) fn names_record_file(&self, peer: &PeerId) -> io::Result<bool> {
+        self.ensure_alive()?;
+        let record = RecordStore::path_for(self.dir.path(), peer);
+        let Some(named) = record.file_stem() else {
+            return Ok(false);
+        };
+        for entry in fs::read_dir(RecordStore::dir_in(self.dir.path()))? {
+            if entry?.path().file_stem() == Some(named) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
     /// The directory holding this root's records, as the record module spells it.
     #[cfg(unix)]
     fn records_dir(&self) -> io::Result<PathBuf> {
@@ -187,31 +204,48 @@ impl Root {
         std::os::unix::fs::symlink(&elsewhere, &dir)
     }
 
-    /// Replace the records directory with a regular file of the same name, so every record
-    /// read under this root fails the way an operating-system fault does — the bytes are not
-    /// seen at all. A unix host answers that read as an I/O fault; whether a Windows host does
+    /// Replace the records directory with an empty directory of the same name that no account
+    /// may enter, so every record read under this root fails the way an operating-system fault
+    /// does — the bytes are not seen at all, while `peers/` is still a directory and not a
+    /// missing one. A unix host answers that read as an I/O fault; whether a Windows host does
     /// the same is unverified, which is why the cases built on it are unix-only.
     #[cfg(unix)]
     pub(crate) fn hide_records_dir(&self) -> io::Result<Hidden<'_>> {
+        use std::os::unix::fs::PermissionsExt;
         let dir = self.records_dir()?;
         fs::rename(&dir, dir.with_file_name(RECORDS_ELSEWHERE))?;
-        // The guard exists before the file does, so a write that fails puts the directory back
-        // instead of leaving the root without one.
+        // The guard exists before the placeholder does, so a write that fails puts the directory
+        // back instead of leaving the root without one.
         let guard = Hidden {
             root: self,
             restored: false,
         };
-        fs::write(&dir, b"")?;
+        fs::create_dir(&dir)?;
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o000))?;
         Ok(guard)
+    }
+
+    /// Move the records directory away and leave nothing in its place, as a mount that went
+    /// away leaves it: the path is not a directory at this instant, and nothing recreates it.
+    /// [`Hidden`]'s guard puts the records back on drop.
+    #[cfg(unix)]
+    pub(crate) fn remove_records_dir(&self) -> io::Result<Hidden<'_>> {
+        let dir = self.records_dir()?;
+        fs::rename(&dir, dir.with_file_name(RECORDS_ELSEWHERE))?;
+        Ok(Hidden {
+            root: self,
+            restored: false,
+        })
     }
 
     /// Put the records directory back, with the records it held. [`Hidden`]'s operation.
     #[cfg(unix)]
     fn restore_records_dir(&self) -> io::Result<()> {
         let dir = self.records_dir()?;
-        // A write that failed left no placeholder to remove; the rename is what puts the
-        // records back, so a missing file is not a reason to leave them elsewhere.
-        match fs::remove_file(&dir) {
+        // A write that failed left no placeholder to remove, and a removed directory left none
+        // either; the rename is what puts the records back, so a missing one is not a reason to
+        // leave them elsewhere. A hidden directory's placeholder is empty, so it comes out here.
+        match fs::remove_dir(&dir) {
             Ok(()) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error),
@@ -280,16 +314,20 @@ impl Root {
         self.relative(&(store.lock_path_for)(self.dir.path(), peer))
     }
 
-    /// Hold `peer`'s lock in `store`, as the self-update window's second process does. The file
-    /// is created privately, by the crate's own rule, so the lock the case holds is one the crate
-    /// would take itself.
+    /// Hold `peer`'s lock in `store`, as the self-update window's second process does.
     fn lock_store(&self, store: &Store, peer: &PeerId) -> io::Result<File> {
-        let name = self.store_lock_name(store, peer)?;
-        self.write(&name, b"")?;
+        self.lock_named(&self.store_lock_name(store, peer)?)
+    }
+
+    /// Hold the lock file `name`, as the self-update window's second process does. The file is
+    /// created privately, by the crate's own rule, so the lock the case holds is one the crate
+    /// would take itself.
+    fn lock_named(&self, name: &str) -> io::Result<File> {
+        self.write(name, b"")?;
         let file = File::options()
             .read(true)
             .write(true)
-            .open(self.resolve(&name)?)?;
+            .open(self.resolve(name)?)?;
         file.lock()?;
         Ok(file)
     }
@@ -367,6 +405,13 @@ impl Root {
     /// of one read-modify-publish.
     pub(crate) fn lock_message(&self, peer: &PeerId) -> io::Result<File> {
         self.lock_store(&MESSAGES_STORE, peer)
+    }
+
+    /// Hold the records' lock, as the self-update window's second process does for the span of
+    /// one read-modify-publish. The record's lock is one file for the directory, not one per peer.
+    pub(crate) fn lock_record(&self) -> io::Result<File> {
+        self.ensure_alive()?;
+        self.lock_named(&self.relative(&RecordStore::lock_path(self.dir.path()))?)
     }
 
     /// The directory holding this root's queues, removed whole, as a cleaner or a botched
@@ -580,7 +625,7 @@ impl Root {
 /// return does not leave it hidden.
 #[cfg(unix)]
 #[must_use = "dropping the guard puts the directory back at once"]
-pub(crate) struct Hidden<'a> {
+pub struct Hidden<'a> {
     root: &'a Root,
     restored: bool,
 }
@@ -588,7 +633,7 @@ pub(crate) struct Hidden<'a> {
 #[cfg(unix)]
 impl Hidden<'_> {
     /// Put the records directory back now.
-    pub(crate) fn restore(mut self) -> io::Result<()> {
+    pub fn restore(mut self) -> io::Result<()> {
         self.restored = true;
         self.root.restore_records_dir()
     }

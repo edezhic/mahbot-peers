@@ -9,12 +9,27 @@
 //! # An episode
 //!
 //! Recovery runs in episodes. An episode is a run of dials for one pair: the first is due
-//! at once, each gap after a failed one doubles from [`RECOVERY_FIRST_GAP`], and the episode
-//! makes at most [`RECOVERY_DIALS`] of them. When it is used up the pair is not finished —
-//! it waits [`RECOVERY_RECHECK`] and dials once more, and so on for as long as this machine
-//! is running. That is the bound: a peer that keeps refusing is dialled at a decreasing
-//! rate and then once a minute, never at handshake rate, and the state says which of the
-//! two it is doing.
+//! at once, each gap after a dial that reached nothing doubles from [`RECOVERY_FIRST_GAP`], and
+//! the episode counts at most [`RECOVERY_DIALS`] of them. When it is used up the pair is not
+//! finished — it waits [`RECOVERY_RECHECK`] and dials once more, and so on for as long as this
+//! machine is running. That is the bound: a peer that keeps refusing is dialled at a decreasing
+//! rate and then once a minute, never at handshake rate, and the state says which of the two it
+//! is doing.
+//!
+//! # A connection that carried nothing is paced, not counted
+//!
+//! The episode counts dials that produced no connection. A *connection* that completed a
+//! handshake and then carried nothing is the other axis, because it is not a dial that produced
+//! nothing: a peer whose own idle timeout closed a quiet pair, and a peer that went silent for
+//! this machine's own liveness bound, are silence rather than refusal, and counting them as
+//! strikes would turn a peer built with a shorter idle timeout than this machine's into a refusal.
+//! What paces them is how many connections in a row ended without the pair using them: the same
+//! growing gap, capped at the slow re-check, and no dial of the episode spent. So a pair that
+//! cannot keep a connection is dialled at a decreasing rate instead of at handshake rate, while a
+//! peer that takes a connection and drops it inside [`crate::peer::KEEPER_SETTLE`] is still the
+//! strike the episode bounds, and a connection the pair used ends both. The state says which of
+//! the two happened: [`ConnectFailure::Ended`] is a connection the pair held and lost unused, and
+//! it says so rather than borrowing the words of a dial that reached nothing.
 //!
 //! # Reasons to dial, and what starts a new episode
 //!
@@ -33,28 +48,35 @@
 //!   is a standing condition rather than news, so it moves the next dial to now without
 //!   resetting the count. The crate's own queue, its own transfer layer and its own punch
 //!   re-arm are what hand it in, and no other path does. The re-arm is rate-limited to one
-//!   per [`PUNCH_REARM`](crate::peer::PUNCH_REARM) and never moves a used-up episode, so a
-//!   peer that sends a list a second cannot force a dial a second.
+//!   per [`PUNCH_REARM`](crate::peer::PUNCH_REARM), and that interval is the only bound it
+//!   has: it moves a used-up episode's next dial like any other wait, so two machines that
+//!   both spent their episodes still meet each other's punch instead of falling back to two
+//!   independent once-a-minute dials. A peer that sends a list a second therefore cannot
+//!   force a dial a second, and nothing else paces it.
 //!
 //! An authenticated inbound connection from the peer is a reason for neither: the pair is
-//! already connected. It is folded in as the next dial of the episode — an inbound connection
-//! consumes a dial number — so a peer that dials in and drops cannot escape the cap by being
-//! the one who dialled. It does re-open a pair that stopped because it had nowhere to dial:
-//! the connection's source address is an address the record now holds.
+//! already connected. It is folded in as the next dial of the episode, so a peer that dials in
+//! and drops cannot escape the cap by being the one who dialled — and, like any other dial's
+//! loss, a strike of it spends that dial while a stall gives it back. It does re-open a pair
+//! that stopped because it had nowhere to dial: the connection's source address is an address
+//! the record now holds.
 //!
 //! # What is retried and what is not
 //!
-//! Beacon unreachable, peer unknown, no direct path and a key that is not the peer's are
-//! retried: each of them is a state that can pass, and a machine that has been switched off, a
-//! beacon that was down and a path that changed all look like one of them for a while. "No
-//! direct path" is still reported as itself — being retried does not make it a different failure,
-//! it makes it one that may stop being true — and it carries the honest advice that another
-//! network may work only where the network is what failed: silence from every address it tried. A
-//! handshake that completed and lost the tie-break is not a network failure, and it carries no
-//! advice to change networks. A wrong key is retried for the same reason and never decides trust:
-//! the address that answered that way may be a stale mapping the peer's network has since given to
-//! another machine, the peer may be somewhere else entirely, and the peer's own key is still the
-//! only one this machine accepts.
+//! Beacon unreachable, peer unknown, no direct path, a key that is not the peer's, an
+//! address set that was entirely disproved and a connection that ended before the pair used it
+//! are retried: each of them is a state that can pass, and a machine that has been switched off, a
+//! beacon that was down and a path that changed all look like one of them for a while. "No direct
+//! path" is still reported as itself — being retried does not make it a different failure, it makes
+//! it one that may stop being true — and it carries the honest advice that another network may work
+//! only where the network is what failed: silence from every address it tried. A handshake that
+//! completed and lost the tie-break is not a network failure, and it carries no advice to change
+//! networks. A wrong key is retried for the same reason and never decides trust: the address that
+//! answered that way may be a stale mapping the peer's network has since given to another machine,
+//! the peer may be somewhere else entirely, and the peer's own key is still the only one this
+//! machine accepts. "Every address disproved" is retried for the same reason: the beacon may learn
+//! where the peer is, and the peer may dial in, which teaches the record the address it arrived
+//! from.
 //!
 //! A refusal of trust is never retried, and neither is a pair with no beacon and no remembered
 //! address: the first is decided locally and only a person changes it, and the second is
@@ -127,10 +149,10 @@ pub enum ConnectFailure {
     /// when its own dial met it, because that caller asks for the policy's pace and a pair that is
     /// already up has nothing to pace.
     ///
-    /// The address is dropped from the peer's record when this answer is made, best effort: a
-    /// failed write leaves it, and the next dial meets the same key and gives the same answer once
-    /// more, at the keeper's pace rather than in a loop. The pair itself is untouched, because a
-    /// stale mapping says nothing about the peer.
+    /// The address is dropped from the peer's record when this answer is made, so the record does
+    /// not offer it to a dial again; a fresh statement from the beacon, from the caller or from the
+    /// peer is new knowledge and is tried once more. The pair itself is untouched, because a stale
+    /// mapping says nothing about the peer.
     WrongPeer {
         peer: Fingerprint,
         /// The key the address proved.
@@ -152,6 +174,41 @@ pub enum ConnectFailure {
     /// the answer, so the sentence names this machine's read and never claims the peer is out of
     /// reach or that a dial was made.
     Deferred { peer: Fingerprint, detail: String },
+    /// A connection this pair held ended before the pair used it: a transport timeout, a peer that
+    /// went silent, or a connection this machine closed itself.
+    ///
+    /// Not [`Self::NoDirectPath`]: the handshake completed, so there was a path a moment ago, and
+    /// the pair is not refused — it comes back by itself. How it is paced depends on how it ended,
+    /// which is [`crate::peer::Connections`]'s rule and not this value's: a connection the peer
+    /// closed at once, inside [`crate::peer::KEEPER_SETTLE`] and not by a timeout, and one this
+    /// machine closed itself, spend a dial of the episode and can use it up; a timeout and a
+    /// connection that outlived the window are paced on the stall axis and spend none. It is
+    /// reported so a product can tell a peer whose network keeps dropping an idle connection from
+    /// one that is not there at all.
+    Ended {
+        peer: Fingerprint,
+        /// The address of the connection that ended.
+        address: SocketAddr,
+        cause: String,
+    },
+    /// The addresses this machine was told were the peer's answered with another machine's key,
+    /// and the beacon has no registration for it either: this machine has nowhere left to dial.
+    ///
+    /// This is this machine's state and not the peer's: the addresses it tried are somebody
+    /// else's now, the beacon does not know the peer, and the pair is still paired. The record
+    /// does not offer those addresses to a dial again, so the answer repeats while nothing new is
+    /// learned about where the peer is. A fresh statement from the beacon, from the caller or from
+    /// the peer is new knowledge and is tried once more, and a handshake that proves one of them is
+    /// the peer's again brings it back.
+    ///
+    /// It is retried: the beacon may learn where the peer is, and the peer may dial in, which
+    /// teaches the record the address it arrived from. A person can act on it too, by pairing
+    /// again where the peer now answers.
+    Disproved {
+        peer: Fingerprint,
+        /// The addresses that answered with another machine's key, newest first.
+        addresses: Vec<SocketAddr>,
+    },
     /// There is no beacon configured and the record remembers no address, so this machine
     /// has nowhere to dial. Configuration, not a network state that can pass: a person
     /// configures a beacon or pairs again, and nothing here is retried.
@@ -215,6 +272,32 @@ impl fmt::Display for ConnectFailure {
                  nothing is decided about the peer, and the pair is not refused"
             ),
             Self::Nowhere { peer } => write!(f, "there is nowhere to dial {peer}: {NOWHERE}"),
+            Self::Ended {
+                peer,
+                address,
+                cause,
+            } => write!(
+                f,
+                "the connection to {peer} at {address} ended before the pair used it: {cause}; \
+                 the pair is not refused, and it is dialled again after a growing wait"
+            ),
+            // This machine's own state, never the peer's: it is this machine that has run out of
+            // addresses, and the pair is untouched. The addresses are named because a person is
+            // the one who can do something about them.
+            Self::Disproved { peer, addresses } => {
+                let tried = addresses
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                write!(
+                    f,
+                    "this machine has nowhere left to dial {peer}: {tried} answered with another \
+                     machine's key, and the beacon does not know {peer}; the pair is still paired, \
+                     the record does not offer those addresses to a dial again, and it comes back \
+                     when {peer} dials in or the beacon learns where it is"
+                )
+            }
         }
     }
 }
@@ -257,7 +340,8 @@ impl fmt::Display for NotTrustedCause {
 impl std::error::Error for NotTrustedCause {}
 
 /// How long the first gap after a failed dial is. Each later gap in the same episode
-/// doubles: 1, 2, 4, 8 and 16 seconds for the [`RECOVERY_DIALS`] an episode makes.
+/// doubles — 1, 2, 4, 8 and 16 seconds — and the wait after the episode's last dial is the
+/// slow re-check.
 pub const RECOVERY_FIRST_GAP: Duration = Duration::from_secs(1);
 
 /// How many dials one episode makes before the pair waits instead of redialling quickly.
@@ -265,11 +349,11 @@ pub const RECOVERY_DIALS: u32 = 6;
 
 /// How often a pair whose episode is used up is dialled again.
 ///
-/// This is the slow re-check, and the one timer the crate runs for a pair that is not
-/// connected. A minute is short enough that a machine that came back or a beacon that
-/// returned is noticed without a person and long enough that a peer that is gone costs one
-/// dial a minute rather than a stream of them. A machine waits the answer `recheck` gives
-/// rather than this moment exactly, so this stays the bound a product may show.
+/// This is the slow re-check, and the growing stall gap is capped at it. A minute is short enough
+/// that a machine that came back or a beacon that returned is noticed without a person and long
+/// enough that a peer that is gone costs one dial a minute rather than a stream of them. A machine
+/// waits the answer `recheck` gives rather than this moment exactly, so this stays the bound a
+/// product may show.
 pub const RECOVERY_RECHECK: Duration = Duration::from_secs(60);
 
 /// The most a machine takes off the slow re-check.
@@ -342,8 +426,9 @@ fn gap(dial: u32) -> Duration {
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Recovery {
-    /// Nothing has happened to the pair's recovery: no keeper has run for it, no dial of the
-    /// policy's has failed, and the next dial a caller asks for is due at once.
+    /// Nothing is being done for the pair's recovery: no keeper is running for it, no wait and no
+    /// episode is on file, and the next dial a caller asks for is due at once. A pair whose
+    /// bookkeeping was released after a long quiet reads this again.
     ///
     /// A caller may dial — [`crate::peer::Connections::ensure`] is how a waiting message and a
     /// requested action do, and the policy paces those dials like any other. A dial that fails
@@ -360,38 +445,52 @@ pub enum Recovery {
     ///
     /// This state is stored while a dial runs — the beacon leg and the handshake — and while the
     /// connection that dial made, or one the peer dialled in, is being judged in the
-    /// [`crate::peer::KEEPER_SETTLE`] window. A connection the dial made that carried nothing
-    /// there is that dial failed, which the fold counts. A caller that does not run a keeper
-    /// never has to end it — [`crate::peer::Connections::recovery`] settles a dial whose
-    /// connection died before anybody judged it — and it answers [`Self::Connected`] as soon as
-    /// the connection is live.
+    /// [`crate::peer::KEEPER_SETTLE`] window. A connection the dial made that ended inside that
+    /// window having carried nothing, and not by a timeout, is that dial failed, which the fold
+    /// counts — and so is one this machine closed itself, whatever the window says. One that ended
+    /// by a timeout or after the window is paced on the stall axis instead and spends no dial. A
+    /// caller that does not run a keeper never has to end it —
+    /// [`crate::peer::Connections::recovery`] settles a dial whose connection died before anybody
+    /// judged it — and it answers [`Self::Connected`] as soon as the connection is live.
     Dialling {
-        /// Which dial of this episode it is, counting from one.
+        /// How many of this episode's dials have reached nothing, this one counted. A dial of a
+        /// live episode counts itself, so the number is one more than the wait it followed. A
+        /// used-up episode's re-check counts nothing — the cap is what that episode has — so it
+        /// reports [`RECOVERY_DIALS`].
         dial: u32,
     },
-    /// The next dial of this episode is due at `until`.
+    /// The next dial is due at `until`.
     ///
     /// A keeper makes that dial. A pair nobody watches is dialled only by a caller that asks —
     /// [`crate::peer::Connections::ensure`] — and [`crate::peer::Connections::watched`] says
     /// which of the two it is; the moment is the same either way, because it is the policy's,
-    /// not the keeper's.
+    /// not the keeper's. The wait it names is the episode's own gap after a dial that produced no
+    /// connection, and the growing stall gap after a connection the pair did not use: the count in
+    /// this state belongs to the episode, and a stall does not move it.
     Waiting {
         /// When the next dial is due.
         until: Instant,
-        /// How many dials this episode has made.
+        /// How many of this episode's dials reached nothing. A connection the pair held and never
+        /// used does not add one, and neither does a local fault that deferred a dial.
         dial: u32,
-        /// What the last one met. With `dial` at zero no dial has run, and this is the local
-        /// fault that deferred the next one.
+        /// What the last one met. With `dial` at zero the wait was earned by something other than
+        /// a dial that reached nothing — a local fault, or a connection the pair did not use.
         last: Option<ConnectFailure>,
     },
     /// This episode is used up. The pair is dialled again at `until`, one dial a re-check,
     /// and a reason to dial makes the next one due at once without resetting the count —
     /// only a fresh episode does that. This is not a stop: the pair is still watched and
     /// still dialled, only at the slow rate.
+    ///
+    /// The state also covers the re-check itself while it is in flight: the re-check is one dial
+    /// of a used-up episode and not a fresh one, so it does not become [`Self::Dialling`] — and a
+    /// stall of it therefore keeps the pair used up instead of giving back a dial the episode does
+    /// not have. [`crate::peer::Connections::recovery`] reports it as dialling for as long as the
+    /// dial runs.
     Exhausted {
         /// When the next single dial is due.
         until: Instant,
-        /// How many dials the episode made.
+        /// How many of the episode's dials reached nothing.
         dials: u32,
         /// What the last one met.
         last: ConnectFailure,
@@ -447,26 +546,39 @@ impl Recovery {
         }
     }
 
-    /// Take the dial that is due, marking it in flight, and answer which of the episode it
+    /// Take the dial that is due, marking it in flight, and answer which dial of the episode it
     /// is; `None` when none is due.
     ///
-    /// The check and the mark are one step, so two callers reading this state cannot both
-    /// take the same dial. A caller that keeps the state also has to keep the fact that a
-    /// dial is running — [`crate::peer::Connections`] does, and refuses to begin a second
-    /// one while its first is in flight — so this marks the state only.
-    pub(crate) fn begin(&mut self, now: Instant) -> Option<u32> {
+    /// The check and the mark are one step, so two callers reading a waiting state cannot both
+    /// take the same dial. A caller that keeps the state also has to keep the fact that a dial is
+    /// running — [`crate::peer::Connections`] does, and refuses to begin a second one while its
+    /// first is in flight — so this marks the state only.
+    ///
+    /// A used-up episode is the one state not marked: it stays [`Self::Exhausted`] while its
+    /// re-check runs, for the reason that variant gives. What moves here is the wait, and it moves
+    /// to `now + recheck`: the re-check's gap runs from the dial and not from its end, so a
+    /// connection nobody judges does not leave the pair due at once. A dial that outlasts the
+    /// re-check is the one case that does leave it due when it ends — the next ask dials again —
+    /// and that is one dial replacing another, not a faster rate.
+    pub(crate) fn begin(&mut self, now: Instant, recheck: Duration) -> Option<u32> {
         if !self.due(now) {
             return None;
         }
-        let dial = match self {
-            Self::Waiting { dial, .. } => dial.saturating_add(1),
-            // A re-check is one dial, not a fresh episode: the timer does not restart the
-            // run of dials, only a reason to dial does.
-            Self::Exhausted { .. } => RECOVERY_DIALS,
-            _ => 1,
-        };
-        *self = Self::Dialling { dial };
-        Some(dial)
+        match self {
+            Self::Exhausted { until, dials, .. } => {
+                *until = now + recheck;
+                Some(*dials)
+            }
+            Self::Waiting { dial, .. } => {
+                let dial = dial.saturating_add(1);
+                *self = Self::Dialling { dial };
+                Some(dial)
+            }
+            _ => {
+                *self = Self::Dialling { dial: 1 };
+                Some(1)
+            }
+        }
     }
 
     /// The dial failed: wait the growing gap, or use the episode up.
@@ -496,6 +608,56 @@ impl Recovery {
         };
     }
 
+    /// A connection that carried nothing is paced here rather than by the episode: the pair waits
+    /// the growing stall gap after `stalls` in a row and the dial count stays where it is.
+    ///
+    /// A peer that went quiet is not a strike. A connection that carried nothing and then ended —
+    /// a peer whose own idle timeout closed a quiet pair, or one that outlived
+    /// [`crate::peer::KEEPER_SETTLE`] and still carried nothing — is the peer's silence, not a dial
+    /// that produced nothing, and calling it a strike would turn a peer built with a shorter idle
+    /// timeout than this machine's into a refusal. It is still paced: the caller measures the wait
+    /// from how many connections in a row ended without the pair using them, so a peer that keeps
+    /// closing a connection it never used is dialled at a growing gap rather than at handshake
+    /// rate, and the episode's own cap is left for the dials that never produced a connection.
+    ///
+    /// The count does not move even when the connection came from a dial of this episode: that
+    /// dial produced a connection, so it is not one that reached nothing, and a pair whose peer
+    /// keeps dropping a connection it never uses is never left with an episode used up — the
+    /// count goes back to what it was before the dial, and never jumps to the cap. A dial of a
+    /// used-up episode is the one with no earlier count to go back to: it leaves the pair used up,
+    /// with its count and its slow re-check, because the stall axis may delay a dial and never
+    /// refund one.
+    ///
+    /// Total over every state, as [`Self::failed`] is: a pair no keeper has run for has no episode
+    /// for this to belong to; a stop stays a stop; and `Connected` is never stored.
+    pub(crate) fn stalled(
+        &mut self,
+        now: Instant,
+        stalls: u32,
+        failure: ConnectFailure,
+        recheck: Duration,
+    ) {
+        let dial = match self {
+            // The dial in flight belongs to an episode that is already used up — its slow
+            // re-check, or a connection the peer dialled in on top of one: the pair stays used
+            // up, with the count it had and the slow re-check.
+            Self::Exhausted { dials, .. } => {
+                *self = Self::Exhausted {
+                    until: now + recheck,
+                    dials: *dials,
+                    last: failure,
+                };
+                return;
+            }
+            Self::Dialling { dial } => dial.saturating_sub(1),
+            Self::Waiting { dial, .. } => *dial,
+            Self::Unwatched | Self::Connected | Self::Stopped { .. } => {
+                return;
+            }
+        };
+        *self = Self::waiting(now + after(stalls, recheck), dial, Some(failure));
+    }
+
     /// A local fault that is not the peer's — a record that could not be read just now.
     ///
     /// The dial is deferred, not failed: it does not count against the peer, so a fault
@@ -503,19 +665,25 @@ impl Recovery {
     /// stays a stop, because a stop is a decision and not a state that passes; an episode
     /// that is used up stays as it is, because its next dial is already the slow re-check
     /// and a fault costs one round of it rather than a faster rate; and a dial already in
-    /// flight is not deferred by a fault on this machine. Only the wait moves — and it never
-    /// moves closer than the gap the last failure earned — and only a pair with no dial
-    /// behind it records the fault: once an episode has dialled, what the last dial met is
-    /// what a reader needs, and this fault was not a dial's answer.
+    /// flight is not deferred by a fault on this machine. Only the wait moves, and it never moves
+    /// closer than the wait already earned — the gap a failure or a stall named — and only a pair
+    /// with no dial behind it records the fault: once an episode has dialled, what the last dial met
+    /// is what a reader needs, and this fault was not a dial's answer.
     pub(crate) fn deferred(&mut self, now: Instant, failure: ConnectFailure) {
         let soonest = now + DEFERRED_GAP;
         *self = match self {
             Self::Stopped { .. } | Self::Dialling { .. } | Self::Exhausted { .. } => return,
-            Self::Waiting { dial: 0, .. } | Self::Unwatched | Self::Connected => {
-                Self::waiting(soonest, 0, Some(failure))
-            }
+            Self::Unwatched | Self::Connected => Self::waiting(soonest, 0, Some(failure)),
             Self::Waiting { until, dial, last } => {
-                Self::waiting((*until).max(soonest), *dial, last.clone())
+                // A wait with no dial behind it was earned by a local fault or by a connection the
+                // pair did not use; either way the fault is what this machine met, and the gap the
+                // wait already had is not cut short by it.
+                let last = if *dial == 0 {
+                    Some(failure)
+                } else {
+                    last.clone()
+                };
+                Self::waiting((*until).max(soonest), *dial, last)
             }
         };
     }
@@ -526,32 +694,38 @@ impl Recovery {
     /// nothing and belongs to the same run of dials as the dial that made it. Only a
     /// connection the pair got to use ends the run — [`Self::settled`]. A connection nobody
     /// dialled for — the peer's own — takes the next dial number rather than starting the run
-    /// over, so a peer that dials in and drops is bounded like one this machine dials.
+    /// over, so a peer that dials in and drops is bounded like one this machine dials. A pair
+    /// whose episode is used up stays used up, so the same peer cannot escape the cap by being
+    /// the one who dialled.
     pub(crate) fn adopted(&mut self) {
-        let dial = match self {
-            // The connection this dial made: the same dial, still being judged.
-            Self::Dialling { dial } => *dial,
+        match self {
             // A connection nobody dialled for — the peer's own — is the next dial.
-            Self::Waiting { dial, .. } => dial.saturating_add(1),
-            // An episode that is used up stays used up: a peer dialling in is not a reason
-            // to speed the pair up again, or a peer that accepts and drops and also dials in
-            // would escape the cap.
-            Self::Exhausted { dials, .. } => *dials,
-            // A stop is a decision — trust, or configuration — and a connection arriving does
-            // not overrule it. A pair no keeper has run for stays unwatched too: a connection
-            // nothing will re-dial after is not a retry, and the state must not promise one.
-            Self::Stopped { .. } | Self::Unwatched | Self::Connected => return,
-        };
-        *self = Self::Dialling { dial };
+            Self::Waiting { dial, .. } => {
+                let dial = dial.saturating_add(1);
+                *self = Self::Dialling { dial };
+            }
+            // The connection this dial made: the same dial, still being judged. An episode that
+            // is used up stays used up: a peer dialling in is not a reason to speed the pair up
+            // again, or a peer that accepts and drops and also dials in would escape the cap. A
+            // stop is a decision — trust, or configuration — and a connection arriving does not
+            // overrule it. A pair no keeper has run for stays unwatched too: a connection nothing
+            // will re-dial after is not a retry, and the state must not promise one.
+            Self::Dialling { .. }
+            | Self::Exhausted { .. }
+            | Self::Stopped { .. }
+            | Self::Unwatched
+            | Self::Connected => {}
+        }
     }
 
-    /// The pair got to use its connection, or lost it as ordinary churn: the run of dials
-    /// is over and the next one is due at once.
+    /// The pair got to use its connection: the run of dials is over and the next one is due at
+    /// once.
     ///
-    /// A connection that carried anything and then died is a link failure, and a link
-    /// failure is recovery rather than a loop: the dial that follows it is not made to wait
-    /// out a gap it did not earn. Neither is one lost to a peer that went quiet: that is the
-    /// peer's silence, not a dial that produced nothing.
+    /// A connection that carried anything and then died is a link failure, and a link failure is
+    /// recovery rather than a loop: the dial that follows it is not made to wait out a gap it did
+    /// not earn. A connection that carried nothing is not this, however long the pair held it —
+    /// [`Self::stalled`] is that story, because the pair got no use of it and the wait after it is
+    /// paced rather than counted.
     ///
     /// A stop stays a stop. A second keeper for the pair can be judging a connection while the
     /// first stops it, and that judgement must not overrule the stop; only [`Self::restarted`]
@@ -568,9 +742,9 @@ impl Recovery {
         *self = Self::waiting(now, 0, None);
     }
 
-    /// A reason to start over: a fresh address for the peer, or a person asking again. A
-    /// fresh episode starts now, remembering nothing: what the last one met is not the
-    /// reason anything is happening.
+    /// A reason to start over: a fresh address for the peer, a person asking again, or this
+    /// machine's own network moving. A fresh episode starts now, remembering nothing: what the
+    /// last one met is not the reason anything is happening.
     ///
     /// A stopped pair is not woken — trust is a person's business, and a pair with nowhere
     /// to dial has nothing to dial; [`Self::trust_restored`] and [`Self::located`] are how a
@@ -663,9 +837,9 @@ impl fmt::Display for Recovery {
             Self::Dialling { dial } => {
                 write!(f, "dialling, dial {dial} of {RECOVERY_DIALS}")
             }
-            // A wait with no dial behind it is a local fault's deferral, and the words say so
-            // rather than counting a dial that did not run — and say it once: the failure the
-            // wait carries already says the record could not be read and that the pair is not
+            // A wait with no dial behind it is either a local fault's deferral or a connection the
+            // pair held and never used, and the words say which — and say it once: the failure the
+            // wait carries already says the record could not be read, or that the pair is not
             // refused. What a state is doing, never when its next dial will be or what will
             // cause it: a reason to dial can move the moment, so a sentence about the moment
             // cannot stay true. The policy never records a dial without what it met, so a wait
@@ -674,13 +848,18 @@ impl fmt::Display for Recovery {
             Self::Waiting { dial, last, .. } => {
                 if *dial == 0 {
                     f.write_str("waiting to dial")?;
-                    if let Some(last) = last {
-                        write!(f, ", held up by a local fault: {last}")?;
+                    match last {
+                        Some(last @ ConnectFailure::Deferred { .. }) => {
+                            write!(f, ", held up by a local fault: {last}")?;
+                        }
+                        Some(last) => write!(f, ", after {last}")?,
+                        None => {}
                     }
                 } else {
                     write!(
                         f,
-                        "waiting to dial again, {dial} of {RECOVERY_DIALS} dials done"
+                        "waiting to dial again, {dial} of {RECOVERY_DIALS} dials have reached \
+                         nothing"
                     )?;
                     if let Some(last) = last {
                         write!(f, ", the last of which met {last}")?;
@@ -690,8 +869,8 @@ impl fmt::Display for Recovery {
             }
             Self::Exhausted { dials, last, .. } => write!(
                 f,
-                "not connected: {dials} dials done, the last of which met {last}; the episode is \
-                 used up"
+                "not connected: {dials} dials have reached nothing, the last of which met {last}; \
+                 the episode is used up"
             ),
             Self::Stopped { cause } => write!(f, "stopped: {cause}"),
         }

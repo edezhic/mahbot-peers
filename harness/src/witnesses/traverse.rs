@@ -101,6 +101,7 @@ async fn prepare(
     let left_manager = Connections::new(
         &left.identity,
         left.records(),
+        crate::messages::manager_moment(sim),
         Some(beacon.client(&left)?),
         sim.clock().runtime(),
         &left.transport,
@@ -109,6 +110,7 @@ async fn prepare(
     let right_manager = Connections::new(
         &right.identity,
         right.records(),
+        crate::messages::manager_moment(sim),
         Some(beacon.client(&right)?),
         sim.clock().runtime(),
         &right.transport,
@@ -747,6 +749,7 @@ pub(crate) fn udp_blocked_entirely_names_the_beacon() -> Result<(), String> {
         let manager = Connections::new(
             &left.identity,
             left.records(),
+            crate::messages::manager_moment(&sim),
             Some(beacon.client(&left)?),
             sim.clock().runtime(),
             &left.transport,
@@ -867,7 +870,7 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
             .collect();
         for address in &addresses {
             store
-                .record_address(&peer.peer_id(), *address)
+                .record_address(&peer.peer_id(), *address, NOW)
                 .map_err(|error| error.to_string())?;
         }
         let record = machine
@@ -916,7 +919,7 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
             ));
         }
         store
-            .record_address(&peer.peer_id(), addresses[5])
+            .record_address(&peer.peer_id(), addresses[5], NOW)
             .map_err(|error| error.to_string())?;
         let record = machine
             .reopen_records()
@@ -1028,14 +1031,15 @@ pub(crate) fn a_coordination_payload_never_reaches_a_ceremony() -> Result<(), St
     })
 }
 
-/// A coordination payload re-arms a waiting pair's next dial at most once per `PUNCH_REARM`,
-/// and never a pair whose episode is used up.
+/// A coordination payload re-arms a waiting pair's next dial at most once per `PUNCH_REARM`:
+/// a duplicate inside the interval does nothing.
 ///
 /// Every dial of the episode fails in one round trip — the beacon has no registration for the
 /// peer and the record remembers no address — so the pair is back in its wait a few milliseconds
 /// after a re-arm. That is what makes the interval testable: a dial that waited out the ten-second
 /// budget would put the next payload outside the interval, and the duplicate would legitimately
-/// re-arm, which is a different rule.
+/// re-arm, which is a different rule. A payload re-arms a used-up episode too, bounded by the same
+/// interval; `a_payload_hurries_a_used_up_episode` is the case for that.
 pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1053,6 +1057,7 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
             Connections::new(
                 &left.identity,
                 left.records(),
+                crate::messages::manager_moment(&sim),
                 Some(beacon.client(&left)?),
                 sim.clock().runtime(),
                 &left.transport,
@@ -1144,31 +1149,6 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
                 ));
             }
         }
-        // An exhausted episode is not re-armed at all: the slow re-check is not a punch cadence.
-        let exhausted = within(&sim, Duration::from_secs(600), async {
-            loop {
-                if let state @ Recovery::Exhausted { .. } = manager.recovery(&peer.peer_id()) {
-                    return state;
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?;
-        push(
-            &sim,
-            &beacon,
-            &peer,
-            &left,
-            &coordination_payload(&["127.0.0.1:2".parse().expect("a valid address")]),
-        )
-        .await?;
-        sim.clock().advance(Duration::from_secs(1)).await;
-        if manager.recovery(&peer.peer_id()) != exhausted {
-            return Err(format!(
-                "a payload moved a used-up episode: it now reads `{}`",
-                manager.recovery(&peer.peer_id())
-            ));
-        }
         keeper.abort();
         accept.abort();
         endpoint.close(0u32.into(), b"the case is done");
@@ -1199,6 +1179,7 @@ pub(crate) fn a_beacon_that_answered_is_not_unreachable() -> Result<(), String> 
         let manager = Connections::new(
             &left.identity,
             left.records(),
+            crate::messages::manager_moment(&sim),
             Some(Beacon::new(
                 left.endpoint().map_err(|error| error.to_string())?,
                 sim.clock().runtime(),
@@ -1270,7 +1251,7 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
         }
         left.records()
-            .record_address(&peer.peer_id(), impostor.addr())
+            .record_address(&peer.peer_id(), impostor.addr(), NOW)
             .map_err(|error| error.to_string())?;
         // The impostor answers the handshake — it is a machine this one trusts, so only the key
         // it proves can say it is not the peer.
@@ -1278,6 +1259,7 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
             Connections::new(
                 &impostor.identity,
                 impostor.records(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &impostor.transport,
@@ -1290,6 +1272,7 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
             Connections::new(
                 &left.identity,
                 left.records(),
+                crate::messages::manager_moment(&sim),
                 Some(beacon.client(&left)?),
                 sim.clock().runtime(),
                 &left.transport,
@@ -1366,18 +1349,19 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
         // dropped the address that answered with another machine's key, so it is written
         // again here: a stale mapping is learned again the way it was learned the first time.
         left.records()
-            .record_address(&peer.peer_id(), impostor.addr())
+            .record_address(&peer.peer_id(), impostor.addr(), NOW)
             .map_err(|error| error.to_string())?;
         peer.records()
             .record_pairing(&left.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
         peer.records()
-            .record_address(&left.peer_id(), left.addr())
+            .record_address(&left.peer_id(), left.addr(), NOW)
             .map_err(|error| error.to_string())?;
         let peer_manager = Arc::new(
             Connections::new(
                 &peer.identity,
                 peer.records(),
+                crate::messages::manager_moment(&sim),
                 Some(beacon.client(&peer)?),
                 sim.clock().runtime(),
                 &peer.transport,
@@ -1464,13 +1448,14 @@ pub(crate) fn the_wrong_key_reaches_a_pair_that_came_up_while_dialling() -> Resu
         // impostor's, which a stale mapping left in the record.
         for address in [peer.addr(), impostor.addr()] {
             left.records()
-                .record_address(&peer.peer_id(), address)
+                .record_address(&peer.peer_id(), address, NOW)
                 .map_err(|error| error.to_string())?;
         }
         let manager = Arc::new(
             Connections::new(
                 &left.identity,
                 left.records(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &left.transport,
@@ -1484,6 +1469,7 @@ pub(crate) fn the_wrong_key_reaches_a_pair_that_came_up_while_dialling() -> Resu
                 Connections::new(
                     &machine.identity,
                     machine.records(),
+                    crate::messages::manager_moment(&sim),
                     None,
                     sim.clock().runtime(),
                     &machine.transport,
@@ -1638,13 +1624,14 @@ pub(crate) fn more_than_two_completed_dials_end_with_one_connection() -> Result<
                 .map_err(|error| error.to_string())?;
             // The one dial's set: every address the left remembers for that identity.
             left.records()
-                .record_address(&identity, copy.addr())
+                .record_address(&identity, copy.addr(), NOW)
                 .map_err(|error| error.to_string())?;
         }
         let manager = Arc::new(
             Connections::new(
                 &left.identity,
                 left.records(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &left.transport,
@@ -1659,6 +1646,7 @@ pub(crate) fn more_than_two_completed_dials_end_with_one_connection() -> Result<
                 Connections::new(
                     &copy.identity,
                     copy.records(),
+                    crate::messages::manager_moment(&sim),
                     None,
                     sim.clock().runtime(),
                     &copy.transport,
@@ -1833,6 +1821,7 @@ pub(crate) fn coordination_is_not_sent_while_a_ceremony_runs() -> Result<(), Str
                 Connections::new(
                     &left.identity,
                     left_records,
+                    crate::messages::manager_moment(&sim),
                     Some(beacon.client(&left)?),
                     sim.clock().runtime(),
                     &left.transport,
@@ -1846,6 +1835,7 @@ pub(crate) fn coordination_is_not_sent_while_a_ceremony_runs() -> Result<(), Str
                 Connections::new(
                     &right.identity,
                     right_records,
+                    crate::messages::manager_moment(&sim),
                     Some(beacon.client(&right)?),
                     sim.clock().runtime(),
                     &right.transport,
@@ -1954,6 +1944,7 @@ pub(crate) fn a_punch_of_many_candidates_is_one_dial() -> Result<(), String> {
         let manager = Connections::new(
             &left.identity,
             left.records(),
+            crate::messages::manager_moment(&sim),
             Some(beacon.client(&left)?),
             sim.clock().runtime(),
             &left.transport,
@@ -2029,13 +2020,14 @@ pub(crate) fn a_completed_handshake_the_pair_did_not_keep_is_not_a_network_failu
         right.trust(&left);
         let dead: SocketAddr = "198.51.100.91:1".parse().expect("a valid address");
         left.records()
-            .record_address(&right.peer_id(), dead)
+            .record_address(&right.peer_id(), dead, NOW)
             .map_err(|error| error.to_string())?;
         let _right_presence = keep_findable(&sim, &beacon, &right).await?;
         let right_manager = Arc::new(
             Connections::new(
                 &right.identity,
                 right.records(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &right.transport,
@@ -2052,6 +2044,7 @@ pub(crate) fn a_completed_handshake_the_pair_did_not_keep_is_not_a_network_failu
             Connections::new(
                 &left.identity,
                 left.records(),
+                crate::messages::manager_moment(&sim),
                 Some(beacon.client(&left)?),
                 sim.clock().runtime(),
                 &left.transport,
@@ -2130,6 +2123,7 @@ pub(crate) fn a_withdrawn_peer_s_payload_causes_no_dial() -> Result<(), String> 
             Connections::new(
                 &left.identity,
                 left.records(),
+                crate::messages::manager_moment(&sim),
                 Some(beacon.client(&left)?),
                 sim.clock().runtime(),
                 &left.transport,
@@ -2232,12 +2226,13 @@ pub(crate) fn a_refusal_is_answered_beside_a_live_connection() -> Result<(), Str
         // No beacon: the record's address is the whole path, so the pair is connected before
         // anything is withdrawn.
         left.records()
-            .record_address(&right.peer_id(), right.addr())
+            .record_address(&right.peer_id(), right.addr(), NOW)
             .map_err(|error| error.to_string())?;
         let right_manager = Arc::new(
             Connections::new(
                 &right.identity,
                 right.records(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &right.transport,
@@ -2250,6 +2245,7 @@ pub(crate) fn a_refusal_is_answered_beside_a_live_connection() -> Result<(), Str
             Connections::new(
                 &left.identity,
                 left.records(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &left.transport,
@@ -2317,4 +2313,405 @@ async fn wait_for_state(
         "the pair never reached {what}: it reads `{}` after five minutes of virtual time",
         connections.recovery(peer)
     ))
+}
+
+/// A coordination payload from the peer brings a used-up episode's next dial forward, and the
+/// episode stays used up: its count does not move, and a second payload inside
+/// [`PUNCH_REARM`](mahbot_peers::peer::PUNCH_REARM) does not move the wait again.
+///
+/// Two machines behind NAT that have both spent their episodes are exactly the pair a punch is
+/// for: refusing a used-up episode would leave them falling back to two independent
+/// once-a-minute dials that never coincide.
+pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        // The payloads come from the peer and are signed by it; the peer registers nothing, so
+        // every dial the keeper makes ends with `PeerUnknown` and the episode is spent quickly.
+        left.records()
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        let left_presence = Arc::new(keep_findable(&sim, &beacon, &left).await?);
+        let manager = Arc::new(
+            Connections::new(
+                &left.identity,
+                left.records(),
+                crate::messages::manager_moment(&sim),
+                Some(beacon.client(&left)?),
+                sim.clock().runtime(),
+                &left.transport,
+            )
+            .map_err(|error| error.to_string())?
+            .with_presence(Arc::clone(&left_presence)),
+        );
+        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        let accept = tokio::spawn(Arc::clone(&manager).serve(endpoint.clone()));
+        let keeper = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let endpoint = endpoint.clone();
+            let peer = peer.fingerprint();
+            async move { manager.keep_connected(&endpoint, &peer).await }
+        });
+        // The episode is spent: every dial it made met a beacon that does not know the peer.
+        let spent = within(&sim, Duration::from_secs(300), async {
+            loop {
+                if let Recovery::Exhausted { until, dials, .. } = manager.recovery(&peer.peer_id())
+                {
+                    return (until, dials);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        let (was, dials) = spent;
+        // A little time passes with nobody asking, so the moment the pair dials is readable in the
+        // wait it names afterwards: the wait is measured from the dial, not from the re-check the
+        // used-up episode was sitting on.
+        sim.clock().advance(Duration::from_secs(5)).await;
+        // A payload brings the next dial forward: the pair dials again before the moment it was
+        // waiting for, and the episode keeps its count.
+        push(
+            &sim,
+            &beacon,
+            &peer,
+            &left,
+            &coordination_payload(&["127.0.0.1:1".parse().expect("a valid address")]),
+        )
+        .await?;
+        // The wait the episode names afterwards is measured from the dial it made: the payload
+        // moved that dial to its own moment, so the new wait is the old one plus the little time
+        // this case let pass — and not the whole re-check the used-up episode was sitting on.
+        let moved = within(&sim, Duration::from_secs(30), async {
+            loop {
+                if let Recovery::Exhausted {
+                    until,
+                    dials: still,
+                    ..
+                } = manager.recovery(&peer.peer_id())
+                    && until != was
+                {
+                    return (until, still);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await?;
+        if moved.1 != dials {
+            return Err(format!(
+                "the payload moved the episode's count from {dials} to {}",
+                moved.1
+            ));
+        }
+        let late = moved.0.saturating_duration_since(was);
+        if late > Duration::from_secs(10) {
+            return Err(format!(
+                "the payload did not hurry the pair: the dial it made waits {late:?} past the \
+                 {was:?} the episode was already waiting for"
+            ));
+        }
+        // A duplicate immediately does not move it again: the interval has not passed, so the
+        // moment the pair is waiting for is the one the first payload produced.
+        push(
+            &sim,
+            &beacon,
+            &peer,
+            &left,
+            &coordination_payload(&["127.0.0.1:1".parse().expect("a valid address")]),
+        )
+        .await?;
+        sim.clock().advance(Duration::from_secs(1)).await;
+        match manager.recovery(&peer.peer_id()) {
+            Recovery::Exhausted {
+                until,
+                dials: still,
+                ..
+            } if still == dials => {
+                if until != moved.0 {
+                    return Err(format!(
+                        "a duplicate payload moved the used-up episode again: the wait is now \
+                         {until:?}, not {:?}",
+                        moved.0
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a duplicate payload changed the used-up episode: it now reads `{other}`"
+                ));
+            }
+        }
+        keeper.abort();
+        accept.abort();
+        endpoint.close(0u32.into(), b"the case is done");
+        Ok(())
+    })
+}
+
+/// A candidate list that arrives after the punch's wait is not lost: it is stored, the payload
+/// re-arms the next dial, and that dial connects at the address the list carried.
+///
+/// The length of the wait itself is not measured here — the crate asserts it at compile time,
+/// beside the numbers it is made of, so a stage added to either side fails the build rather than
+/// this case. What this case proves is the behaviour those numbers buy for the list that misses the
+/// wait: with a peer the beacon does not know, the first dial reaches nothing and answers
+/// `PeerUnknown`, the payload arrives after it, and the dial it re-arms connects.
+pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        // The peer sits behind a network, so the address its list carries is one a candidate may
+        // name: a loopback address is refused by the filter, and every address on this link is
+        // one.
+        let peer = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
+        // The peer is paired and listens, and it registers nothing: the beacon has no address for
+        // it, so only a candidate list can tell this machine where it is.
+        for (store, id) in [
+            (left.records(), peer.peer_id()),
+            (peer.records(), left.peer_id()),
+        ] {
+            store
+                .record_pairing(&id, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        // The peer registers once so its network makes the mapping this case dials, and then its
+        // registration goes: the beacon has no address for it, which is what makes the list the
+        // only way to reach it.
+        let peer_presence = keep_findable(&sim, &beacon, &peer).await?;
+        let reachable = sim
+            .link()
+            .external(peer.addr())
+            .ok_or("the peer's network made no mapping")?;
+        drop(peer_presence);
+        forget_registration(&sim, &beacon, &peer).await?;
+        let left_presence = Arc::new(keep_findable(&sim, &beacon, &left).await?);
+        let manager = Arc::new(
+            Connections::new(
+                &left.identity,
+                left.records(),
+                crate::messages::manager_moment(&sim),
+                Some(beacon.client(&left)?),
+                sim.clock().runtime(),
+                &left.transport,
+            )
+            .map_err(|error| error.to_string())?
+            .with_presence(Arc::clone(&left_presence)),
+        );
+        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        let accept = tokio::spawn(Arc::clone(&manager).serve(endpoint.clone()));
+        let peer_manager = Arc::new(
+            Connections::new(
+                &peer.identity,
+                peer.records(),
+                crate::messages::manager_moment(&sim),
+                None,
+                sim.clock().runtime(),
+                &peer.transport,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let peer_endpoint = peer.endpoint().map_err(|error| error.to_string())?;
+        let peer_accept = tokio::spawn(Arc::clone(&peer_manager).serve(peer_endpoint.clone()));
+        let keeper = tokio::spawn({
+            let manager = Arc::clone(&manager);
+            let endpoint = endpoint.clone();
+            let peer = peer.fingerprint();
+            async move { manager.keep_connected(&endpoint, &peer).await }
+        });
+        // The first dial reaches the end of its wait and answers `PeerUnknown`: no registration,
+        // and no list yet.
+        within(&sim, Duration::from_secs(180), async {
+            loop {
+                if let Recovery::Waiting {
+                    last: Some(ConnectFailure::PeerUnknown { .. }),
+                    ..
+                } = manager.recovery(&peer.peer_id())
+                {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        // The list arrives after that wait. It is not lost: the presence keeps it, the payload
+        // re-arms the next dial, and that dial dials the address it names.
+        push(
+            &sim,
+            &beacon,
+            &peer,
+            &left,
+            &coordination_payload(&[reachable]),
+        )
+        .await?;
+        let connection = within(&sim, Duration::from_secs(30), async {
+            loop {
+                if let Some(connection) = manager.live(&peer.peer_id()) {
+                    return Ok::<Connection, String>(connection);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|late| {
+            format!(
+                "{late}: the pair reads `{}` and the peer's own state is `{}`",
+                manager.recovery(&peer.peer_id()),
+                peer_manager.recovery(&left.peer_id())
+            )
+        })??;
+        if connection.remote_address() != reachable {
+            return Err(format!(
+                "the dial the payload re-armed reached {}, not the address the list carried",
+                connection.remote_address()
+            ));
+        }
+        keeper.abort();
+        peer_accept.abort();
+        accept.abort();
+        endpoint.close(0u32.into(), b"the case is done");
+        peer_endpoint.close(0u32.into(), b"the case is done");
+        Ok(())
+    })
+}
+
+/// The coordination payload this machine sends carries the address the beacon observed for it,
+/// ahead of everything the product declared, so a peer whose own lookup failed still reaches it.
+///
+/// The machine is behind a network, so the address the beacon observes is not the address it sits
+/// at and is not one the product could have declared. It declares eight addresses of its own that
+/// answer nothing: the candidate set holds [`mahbot_peers::peer::MAX_CANDIDATES`] of them, so an
+/// observed address offered behind them would be cut, and the dial below would reach nothing.
+pub(crate) fn it_offers_the_address_the_beacon_observed() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        for (store, peer) in [
+            (left.records(), right.peer_id()),
+            (right.records(), left.peer_id()),
+        ] {
+            store
+                .record_pairing(&peer, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let external = sim
+            .link()
+            .external(left.addr())
+            .ok_or("the left's network made no mapping")?;
+        // Eight addresses of the product's own, none of which answers.
+        let declared: Vec<SocketAddr> = (1..=8)
+            .map(|host| SocketAddr::from(([198, 51, 100, host], 9_000)))
+            .collect();
+        let moment = crate::messages::manager_moment(&sim);
+        let left_manager = Arc::new(
+            Connections::new(
+                &left.identity,
+                left.records(),
+                Arc::clone(&moment),
+                Some(beacon.client(&left)?),
+                sim.clock().runtime(),
+                &left.transport,
+            )
+            .map_err(|error| error.to_string())?
+            .with_presence(Arc::new(left_presence)),
+        );
+        left_manager.declares(declared);
+        let left_endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        let left_accept = tokio::spawn(Arc::clone(&left_manager).serve(left_endpoint.clone()));
+        let right_presence = Arc::new(keep_findable(&sim, &beacon, &right).await?);
+        let right_manager = Arc::new(
+            Connections::new(
+                &right.identity,
+                right.records(),
+                moment,
+                Some(beacon.client(&right)?),
+                sim.clock().runtime(),
+                &right.transport,
+            )
+            .map_err(|error| error.to_string())?
+            .with_presence(Arc::clone(&right_presence)),
+        );
+        let right_endpoint = right.endpoint().map_err(|error| error.to_string())?;
+        // The left's punch sends its list and cannot reach the right: nothing answers the dial
+        // yet, so the payload is the only thing that arrives.
+        within(
+            &sim,
+            Duration::from_secs(180),
+            left_manager.connect(&left_endpoint, &right.fingerprint()),
+        )
+        .await?
+        .err()
+        .ok_or("a peer that answered nothing connected the pair")?;
+        let right_accept = tokio::spawn(Arc::clone(&right_manager).serve(right_endpoint.clone()));
+        // The left's registration goes with its manager and its presence: the beacon no longer
+        // knows where the left is, so the right's lookup answers nothing.
+        left_accept.abort();
+        drop(left_manager);
+        forget_registration(&sim, &beacon, &left).await?;
+        // A manager of the left's own takes what the right dials, with no registration of its own.
+        let accepting = Arc::new(
+            Connections::new(
+                &left.identity,
+                left.records(),
+                crate::messages::manager_moment(&sim),
+                None,
+                sim.clock().runtime(),
+                &left.transport,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let accepting_loop = tokio::spawn(Arc::clone(&accepting).serve(left_endpoint.clone()));
+        // The right's own lookup answers nothing, so the list is all it has — and the address it
+        // carries is the one the beacon observed, ahead of the eight the product declared.
+        let connection = within(
+            &sim,
+            Duration::from_secs(180),
+            right_manager.connect(&right_endpoint, &left.fingerprint()),
+        )
+        .await?
+        .map_err(|failure| format!("the right's dial reached nothing: {failure}"))?;
+        if connection.remote_address() != external {
+            return Err(format!(
+                "the right dialled {}, not the address the beacon observed for the left \
+                 ({external})",
+                connection.remote_address()
+            ));
+        }
+        if accepting.live(&right.peer_id()).is_none() {
+            return Err("the left did not adopt the connection the right dialled".to_owned());
+        }
+        accepting_loop.abort();
+        right_accept.abort();
+        left_endpoint.close(0u32.into(), b"the case is done");
+        right_endpoint.close(0u32.into(), b"the case is done");
+        Ok(())
+    })
+}
+
+/// Wait until the beacon holds no registration for `machine`, as a dropped presence leaves it.
+async fn forget_registration(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    machine: &Machine,
+) -> Result<(), String> {
+    within(sim, Duration::from_secs(120), async {
+        loop {
+            let held = beacon
+                .registry()
+                .lock()
+                .expect("the beacon registry is not poisoned")
+                .snapshot()
+                .iter()
+                .any(|(id, _)| *id == machine.peer_id());
+            if !held {
+                return Ok::<(), String>(());
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?
 }

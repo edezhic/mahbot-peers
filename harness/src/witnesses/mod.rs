@@ -94,6 +94,21 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         case: peer::peer_record_refuses_a_symlinked_directory,
     },
     Witness {
+        id: "a_missing_records_directory_is_a_fault_not_a_decision",
+        capabilities: &["library.peer.record.missing_directory"],
+        case: peer::a_missing_records_directory_is_a_fault_not_a_decision,
+    },
+    Witness {
+        id: "a_fault_of_the_moment_is_retried_inside_the_service",
+        capabilities: &["library.peer.inbox.deferrable_fault_retried"],
+        case: messages::a_fault_of_the_moment_is_retried_inside_the_service,
+    },
+    Witness {
+        id: "a_decision_outlives_its_round",
+        capabilities: &["library.peer.inbox.decision_outlives_its_round"],
+        case: transfers::a_decision_outlives_its_round,
+    },
+    Witness {
         id: "the_audit_is_private_to_the_account",
         capabilities: &["library.peer.audit.private"],
         case: rights::the_audit_is_private_to_the_account,
@@ -114,9 +129,12 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         case: messages::a_message_file_is_private_to_the_account,
     },
     Witness {
-        id: "a_service_that_cannot_read_or_write_ends",
-        capabilities: &["library.peer.messages.service_reports_a_broken_queue"],
-        case: messages::a_service_that_cannot_read_or_write_ends,
+        id: "a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends",
+        capabilities: &[
+            "library.peer.inbox.deferrable_fault_retried",
+            "library.peer.messages.service_reports_a_broken_queue",
+        ],
+        case: messages::a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends,
     },
     Witness {
         id: "an_action_file_is_private_to_the_account",
@@ -573,6 +591,41 @@ const WITNESSES: &[Witness] = &[
         id: "peer_record_reload_sees_another_process",
         capabilities: &["library.peer.record.self_update_reload"],
         case: peer::peer_record_reload_sees_another_process,
+    },
+    Witness {
+        id: "a_held_record_lock_is_a_fault_not_a_decision",
+        capabilities: &["library.peer.record.lock"],
+        case: peer::a_held_record_lock_is_a_fault_not_a_decision,
+    },
+    Witness {
+        id: "a_person_write_that_cannot_have_the_lock_writes_nothing",
+        capabilities: &["library.peer.record.person_write_locked_writes_nothing"],
+        case: rights::a_person_write_that_cannot_have_the_lock_writes_nothing,
+    },
+    Witness {
+        id: "a_record_keeps_which_address_answered_with_another_key",
+        capabilities: &["library.peer.record.disproved"],
+        case: peer::a_record_keeps_which_address_answered_with_another_key,
+    },
+    Witness {
+        id: "a_proof_beats_an_older_disproof",
+        capabilities: &["library.peer.record.proof_beats_a_disproof"],
+        case: peer::a_proof_beats_an_older_disproof,
+    },
+    Witness {
+        id: "a_fact_beyond_the_held_bound_is_dropped",
+        capabilities: &["library.peer.record.held_facts_bounded"],
+        case: peer::a_fact_beyond_the_held_bound_is_dropped,
+    },
+    Witness {
+        id: "a_disproved_address_a_record_holds_twice_is_not_dialled",
+        capabilities: &["library.peer.record.disproved_is_disjoint_at_read"],
+        case: peer::a_disproved_address_a_record_holds_twice_is_not_dialled,
+    },
+    Witness {
+        id: "a_remembered_address_carries_its_moment",
+        capabilities: &["library.peer.record.address_moment"],
+        case: peer::a_remembered_address_carries_its_moment,
     },
     Witness {
         id: "an_ending_without_a_term_is_not_a_record",
@@ -1537,6 +1590,11 @@ const WITNESSES: &[Witness] = &[
         case: checks::the_pair_has_one_stream_acceptor,
     },
     Witness {
+        id: "a_decision_ends_the_service_and_is_not_retried",
+        capabilities: &["library.peer.inbox.decision_ends_the_service"],
+        case: messages::a_decision_ends_the_service_and_is_not_retried,
+    },
+    Witness {
         id: "a_malformed_action_is_answered_unreadable",
         capabilities: &["library.peer.actions.unreadable_answered"],
         case: actions::link::a_malformed_action_is_answered_unreadable,
@@ -2229,7 +2287,7 @@ const WITNESSES: &[Witness] = &[
     },
     Witness {
         id: "a_coordination_payload_rearms_a_wait_at_most_once",
-        capabilities: &["library.peer.traverse.rearm"],
+        capabilities: &["library.peer.connect.punch_rearm_after_an_episode"],
         case: traverse::a_coordination_payload_rearms_a_wait_at_most_once,
     },
     Witness {
@@ -2276,6 +2334,81 @@ const WITNESSES: &[Witness] = &[
         id: "a_refusal_is_answered_beside_a_live_connection",
         capabilities: &["library.peer.traverse.refusal_beside_a_connection"],
         case: traverse::a_refusal_is_answered_beside_a_live_connection,
+    },
+    Witness {
+        id: "an_empty_connection_is_paced",
+        capabilities: &["library.peer.connect.empty_connection_is_paced"],
+        case: connection::an_empty_connection_is_paced,
+    },
+    Witness {
+        id: "the_last_dial_of_a_live_episode_is_not_a_recheck",
+        capabilities: &["library.peer.connect.last_dial_is_not_a_recheck"],
+        case: connection::the_last_dial_of_a_live_episode_is_not_a_recheck,
+    },
+    Witness {
+        id: "a_used_up_episode_keeps_its_recheck",
+        capabilities: &["library.peer.connect.used_up_episode_keeps_its_recheck"],
+        case: connection::a_used_up_episode_keeps_its_recheck,
+    },
+    Witness {
+        id: "a_network_change_does_not_refund_a_used_up_episode",
+        capabilities: &["library.peer.connect.network_change_does_not_refund_an_episode"],
+        case: connection::a_network_change_does_not_refund_a_used_up_episode,
+    },
+    Witness {
+        id: "a_recheck_that_dies_unjudged_still_waits",
+        capabilities: &["library.peer.connect.recheck_nobody_judges_waits"],
+        case: connection::a_recheck_that_dies_unjudged_still_waits,
+    },
+    Witness {
+        id: "a_payload_hurries_a_used_up_episode",
+        capabilities: &["library.peer.connect.punch_rearm_after_an_episode"],
+        case: traverse::a_payload_hurries_a_used_up_episode,
+    },
+    Witness {
+        id: "nowhere_left_to_dial_is_its_own_answer",
+        capabilities: &["library.peer.connect.disproved_addresses"],
+        case: connection::nowhere_left_to_dial_is_its_own_answer,
+    },
+    Witness {
+        id: "one_disproved_address_is_not_nowhere_to_dial",
+        capabilities: &["library.peer.connect.disproved_address_names_its_own_state"],
+        case: connection::one_disproved_address_is_not_nowhere_to_dial,
+    },
+    Witness {
+        id: "a_beacon_naming_a_disproved_address_is_tried_once_more",
+        capabilities: &["library.peer.connect.disproved_address_tried_once_more"],
+        case: connection::a_beacon_naming_a_disproved_address_is_tried_once_more,
+    },
+    Witness {
+        id: "a_stale_address_is_dialled_beside_the_beacon",
+        capabilities: &["library.peer.connect.stale_address_beside_the_beacon"],
+        case: connection::a_stale_address_is_dialled_beside_the_beacon,
+    },
+    Witness {
+        id: "a_stale_address_is_dialled_when_the_beacon_is_down",
+        capabilities: &["library.peer.connect.stale_address_without_a_beacon"],
+        case: connection::a_stale_address_is_dialled_when_the_beacon_is_down,
+    },
+    Witness {
+        id: "it_offers_the_address_the_beacon_observed",
+        capabilities: &["library.peer.connect.offers_its_observed_address"],
+        case: traverse::it_offers_the_address_the_beacon_observed,
+    },
+    Witness {
+        id: "a_late_candidate_list_rearms_the_next_dial",
+        capabilities: &["library.peer.connect.punch_window_covers_the_peer"],
+        case: traverse::a_late_candidate_list_rearms_the_next_dial,
+    },
+    Witness {
+        id: "network_changed",
+        capabilities: &["library.peer.connect.network_changed"],
+        case: connection::network_changed,
+    },
+    Witness {
+        id: "a_pair_nothing_asks_about_is_released",
+        capabilities: &["library.peer.connect.bookkeeping_released"],
+        case: connection::a_pair_nothing_asks_about_is_released,
     },
 ];
 

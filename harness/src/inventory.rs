@@ -476,35 +476,90 @@ fn platform_capabilities() -> Vec<Capability> {
         messages_private,
         actions_private,
         actions_untraced,
-        record_fault(
+        host_dependent(
             "library.peer.connect.transient_record",
             TRANSIENT_RECORD_CLAIM,
+            RECORD_FAULT_WHY,
             TRANSIENT_RECORD_HOW,
         ),
-        record_fault(
+        host_dependent(
             "library.peer.connect.transient_record_live",
             TRANSIENT_RECORD_LIVE_CLAIM,
+            RECORD_FAULT_WHY,
             TRANSIENT_RECORD_LIVE_HOW,
         ),
-        record_fault(
+        host_dependent(
             "library.peer.actions.deferred_record",
             DEFERRED_RECORD_CLAIM,
+            RECORD_FAULT_WHY,
             DEFERRED_RECORD_HOW,
+        ),
+        host_dependent(
+            "library.peer.record.missing_directory",
+            MISSING_DIRECTORY_CLAIM,
+            UNIX_STATE_WHY,
+            MISSING_DIRECTORY_HOW,
+        ),
+        host_dependent(
+            "library.peer.inbox.deferrable_fault_retried",
+            DEFERRABLE_FAULT_CLAIM,
+            UNIX_STATE_WHY,
+            DEFERRABLE_FAULT_HOW,
+        ),
+        host_dependent(
+            "library.peer.inbox.decision_outlives_its_round",
+            "a decision a transfer stream task files after the round that spawned its reader has ended still ends `Inbox::serve`: the service keeps one fault cell for its whole life, and a decision replaces a fault of the moment already in it",
+            UNIX_STATE_WHY,
+            LATE_DECISION_HOW,
+        ),
+        host_dependent(
+            "library.peer.messages.service_reports_a_broken_queue",
+            BROKEN_QUEUE_CLAIM,
+            UNIX_STATE_WHY,
+            BROKEN_QUEUE_HOW,
         ),
     ]
 }
 
-/// The three entries the record fault speaks for, on this host.
+/// One entry whose only witness needs a state this host can build with unix calls.
 ///
-/// The fault is an operating-system refusal of a record's path, and a unix host is the one this
-/// suite can produce it on; [`RECORD_FAULT_WHY`] states why the same cannot be claimed elsewhere.
-fn record_fault(id: &'static str, claim: &'static str, how: &'static str) -> Capability {
+/// The claim itself is about this crate's layers and holds on every host; what is unverified
+/// elsewhere is that the platform answers those states the same way, which `why` says in the words
+/// that entry's states need — [`UNIX_STATE_WHY`] for a directory put into a state the operating
+/// system refuses, [`RECORD_FAULT_WHY`] for the record fault.
+fn host_dependent(
+    id: &'static str,
+    claim: &'static str,
+    why: &'static str,
+    how: &'static str,
+) -> Capability {
     if cfg!(unix) {
         Capability::witnessed(id, claim).with_procedure(how)
     } else {
-        Capability::unproducible(id, claim, RECORD_FAULT_WHY, how)
+        Capability::unproducible(id, claim, why, how)
     }
 }
+
+/// Why a case built on a unix file state cannot be claimed on another host.
+const UNIX_STATE_WHY: &str = "each case puts a directory into a state the operating system refuses — hidden, unreadable, or closed to writes — and the harness builds that state with unix calls: a rename beside the original, a mode, or a directory replaced by a link. Whether another host reports those states as the same refusal is unverified: this workspace has no Windows host, and the Windows reader and writer are only type-checked, by `windows-check`, for both Windows targets. The crate's own rule is the same on every host; what is unproduced here is the fault the case makes";
+
+/// The claim about a records directory that is not there this instant.
+const MISSING_DIRECTORY_CLAIM: &str = "a `peers/` directory that is not there this instant answers `RecordError::Gone` rather than an absent record, so a dial defers instead of refusing, the pair is not stopped, and once the directory is back the same dial reaches the peer and the record still says the pair is paired";
+
+/// What a host that can remove a records directory does.
+const MISSING_DIRECTORY_HOW: &str = "In a scratch root, run the case `a_missing_records_directory_is_a_fault_not_a_decision` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, moves one machine's `peers/` directory aside, dials — the answer is `ConnectFailure::Deferred` naming the record and the pair is not stopped — and puts the directory back, after which the same dial connects. Nothing in the scratch root is kept";
+
+/// The claim about a fault of the moment inside a running service.
+const DEFERRABLE_FAULT_CLAIM: &str = "a fault of the moment met by a running service — a records directory that is not there, a queue directory the operating system will not write — does not end `Inbox::serve`: the same future waits a round and reads again, and once the fault passes it offers the message that was waiting and lets a taken message leave the queue";
+
+/// What a host that can make a directory unreadable does.
+const DEFERRABLE_FAULT_HOW: &str = "In a scratch root, run the case `a_fault_of_the_moment_is_retried_inside_the_service` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, makes one machine's `peers/` directory unreadable, starts `Inbox::serve`, queues a message for the pair, and puts the directory back — the service is still running, the message is offered, and it leaves the queue. Nothing in the scratch root is kept";
+
+/// The claim about a service that meets a refusal rather than a fault.
+const BROKEN_QUEUE_CLAIM: &str = "a queue or record this machine cannot use — bytes this build cannot read, a record whose bytes are not a record — ends the service and reaches whoever started it, whether the service's own round or a receiving task it started met the refusal; a fault of the moment is retried inside the service instead";
+
+/// What a host that can make a queue unwritable does.
+const BROKEN_QUEUE_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it closes a machine's `messages/` directory to writes and the service keeps running, then writes bytes that are not a record and the service returns that refusal. Nothing in the scratch root is kept";
 
 /// The claim about a peer record reachable by another account.
 const PEER_RECORD_INSECURE_CLAIM: &str = "a peer record whose mode lets group or other read it is refused as insecure, distinct from unreadable and from malformed, and never becomes trust";
@@ -603,16 +658,19 @@ const TRANSIENT_RECORD_LIVE_CLAIM: &str = "a record read the operating system re
 const DEFERRED_RECORD_CLAIM: &str = "a record read the operating system refused defers an action's dial instead of failing it: the ask waits a round and reads the record again rather than answering at once, a fault that clears while the ask is still reading — inside the budget less one dial — still reaches the dial, with the link showing the ask's own dial once the record is readable and no record or trust failure reported, a fault still unread when the budget's last dial-length begins is answered as `ConnectFailure::Deferred` naming the record and not as a trust decision, with the pair not stopped by it, and over a pair whose last dial met a network failure the same fault is answered with that reason instead of the deferral";
 
 /// Why the three record-fault cases cannot be produced on every host.
-const RECORD_FAULT_WHY: &str = "the case produces the fault by putting a regular file where the records directory belongs. A unix host answers a record read through it as an I/O fault. Whether a Windows host does the same is unverified: this workspace has no Windows host, and the reader answers only a missing path as \"no record\", so a host that reports this path as one that does not resolve would see a refusal instead of the deferral. A directory at a record's own path is not this fault and cannot stand in for it: the reader refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a refusal rather than a deferral. The fault cannot be arranged on such a host without an access-list edit, and this suite builds none. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
+const RECORD_FAULT_WHY: &str = "the case produces the fault by putting an empty directory where the records directory belongs and closing it to every account, so a record read through it is refused by the operating system before a byte is seen. A unix host answers that as an I/O fault. Whether a Windows host does the same is unverified: this workspace has no Windows host, and the reader answers only a missing path as \"no record\", so a host that reports this path as one that does not resolve would see a refusal instead of the deferral. The directory that carries the fault is `peers/` itself, not a record's own path: a directory at a record's path is a different state — the reader refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a decision rather than a deferral. The fault cannot be arranged on such a host without an access-list edit, and this suite builds none. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
+
+/// What a host that can put a queue and a records directory out of reach does.
+const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_decision_outlives_its_round` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines and runs both services; it queues one message on the receiving machine and makes that queue unreadable, so each of the receiving service's rounds ends on the message layer's `Io` and the service sleeps its poll; it moves the receiving machine's `peers` directory aside so a first transfer's stream task meets `RecordError::Gone` and files that fault of the moment; it puts the directory back and replaces the audit log with bytes that are not a log, so a second transfer's stream task meets `TransferError::Audit(Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and `Inbox::serve` ends with the transfer layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
 
 /// What a host that can produce [`TRANSIENT_RECORD_CLAIM`] does.
-const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with a regular file, and dials — the answer is `ConnectFailure::Deferred` naming the record, the keeper keeps running, the dial count does not advance, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
+const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and dials — the answer is `ConnectFailure::Deferred` naming the record, the keeper keeps running, the dial count does not advance, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
 
 /// What a host that can produce [`TRANSIENT_RECORD_LIVE_CLAIM`] does.
-const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, replaces the `peers` directory of one machine's scratch root with a regular file, and asks for a dial — the answer is `ConnectFailure::Deferred` naming the record, the pair keeps the connection it holds and still carries on it, no stop is written, and once the directory is back the same connection still carries. Nothing in the scratch root is kept.";
+const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and asks for a dial — the answer is `ConnectFailure::Deferred` naming the record, the pair keeps the connection it holds and still carries on it, no stop is written, and once the directory is back the same connection still carries. Nothing in the scratch root is kept.";
 
 /// What a host that can produce [`DEFERRED_RECORD_CLAIM`] does.
-const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and replaces the laptop's `peers` directory with a regular file — an ask whose record fault is still unread when the budget's last dial-length begins is answered `ActionError::Connect` with `ConnectFailure::Deferred` naming the record and does not stop the pair; when the directory is put back while a second ask waits, the ask reads trust again and the link shows its own dial; and after a dial that met a silent peer, the fault is answered with that failure rather than the deferral. Nothing in the scratch root is kept.";
+const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and replaces the laptop's `peers` directory with an empty directory no account may enter — an ask whose record fault is still unread when the budget's last dial-length begins is answered `ActionError::Connect` with `ConnectFailure::Deferred` naming the record and does not stop the pair; when the directory is put back while a second ask waits, the ask reads trust again and the link shows its own dial; and after a dial that met a silent peer, the fault is answered with that failure rather than the deferral. Nothing in the scratch root is kept.";
 
 /// The claim about the login names a unix ownership refusal adds to the numbers.
 const UNIX_NAMES_CLAIM: &str = "a unix ownership refusal names both accounts by login name and number, and reports the number alone when the platform has no name for it";
@@ -898,7 +956,35 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.self_update_reload",
-        "two stores over one root see each other's writes after a reload: a pairing written by one is seen by the other, and a write by the other re-reads the file first, so the pairing survives and the address it added is seen after a reload",
+        "two stores over one root see each other's writes after a reload: a pairing written by one is seen by the other, and a write by the other re-reads the file first, so the pairing survives and the address it added is seen after a reload; a record another process removed is answered as absent by the store's own copy as well as by a re-read, so a write that must not create it leaves the peer absent",
+    ),
+    Capability::witnessed(
+        "library.peer.record.lock",
+        "a record write takes the records' one lock file for the whole read-modify-publish: a proof write whose lock another handle holds answers `RecordError::Busy`, which is deferrable, and once it is released the write lands and the record is intact; a disproof that meets the same lock is not waited for: the address leaves the list a dial reads at once, a re-read answers it as disproved, and once the lock is released the write that follows lands it, so a store that reads nothing but the files sees it too",
+    ),
+    Capability::witnessed(
+        "library.peer.record.person_write_locked_writes_nothing",
+        "a person's grant takes the records' lock before it writes anything: while another writer holds `peers/lock` it answers `Busy` within a bounded time, leaves no right and leaves no entry, and the same grant lands once the lock is released",
+    ),
+    Capability::witnessed(
+        "library.peer.record.disproved_is_disjoint_at_read",
+        "a record whose address list and disproved list both hold one address — what an older build's rewrite leaves — is read with the address in the disproved list alone, so the list a dial reads never holds it, and a write of this build's does not put it back",
+    ),
+    Capability::witnessed(
+        "library.peer.record.disproved",
+        "`forget_address` remembers an address that answered with another machine's key, the list survives a reopen, a completed handshake at the address removes it, and a record whose attempt ends holding only disproved addresses is removed as holding nothing",
+    ),
+    Capability::witnessed(
+        "library.peer.record.proof_beats_a_disproof",
+        "a handshake that proves an address strictly after it was disproved beats the disproof whatever order the two arrive in: a proof whose own write cannot land is held, and the next write of the record carries it into the file a store opened afresh reads, an older disproof is neither applied nor published over it, and a disproof that lands when it is the strictly newer news wins even over a held proof; a disproof older than the proof on file is neither applied to the record the store answers from nor published, even when the same write carries another held fact, and a disproof older than a proof the store is holding is refused by the merge even though its own write lands; two facts of one whole second are neither newer than the other, so the record keeps the fact written last — a disproof written after a proof of the same moment removes the address and a proof written after a disproof of the same moment brings it back; and a disproof strictly newer than the proof on file removes the address when it lands, with a proof bringing it back whichever of the two was learned first",
+    ),
+    Capability::witnessed(
+        "library.peer.record.held_facts_bounded",
+        "the address facts held in memory waiting for a write — a disproof or a proof — are bounded by a constant and not by the peers a machine knows: everything within the bound is carried by the next write of its peer's record, which a store opened afresh reads from the file, and a fact about one peer beyond it is dropped rather than held, so the next write of that peer's record does not carry it; no more than `MAX_REMEMBERED_ADDRESSES` facts about one peer are kept, the one held first being the one that goes; a dropped disproof leaves the address in the list a dial reads, and a dropped proof leaves the record's older moment, so a disproof newer than that moment removes an address the machine had since proved",
+    ),
+    Capability::witnessed(
+        "library.peer.record.address_moment",
+        "`record_address` writes the moment the handshake proved the address and `learned_at` reads it back through the file, an address the record does not hold has no moment, an older build's record reads as an unknown age, a moment for an address the list no longer holds is dropped, an unknown tag survives a rewrite, and a proof strictly older than the address's own moment changes nothing — not its moment and not the head of the list",
     ),
     Capability::witnessed(
         "library.peer.record.oversized_write",
@@ -1185,6 +1271,66 @@ const CAPABILITIES: &[Capability] = &[
         "two machines that ran a real ceremony reconnect after one restarts over its own root: the pairing survives, no new ceremony runs, and the beacon's answer supplies the fresh address",
     ),
     Capability::witnessed(
+        "library.peer.connect.empty_connection_is_paced",
+        "a connection that completes, carries nothing and outlives the settle window is not re-dialled at handshake rate: each such loss waits the growing stall gap — 1, 2, 4 seconds and so on up to the slow re-check — it leaves the episode's count where it was, so it never uses the episode up, and the pair comes back by itself once the peer keeps a connection",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.last_dial_is_not_a_recheck",
+        "the last dial of a live episode that brings up a connection the peer drops unused gives that dial back: the pair waits the stall gap with the count it had before the dial, and never reports the cap or the used-up episode's slow re-check for a dial that produced a connection",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.used_up_episode_keeps_its_recheck",
+        "a used-up episode whose slow re-check dial produces a connection the pair never uses stays used up: the count keeps the cap, the state never reports a count below it, and the next dial comes after the slow re-check rather than after the stall gap — the stall axis delays a dial and never refunds one",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.network_change_does_not_refund_an_episode",
+        "`network_changed` restarts a waiting or used-up pair's episode and leaves a used-up episode whose re-check dial is in flight used up, with its count and its slow re-check: the news that this machine's address moved is not a reason to give an episode back while its dial's outcome is still coming",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.recheck_nobody_judges_waits",
+        "a used-up episode dialled by a product that runs no keeper waits its slow re-check after a re-check dial whose connection nobody judges: the wait runs from the dial and not from the close, so the connection dying is not a reason to dial again until the re-check, and the next dial comes at the re-check rather than at the settle window's rate",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.punch_rearm_after_an_episode",
+        "a coordination payload from the peer moves a used-up episode's next dial to now, at most once per `PUNCH_REARM` — a duplicate inside the interval does nothing — and the episode stays used up with its count unchanged",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.disproved_addresses",
+        "a pair whose remembered address answered with another machine's key and whose beacon knows nothing is answered `ConnectFailure::Disproved` naming the addresses on the dial after the wrong key and again after the store is reopened, the sentence names this machine's own state rather than the peer's, and the record does not offer those addresses to a dial again while it holds them as disproved",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.stale_address_beside_the_beacon",
+        "a remembered address a handshake last proved longer ago than `ADDRESS_FRESH` is dialled in the punch stage beside the beacon's answer rather than before it, a fresh one is dialled before the beacon is asked, and a manager with no beacon configured still dials an old address instead of answering `Nowhere`",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.stale_address_without_a_beacon",
+        "a pair whose last completed handshake is older than `ADDRESS_FRESH` and whose beacon cannot be reached still dials the address that worked and connects: freshness decides the order an address is dialled in and never whether it is dialled",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.disproved_address_names_its_own_state",
+        "a record that remembers both a disproved address and one that is still this machine's own is answered `PeerUnknown` naming the address it dialled, not `Disproved`, which would claim this machine has nowhere left to dial; the record does not offer the disproved address to a dial again",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.disproved_address_tried_once_more",
+        "an address the record holds as disproved is not barred for good: with no address of its own left to dial, the pair comes up at the address the beacon names, because a fresh statement is new knowledge and is dialled once more, and the completed handshake there writes the address back as one a dial reads and out of the disproved list",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.offers_its_observed_address",
+        "the coordination payload this machine sends carries the address the beacon observed for it ahead of everything the product declared, so a peer whose own lookup failed still dials it and connects",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.punch_window_covers_the_peer",
+        "the wait for the peer's list covers the two dials the peer may still be working through — the dial budget leaves at least that much after this machine's own two dials and the beacon's two exchanges — and a list that arrives after the wait is still used by the dial the payload re-arms",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.network_changed",
+        "the product's news that this machine's network changed re-registers it, so the address the beacon observes for it changes, and closes what is live without counting it a strike; a pair that is waiting starts a fresh episode with its next dial due now; the state it reports stops saying the machine is registered until the fresh registration answers; a pair a person stopped stays stopped, and a pair with no episode behind it — one whose only dial was abandoned and which no keeper watches — is left alone, because it already answers that its next dial is due now",
+    ),
+    Capability::witnessed(
+        "library.peer.connect.bookkeeping_released",
+        "the per-peer bookkeeping and the dead connection of a pair nothing asked about for longer than the stated period are released — its state reads `Unwatched` again — a peer that comes back starts a fresh episode, a keeper running for the pair keeps its entry, and a keeper running for another pair releases it: the bound does not depend on the product calling anything but the keeper the README tells it to run",
+    ),
+    Capability::witnessed(
         "library.peer.access.binding",
         "the machine that decides the connection level records which account on which instance and which assistant it bound the peer to, durably across a restart, and the other side is shown that fact as a claim over the direct connection",
     ),
@@ -1294,7 +1440,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.audit.ending_room",
-        "a question that notices an ending when the log has no room left for the entries a peer causes answers the ending at the right step, writes no entry, and leaves the row unmarked, so the record never claims an ending nobody recorded",
+        "a question that notices an ending when the log has no room left for the entries a peer causes answers the ending at the right step, writes no entry and leaves the row unmarked — the term passed, so the right refuses either way — and the sweep over every pair counts only the rows it marked ended",
     ),
     Capability::unproducible(
         "library.peer.audit.private_on_create",
@@ -1577,10 +1723,6 @@ const CAPABILITIES: &[Capability] = &[
         "a peer's refusals stop at the log's room kept for a person's acts, so a peer cannot fill the log, and the message is still answered",
     ),
     Capability::witnessed(
-        "library.peer.messages.service_reports_a_broken_queue",
-        "a queue or record the service cannot read or write ends it and reaches whoever started it, whether the service's own round or a receiving task it started met the refusal",
-    ),
-    Capability::witnessed(
         "library.peer.messages.unreadable_answered",
         "a frame the receiver cannot read — bytes that are not a message, or a frame longer than any message this build writes — is answered `unreadable`, so the sender drops it instead of keeping it for the retention",
     ),
@@ -1807,6 +1949,10 @@ const CAPABILITIES: &[Capability] = &[
         "the summary scan proves the pair's connection is accepted in two files and no third — the binding exchange and the inbox, the only two the exemption table excuses — and that each of them has at most one `accept_bi` call site, held to at least one by the exemption test, with the exemption table and the acceptor list pinned to name the same files; the case pins both checkers' controls",
     ),
     Capability::witnessed(
+        "library.peer.inbox.decision_ends_the_service",
+        "a decision ends `Inbox::serve` with the layer's own refusal — a queue file this build cannot read answers the message layer's `Malformed` naming the file — and the same future is over rather than waiting a round and reading the file again",
+    ),
+    Capability::witnessed(
         "library.peer.actions.unreadable_answered",
         "a malformed action frame is answered unreadable rather than executed or ignored",
     ),
@@ -1848,7 +1994,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.service_reports_a_broken_memory",
-        "an action memory that cannot be read or written ends the service with that refusal rather than being stepped over",
+        "an action memory whose bytes are not a memory ends the service with that refusal rather than being stepped over, instead of running the action as if nothing had been executed here; a memory the operating system will not read or write this instant is a fault of the moment and is retried instead",
     ),
     Capability::witnessed(
         "library.peer.actions.offering_is_not_traffic",
@@ -1872,7 +2018,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.audit_fault",
-        "a log the machine cannot write at all — the append's hard fault, not the cap's refusal — stops the action from running, answers the sender `not recorded`, and ends the service with the log's fault named",
+        "a log the machine cannot write at all — the operating system refusing the path, not the cap's refusal — stops the action from running and answers the sender `not recorded`; the refusal is a fault of the moment, so the service goes on serving the pair rather than ending under it",
     ),
     Capability::witnessed(
         "library.peer.actions.not_sent_not_spent",
@@ -2473,10 +2619,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.presence.dispatch_by_kind",
         "the one reader dispatches by payload kind: a coordination payload and an unrecognised payload wake no ceremony, and a ceremony flight still reaches the ceremony waiting for that peer",
-    ),
-    Capability::witnessed(
-        "library.peer.traverse.rearm",
-        "a coordination payload moves a waiting pair's next dial to now, at most once per `PUNCH_REARM` — a duplicate inside the interval does nothing — and no payload moves a pair that is dialling, connected, stopped or watched by nobody: a pair whose episode is used up is not moved at all, and the interval bounds the re-arm, not the keeper's own trust read, which every wake costs",
     ),
     Capability::witnessed(
         "library.peer.traverse.one_connection",

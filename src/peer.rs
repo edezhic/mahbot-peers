@@ -16,11 +16,12 @@
 //!   written only after both people confirmed. It is the one place a peer becomes
 //!   trusted.
 //! - [`connect`] is the per-machine connection manager: the caller's hint, then every
-//!   address the record remembers, then the beacon — and, at the beacon, the punch that lets two
-//!   machines behind network address translation meet; one connection per pair with an asymmetric
+//!   address the record proved recently, then the beacon — and, at the beacon, the punch that lets
+//!   two machines behind network address translation meet, with the addresses an older moment
+//!   names dialled beside the beacon's answer; one connection per pair with an asymmetric
 //!   tie-break both sides compute the same way, and a fresh connection preferred over one that has
-//!   stopped answering; each failure reported as itself; and a keeper that recovers the
-//!   pair in paced episodes rather than stopping at the first failed dial.
+//!   stopped answering; each failure reported as itself; and a keeper that recovers the pair in
+//!   paced episodes rather than stopping at the first failed dial.
 //! - [`recovery`] is the one retry policy for a pair: episodes with growing gaps, a
 //!   stated cap, a slow re-check once an episode is used up, the reasons that start a
 //!   new one, the two states that are never retried, and the state a product reads to
@@ -65,13 +66,15 @@
 //! point takes one. This crate writes the only answers there are.
 //!
 //! The functions that name what this crate owns on a root without opening or creating
-//! it — [`record::RecordStore::path_for`], [`record::RecordStore::dir_in`],
-//! [`audit::AuditLog::path_in`], [`messages::Messages::path_for`],
-//! [`messages::Messages::lock_path_for`], [`messages::Messages::dir_in`],
-//! [`actions::Actions::path_for`], [`actions::Actions::lock_path_for`] and
-//! [`actions::Actions::dir_in`] — are public because a person's backup or repair must be
-//! able to name it on a root where opening would fail or create it, and, for a queue or
-//! a memory, to tell the file a writer locks from the file itself.
+//! it — [`record::RecordStore::path_for`], [`record::RecordStore::lock_path`],
+//! [`record::RecordStore::dir_in`], [`audit::AuditLog::path_in`],
+//! [`messages::Messages::path_for`], [`messages::Messages::lock_path_for`],
+//! [`messages::Messages::dir_in`], [`actions::Actions::path_for`],
+//! [`actions::Actions::lock_path_for`] and [`actions::Actions::dir_in`] — are public because a
+//! person's backup or repair must be able to name it on a root where opening would fail or create
+//! it, and to tell the file a writer locks from the file itself. The record's lock is one file
+//! for the whole directory rather than one per peer: a record is removed when a ceremony with a
+//! stranger ends, and a lock file per peer would outlive it.
 
 use std::time::Duration;
 
@@ -117,8 +120,8 @@ pub use audit::{
 };
 pub use binding::EXCHANGE_BUDGET;
 pub use connect::{
-    ACCEPT_IN_FLIGHT, Connections, DIAL_BUDGET, KEEPER_SETTLE, ManagerError, Started, TRUST_POLL,
-    Traffic, VANISH_BOUND, Vanish,
+    ACCEPT_IN_FLIGHT, ADDRESS_FRESH, Connections, DIAL_BUDGET, KEEPER_SETTLE, ManagerError,
+    RECOVERY_FORGET, Started, TRUST_POLL, Traffic, VANISH_BOUND, Vanish,
 };
 pub use inbox::{Inbox, InboxError};
 pub use messages::{
@@ -133,8 +136,8 @@ pub use pair::{
 };
 pub use presence::{Flights, MAX_HELD, MAX_PENDING, Presence, Registration};
 pub use record::{
-    Attempt, Limits, MAX_REMEMBERED_ADDRESSES, Malformed, PeerRecord, RecordError, RecordStore,
-    Timestamp,
+    Attempt, Limits, MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, Malformed, PeerRecord, RecordError,
+    RecordStore, Timestamp,
 };
 pub use recovery::{
     ConnectFailure, NotTrustedCause, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,

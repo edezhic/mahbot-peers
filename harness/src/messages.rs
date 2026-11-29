@@ -76,6 +76,12 @@ impl Moment for SimMoment {
     }
 }
 
+/// The moment a connection manager over `sim` stamps a remembered address with: the same
+/// simulated clock and base the message and action layers use.
+pub fn manager_moment(sim: &Sim) -> Arc<dyn Moment> {
+    Arc::new(SimMoment::new(sim.clock().clone(), NOW))
+}
+
 /// The deliveries one machine's layer handed its caller, kept in memory.
 pub struct Collected {
     delivered: Mutex<Vec<Delivery>>,
@@ -246,8 +252,10 @@ impl Messaging {
 
     /// Wait for every service this case started, and answer how each one ended.
     ///
-    /// A service that met a queue, memory, record or log it could not read or write ends with
-    /// that refusal rather than going on answering nothing, so this is how a case sees it.
+    /// A service that met a decision ends with that refusal rather than going on answering
+    /// nothing, so this is how a case sees it. A fault of the moment is retried inside the
+    /// service and never arrives here: such a service is still running, and
+    /// [`Self::running`] is how a case says so.
     pub async fn endings(&self) -> Vec<Result<(), String>> {
         let tasks: Vec<_> = self.tasks().drain(..).collect();
         let mut endings = Vec::with_capacity(tasks.len());
@@ -259,6 +267,36 @@ impl Messaging {
             });
         }
         endings
+    }
+
+    /// The refusal the one service a case started answered, in the crate's own type rather than
+    /// its words, so a case can name the layer that ended it instead of matching a message.
+    ///
+    /// # Errors
+    ///
+    /// The case started a number of services other than one, the one it started ended without a
+    /// refusal, or it was aborted rather than answering.
+    pub async fn refusal(&self) -> Result<InboxError, String> {
+        let tasks: Vec<_> = self.tasks().drain(..).collect();
+        let [task] = <[_; 1]>::try_from(tasks).map_err(|tasks: Vec<_>| {
+            format!("the case started {} services, not one", tasks.len())
+        })?;
+        match task.await {
+            Ok(Ok(())) => Err("the one service ended without a refusal".to_owned()),
+            Ok(Err(error)) => Ok(error),
+            Err(error) => Err(format!("the one service did not answer: {error}")),
+        }
+    }
+
+    /// Whether the services this case started are still running rather than over.
+    ///
+    /// A service that met a fault of the moment is still the same future: it waits a round and
+    /// starts again. One that met a decision has answered, so a case that has already awaited
+    /// its refusal — or that started no service at all — is not running one.
+    #[must_use]
+    pub fn running(&self) -> bool {
+        let tasks = self.tasks();
+        !tasks.is_empty() && tasks.iter().all(|task| !task.is_finished())
     }
 
     fn tasks(&self) -> MutexGuard<'_, Vec<tokio::task::JoinHandle<Result<(), InboxError>>>> {

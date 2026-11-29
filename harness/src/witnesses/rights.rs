@@ -12,8 +12,8 @@ use mahbot_peers::identity::PeerId;
 use mahbot_peers::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
 use mahbot_peers::peer::{
     Act, AuditError, Authority, Capability, Claim, Decision, Entry, GrantKind, Issuer, Label,
-    NoFloor, Pair, PersonName, Question, Refusal, Rights, RightsError, Speaker, Standing, Step,
-    Timestamp, WriteRefusal,
+    NoFloor, Pair, PersonName, Question, RecordError, Refusal, Rights, RightsError, Speaker,
+    Standing, Step, Timestamp, WriteRefusal,
 };
 
 use crate::clock::block_on;
@@ -80,7 +80,7 @@ pub(super) fn paired_machines(sim: &Sim) -> Result<(Machine, Machine), String> {
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
         store
-            .record_address(&peer.peer_id(), peer.addr())
+            .record_address(&peer.peer_id(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
     }
     Ok((left, right))
@@ -1960,6 +1960,62 @@ pub(crate) fn the_audit_is_written_before_the_record_changes() -> Result<(), Str
     })
 }
 
+/// A person's write takes the records' lock before it writes anything, so an act that cannot have
+/// the lock is refused before either half of it is written: while another handle holds
+/// `peers/lock`, a grant answers `Busy`, leaves no entry and leaves no right, and the same grant
+/// lands once the lock is released.
+///
+/// The bound is what makes the answer rather than a hang: the write tries the lock a fixed number
+/// of times and then answers, so this case ends. A write that waited without a bound would hold
+/// this task — the only one that can drop the held lock — and the watchdog would be the failure.
+pub(crate) fn a_person_write_that_cannot_have_the_lock_writes_nothing() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let rights = main.rights()?;
+        let pair = pair(&laptop, &guest);
+        let egor = person("egor")?;
+        let before = acts(&rights)?.len();
+        let held = main.storage().lock_record().map_err(io_error)?;
+        let refused = rights.grant(
+            &pair,
+            Capability::WORK,
+            Authority::Person(egor.clone()),
+            None,
+            NOW,
+        );
+        drop(held);
+        match refused {
+            Err(RightsError::Record(RecordError::Busy { .. })) => {}
+            other => {
+                return Err(format!(
+                    "a grant under a held records lock answered {other:?}, not `Busy`"
+                ));
+            }
+        }
+        if acts(&rights)?.len() != before {
+            return Err("a grant that could not have the lock left an entry".to_owned());
+        }
+        if rights_on_file(&rights, &pair)?
+            .iter()
+            .any(|right| right.capability() == Capability::WORK)
+        {
+            return Err("a grant that could not have the lock left the right on file".to_owned());
+        }
+        rights
+            .grant(&pair, Capability::WORK, Authority::Person(egor), None, NOW)
+            .map_err(|error| error.to_string())?;
+        if !rights_on_file(&rights, &pair)?
+            .iter()
+            .any(|right| right.capability() == Capability::WORK)
+        {
+            return Err("the same grant did not land once the lock was released".to_owned());
+        }
+        Ok(())
+    })
+}
+
 /// A machine moved to another assistant is that pair: a question naming the pair it
 /// left is refused for want of a right, the refusal is recorded against that pair, and
 /// the old row stays on file as a record of what it held.
@@ -2529,7 +2585,9 @@ pub(crate) fn a_full_log_keeps_room_for_a_person() -> Result<(), String> {
 /// A question that notices an ending when the log has no room left for the entry a peer
 /// causes answers the ending and leaves the row unmarked: the term passed, so the right
 /// refuses either way, and recording the ending must not spend room a person's acts need
-/// — neither the part kept for them nor, once that is gone too, the file's last byte.
+/// — neither the part kept for them nor, once that is gone too, the file's last byte. The
+/// sweep over every pair counts only the rows it marks ended, so an ending it could not record is
+/// not one it reports.
 pub(crate) fn an_ending_with_no_room_is_answered_without_marking_the_row() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2586,6 +2644,15 @@ pub(crate) fn an_ending_with_no_room_is_answered_without_marking_the_row() -> Re
             .any(|entry| matches!(entry.act, Act::Ended { .. }))
         {
             return Err("an ending was written with no room for it".to_owned());
+        }
+        // The sweep counts only the rows it marks ended, and there is no room for it to write the
+        // entry that would let it mark one.
+        if rights
+            .end_expired(after)
+            .map_err(|error| error.to_string())?
+            != 0
+        {
+            return Err("the sweep counted a row it did not mark ended".to_owned());
         }
         Ok(())
     })

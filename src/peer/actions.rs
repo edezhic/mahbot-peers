@@ -22,7 +22,8 @@
 //! spent — and a repeat that arrives while the first run is still in progress gets the same
 //! answer as one arriving after it. A decline releases the identifier, so a repeat after it
 //! runs again; a memory that cannot release it never changes the answer — the release is
-//! attempted, then the decline is answered, and only then does a hard fault end the service.
+//! attempted, then the decline is answered, and only then does the refusal reach whoever
+//! started the service, which retries a fault of the moment and ends on a decision.
 //!
 //! # No queue, and no automatic retry
 //!
@@ -68,13 +69,14 @@
 //! about how the action ended. An action this machine's own code declines is answered
 //! [`ActionAnswer::NotRun`] and is not remembered — a decline and a repeat are different
 //! answers and neither is silence. The decline is answered even when the memory cannot release
-//! the identifier: another writer leaves it spent, and a hard fault ends the service after the
-//! answer. A refusal is never remembered, so a person who grants the right and repeats the
-//! operation gets it executed rather than "already executed".
+//! the identifier: another writer leaves it spent, and a refusal that is a decision ends the
+//! service after the answer rather than before it. A refusal is never remembered, so a person
+//! who grants the right and repeats the operation gets it executed rather than "already
+//! executed".
 //!
 //! # The audit comes before the run
 //!
-//! The record of an execution is written before the run, as every other act in this crate is:
+//! The record of an execution is written before the run, as every entry that authorises work is:
 //! it names the peer, the pair, the right it ran under and the identifier, and it never carries
 //! the body — the crate does not write a peer's bytes into the log, so what the command
 //! actually was is the product's own record, keyed by the identifier. Nothing is executed
@@ -207,12 +209,21 @@ pub const ACTION_WINDOW: Duration = Duration::from_secs(60);
 /// How many actions one peer may send per [`ACTION_WINDOW`].
 pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
 
+/// How long the record may take to answer whether the pair is trusted, before a request starts.
+///
+/// The read is the part of [`ACTION_BUDGET`] that waits out a fault of the moment — a record
+/// another writer holds, a directory that is not there — so it is the window in which a transient
+/// fault is waited for rather than reported. It is a promise of its own: a longer dial is paid for
+/// by the total and never by the read.
+const ACTION_RECORD_READ: Duration = Duration::from_secs(30);
+
 /// The one bound on one request, measured by the injected runtime.
 ///
 /// One request has one bound, and everything the crate waits for on the person's behalf is
 /// inside it, reading the record included: reaching the pair, opening the stream, writing the
 /// frame and reading the answer share this budget, so a caller waits at most this long for one
-/// action's outcome. A record fault that clears costs at most the rounds it took, and the read
+/// action's outcome. It is the read's own window plus one dial,
+/// [`DIAL_BUDGET`]: a record fault that clears costs at most the rounds it took, and the read
 /// never spends the budget's last dial-length — the time one dial can take, from the caller's
 /// hint and the remembered address, through the beacon, to the address the beacon names. A dial
 /// started in that length runs to its own end, so the read cannot be why the dial did not happen;
@@ -225,8 +236,14 @@ pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
 /// slow execution arrives only if the dial and the stream open left [`EXECUTION_BUDGET`] of the
 /// budget; when they did not, the sender stops waiting first and marks the action unknown
 /// itself, which is the same answer.
-pub const ACTION_BUDGET: Duration = Duration::from_secs(90);
-
+pub const ACTION_BUDGET: Duration = Duration::from_secs(110);
+// The published total is the two halves: a stage added to either without re-arguing the total
+// fails the build here rather than quietly making a caller wait longer than the number it was
+// given.
+const _: () = assert!(
+    ACTION_BUDGET.as_secs() == ACTION_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs(),
+    "the action budget is not the read's window plus one dial"
+);
 // The record read reserves one dial of the budget, so a budget that is not longer than a dial
 // would leave nothing to reserve: the reservation refuses at compile time rather than reading
 // the whole budget and cutting the dial it promised.
@@ -456,7 +473,7 @@ pub enum ActionAnswer {
     /// The machine's own code declined to run it. It is not remembered — unless another writer
     /// holds the memory at that instant, in which case the identifier stays spent, the same
     /// cost as a crash between remembering and running. The decline is answered before any
-    /// memory fault can end the service, so it never becomes an unknown.
+    /// memory refusal can end the service or be retried, so it never becomes an unknown.
     NotRun,
     /// The receiver's rights refused it, at this step. The class is all the sender is told:
     /// why is the receiver's business, and its words stay there.
@@ -718,13 +735,12 @@ impl Actions {
         let action = Action::new(id, kind, body)?;
         // One budget for the whole request: the deadline is taken once and every wait below
         // shares it, so a call that reaches a dead connection cannot spend a second one.
-        let deadline = self.runtime.now() + ACTION_BUDGET;
-        // The read stops one dial short, so the dial this call asked for still fits in what is
-        // left and the read cannot be why the dial did not happen. The ordering is a compile-time
-        // check, so this cannot fall back to reading the whole budget.
-        let reading = deadline
-            .checked_sub(DIAL_BUDGET)
-            .expect("DIAL_BUDGET is shorter than ACTION_BUDGET, checked at compile time");
+        let now = self.runtime.now();
+        let deadline = now + ACTION_BUDGET;
+        // The read has its own window, and the dial its own: the budget is their sum, checked at
+        // compile time, so the read cannot be why the dial did not happen and a longer dial is
+        // never paid for by the read.
+        let reading = now + ACTION_RECORD_READ;
         // The record is read through the manager, which is the one place a read is classified: a
         // fault that may pass is deferred there and folded into the pair's state.
         let record = loop {
@@ -995,9 +1011,10 @@ impl Actions {
                     .await;
             }
             Err(error) => {
-                // The log's own fault ends the service, but the sender is told the action did
-                // not run first, rather than being left to its own budget and marking it
-                // unknown. A memory that cannot be released leaves the identifier spent; that
+                // The log's own refusal leaves the round for whoever started the service, which
+                // retries a fault of the moment and ends on a decision. The sender is told the
+                // action did not run first, rather than being left to its own budget and marking
+                // it unknown. A memory that cannot be released leaves the identifier spent; that
                 // is the direction this layer states, and it does not hold up the reply.
                 let _ = self
                     .release_then_answer(peer, id, since, ActionAnswer::NotRecorded, send)
@@ -1364,7 +1381,8 @@ impl fmt::Display for ActionMalformed {
 /// Why an action could not be asked, remembered, read or believed.
 #[derive(Debug)]
 pub enum ActionError {
-    /// The storage root does not exist, or is not a directory. It is never created here.
+    /// The storage root does not exist, or is not a directory. It is never created here, so this is
+    /// `Actions::open`'s loud refusal and not a state a retry passes.
     RootMissing { path: PathBuf },
     /// The operating system could not read or write a file this layer reads or writes: a
     /// memory, or the record or log a decision reads.
@@ -1441,6 +1459,49 @@ pub enum ActionError {
         /// The framing's own fault.
         reason: FramingFault,
     },
+}
+
+impl ActionError {
+    /// Whether this is a fault of the moment that another attempt may pass, rather than a
+    /// decision a person must act on.
+    ///
+    /// The rule is [`RecordError::deferrable`]'s, stated there once, and the match below is this
+    /// layer's list of it. [`Self::Busy`] is a memory another writer holds — a file, not the
+    /// [`ActionAnswer::Busy`] that travels to the sender — and the three refusals this layer
+    /// carries defer exactly when the refusal inside them does. [`Self::Connect`] is a dial's
+    /// answer, and a dial's answers are decisions except the two the pair's own policy retries:
+    /// [`ConnectFailure::Deferred`], which is this machine's record fault and exactly what a retry
+    /// passes, and [`ConnectFailure::Ended`], a connection that ended before the pair used it and
+    /// that nothing of this action was sent on. [`Self::RootMissing`] is not here: it is
+    /// `Actions::open`'s refusal of a root that is not a directory. Everything else is a decision,
+    /// [`Self::Untraced`] above all: an action that may have run cannot be run again under a new
+    /// identifier.
+    #[must_use]
+    pub fn deferrable(&self) -> bool {
+        match self {
+            Self::Io { .. } | Self::Busy { .. } => true,
+            Self::Record(error) => error.deferrable(),
+            Self::Audit(error) => error.deferrable(),
+            Self::Rights(error) => error.deferrable(),
+            Self::Connect(failure) => matches!(
+                failure,
+                ConnectFailure::Deferred { .. } | ConnectFailure::Ended { .. }
+            ),
+            Self::Insecure { .. }
+            | Self::Malformed { .. }
+            | Self::TooLarge { .. }
+            | Self::RootMissing { .. }
+            | Self::NotPaired { .. }
+            | Self::Withdrawn { .. }
+            | Self::Closed { .. }
+            | Self::Body { .. }
+            | Self::NotSent { .. }
+            | Self::Unprepared { .. }
+            | Self::Untraced { .. }
+            | Self::Execution { .. }
+            | Self::Frame { .. } => false,
+        }
+    }
 }
 
 impl fmt::Display for ActionError {

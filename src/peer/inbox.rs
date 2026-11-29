@@ -7,10 +7,18 @@
 //! transfer, in either direction, and no service can starve or misread another.
 //!
 //! The same task also runs the message layer's offer loop, so one service per peer answers for
-//! every layer it was opened with and one ending reaches whoever started it. The services share
-//! one fault: a queue, record or log this machine cannot read or write ends the service instead
-//! of being stepped over, and a connection that does not present the peer's key ends it rather
-//! than receiving nothing under the pair's name.
+//! every layer it was opened with, and a decision that ends it reaches whoever started it. A
+//! fault of the moment is retried inside the service and a decision ends it. A queue, memory,
+//! record or log this machine cannot read or write this instant — an operating system refusing a
+//! path, another writer holding the file, a directory that is not there — is the first kind: the
+//! service waits one round and starts again, because a mount, a lock or a killed second process
+//! passes. A file whose privacy is wrong, bytes this build cannot read, and a pair that is not
+//! paired or is withdrawn or closed are the second: no attempt changes them, so the service
+//! returns them and the product acts — fixes the file's privacy, clears the closed pair,
+//! restores the trust, looks at what the connection presented. A connection that does not
+//! present the peer's key is a decision too, and ends the service rather than receiving nothing
+//! under the pair's name. The crate itself restarts nothing: what a product ran, a product
+//! starts again.
 //!
 //! # Why one reader
 //!
@@ -37,6 +45,7 @@
 //! service's own, so a flood of actions cannot throttle the same peer's messages, and a flood
 //! of transfers cannot throttle either.
 
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -48,7 +57,7 @@ use crate::beacon::{sleep, timeout};
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::actions::{ACTION_MAGIC, ActionError, Actions};
 use crate::peer::connect::{Connections, Traffic, presented};
-use crate::peer::messages::{MessageError, Messages};
+use crate::peer::messages::{MessageError, Messages, Offering};
 use crate::peer::stream;
 use crate::peer::sweep::Due;
 use crate::peer::transfer::{self, TransferError, Transfers};
@@ -120,8 +129,8 @@ impl Inbox {
 
     /// Serve one peer: offer its queued messages and answer every service on the connection.
     ///
-    /// Dropping this future stops the readers it started: every wait the crate makes in them is
-    /// bounded, so they reach the top of their loop and find the service gone. The waits that
+    /// Dropping this future stops the reader it started: every wait the crate makes in it is
+    /// bounded, so it reaches the top of its loop and finds the service gone. The waits that
     /// are not the crate's are the caller's own: the message layer's delivery sink, the action
     /// layer's executor, the transfer layer's own source and sink, and the audit log's
     /// cross-process lock. A stream's own task runs on the injected runtime, so a slow action
@@ -132,44 +141,101 @@ impl Inbox {
     /// policy the keeper uses, so a queued message is a reason to dial and not a reason to
     /// dial once a second.
     ///
+    /// # A fault of the moment is retried here
+    ///
+    /// One round is one read of the pair's connection and one offer loop over it. A round that
+    /// answers a fault of the moment — [`MessageError::deferrable`],
+    /// [`ActionError::deferrable`], [`TransferError::deferrable`]: a file this machine could not
+    /// reach this instant, another writer holding one, a directory that is not there — does not
+    /// end the service. The round ends, `INBOX_POLL` passes, and a fresh round starts; the layer
+    /// re-reads its own file on the next attempt, so a mount that comes back, a lock that is let
+    /// go or a second process that is killed is picked up without anyone restarting anything.
+    ///
+    /// One round between attempts is the bound on that: a fault that passes costs a round's wait
+    /// and one read, and a fault that never passes costs the same one read a round rather than a
+    /// spin through this machine's files. The connection's reader belongs to the service and not
+    /// to the round, so a round that ends and starts again does not leave a second caller inside
+    /// `accept_bi` on the same connection.
+    ///
+    /// A round that answers a decision returns it and this future is over. Nothing here restarts
+    /// a service that ended, and nothing supervises one: the product starts it again, and
+    /// [`InboxError`] says what it should do first. The cell that carries a reader's answer belongs
+    /// to the whole service and not to the round that started the reader, so a decision filed after
+    /// its round ended still ends the service instead of being retried for ever.
+    ///
     /// # Errors
     ///
-    /// The first refusal any service met, in its own words.
+    /// The first decision any service met, in its own words. A fault of the moment is never
+    /// returned, because it is retried here.
     pub async fn serve(
         self: Arc<Self>,
         connections: Arc<Connections>,
         endpoint: Endpoint,
         peer: PeerId,
     ) -> Result<(), InboxError> {
+        // One cell for the whole service and not one per round: a reader or a stream task a round
+        // started outlives the round, and a decision it files after the round ended must still end
+        // the service. A per-round cell would drop it, and the service would retry a decision for
+        // ever.
+        let fault = Fault::default();
+        // One flag for the whole service, and one reader per connection for its life: a round
+        // that ends must not leave a second `accept_bi` caller behind on the same connection, and
+        // the reader of a connection that is still the pair's is the one already running.
         let running = Arc::new(AtomicBool::new(true));
         let _stop = Stopping(Arc::clone(&running));
-        let fault = Fault::default();
-        let reader = Arc::clone(&self).read(
-            Arc::clone(&connections),
-            peer,
-            Arc::clone(&running),
-            fault.clone(),
-        );
-        let messages = Arc::clone(&self.messages);
-        let offer = async move {
-            messages
-                .offer_loop(Arc::clone(&connections), &endpoint, peer)
-                .await
-                .map_err(InboxError::Messages)
-        };
-        stream::either(reader, offer).await
+        let mut watched: Option<Traffic> = None;
+        // The two cadences belong to the service and not to a round: the action memory's sweep
+        // and the queue's sweep with the one dial a waiting message asks for. A round that ends
+        // on a fault of the moment must not restart them, or a persistent fault would sweep and
+        // dial once a round — the handshake-rate loop the pacing exists to prevent.
+        let mut swept = Due::default();
+        let mut queue = Offering::default();
+        loop {
+            // One round: the reader watching the pair's connection, and the offer loop over it.
+            // The round ends with whichever half answers; the reader it watches with is the
+            // service's, and outlives the round.
+            let reader = Arc::clone(&self).read(
+                Arc::clone(&connections),
+                peer,
+                Arc::clone(&running),
+                fault.clone(),
+                &mut watched,
+                &mut swept,
+            );
+            let offer = async {
+                Arc::clone(&self.messages)
+                    .offer_loop(Arc::clone(&connections), &endpoint, peer, &mut queue)
+                    .await
+                    .map_err(InboxError::Messages)
+            };
+            match stream::either(reader, offer).await {
+                // A fault of the moment: the round is over, one round passes, and a fresh one
+                // reads this machine's files again.
+                Err(error) if deferrable(&error) => sleep(&*self.runtime, INBOX_POLL).await,
+                // A decision: this future is over, and the product acts on what it names.
+                Err(error) => return Err(error),
+                // Neither half of a round answers `Ok`; the type says so, and there is nothing
+                // to answer if it ever did.
+                Ok(never) => match never {},
+            }
+        }
     }
 
     /// Watch the pair's connection and start one reader per connection.
+    ///
+    /// It never answers: a decision ends the service, and a fault of the moment is retried by the
+    /// next round, so this future runs until the round ends around it. `watched` belongs to the
+    /// service, so a round that ends does not start a second reader on a connection the last round
+    /// already had one on.
     async fn read(
         self: Arc<Self>,
         connections: Arc<Connections>,
         peer: PeerId,
         running: Arc<AtomicBool>,
         fault: Fault,
-    ) -> Result<(), InboxError> {
-        let mut watched: Option<Traffic> = None;
-        let mut swept = Due::default();
+        watched: &mut Option<Traffic>,
+        swept: &mut Due,
+    ) -> Result<Infallible, InboxError> {
         loop {
             // A person's trust withdrawal is the way out of a full action journal, so the
             // memory goes with the trust. The sweep is here, not in the action layer's own
@@ -184,10 +250,13 @@ impl Inbox {
                 }
             }
             if let Some(error) = fault.take() {
-                return Err(error);
-            }
-            if !running.load(Ordering::SeqCst) {
-                return Ok(());
+                // A fault of the moment a stream task or a reader filed is dropped: this loop is
+                // the retry, and the layer re-reads its own file on the next turn, so a stream
+                // that met a lock or a mount that was gone does not end the pair's service. A
+                // decision ends it.
+                if !deferrable(&error) {
+                    return Err(error);
+                }
             }
             let Some(traffic) = connections.traffic(&peer) else {
                 sleep(&*self.runtime, INBOX_POLL).await;
@@ -200,7 +269,7 @@ impl Inbox {
                 continue;
             }
             if !watched.as_ref().is_some_and(|seen| seen.same(&traffic)) {
-                watched = Some(traffic.clone());
+                *watched = Some(traffic.clone());
                 self.runtime.spawn(Box::pin(reader(
                     Arc::clone(&self),
                     Arc::clone(&connections),
@@ -292,6 +361,10 @@ async fn reader(
 }
 
 /// The first fault a reader or a stream task met, for the service to return.
+///
+/// One cell for the whole service: a task a round started outlives the round, and the decision it
+/// files is the answer the product must act on. A decision replaces a fault of the moment already
+/// in the cell, because the fault is retried by the next round anyway.
 #[derive(Clone, Default)]
 struct Fault(Arc<Mutex<Option<InboxError>>>);
 
@@ -305,8 +378,12 @@ impl Fault {
 
     fn set(&self, error: InboxError) {
         let mut slot = self.0.lock().expect("the inbox's fault is not poisoned");
-        if slot.is_none() {
-            *slot = Some(error);
+        match &*slot {
+            // A decision outranks a fault of the moment: the fault is retried anyway, and the
+            // decision is the one thing the product has to act on.
+            Some(held) if deferrable(held) && !deferrable(&error) => *slot = Some(error),
+            Some(_) => {}
+            None => *slot = Some(error),
         }
     }
 }
@@ -320,14 +397,45 @@ impl Drop for Stopping {
     }
 }
 
+/// Whether `error` is a fault of the moment the service retries, rather than a decision it
+/// returns.
+///
+/// Every layer classifies its own faults — [`MessageError::deferrable`],
+/// [`ActionError::deferrable`], [`TransferError::deferrable`] — and this asks them, so the
+/// service's rule is the layers' one word rather than a second table beside theirs. A
+/// connection that presents the wrong key belongs to no layer: it is a decision about the pair,
+/// so it is not deferrable.
+fn deferrable(error: &InboxError) -> bool {
+    match error {
+        InboxError::Messages(error) => error.deferrable(),
+        InboxError::Actions(error) => error.deferrable(),
+        InboxError::Transfers(error) => error.deferrable(),
+        InboxError::WrongPeer { .. } => false,
+    }
+}
+
 /// Why the inbox stopped serving a pair.
+///
+/// Every answer this type gives is a decision. A fault of the moment is retried inside
+/// [`Inbox::serve`] and never surfaces here, so a service that returned one of these is over
+/// until the product starts it again, and the product's answer is to act on it rather than to
+/// try again: fix the privacy of the file the layer named, clear the closed pair, restore the
+/// trust a person withdrew, look at the key the connection presented, replace a file this build
+/// cannot read. The layer's own words in the [`Display`](fmt::Display) of each variant say which
+/// of those it is.
 #[derive(Debug)]
 pub enum InboxError {
-    /// The message layer refused, in its own words.
+    /// The message layer answered a decision, in its own words: a queue whose privacy or bytes a
+    /// person must fix, a pair that is not paired, withdrawn or closed, a full queue, a caller's
+    /// delivery that panicked. A fault of the moment never arrives here.
     Messages(MessageError),
-    /// The action layer refused, in its own words.
+    /// The action layer answered a decision, in its own words: a memory whose privacy or bytes a
+    /// person must fix, a pair this machine may not act for, an execution the machine's own code
+    /// panicked in. A fault of the moment never arrives here.
     Actions(ActionError),
-    /// The transfer layer refused, in its own words.
+    /// The transfer layer answered a decision, in its own words: a pair this machine may not
+    /// receive a file from, a file that is empty, and the running-transfer limit. A fault of the
+    /// moment never arrives here.
     Transfers(TransferError),
     /// The pair's connection presents a key that is not the peer's, or none at all. Nothing
     /// read on it could be attributed to the pair, so the service ends instead of receiving

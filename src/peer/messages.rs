@@ -86,23 +86,24 @@
 //!
 //! # The files
 //!
-//! One file per peer under `messages/`, named by the 64 lowercase hex characters of the
-//! peer's key, private to the account the product runs as, and written by the same atomic
-//! publish as the record. The private `store` module states the format. A
-//! read-modify-publish holds this process's writer and that peer's lock file for the whole
-//! of itself, so the self-update window's second process on a root cannot lose a message
-//! this one just queued: the record merges, the log appends, and a queue and an action
-//! memory are the files that need the lock. The lock file is per peer, so two processes
-//! writing two peers never wait for each other; this process writes one queue at a time. The
-//! delivery sink runs with no lock held, so a slow caller delays that peer's later messages
-//! and nothing else. All file work is blocking, like the rest of this crate's storage: a
-//! caller runs it where blocking is allowed.
+//! One file per peer under `messages/`, named by the 64 lowercase hex characters of the peer's
+//! key, private to the account the product runs as, and written by the same atomic publish as
+//! the record. The private `store` module states the format. A read-modify-publish holds this
+//! process's writer and that peer's lock file for the whole of itself, so the self-update
+//! window's second process on a root cannot lose a message this one just queued: the record
+//! takes the records directory's one lock and merges, the log appends under a lock of its own,
+//! and a queue and an action memory hold their per-peer lock across their read-modify-publish.
+//! A queue's lock file is per peer, so two processes writing two peers never wait for each
+//! other; this process writes one queue at a time. The delivery sink runs with no lock held, so
+//! a slow caller delays that peer's later messages and nothing else. All file work is blocking,
+//! like the rest of this crate's storage: a caller runs it where blocking is allowed.
 
 mod store;
 mod wire;
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
+use std::convert::Infallible;
 use std::fmt;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -462,6 +463,23 @@ impl fmt::Debug for Messages {
     }
 }
 
+/// What one service's offer loop keeps between the rounds it retries.
+///
+/// A round that ends on a fault of the moment is followed by another that reads this machine's
+/// queue again; the queue's own cadence must not restart with it, or a persistent fault would turn
+/// the poll into a sweep and a dial every round.
+#[derive(Default)]
+pub(crate) struct Offering {
+    /// The queue's sweep moment.
+    swept: Due,
+    /// Whether this waiting spell has already asked for a dial. A message that is waiting asks
+    /// once — the ask keeps the episode, so a peer that keeps dropping a connection is still
+    /// bounded by it — and asking again every round would turn the queue's poll into a dial per
+    /// second. The flag clears when the queue is empty, not when a connection comes and goes: the
+    /// same waiting message is not news.
+    asked: bool,
+}
+
 impl Messages {
     /// Open the message layer over `root`.
     ///
@@ -619,26 +637,29 @@ impl Messages {
     ///
     /// # Errors
     ///
-    /// A queue that cannot be read or written is not a queue with nothing in it: a refusal
-    /// this loop's own queue meets, and one its gate's record or log meets, end the service and
-    /// are returned to whoever started it. A queue another writer holds this instant is not a
-    /// fault: the round waits and tries again.
+    /// A queue that cannot be read or written is not a queue with nothing in it: a refusal this
+    /// loop's own queue meets, and one its gate's record or log meets, are returned to whoever
+    /// started the service. Whether that ends the service is the caller's to decide —
+    /// [`crate::peer::inbox::Inbox::serve`] retries the ones [`MessageError::deferrable`] calls a
+    /// fault of the moment and returns the rest. A queue another writer holds this instant is one
+    /// of those faults and not a decision: it leaves the round, and the service waits one poll
+    /// and tries again. It never answers `Ok`: the loop runs until it has an error to answer,
+    /// which is what lets the inbox wait on it beside its own reader without either half being
+    /// able to end the round silently.
+    ///
+    /// `kept` is the service's, not a round's: the sweep's cadence and the one dial a waiting
+    /// message asks for belong to the waiting spell, so a service that retried a fault of the
+    /// moment does not sweep or ask again just because its round ended.
     pub(crate) async fn offer_loop(
         self: Arc<Self>,
         connections: Arc<Connections>,
         endpoint: &Endpoint,
         peer: PeerId,
-    ) -> Result<(), MessageError> {
-        let mut swept = Due::default();
-        // Whether this waiting spell has already asked for a dial. A message that is waiting
-        // asks once — the ask keeps the episode, so a peer that keeps dropping a connection
-        // is still bounded by it — and asking again every round would turn the queue's poll
-        // into a dial per second. The flag clears when the queue is empty, not when a
-        // connection comes and goes: the same waiting message is not news.
-        let mut asked = false;
+        kept: &mut Offering,
+    ) -> Result<Infallible, MessageError> {
         loop {
             let now = self.moment.now();
-            if swept.due(now) {
+            if kept.swept.due(now) {
                 match self.sweep_peer(&peer) {
                     Ok(_) | Err(MessageError::Busy { .. }) => {}
                     Err(error) => return Err(error),
@@ -654,9 +675,9 @@ impl Messages {
                 let mut wait = MESSAGE_POLL;
                 match self.store.head(&peer) {
                     Ok(Some(_)) => {
-                        if !asked {
+                        if !kept.asked {
                             connections.hurry(&peer);
-                            asked = true;
+                            kept.asked = true;
                         }
                         let (_, refused) = connections.ensure(endpoint, &peer.fingerprint()).await;
                         if matches!(refused, Some(ConnectFailure::NotTrusted { .. })) {
@@ -666,7 +687,7 @@ impl Messages {
                             wait = TRUST_POLL;
                         }
                     }
-                    Ok(None) => asked = false,
+                    Ok(None) => kept.asked = false,
                     Err(error) => return Err(error),
                 }
                 sleep(&*self.runtime, wait).await;
@@ -678,8 +699,9 @@ impl Messages {
             }
             // The gate before the queue: a pair that may not be spoken to must not pay for
             // reading and decoding its head every round. A gate that cannot be answered is
-            // this machine's record or log refusing, which is the same fault class as a
-            // queue that cannot be read, so it ends the service like any other.
+            // this machine's record or log refusing, which is the same refusal class as a queue
+            // that cannot be read, so it leaves this round like any other and whoever started
+            // the service decides whether it is retried.
             let writing = self.rights.writing(&peer, now)?;
             if !matches!(writing, Writing::Allowed(_)) {
                 sleep(&*self.runtime, MESSAGE_POLL).await;
@@ -695,14 +717,14 @@ impl Messages {
                 continue;
             }
             // A read takes no lock — the queue is published by one rename — so this is the
-            // queue's own state and not a writer's: nothing to offer means the next round
-            // has it, and a queue that cannot be read ends the service.
+            // queue's own state and not a writer's: nothing to offer means the next round has
+            // it, and a queue that cannot be read leaves the round to whoever started it.
             let message = match self.store.head(&peer) {
                 Ok(Some(message)) => message,
                 Ok(None) => {
                     // Nothing is waiting any more, so the next message is news and may ask
                     // for a dial again.
-                    asked = false;
+                    kept.asked = false;
                     sleep(&*self.runtime, MESSAGE_POLL).await;
                     continue;
                 }
@@ -794,13 +816,15 @@ impl Messages {
     /// Apply one offer's answer to the queue, answering whether the head left it.
     ///
     /// An answer that takes the message off the queue must be able to: a queue that cannot be
-    /// written is not a queue that lost the message, so that refusal ends the service rather
-    /// than being stepped over. Another writer holding the queue this instant is not that: the
-    /// round is told the message is still there and waits before offering it again, and the
-    /// answer it meets then is the same class again (or `already taken` when the message had
-    /// been taken), so nothing changes and nothing is lost.
+    /// written is not a queue that lost the message, so that refusal is returned to whoever
+    /// started the service rather than being stepped over, and the service retries it when it is
+    /// a fault of the moment ([`MessageError::deferrable`]) and ends on it otherwise. Another
+    /// writer holding the queue this instant is not that: the round is told the message is still
+    /// there and waits before offering it again, and the answer it meets then is the same class
+    /// again (or `already taken` when the message had been taken), so nothing changes and
+    /// nothing is lost.
     ///
-    /// The entry is written before the message leaves, as every act in this crate is. A
+    /// The entry is written before the message leaves, as every entry that authorises work is. A
     /// removal that another writer held, or a crash in between, therefore repeats the entry on
     /// the next round — and the entry names the message, so a person reading the log can see
     /// that it is the same one. The other order would trade a repeated line for a drop nobody
@@ -857,8 +881,9 @@ impl Messages {
     /// Answer one offer.
     ///
     /// `Ok(None)` is no answer at all: the sender keeps its copy and offers again. `Err` is a
-    /// record, a queue or a log this machine cannot read or write, which ends the service that
-    /// started the receiver rather than looking like a pair that takes nothing.
+    /// record, a queue or a log this machine cannot read or write, returned to whoever started
+    /// the receiver rather than looking like a pair that takes nothing; the service that started
+    /// it retries a fault of the moment and ends on a decision.
     fn handle(&self, peer: &PeerId, bytes: &[u8]) -> Result<Option<Answer>, MessageError> {
         let now = self.moment.now();
         let Ok(message) = Message::decode(bytes) else {
@@ -892,8 +917,10 @@ impl Messages {
                     Ok(Outcome::Declined | Outcome::Busy) | Err(MessageError::Busy { .. }) => {
                         Ok(None)
                     }
-                    // The queue cannot be read or written: that is a fault of this machine,
-                    // not a state the next offer changes, so it ends the service.
+                    // The queue cannot be read or written: that is a refusal of this machine, not
+                    // a state the next offer changes, so the round carries it out to whoever
+                    // started the service, which retries a fault of the moment and ends on a
+                    // decision.
                     Err(error) => Err(error),
                 }
             }
@@ -902,7 +929,8 @@ impl Messages {
             // No pair to name yet: nothing to say, and the sender offers again rather than
             // losing the message to a state that is about to change.
             Ok(Admission::Unbound) => Ok(None),
-            // The record or the log cannot be read: permanent, like any other such refusal.
+            // The record or the log cannot be read: returned to whoever started the service,
+            // which retries a fault of the moment and ends on a decision.
             Err(error) => Err(error.into()),
         }
     }
@@ -1041,7 +1069,8 @@ async fn offer(connection: &Connection, message: &Message) -> Option<Answer> {
 /// Why a message could not be queued, read, offered or believed.
 #[derive(Debug)]
 pub enum MessageError {
-    /// The storage root does not exist, or is not a directory. It is never created here.
+    /// The storage root does not exist, or is not a directory. It is never created here, so this is
+    /// `Messages::open`'s loud refusal and not a state a retry passes.
     RootMissing { path: PathBuf },
     /// The operating system could not read or write a file this layer reads or writes: a
     /// queue, or the record or log a decision reads.
@@ -1089,6 +1118,41 @@ pub enum MessageError {
     Frame { reason: FramingFault },
     /// The system's randomness is unavailable, so no identifier can be minted.
     Random,
+}
+
+impl MessageError {
+    /// Whether this is a fault of the moment that another attempt may pass, rather than a
+    /// decision a person must act on.
+    ///
+    /// The rule is [`RecordError::deferrable`]'s, stated there once, and the match below is this
+    /// layer's list of it: a path this machine could not reach this instant, a queue another
+    /// writer holds, and the three refusals this layer carries, each answering its own rule.
+    /// [`Self::RootMissing`] is not one of them — it is `Messages::open`'s refusal of a root that is
+    /// not a directory, and a caller that retried it would retry a mistyped root for ever.
+    /// Everything else is a decision: a queue's privacy or bytes, one over the cap, a full queue, a
+    /// pair that is not paired or is withdrawn or closed, a body past its cap, a delivery that
+    /// panicked, a frame this build cannot read, the system's randomness.
+    #[must_use]
+    pub fn deferrable(&self) -> bool {
+        match self {
+            Self::Io { .. } | Self::Busy { .. } => true,
+            Self::Record(error) => error.deferrable(),
+            Self::Audit(error) => error.deferrable(),
+            Self::Rights(error) => error.deferrable(),
+            Self::Insecure { .. }
+            | Self::Malformed { .. }
+            | Self::TooLarge { .. }
+            | Self::Full { .. }
+            | Self::RootMissing { .. }
+            | Self::NotPaired { .. }
+            | Self::Withdrawn { .. }
+            | Self::Closed { .. }
+            | Self::Body { .. }
+            | Self::Delivery { .. }
+            | Self::Frame { .. }
+            | Self::Random => false,
+        }
+    }
 }
 
 /// What is wrong with a queue file's bytes.

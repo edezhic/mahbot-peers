@@ -38,13 +38,14 @@ appends one, a runnable command; `identity::access` is the exact wording table.
 One root is one machine. Everything the crate keeps durably is under it:
 
 - `identity.key` — the machine's ed25519 identity (`identity::keyfile`).
-- `peers/<64 hex>.record` — the durable peer records (`peer::record`).
+- `peers/<64 hex>.record` — the durable peer records (`peer::record`), and the one lock file
+  `peers/lock` every record write holds across its read and publish.
 - `audit.log` — the append-only record of what happened (`peer::audit`).
 - `messages/` — the queues one machine keeps for a peer (`peer::messages`).
 - `actions/` — the executed identifiers and unknown marks (`peer::actions`).
 
-All five are private to the account the product runs as, and all five are
-permanent formats. A transfer is not a sixth: it adds no format of its own, and
+All five are private to the account the product runs as, and the five formats are
+permanent. A transfer is not a sixth: it adds no format of its own, and
 its authorisation is an audit entry.
 
 ## The identity
@@ -71,6 +72,21 @@ certificate chain.
 A peer record has two levels, the machine's and the connection's (`peer::access`),
 in one file per peer under `peers/`. Its format is additive and versioned, and
 `peer::record` states it and the rules every write keeps.
+
+The record keeps two lists of addresses — the ones a handshake proved, each with the moment it
+last did, and the ones that answered with another machine's key, which the record does not offer to
+a dial again while it holds them as disproved, though a fresh statement from the beacon, the caller
+or the peer is new knowledge and is tried once more — and `peer::record` states the tags, the rules
+that keep them disjoint, which of the two facts is the newer news and what reads them.
+
+Every write takes the records' one lock file, `peers/lock` (`RecordStore::lock_path`), so the second
+process a self-update leaves on one root cannot lose a record; the record is what survives that
+window, a live connection does not, and whichever process ends up running re-dials the pair.
+Nothing waits on that lock without a bound: a person's act takes it first and tries it for a bounded
+time, and so does the pairing ceremony a person's comparison drives; every other write — a claim,
+the start-up prune, an ending, a proof, a disproof — answers `RecordError::Busy` at once.
+`RecordError::deferrable` is the crate's one rule for what a retry may outlast; everything else is a
+decision.
 
 `peer::access` defines the pair and the binding. The decision is the connected
 machine's: `Rights::bind` writes it durably there and issues the pair's default,
@@ -107,6 +123,19 @@ and the keeper. `peer::connect` is the contract — the dial's order, the punch 
 18-row outcome table, and what a withdrawn trust stops without the caller reloading —
 and `peer::recovery` states the answer set and which answers are retried.
 
+`Connections::new` takes the product's `Moment` beside the store: it is the clock a remembered
+address is stamped with, and it must be the same one the product hands its other layers.
+`Connections::network_changed` is the product's news that this machine's own address moved — a new
+address, a new external mapping, or both. It renews the machine's registration through the presence
+the manager was given, so the address peers are told is the new one, and it closes what is live
+without counting it a strike. A pair that is waiting or used up starts a fresh episode, with its
+next dial due now; a pair with a dial already in flight keeps the episode that dial belongs to,
+because its outcome is still coming. A pair a person stopped stays stopped — moving this
+machine does not clear a withdrawn trust or a pair with nowhere to dial — and a pair with no
+episode behind it is left alone, because it already answers that its next dial is due now.
+Nothing here reads an interface: `Connections::declares` and `Connections::network_changed` are the
+only ways the crate learns what this machine's addresses are and when they moved.
+
 A refusal's text is diagnostic: it may have been written by the far side, so a product
 decides neither trust nor a retry from it.
 
@@ -116,15 +145,44 @@ Run `Connections::keep_connected` once per paired peer, and show what
 `Connections::recovery` reports; `Connections::watched` says whether a keeper will act on
 a pair. A product with news the crate cannot see hands it in through `Connections::wake`;
 `Connections::ensure` makes one dial only when the policy is due, which is how a queue or
-a transfer dials without hammering the peer. The policy is `peer::recovery`'s module
-documentation, and that is the contract: a bounded, visible, paced retry is not the
-silent retry loop the design rules out.
+a transfer dials without hammering the peer. The crate starts nothing that dials on its own, nothing
+that outlives what the product runs, and nothing on a runtime it was not given: the accept loop, a
+keeper and a service are futures the product spawns, and one the product stops stays stopped until
+the product starts it again. What it does run is work on the runtime it was handed — the presence's
+registration and push loops, one task per accepted connection, the liveness reader, one per
+accepted stream and one per outgoing transfer — and every one of them ends with the thing that
+started it.
+
+A pair is paced on two axes, and neither of them is a loop: an episode of dials that reached
+nothing, and a growing wait for a connection the pair never used. `peer::recovery` is the contract —
+which loss spends a dial of the episode, which is paced and spends none, what a connection the pair
+used does to both, and the numbers.
+
+A product shows that state and promises no schedule of its own: `Recovery::Waiting` and
+`Recovery::Exhausted` name a moment a keeper acts on, a pair nobody watches waits for the caller
+that asks, and a stop is a decision nothing waits out. `ConnectFailure::Disproved` is this
+machine's own state — every address it remembered answered with another machine's key and the
+beacon has no registration for the peer — and it is retried, because the beacon may learn where the
+peer is and the peer may dial in.
+
+A coordination payload from the peer brings the pair's next dial forward, a used-up episode's
+included, and `PUNCH_REARM` is the only bound on that: two machines that have both spent their
+episodes still meet each other's punch. The bookkeeping of a pair nothing has asked about for ten
+quiet minutes is released, so the manager does not grow with every peer it ever dialled, and a peer
+that comes back starts a fresh episode. `ADDRESS_FRESH` is how long a remembered address is
+preferred over asking the beacon for the peer: it decides the order an address is dialled in, and
+never whether it is dialled at all, so a stale one is still tried when the beacon cannot be asked.
 
 ## Presence at the beacon
 
 Build one `Presence` per machine and keep it for as long as the machine runs. Reach
 the beacon through it rather than through a `Session` of your own, and hand it to the
 ceremony and to `Connections::with_presence`. `peer::presence` is the exact contract.
+
+`Presence::renew` is the product's news that this machine's address moved: it registers again on a
+fresh session and reports `Registration::Renewing` until that registration answers, so a state a
+person is shown is true at the instant it is read. `peer::presence` states the session, the address
+the beacon observed and the state.
 
 ## The beacon
 
@@ -143,6 +201,15 @@ A body is opaque: escape it, and take the author from `Delivery::sender`, the
 connection's attested peer — never from anything in the body. Store durably inside
 `Deliveries::deliver` and deduplicate on the identifier. Do not re-send after a restart:
 the queue is durable. `peer::messages` is the exact contract.
+
+One service per peer answers for all three layers: `Inbox::serve` reads the pair's connection and
+hands each frame to the message, action or transfer layer. A fault of the moment — a queue, memory,
+record or log this machine cannot reach this instant, another writer holding one, a directory that
+is not there — is retried inside that service: the round ends, a round passes, and a fresh one
+reads the files again. A decision — a file whose privacy or bytes are wrong, a pair that is not
+paired or is withdrawn or closed — ends the service with the layer's own refusal, and the product
+acts on it and starts the service again. Every answer `InboxError` gives is a decision, and nothing
+in the crate restarts a service.
 
 ## Actions
 
@@ -184,14 +251,16 @@ This release changes the public surface, which nothing published before this one
 path takes the manager's endpoint: `Inbox::serve` and the message service are given it so that a
 queued message can cause a dial. `Presence` keeps its own registration: it registers when it is
 built and refreshes itself, and `Presence::state` reports a `Registration` — no answer from the
-beacon yet, registered, or the beacon unreachable with the moment the next try was due — so a product
-can show a beacon outage instead of looking as though nothing were wrong. The policy has a module of
-its own, `peer::recovery`, because the state a product shows and the failures it reports are one
-contract: `Recovery`, `StopCause`, `ConnectFailure` and `NotTrustedCause` live there — the last
-two moved from `peer::connect` and are still re-exported from `peer` — together with the stated
+beacon yet, registered, or the beacon unreachable with the moment the next try was due — so a
+product can show a beacon outage instead of looking as though nothing were wrong. The policy has a
+module of its own, `peer::recovery`, because the state a product shows and the failures it reports
+are one contract: `Recovery`, `StopCause`, `ConnectFailure` and `NotTrustedCause` live there — the
+last two moved from `peer::connect` and are still re-exported from `peer` — together with the stated
 numbers a caller plans against, `RECOVERY_FIRST_GAP`, `RECOVERY_DIALS` and `RECOVERY_RECHECK`, which
 is the bound the slow re-check never exceeds, and `DIAL_BUDGET`, the longest one dial may take,
-which the action budget reserves so that a record read cannot cost the dial. `ConnectFailure` gained
+which `ACTION_BUDGET` holds back so that a record read cannot cost the dial. `ACTION_BUDGET` is the
+action's own record-read window plus one dial: a caller waiting on an action waits for those two
+and nothing else, and neither is spent to pay for the other. `ConnectFailure` gained
 `Nowhere` — no beacon and no remembered address, which is configuration rather than a network
 state — and `Deferred` — this machine could not read the peer's record just now, which is not a
 statement about the peer and not a claim that a dial was made. `Connections` gained `wake` (a person
@@ -230,21 +299,45 @@ is what lets the manager step aside while a ceremony with that peer is running �
 list can travel both ways; a manager built without one still sends its candidates and dials the
 beacon's address, but cannot receive the peer's, so its punch is one-sided. `Connections::declares`
 states the addresses the product knows this machine has — the only way a private candidate is
-dialled, because nothing here reads the interfaces. `PeerRecord::addresses` is the bounded
-newest-first list the record keeps, `RecordStore::record_address` now maintains that list rather
-than one address, and `RecordStore::forget_address` drops one the handshake disproved — an address
-that answered with another machine's key — best effort: a failed write leaves it, and the next
-dial meets the same key once more. `ConnectFailure::NoDirectPath` carries `candidates`, every
-address the dial failed at, in the order it tried them and without repeats. A key that is not the
-peer's is the one address fault that leaves the refusal and becomes an answer of its own:
-`ConnectFailure::WrongPeer` carries the peer asked for, the key that answered and the address it
-answered from. `connect_with` answers it even when the pair holds a connection, and `ensure` answers
-it beside `Recovery::Connected` when its own dial met it, because `ensure` asks for the policy's
-pace and a pair that is already up has nothing to pace.
-`peer::{MAX_CANDIDATES, MAX_REMEMBERED_ADDRESSES, PUNCH_REARM}` are public because each is a bound a
-caller plans against: the most candidates one punch may dial, the most addresses one record keeps
-— a permanent format bound, so a later build that needs more adds a record tag rather than raising
-it — and the least time between two re-arms of a punch.
+dialled, because nothing here reads the interfaces. `ConnectFailure::NoDirectPath` carries
+`candidates`, every address the dial failed at, in the order it tried them and without repeats. A
+key that is not the peer's is the one address fault that leaves the refusal and becomes an answer of
+its own: `ConnectFailure::WrongPeer` carries the peer asked for, the key that answered and the
+address it answered from. `connect_with` answers it even when the pair holds a connection, and
+`ensure` answers it beside `Recovery::Connected` when its own dial met it, because `ensure` asks for
+the policy's pace and a pair that is already up has nothing to pace.
+
+The record, the recovery policy and the services add the bounds a caller plans against:
+`peer::{MAX_CANDIDATES, MAX_REMEMBERED_ADDRESSES, MAX_HELD_PEERS, PUNCH_REARM, ADDRESS_FRESH,
+RECOVERY_FORGET}` — the most candidates one punch may dial, the most addresses one record keeps (a
+permanent format bound, so a later build that needs more adds a record tag rather than raising it),
+the most peers whose address facts one store holds in memory while their write is pending, the least
+time between two re-arms of a punch, the window that decides whether a remembered address is dialled
+before the beacon or beside it, and how long a pair's bookkeeping is kept after nothing has asked
+about it — and the names a backup or a repair needs without opening anything:
+`RecordStore::{path_for, lock_path}`, `Messages::{path_for, lock_path_for}`,
+`Actions::{path_for, lock_path_for}` and `AuditLog::path_in`. `deferrable` is one word with one rule
+across `RecordError`, `MessageError`, `ActionError`, `TransferError`, `AuditError` and `RightsError`,
+stated with the record above.
+
+The record's own additions are `PeerRecord::{learned_at, disproved}` — record tags `0x0d` and
+`0x0e`, additive, so an older build rewrites them back rather than refusing the file — and
+`RecordStore::{record_address, forget_address}`, which now take the moment a handshake proved the
+address and the moment a dial disproved it. `peer::record` states which of two facts about one
+address is the newer news, and that a disproof carries no moment of its own, so a proof always
+brings a disproved address back.
+`RecordError` gained `Gone` and `Busy`, `ConnectFailure` gained `Ended` (a connection that ended
+before the pair used it) and `Disproved` (every remembered address answered with another machine's
+key and the beacon knows nothing: this machine's own state, named so a person can act), and
+`Registration` gained `Renewing`.
+`Connections::new` takes a `Moment`, `Connections::network_changed` and `Presence::renew` are new,
+and `Inbox::serve` retries a fault of the moment inside itself and returns only a decision.
+
+Two caller-facing bounds moved, and one internal one did. `DIAL_BUDGET` 60 s → 80 s, because the
+punch's window grew to cover the peer's own earlier stages; `ACTION_BUDGET` 90 s → 110 s, so that
+the action's record read keeps the 30 s it always had instead of paying for the longer dial. An
+action therefore waits at most 110 s, and its record read still gets 30 s of that. `PUNCH_WINDOW`
+5 s → 25 s is internal: it paces the punch and no caller waits on it.
 
 `BeaconError::UnknownPeer`'s text says the beacon did not hand the payload over where it used to say
 the peer was not reachable, which the beacon's one answer does not prove; a ceremony flight it did

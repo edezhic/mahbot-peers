@@ -22,10 +22,10 @@ use mahbot_peers::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
 use mahbot_peers::peer::messages::MAX_MESSAGES_BYTES;
 use mahbot_peers::peer::{
     Act, Answer, Authority, Capability, Decision, DropReason, Dropped, EXCHANGE_BUDGET, Envelope,
-    Floor, Gap, KEEPER_SETTLE, MAX_BODY_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_BUDGET,
-    MESSAGE_RETENTION, MESSAGE_WINDOW, Message, MessageError, NoFloor, Pair, Question, QueueState,
-    RECOVERY_DIALS, Recovery, Refusal, RefusedReason, Speaker, Started, Step, TAKEN_RETENTION,
-    Timestamp,
+    Floor, Gap, InboxError, KEEPER_SETTLE, MAX_BODY_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE,
+    MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, Message, MessageError, NoFloor, Pair,
+    Question, QueueState, RECOVERY_DIALS, Recovery, Refusal, RefusedReason, Speaker, Started, Step,
+    TAKEN_RETENTION, Timestamp,
 };
 use quinn::Connection;
 
@@ -131,7 +131,7 @@ fn pair_up(left: &Machine, right: &Machine) -> Result<(), String> {
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
         store
-            .record_address(&peer.peer_id(), peer.addr())
+            .record_address(&peer.peer_id(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1931,17 +1931,22 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
     })
 }
 
-/// A refusal met by the *receiving task* ends the service that started it.
+/// A decision met by the *receiving task* ends the service that started it.
 ///
-/// The service is running and has already taken one message when `messages/` is removed whole,
-/// as a cleaner or a botched restore removes it. The loop's own round only reads — its queue
-/// head is empty and its sweep finds nothing to drop — so the refusal is met by the receiving
-/// task, which cannot record that it took the next message. It reaches the caller through the
-/// fault the detached receiving task leaves behind; a service that swallowed it would answer
-/// nothing for the rest of its life while its caller believed it was delivering.
+/// The service is running and has already taken one message when the queue it remembers its
+/// takes in is replaced by bytes that are not a queue, as a damaged file or a lost restore
+/// leaves it. The loop's own round only reads — its queue head is empty and its sweep finds
+/// nothing to drop — so the refusal is met by the receiving task, which cannot record that it
+/// took the next message. It reaches the caller through the fault the detached receiving task
+/// leaves behind; a service that swallowed it would answer nothing for the rest of its life
+/// while its caller believed it was delivering.
 ///
-/// The fault is a missing directory rather than a mode, so this case runs on every host: a
-/// unix-only shape of the same path is `a_service_that_cannot_read_or_write_ends`.
+/// The bytes are what this build cannot read rather than a mode, so this case runs on every
+/// host, and the refusal is a decision rather than a fault of the moment: a queue this machine
+/// could not reach this instant is retried inside the service instead
+/// (`a_fault_of_the_moment_is_retried_inside_the_service`). The unix-only shape of the same
+/// split is `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends`,
+/// whose second half is a decision the round itself meets.
 pub(crate) fn a_receivers_fault_ends_the_service() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1974,16 +1979,16 @@ pub(crate) fn a_receivers_fault_ends_the_service() -> Result<(), String> {
                 "the message before the damage was answered `{answer:?}`, not taken"
             ));
         }
-        // The receiving task is running; now the directory it must write into is gone.
-        let lock = connected
+        // The receiving task is running; now the queue it records its takes in is not a queue.
+        let queue = connected
             .main
             .storage()
-            .message_lock_name(&connected.laptop.peer_id())
+            .message_name(&connected.laptop.peer_id())
             .map_err(io_error)?;
         connected
             .main
             .storage()
-            .remove_message_dir()
+            .write_message(&connected.laptop.peer_id(), b"not a queue")
             .map_err(io_error)?;
         let second = connected
             .laptop_messages
@@ -2009,13 +2014,13 @@ pub(crate) fn a_receivers_fault_ends_the_service() -> Result<(), String> {
                  (the offer answered `{offered:?}`)"
             ));
         };
-        if !text.contains(&lock) {
+        if !text.contains(&queue) || !text.contains("is not a message queue") {
             return Err(format!(
-                "the receiving task's ending does not name {lock}: `{text}`"
+                "the receiving task's ending does not name {queue}: `{text}`"
             ));
         }
-        // The queue's lock is taken before the message is handed over, so this refusal is met
-        // before the caller sees it: at least once means the message is offered again.
+        // The queue is read before the message is handed over, so this decision is met before
+        // the caller sees it: at least once means the message is offered again.
         if connected.main_messages.collected.len() != 1 {
             return Err(format!(
                 "the caller was handed {} messages, not the one the receiver could take",
@@ -2427,15 +2432,19 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
     })
 }
 
-/// A service that cannot read or write what a round needs ends with that refusal.
+/// A queue this machine cannot write is a fault of the moment, and a record it cannot read is a
+/// decision.
 ///
-/// Two halves, one per path the loop reaches: the queue it cannot remove after a message the
-/// peer took (a directory with no write permission, as a read-only root or a full disk leaves
-/// it), and the record it cannot read before deciding whether to offer at all. Both are
-/// permanent faults of this machine, and a service that swallowed them would look like a pair
-/// with nothing to say while its caller believed it was delivering.
+/// Two halves, one per path the loop reaches. The queue is one it cannot remove a taken message
+/// from (a directory with no write permission, as a read-only root or a full disk leaves it):
+/// the operating system refused the write, so the service keeps the message, waits a round and
+/// tries again, and once the directory is writable the message leaves — a service that ended on
+/// this would be a pair nothing serves over a fault a mount or a freed disk passes. The record
+/// is one whose bytes are not a record: no retry makes it readable, so the service ends with it
+/// named rather than looking like a pair with nothing to say.
 #[cfg(unix)]
-pub(crate) fn a_service_that_cannot_read_or_write_ends() -> Result<(), String> {
+pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends()
+-> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
@@ -2462,38 +2471,25 @@ pub(crate) fn a_service_that_cannot_read_or_write_ends() -> Result<(), String> {
         connected
             .main_messages
             .serve(&connected.main_managed.connections, &connected.laptop);
-        let taken = wait_for(
+        wait_for(
             &sim,
             &connected.main_messages.collected,
             1,
             Duration::from_secs(120),
         )
-        .await;
-        let ending = single_ending(&sim, &connected.laptop_messages, PROMPT).await;
-        connected
-            .laptop
-            .storage()
-            .set_message_dir_mode(0o700)
-            .map_err(io_error)?;
-        let Err(text) = ending? else {
-            return Err(format!(
-                "a queue that cannot be written ended its service cleanly (the offer was \
-                 answered {taken:?})"
-            ));
-        };
-        let queue = connected
-            .laptop
-            .storage()
-            .message_name(&connected.main.peer_id())
-            .map_err(io_error)?;
-        if !text.contains(&queue) {
-            return Err(format!(
-                "the sender's ending does not name {queue}: `{text}`"
-            ));
+        .await?;
+        // The receiver took the message; the sender cannot record that, and the refusal is a
+        // fault of the moment, so several rounds of it pass without ending the service.
+        sim.clock().advance(PROMPT).await;
+        if !connected.laptop_messages.running() {
+            return Err(
+                "a queue the operating system will not write ended the sender's service instead \
+                 of being retried"
+                    .to_owned(),
+            );
         }
-        // Nothing was lost: the message the queue could not remove is still there. The
-        // service ended rather than going on offering it, which is what says the queue is
-        // not writable instead of merely held this instant.
+        // Nothing was lost while the fault lasted: the message the queue could not remove is
+        // still there.
         let pending = connected
             .laptop_messages
             .messages
@@ -2504,6 +2500,30 @@ pub(crate) fn a_service_that_cannot_read_or_write_ends() -> Result<(), String> {
                 "a queue that could not remove a taken message holds {} of them, not the one",
                 pending.len()
             ));
+        }
+        // The fault passes: the same service offers the message again, the receiver answers that
+        // it took it, and the queue lets it go.
+        connected
+            .laptop
+            .storage()
+            .set_message_dir_mode(0o700)
+            .map_err(io_error)?;
+        wait_for_state(
+            &sim,
+            &connected.laptop_messages.messages,
+            &connected.main.peer_id(),
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(120),
+        )
+        .await?;
+        if connected.main_messages.collected.len() != 1 {
+            return Err(format!(
+                "the caller was handed {} messages, not the one the receiver took once",
+                connected.main_messages.collected.len()
+            ));
+        }
+        if !connected.laptop_messages.running() {
+            return Err("the sender's service ended after the fault passed".to_owned());
         }
 
         // The record half: a record that is not a record, read by the round that decides
@@ -2533,6 +2553,144 @@ pub(crate) fn a_service_that_cannot_read_or_write_ends() -> Result<(), String> {
             return Err(format!(
                 "the service's ending does not name {record}: `{text}`"
             ));
+        }
+        Ok(())
+    })
+}
+
+/// A fault of the moment inside a running service is retried, not an ending.
+///
+/// The sender's `peers/` directory is not there — a mount that went away — so the round that
+/// decides whether the pair may be spoken to cannot read the peer's record, and a message is
+/// waiting in the queue behind it. The service meets that fault every round and is still the
+/// same future: it waits a round, reads again, and never ends. Once the directory is back the
+/// next round reads the record, offers the message, and the receiver's caller is handed it —
+/// without anything restarting the service.
+///
+/// The directory is put back by the same guard the record cases use, and a unix host is where
+/// that guard can make a directory unreadable — whether a Windows host answers the same read as an
+/// I/O fault is unverified, so the case runs where it is measured.
+#[cfg(unix)]
+pub(crate) fn a_fault_of_the_moment_is_retried_inside_the_service() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        // The message is composed while the record is still readable, and waits in the queue.
+        connected
+            .laptop_messages
+            .messages
+            .send(
+                &connected.main.peer_id(),
+                NOW,
+                b"waiting behind a directory that is not there",
+            )
+            .map_err(|error| error.to_string())?;
+        // The records directory goes away with nothing in its place: the path is not a directory
+        // at this instant, which is a mount that went away, not an absent record.
+        let hidden = connected
+            .laptop
+            .storage()
+            .remove_records_dir()
+            .map_err(io_error)?;
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        // Several rounds meet the fault: the service is still the same future and nothing was
+        // delivered, because the round could not read the record it decides by.
+        sim.clock().advance(PROMPT).await;
+        if !connected.laptop_messages.running() {
+            return Err(
+                "a records directory that is not there ended the sender's service instead of \
+                 being retried"
+                    .to_owned(),
+            );
+        }
+        if !connected.main_messages.collected.is_empty() {
+            return Err(format!(
+                "the receiver was handed {} messages while the sender could not read the record",
+                connected.main_messages.collected.len()
+            ));
+        }
+        // The fault passes: the same service reads the record, offers the waiting message, and
+        // the receiver takes it and the queue lets it go.
+        hidden.restore().map_err(io_error)?;
+        wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(120),
+        )
+        .await?;
+        if !connected.laptop_messages.running() {
+            return Err("the sender's service ended after the fault passed".to_owned());
+        }
+        wait_for_state(
+            &sim,
+            &connected.laptop_messages.messages,
+            &connected.main.peer_id(),
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(120),
+        )
+        .await?;
+        Ok(())
+    })
+}
+
+/// A decision ends the service, and the same future is over.
+///
+/// The sender's queue is replaced by bytes that are not a queue, as a damaged file or a lost
+/// restore leaves it. The service's own round reads it before it can offer anything, answers the
+/// message layer's own refusal naming the file, and stops: no retry makes those bytes a queue, so
+/// a service that waited a round and read them again would be a pair that never says anything
+/// while its product believed it was being served. The product's answer is to fix or replace the
+/// file and start the service again.
+pub(crate) fn a_decision_ends_the_service_and_is_not_retried() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        let queue = connected
+            .laptop
+            .storage()
+            .message_name(&connected.main.peer_id())
+            .map_err(io_error)?;
+        connected
+            .laptop
+            .storage()
+            .write_message(&connected.main.peer_id(), b"not a queue")
+            .map_err(io_error)?;
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        let refusal = within(&sim, LONG, connected.laptop_messages.refusal()).await??;
+        match &refusal {
+            InboxError::Messages(MessageError::Malformed { path, .. }) => {
+                if !path.to_string_lossy().contains(&queue) {
+                    return Err(format!(
+                        "the message layer's refusal names {} instead of {queue}",
+                        path.display()
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a queue this build cannot read ended the service with `{other}`, not the \
+                     message layer's own refusal"
+                ));
+            }
+        }
+        if connected.laptop_messages.running() {
+            return Err("the service that answered a decision is still running".to_owned());
+        }
+        // Nothing was retried: the decision is not a fault of the moment, so the service is over
+        // however long the case lets the clock run.
+        sim.clock().advance(PROMPT).await;
+        if connected.laptop_messages.running() {
+            return Err("the service retried a decision".to_owned());
         }
         Ok(())
     })
@@ -3800,7 +3958,7 @@ pub(crate) fn an_already_taken_answer_is_traffic() -> Result<(), String> {
             let strike = match &state {
                 Recovery::Exhausted { .. } => true,
                 Recovery::Waiting { last: Some(_), .. } => true,
-                Recovery::Dialling { dial } | Recovery::Waiting { dial, .. } => *dial > 1,
+                Recovery::Dialling { dial, .. } | Recovery::Waiting { dial, .. } => *dial > 1,
                 _ => false,
             };
             if strike {

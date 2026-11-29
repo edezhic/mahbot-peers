@@ -9,7 +9,9 @@
 //! and the machinery that polls several dials at once: a punch needs both machines' packets in
 //! flight at the same time, and eight sequential dials of ten seconds each do not fit one dial's
 //! budget — so the set goes out at once, and a candidate dial is bounded by [`PUNCH_DIAL_BUDGET`]
-//! rather than by a lone dial's ten seconds.
+//! rather than by a lone dial's ten seconds. The wait for the peer's list is
+//! [`PUNCH_WINDOW`], which is longer than one of those dials on purpose: the peer may still be
+//! working through its own earlier stages when this side is already waiting.
 //!
 //! # The coordination payload
 //!
@@ -48,11 +50,22 @@ pub const MAX_CANDIDATES: usize = 8;
 const _: () = assert!(MAX_CANDIDATES <= u8::MAX as usize);
 
 /// How long a punch waits for the peer's coordination payload before dialling what it has.
-pub(crate) const PUNCH_WINDOW: Duration = Duration::from_secs(5);
+///
+/// It covers the stages the peer may still be working through when this side reaches its punch:
+/// the peer's own hint and its remembered set are two one-address-budget dials
+/// ([`crate::peer::DIAL_BUDGET`]'s first stage each), and a window shorter than both would miss a
+/// list that is on its way. It is those two stages plus a margin of a quarter of them, so a peer
+/// that reaches its punch a little later — its own beacon leg and the session that leg opens —
+/// still lands inside the wait. A list that arrives after it is not lost: the presence stores it
+/// and the payload re-arms the next dial, so the two sides still meet, one dial later and paced
+/// by [`PUNCH_REARM`].
+pub(crate) const PUNCH_WINDOW: Duration = Duration::from_secs(25);
 
 /// How long the candidate dials themselves may take. Shorter than a first dial: a
 /// punch that works completes in one round trip, and the budget is the bound on the whole set
-/// because a candidate that answers nothing spends all of it.
+/// because a candidate that answers nothing spends all of it. It is also what a punch dials the
+/// addresses the record remembers but last proved longer ago than
+/// [`crate::peer::ADDRESS_FRESH`] with, beside the beacon's answer.
 pub(crate) const PUNCH_DIAL_BUDGET: Duration = Duration::from_secs(5);
 
 /// The least time between two re-arms of the same pair from coordination payloads.

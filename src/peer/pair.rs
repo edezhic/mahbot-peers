@@ -57,7 +57,7 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use crate::beacon::{BeaconError, Introduction, timeout};
+use crate::beacon::{BeaconError, Introduction, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PeerId};
 use crate::peer::address;
 use crate::peer::presence::{Flights, Presence};
@@ -87,6 +87,18 @@ const COMMITMENT_LEN: usize = 32;
 /// nobody; it is left to expire, so a person can start again once its lifetime
 /// passes.
 pub const PAIR_FLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many times the ceremony's last record write is tried when it meets a fault of the moment.
+///
+/// The comparison is done and both people confirmed; what that write must not do is answer "run
+/// the ceremony again". The write itself tries the records' lock for a bounded time (see
+/// [`crate::peer::RecordStore`]), so what is left to retry is a records directory that is not
+/// there this instant, a lock held past that bound, or an operating system refusal that may pass:
+/// three attempts a [`PAIR_RECORD_PAUSE`] apart, and then the refusal.
+const PAIR_RECORD_TRIES: u32 = 3;
+
+/// The wait between two tries of that write.
+const PAIR_RECORD_PAUSE: Duration = Duration::from_millis(100);
 
 /// The domain separator of the transcript, so the six symbols cannot be confused
 /// with any other hash of the same keys.
@@ -890,7 +902,7 @@ where
         if let Some(bytes) = first.send {
             send(presence, peer, &bytes).await?;
         }
-        return finish(store, &now, outcome);
+        return finish(presence, store, &now, outcome).await;
     }
     let attempt = store
         .begin_attempt(&peer, now())
@@ -1045,35 +1057,52 @@ where
             send(flight.presence, peer, &bytes).await?;
         }
         if let Some(outcome) = answer.outcome {
-            return finish(flight.store, flight.now, outcome).map(Some);
+            return finish(flight.presence, flight.store, flight.now, outcome)
+                .await
+                .map(Some);
         }
     }
     match turn.outcome {
-        Some(outcome) => finish(flight.store, flight.now, outcome).map(Some),
+        Some(outcome) => finish(flight.presence, flight.store, flight.now, outcome)
+            .await
+            .map(Some),
         None => Ok(None),
     }
 }
 
 /// Record what an outcome means and hand it back.
-fn finish<N: Fn() -> Timestamp>(
+///
+/// The comparison is done and both people confirmed, so the one thing this may not answer is
+/// "run the ceremony again". The write tries the records' lock for a bounded time and answers
+/// [`crate::peer::RecordError::Busy`] only if another writer holds it past that bound, so what is
+/// retried here is that answer and the other faults of the moment: a directory that is not there
+/// this instant or an operating system refusal that may pass. The write is tried
+/// [`PAIR_RECORD_TRIES`] times, a [`PAIR_RECORD_PAUSE`] apart, and a refusal that outlasts them is
+/// the record's own answer.
+async fn finish<N: Fn() -> Timestamp>(
+    presence: &Presence,
     store: &RecordStore,
     now: &N,
     outcome: Outcome,
 ) -> Result<Outcome, PairError> {
-    match &outcome {
-        Outcome::Paired { peer, .. } => {
-            store
-                .record_pairing(peer, now())
-                .map_err(PairError::Record)?;
-        }
-        Outcome::Rejected { peer } => {
-            store.record_failure(peer).map_err(PairError::Record)?;
-        }
-        Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => {
-            store.end_attempt(peer).map_err(PairError::Record)?;
+    let mut attempt = 1;
+    loop {
+        let result = match &outcome {
+            Outcome::Paired { peer, .. } => store.record_pairing(peer, now()),
+            Outcome::Rejected { peer } => store.record_failure(peer),
+            Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => {
+                store.end_attempt(peer)
+            }
+        };
+        match result {
+            Ok(()) => return Ok(outcome),
+            Err(error) if error.deferrable() && attempt < PAIR_RECORD_TRIES => {
+                attempt += 1;
+                sleep(&**presence.runtime(), PAIR_RECORD_PAUSE).await;
+            }
+            Err(error) => return Err(PairError::Record(error)),
         }
     }
-    Ok(outcome)
 }
 
 /// A fresh exchange value.

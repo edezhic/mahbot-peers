@@ -348,6 +348,7 @@ pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), 
         let manager = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             Some(beacon.client(&left)?),
             sim.clock().runtime(),
             &left.transport,

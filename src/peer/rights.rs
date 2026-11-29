@@ -47,14 +47,19 @@
 //! # The record of what happened
 //!
 //! Every grant, refusal, ending, withdrawal, return and attempt-lock clearing is
-//! appended to [`crate::peer::audit`] before the record changes, so a crash may leave a
-//! recorded act that did not happen and never an act nobody recorded. The entries a
-//! peer causes by asking — the audit module names them — can be caused again and again,
-//! so the log keeps room below its cap for a person's acts: one that finds no room
-//! there is answered without an entry — a refusal changes nothing, and an ending is a
-//! fact of the clock whether or not its row records it — while a person's grant,
-//! withdrawal, trust withdrawal, return and attempt-lock clearing may use the whole
-//! file. A peer therefore cannot fill the log and take away the acts that stop it.
+//! appended to [`crate::peer::audit`] before the record changes, so a crash may leave an
+//! entry for an act that did not land and never an act nobody recorded. The records' lock is
+//! taken before the entry, so an act that cannot have it is refused before anything is
+//! written: `Busy` is answered only by a writer that holds the records longer than a publish
+//! takes, and a records directory that has gone away is a fault of the moment, retried rather
+//! than recorded. A log with no room left for a person's act refuses the act before it lands.
+//! The entries a peer causes by asking —
+//! the audit module names them — can be caused again and again, so the log keeps room
+//! below its cap for a person's acts: a peer-driven entry that finds no room there is
+//! answered without one — a refusal changes nothing, and an ending is a fact of the clock
+//! whether or not its row records it — while a person's grant, withdrawal, trust
+//! withdrawal, return and attempt-lock clearing may use the whole file. A peer therefore
+//! cannot fill the log and take away the acts that stop it.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -66,6 +71,7 @@ use crate::peer::access::{
 };
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind, WriteRefusal};
 use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
+use crate::peer::store::Locking;
 
 /// One step of the plan's order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,16 +412,8 @@ impl Rights {
                 return self.refuse(question, Refusal::Withdrawn { at }, now);
             }
             Standing::Ended(at) => {
-                if right.ended_at().is_none()
-                    && self.record_ending(pair, question.capability, now)?
-                {
-                    // The ending is written down before the row records it, like every
-                    // other act: a crash may leave an ending that the row does not show,
-                    // never a row whose ending nobody recorded. A log with no room for it
-                    // leaves the row unmarked — the right refuses either way, because its
-                    // term passed, and the row's own `expires_at` still names the moment.
-                    self.records
-                        .mark_ended(pair.peer(), pair, question.capability, now)?;
+                if right.ended_at().is_none() {
+                    self.note_ending(pair, question.capability, now).map(drop)?;
                 }
                 return self.refuse(question, Refusal::Ended { at }, now);
             }
@@ -652,6 +650,11 @@ impl Rights {
                 (existing.clone().regranted(expires_at, issuer), kind)
             }
         };
+        // The records' lock, then the entry, then the act. The lock is taken first so an act
+        // that cannot have it is refused before anything is written; the entry comes before the
+        // record so a crash may leave a recorded grant that did not land, never a grant nobody
+        // recorded.
+        let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
         self.audit.append(&Entry {
             at: now,
             act: Act::Granted {
@@ -662,7 +665,7 @@ impl Rights {
                 kind,
             },
         })?;
-        self.records.put_right(pair.peer(), right.clone())?;
+        locked.put_right(right.clone())?;
         Ok(right)
     }
 
@@ -700,6 +703,9 @@ impl Rights {
                 true,
             ),
         };
+        // The lock, then the entry, then the two writes: the default's one act is its right and
+        // its marker, and the entry that records it is written before either can land.
+        let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
         self.audit.append(&Entry {
             at: now,
             act: Act::Granted {
@@ -714,9 +720,9 @@ impl Rights {
             },
         })?;
         if kind == GrantKind::Created {
-            self.records.put_right(pair.peer(), right.clone())?;
+            locked.put_right(right.clone())?;
         }
-        self.records.mark_default(pair.peer(), pair, now)?;
+        locked.mark_default(pair, now)?;
         Ok(issued.then_some(right))
     }
 
@@ -780,6 +786,7 @@ impl Rights {
             return Ok(right);
         }
         let right = right.withdrawn(now);
+        let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
         self.audit.append(&Entry {
             at: now,
             act: Act::Withdrawn {
@@ -788,7 +795,7 @@ impl Rights {
                 by,
             },
         })?;
-        self.records.put_right(pair.peer(), right.clone())?;
+        locked.put_right(right.clone())?;
         Ok(right)
     }
 
@@ -834,12 +841,20 @@ impl Rights {
             // still holds rights under the flag — one an older build wrote before the
             // withdrawal became a single publish — is finished here, and this call
             // removed none.
-            if !self.records.withdraw_trust(peer, now)? {
+            if !self
+                .records
+                .locked(peer, Locking::Bounded)?
+                .withdraw_trust(now)?
+            {
                 return Err(RightsError::NotPaired { peer: *peer });
             }
             return Ok(0);
         }
         let rights = record.rights().len();
+        // The lock, then the entry, then the withdrawal: the pair is stopped by the record, and
+        // an act that cannot have the lock is refused before its entry names it. One publish is
+        // what makes the withdrawal one act.
+        let mut locked = self.records.locked(peer, Locking::Bounded)?;
         self.audit.append(&Entry {
             at: now,
             act: Act::TrustWithdrawn {
@@ -848,7 +863,7 @@ impl Rights {
                 rights,
             },
         })?;
-        if !self.records.withdraw_trust(peer, now)? {
+        if !locked.withdraw_trust(now)? {
             return Err(RightsError::NotPaired { peer: *peer });
         }
         Ok(rights)
@@ -907,6 +922,7 @@ impl Rights {
         }
         let pair = decided_pair(&record, pair);
         if record.is_withdrawn() {
+            let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
             self.audit.append(&Entry {
                 at: now,
                 act: Act::TrustRestored {
@@ -914,7 +930,7 @@ impl Rights {
                     by,
                 },
             })?;
-            self.records.restore_trust(pair.peer())?;
+            locked.restore_trust()?;
         } else if record.default_spent(&pair).is_some() {
             return Err(RightsError::NotWithdrawn { peer: *pair.peer() });
         }
@@ -945,23 +961,23 @@ impl Rights {
         if record.failures() == 0 && record.attempt().is_none() {
             return Ok(());
         }
+        let mut locked = self.records.locked(peer, Locking::Bounded)?;
         self.audit.append(&Entry {
             at: now,
             act: Act::AttemptLockCleared { peer: *peer, by },
         })?;
-        self.records.clear(peer)?;
+        locked.clear()?;
         Ok(())
     }
 
-    /// Record every right whose term has passed, answering how many endings were
-    /// written down.
+    /// Record every right whose term has passed, answering how many rows the sweep marked ended.
     ///
     /// A product calls this at start-up and on whatever cadence it keeps, so a term
     /// that passes with no question asked still leaves a record. The sweep covers the
     /// peers this store has loaded; a record another process on the same root wrote is
-    /// swept by that process. An ending the log has no room for is skipped like any
-    /// peer-driven entry: the right refuses either way, and its row's `expires_at`
-    /// still names the moment.
+    /// swept by that process. An ending the log has no room for, or one whose record has gone
+    /// before the row could be marked, is not counted: the first still refuses because its term
+    /// passed, and the second has no record left to carry the row.
     pub fn end_expired(&self, now: Timestamp) -> Result<usize, RightsError> {
         let _acts = self.acts();
         let mut ended = 0;
@@ -975,12 +991,9 @@ impl Rights {
                     continue;
                 }
                 let pair = Pair::from_parts(peer, right.assistant().clone());
-                if !self.record_ending(&pair, right.capability(), now)? {
-                    continue;
+                if self.note_ending(&pair, right.capability(), now)? {
+                    ended += 1;
                 }
-                self.records
-                    .mark_ended(&peer, &pair, right.capability(), now)?;
-                ended += 1;
             }
         }
         Ok(ended)
@@ -1035,8 +1048,8 @@ impl Rights {
                 capability,
                 reason,
             },
-        })?;
-        Ok(())
+        })
+        .map(drop)
     }
 
     /// Append a peer-driven entry, answering whether the log took it.
@@ -1051,21 +1064,39 @@ impl Rights {
         }
     }
 
-    /// Write down the ending a question or a sweep noticed, answering whether the log
-    /// took it.
-    fn record_ending(
+    /// Write down an ending a question or a sweep noticed: the lock, the entry, the row.
+    ///
+    /// The entry comes before the row, like every other act: a crash may leave an ending the row
+    /// does not show, never a row whose ending nobody recorded. A log with no room for the entry
+    /// leaves the row unmarked — the right refuses either way, because its term passed — and a
+    /// lock another writer holds this instant defers both to the next question, because a fact
+    /// and its report are written together or not at all.
+    ///
+    /// Answers whether the row was stamped ended: `false` is one it did not mark — the log had no
+    /// room for the entry, so neither the entry nor the row is written; another writer held the
+    /// lock, so both are deferred; or the record no longer carries a row that stands ended, where
+    /// the entry is written and the row is not — which a sweep must not count.
+    fn note_ending(
         &self,
         pair: &Pair,
         capability: Capability,
         now: Timestamp,
     ) -> Result<bool, RightsError> {
-        self.record_softly(&Entry {
+        let mut locked = match self.records.locked(pair.peer(), Locking::Try) {
+            Ok(locked) => locked,
+            Err(RecordError::Busy { .. }) => return Ok(false),
+            Err(error) => return Err(error.into()),
+        };
+        if !self.record_softly(&Entry {
             at: now,
             act: Act::Ended {
                 pair: pair.clone(),
                 capability,
             },
-        })
+        })? {
+            return Ok(false);
+        }
+        Ok(locked.mark_ended(pair, capability, now)?)
     }
 
     /// The peer's record, read fresh, held to being a pair this machine may write
@@ -1120,6 +1151,29 @@ pub enum RightsError {
     Write(WriteRefusal),
     /// There is no such right on file to withdraw.
     NoSuchRight { pair: Pair, capability: Capability },
+}
+
+impl RightsError {
+    /// Whether this is a fault of the moment that another attempt may pass, rather than a
+    /// decision a person must act on.
+    ///
+    /// The name and the rule are [`RecordError::deferrable`]'s, so one word means one thing
+    /// across the crate: the two refusals this layer carries ([`Self::Record`], [`Self::Audit`])
+    /// defer exactly when the refusal inside them does, and every decision it makes itself — a
+    /// pair that is not paired, a trust that is withdrawn or was never withdrawn, a write it
+    /// refused, a right it holds no row for — is not deferrable.
+    #[must_use]
+    pub fn deferrable(&self) -> bool {
+        match self {
+            Self::Record(error) => error.deferrable(),
+            Self::Audit(error) => error.deferrable(),
+            Self::NotPaired { .. }
+            | Self::Withdrawn { .. }
+            | Self::NotWithdrawn { .. }
+            | Self::Write(_)
+            | Self::NoSuchRight { .. } => false,
+        }
+    }
 }
 
 impl fmt::Display for RightsError {

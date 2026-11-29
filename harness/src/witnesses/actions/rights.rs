@@ -668,9 +668,11 @@ pub(crate) fn a_sweep_of_a_held_memory_is_busy() -> Result<(), String> {
     })
 }
 
-/// A log this machine cannot write at all is a fault, not a full log: the action does not run,
-/// the sender is told `not recorded` rather than left to its own budget, and the service ends
-/// with the log's fault named.
+/// A log this machine cannot write at all is a fault of the moment, not a full log: the action
+/// does not run, the sender is told `not recorded` rather than left to its own budget, and the
+/// service keeps serving the pair — the refusal a stream task filed is dropped and the next
+/// action is answered, rather than the pair going silent under a product that believes it is
+/// being served.
 pub(crate) fn a_log_that_cannot_be_written_is_a_fault_the_sender_hears() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -680,8 +682,8 @@ pub(crate) fn a_log_that_cannot_be_written_is_a_fault_the_sender_hears() -> Resu
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        // The log's path is a directory, so the append is refused: a hard fault rather than the
-        // cap's refusal.
+        // The log's path is a directory, so the append is refused: the operating system's
+        // refusal rather than the cap's, which is a fault of the moment.
         ready
             .main
             .storage()
@@ -701,14 +703,24 @@ pub(crate) fn a_log_that_cannot_be_written_is_a_fault_the_sender_hears() -> Resu
                  times, not none"
             ));
         }
-        let ending = single_ending(&sim, &ready.main_messages, PROMPT).await?;
-        if !ending
-            .as_ref()
-            .is_err_and(|error| error.contains("audit.log"))
-        {
+        // The log's refusal is not a decision, so the service is still the same future and the
+        // pair is still answered: a second action meets the same refusal and hears the same
+        // answer rather than silence.
+        sim.clock().advance(PROMPT).await;
+        if !ready.main_messages.running() {
+            return Err(
+                "a log the operating system refuses ended the service instead of being retried"
+                    .to_owned(),
+            );
+        }
+        let again = request(&ready, id(2), b"cmd").await?;
+        if again != ActionAnswer::NotRecorded {
             return Err(format!(
-                "the service ended with `{ending:?}`, not the log's fault"
+                "the action after the log's fault was answered `{again:?}`, not not-recorded"
             ));
+        }
+        if ready.main_messages.executions.count() != 0 {
+            return Err("an action ran while the log could not be written".to_owned());
         }
         Ok(())
     })

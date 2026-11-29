@@ -5103,7 +5103,7 @@ async fn raw_pair_with(
             .map_err(|error| error.to_string())?;
         machine
             .records()
-            .record_address(&peer.peer_id(), peer.addr())
+            .record_address(&peer.peer_id(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
     }
     let moment: Arc<dyn Moment + Send + Sync> = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
@@ -7098,6 +7098,109 @@ pub(crate) fn a_write_the_stream_accepts_is_not_progress() -> Result<(), String>
                 "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} bound that \
                  bytes the stream accepted may not hold off"
             ));
+        }
+        Ok(())
+    })
+}
+
+/// A decision a transfer stream task files after the round that started the reader has ended
+/// still ends the service, and it replaces a fault of the moment already in the one cell.
+///
+/// The receiving machine's queue is made unreadable, so every round of its service ends on the
+/// message layer's `Io` fault and the service waits its poll instead of reaching the transfer
+/// layer. The records directory is then moved aside: a first transfer stream task, started by
+/// the reader the first round left running, meets `RecordError::Gone` and files that fault of
+/// the moment. The directory goes back and the audit log is replaced with bytes that are not a
+/// log; a second transfer stream task meets `TransferError::Audit(Malformed)` — a decision — and
+/// the one service cell replaces the held fault with it. The next round takes the decision and
+/// ends the service with the transfer layer's own refusal. A cell per round would have carried
+/// both faults into the round that started the reader, which is long over, and the service
+/// would have retried the decision for ever.
+///
+/// The clock is not moved between the two faults, so no round runs between them: the fault of
+/// the moment is still in the cell when the decision arrives, and the service ending with the
+/// decision is the replacement.
+#[cfg(unix)]
+pub(crate) fn a_decision_outlives_its_round() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let sink: Arc<dyn Sink + Send + Sync> = Store::hashing();
+        let mut duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
+        allow_files(&duo)?;
+        // The queue must exist for its unreadable state to be a fault of the moment rather than
+        // an absent queue: one message the receiving machine will never offer is enough.
+        duo.arriving
+            .messages
+            .send(
+                &duo.sender.peer_id(),
+                NOW,
+                b"queued behind a queue that cannot be read",
+            )
+            .map_err(|error| error.to_string())?;
+        duo.receiver
+            .storage()
+            .set_message_mode(&duo.sender.peer_id(), 0o000)
+            .map_err(io_error)?;
+        // Several rounds: the first spawned the reader, and the rounds that follow end on the
+        // queue's `Io`, so the service is asleep in `INBOX_POLL` when the transfers arrive.
+        sim.clock().advance(Duration::from_secs(2)).await;
+        if duo.arriving.service.is_finished() {
+            return Err(
+                "a queue this machine cannot read ended the receiving service instead of being \
+                 retried"
+                    .to_owned(),
+            );
+        }
+
+        // The first stream task meets a fault of the moment: the records directory is not there.
+        let hidden = duo
+            .receiver
+            .storage()
+            .remove_records_dir()
+            .map_err(io_error)?;
+        let first = Generated::new("first-report.pdf", FILE_BYTES);
+        let _first = offer(&duo, &first)?;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        if duo.arriving.service.is_finished() {
+            return Err(
+                "a records directory that is not there ended the receiving service instead of \
+                 being retried"
+                    .to_owned(),
+            );
+        }
+        hidden.restore().map_err(io_error)?;
+
+        // The second meets a decision: the audit log is not a log. Both are filed while the
+        // service is asleep, so the decision has to replace the held fault in the one cell.
+        duo.receiver
+            .storage()
+            .write_audit(b"not an audit")
+            .map_err(io_error)?;
+        let second = Generated::new("second-report.pdf", FILE_BYTES);
+        let _second = offer(&duo, &second)?;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+
+        // The next round takes the cell: the decision, not the fault of the moment it replaced.
+        let ending = within(&sim, BUDGET, &mut duo.arriving.service)
+            .await?
+            .map_err(|error| format!("the service task did not finish: {error}"))?;
+        match ending {
+            Err(InboxError::Transfers(TransferError::Audit(error))) => {
+                let text = error.to_string();
+                if !text.contains("audit") {
+                    return Err(format!("the refusal does not name the audit log: `{text}`"));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "the service ended with `{other:?}`, not the transfer layer's audit decision"
+                ));
+            }
         }
         Ok(())
     })

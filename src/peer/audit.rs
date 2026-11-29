@@ -13,13 +13,13 @@
 //!
 //! # Why append-only
 //!
-//! A record is written before the thing it describes takes effect, so a crash may
-//! leave a recorded act that did not happen and must never leave an act nobody
-//! recorded. That order is what makes the log usable as the answer to "who allowed
-//! this": a grant that is on file was decided, even if the write it preceded did not
-//! land. Rewriting the file would lose that: a whole-file publish can lose a
-//! concurrent writer's entry, and the record's own merge rules are for facts that
-//! only ever grow.
+//! An entry is never rewritten, and each one is written before the act it describes takes
+//! effect: a crash may leave an entry for an act that did not happen, and never an act nobody
+//! recorded. For a person's act the records' lock is taken first, so an act that cannot have the
+//! lock is refused before its entry; for the work a peer causes — an execution, a transfer, a
+//! message leaving — the entry is the authorisation, written before the work it allows.
+//! Rewriting the file would lose all of that: a whole-file publish can lose a concurrent
+//! writer's entry, and the record's own merge rules are for facts that only ever grow.
 //!
 //! # The bytes
 //!
@@ -264,7 +264,7 @@ pub enum Act {
     /// operation's identifier. It never carries the body: what the command actually was is the
     /// product's own record, keyed by the identifier.
     ///
-    /// The entry is written before the run it describes, as every other act in this crate is:
+    /// The entry is written before the run it describes, as every entry that authorises work is:
     /// a crash may leave a recorded execution that did not happen and never an execution
     /// nobody recorded. An execution the machine's own code declines leaves the entry behind,
     /// which is the same direction.
@@ -282,7 +282,7 @@ pub enum Act {
     /// and the digest it must have. It never carries the file: where the bytes land is the
     /// product's, and the crate has none of them.
     ///
-    /// The entry is written before the transfer starts, as every other act in this crate is:
+    /// The entry is written before the transfer starts, as every entry that authorises work is:
     /// a crash may leave an authorised transfer that moved nothing and never a transfer
     /// nobody recorded. An authorisation that finds no room in the log's peer-driven part is
     /// not written, and the transfer is not run — the sender is answered `not recorded`.
@@ -498,8 +498,8 @@ impl AuditLog {
     /// The file is opened through the privacy rule and locked for the write, so the
     /// self-update window's two processes cannot interleave one and a log another
     /// account can reach is refused before a grant, a refusal or a person's name is
-    /// written into it; the entry is flushed before the call returns, which is what
-    /// puts it before the act it describes.
+    /// written into it; the entry is flushed before the call returns, so it is durable
+    /// before the caller goes on to the act it describes.
     ///
     /// A tail another process left half written is cut back before this one writes
     /// past it, so the entry this call writes is never the corruption that hides it.
@@ -508,8 +508,9 @@ impl AuditLog {
     /// [`RESERVED_FOR_PERSON_BYTES`] below the cap and is answered with [`AuditError::NoRoom`],
     /// which a caller that only answers a question may ignore: nothing changes when a question is
     /// refused, so the answer does not depend on the entry. A person's act may use the whole file,
-    /// and one that would pass [`MAX_FILE_BYTES`] is refused with [`AuditError::TooLarge`] until
-    /// the product makes room — an unrecorded withdrawal would be an act nobody recorded.
+    /// and an entry that would pass [`MAX_FILE_BYTES`] is refused with [`AuditError::TooLarge`]:
+    /// the act it describes has not been written yet, so the person's act is refused before it
+    /// lands and the log never names one that did not.
     pub(crate) fn append(&self, entry: &Entry) -> Result<(), AuditError> {
         let body = encode_entry(entry).map_err(|detail| AuditError::Malformed {
             path: self.path.clone(),
@@ -1583,7 +1584,8 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
 /// Why the log could not be read, written or believed.
 #[derive(Debug)]
 pub enum AuditError {
-    /// The storage root does not exist. It is never created here.
+    /// The storage root does not exist. It is never created here, so this is [`AuditLog::open`]'s
+    /// loud refusal and not a state a retry passes.
     RootMissing { path: PathBuf },
     /// The operating system could not read the file.
     Unreadable { path: PathBuf, source: io::Error },
@@ -1604,6 +1606,29 @@ pub enum AuditError {
     /// this way, and nothing a peer asks changes anything, so a caller that only answers a
     /// question may carry on without the entry.
     NoRoom { path: PathBuf, kept: u64 },
+}
+
+impl AuditError {
+    /// Whether this is a fault of the moment that another attempt may pass, rather than a
+    /// decision a person must act on.
+    ///
+    /// The name is [`crate::peer::record::RecordError::deferrable`]'s, so one word means one
+    /// thing across the crate, and the rule is that one: what this machine could not reach this
+    /// instant is retried, and a state somebody must change is not. Two answers are a fault of the
+    /// moment: [`Self::Unreadable`] is the operating system refusing the read — the bytes were not
+    /// seen — and [`Self::Io`] is the same refusal on a write, so the entry was not written. A log
+    /// has no `Busy` of its own: the lock it takes is on the file itself, and it waits rather than
+    /// refusing. It has no directory inside the root that can go missing by itself either, so it
+    /// has no `Gone` to retry, and [`Self::RootMissing`] is not here: it is [`AuditLog::open`]'s
+    /// refusal of a root that is not a directory, which a caller must see rather than retry.
+    ///
+    /// Everything else is a decision: a log another account can read, bytes that are not a log,
+    /// a file or an entry past its cap, and a peer's entry that would take the room this log
+    /// keeps for a person's acts.
+    #[must_use]
+    pub fn deferrable(&self) -> bool {
+        matches!(self, Self::Unreadable { .. } | Self::Io { .. })
+    }
 }
 
 impl fmt::Display for AuditError {

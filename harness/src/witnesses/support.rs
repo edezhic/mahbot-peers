@@ -101,11 +101,12 @@ pub(super) async fn counted_dial(
     let mut spent = Duration::ZERO;
     loop {
         match connections.recovery(peer) {
-            // Only a failed dial writes a network failure, and it always counts the dial, so
-            // this pattern cannot match an episode that has dialled nothing.
+            // A dial that reached nothing writes `NoDirectPath`, and a connection it made that
+            // carried nothing writes `Ended`; both count the dial, so this pattern cannot match an
+            // episode that has dialled nothing.
             Recovery::Waiting {
                 dial,
-                last: Some(ConnectFailure::NoDirectPath { .. }),
+                last: Some(ConnectFailure::NoDirectPath { .. } | ConnectFailure::Ended { .. }),
                 ..
             } => return Ok(dial),
             Recovery::Exhausted { dials, .. } => return Ok(dials),

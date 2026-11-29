@@ -10,12 +10,14 @@ use std::time::Duration;
 
 use mahbot_peers::beacon::Introduction;
 use mahbot_peers::identity::PeerId;
+#[cfg(unix)]
+use mahbot_peers::peer::Recovery;
 use mahbot_peers::peer::access::MAX_LABEL_BYTES;
 use mahbot_peers::peer::pair::{self, Ceremony, Opening, Outcome};
 use mahbot_peers::peer::{
     Authority, COMPARISON_SYMBOLS, Capability, Comparison, ConnectFailure, Connections, Limits,
-    Malformed, NotTrustedCause, Pair, Person, Presence, RecordError, RecordStore, Rights,
-    Timestamp,
+    MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, Malformed, NotTrustedCause, Pair, Person, Presence,
+    RecordError, RecordStore, Rights, Timestamp,
 };
 
 use crate::beacon::TestBeacon;
@@ -273,7 +275,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
         store
-            .record_address(&peer.peer_id(), address)
+            .record_address(&peer.peer_id(), address, NOW)
             .map_err(|error| error.to_string())?;
         // A second store over the same root is what a later start reads.
         let store = machine.reopen_records()?;
@@ -310,7 +312,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             5555,
         ));
         store
-            .record_address(&peer.peer_id(), v6)
+            .record_address(&peer.peer_id(), v6, NOW)
             .map_err(|error| error.to_string())?;
         let store = machine.reopen_records()?;
         if store
@@ -329,7 +331,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             9,
         ));
         store
-            .record_address(&peer.peer_id(), link_local)
+            .record_address(&peer.peer_id(), link_local, NOW)
             .map_err(|error| error.to_string())?;
         let store = machine.reopen_records()?;
         if store
@@ -434,7 +436,7 @@ pub(crate) fn peer_record_reload_sees_another_process() -> Result<(), String> {
         // the first after its own reload.
         let address = std::net::SocketAddr::from(([10, 0, 0, 9], 9));
         second
-            .record_address(&peer.peer_id(), address)
+            .record_address(&peer.peer_id(), address, NOW)
             .map_err(|error| error.to_string())?;
         first.reload().map_err(|error| error.to_string())?;
         let record = first
@@ -447,6 +449,992 @@ pub(crate) fn peer_record_reload_sees_another_process() -> Result<(), String> {
         }
         if record.last_address() != Some(address) {
             return Err("the first process did not see the address the second wrote".to_owned());
+        }
+        // A record another process removed is not answered from this store's map either. A write
+        // that must not create it re-reads the file, finds nothing and answers nothing, and the
+        // store's copy goes with it rather than answering a record the files do not have.
+        machine
+            .storage()
+            .remove_record(&peer.peer_id())
+            .map_err(io_error)?;
+        second
+            .end_attempt(&peer.peer_id())
+            .map_err(|error| error.to_string())?;
+        if second.get(&peer.peer_id()).is_some() {
+            return Err("a store answered a record another process removed".to_owned());
+        }
+        if second
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("a store read a record another process removed".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// One record field: `[tag][len u16 big-endian][body]`, as the record module frames it.
+fn record_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    bytes.push(tag);
+    bytes.extend_from_slice(
+        &u16::try_from(body.len())
+            .expect("a case's record field fits a two-byte length")
+            .to_be_bytes(),
+    );
+    bytes.extend_from_slice(body);
+}
+
+/// The address codec the record uses: family, octets, big-endian port, and for IPv6 the flow
+/// info and scope id.
+fn address_bytes(address: SocketAddr) -> Vec<u8> {
+    match address {
+        SocketAddr::V4(v4) => {
+            let mut bytes = vec![4];
+            bytes.extend_from_slice(&v4.ip().octets());
+            bytes.extend_from_slice(&v4.port().to_be_bytes());
+            bytes
+        }
+        SocketAddr::V6(v6) => {
+            let mut bytes = vec![6];
+            bytes.extend_from_slice(&v6.ip().octets());
+            bytes.extend_from_slice(&v6.port().to_be_bytes());
+            bytes.extend_from_slice(&v6.flowinfo().to_be_bytes());
+            bytes.extend_from_slice(&v6.scope_id().to_be_bytes());
+            bytes
+        }
+    }
+}
+
+/// A `peers/` directory that is not there is a fault of the moment, not a decision about the
+/// peer: the dial defers rather than refusing, the pair is not stopped, and once the directory
+/// is back the same dial reaches the peer and the record still says the pair is paired.
+#[cfg(unix)]
+pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_store = left.records();
+        let right_store = right.records();
+        for (store, peer, address) in [
+            (&left_store, right.peer_id(), right.addr()),
+            (&right_store, left.peer_id(), left.addr()),
+        ] {
+            store
+                .record_pairing(&peer, NOW)
+                .map_err(|error| error.to_string())?;
+            store
+                .record_address(&peer, address, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        let _managed_right =
+            super::connection::Managed::start(&sim, &beacon, &right, &right_store)?;
+        let managed_left = super::connection::Managed::start(&sim, &beacon, &left, &left_store)?;
+        // The records directory goes away with nothing in its place: the path is not a
+        // directory at this instant, which is a mount that went away, not an absent record.
+        let hidden = left.storage().remove_records_dir().map_err(io_error)?;
+        match within(
+            &sim,
+            BUDGET,
+            managed_left
+                .connections
+                .connect(&managed_left.endpoint, &right.fingerprint()),
+        )
+        .await?
+        {
+            Err(ConnectFailure::Deferred { peer, .. }) if peer == right.fingerprint() => {}
+            other => {
+                return Err(format!(
+                    "a missing records directory was answered {other:?}, not as deferred"
+                ));
+            }
+        }
+        match managed_left.connections.recovery(&right.peer_id()) {
+            Recovery::Waiting {
+                last: Some(ConnectFailure::Deferred { .. }),
+                ..
+            } => {}
+            other => {
+                return Err(format!(
+                    "the pair reads {other:?}, not a wait after a deferral"
+                ));
+            }
+        }
+        // Put the directory back: the same dial reaches the peer, and the record still holds
+        // the pair rather than having been read as an unpaired machine.
+        hidden.restore().map_err(io_error)?;
+        let connection = within(
+            &sim,
+            BUDGET,
+            managed_left
+                .connections
+                .connect(&managed_left.endpoint, &right.fingerprint()),
+        )
+        .await?
+        .map_err(|error| error.to_string())?;
+        if connection.remote_address() != right.addr() {
+            return Err(format!(
+                "the restored dial reached {} instead of {}",
+                connection.remote_address(),
+                right.addr()
+            ));
+        }
+        let record = left_store
+            .get(&right.peer_id())
+            .ok_or("the record is gone after the directory came back")?;
+        if !record.is_paired() {
+            return Err("the record stopped saying the pair is paired".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// The records' lock another handle holds is a fault of the moment, not a decision: a proof write
+/// answers `Busy` and is deferrable, and once the lock is released the write lands and the record
+/// is intact. A disproof that meets the same lock is held rather than waited for: the address stops
+/// being dialled at once, and the write that follows this case lands it.
+///
+/// The proof write is the one that answers on its first attempt: a person's act tries the lock for
+/// a bounded time first, which is `library.peer.record.person_write_locked_writes_nothing`'s case.
+pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let first = machine.records();
+        let second = machine.reopen_records()?;
+        first
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        let address = SocketAddr::from(([10, 0, 0, 31], 4331));
+        // An address the record remembers, which this handle then has to disprove while the lock
+        // is held by somebody else.
+        let wrong = SocketAddr::from(([10, 0, 0, 32], 4332));
+        first
+            .record_address(&peer.peer_id(), wrong, NOW)
+            .map_err(|error| error.to_string())?;
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        match second.record_address(&peer.peer_id(), address, NOW) {
+            Err(error @ RecordError::Busy { peer: busy }) => {
+                if busy != peer.peer_id() {
+                    return Err("a busy refusal named another peer".to_owned());
+                }
+                if !error.deferrable() {
+                    return Err("a held record lock was not deferrable".to_owned());
+                }
+            }
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        // The disproof is not waited for and not lost: the write answers the same fault, and the
+        // address is out of the list a dial reads from this instant, because a re-read of the
+        // record carries the disproof the file does not hold yet.
+        // One second after the handshake that recorded it: a disproof of the same whole second as
+        // the proof is neither newer nor older, and the case that pins what a tie does is
+        // `a_proof_beats_an_older_disproof`.
+        match second.forget_address(&peer.peer_id(), wrong, NOW.plus(Duration::from_secs(1))) {
+            Err(error @ RecordError::Busy { .. }) => {
+                if !error.deferrable() {
+                    return Err("a disproof a held lock delayed was not deferrable".to_owned());
+                }
+            }
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        let read = second
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone while the lock is held")?;
+        if read.addresses().contains(&wrong) {
+            return Err(format!(
+                "{wrong} is still in the list a dial reads while its disproof is unpublished"
+            ));
+        }
+        if !read.disproved().contains(&wrong) {
+            return Err(format!("{wrong} is not held as disproved by the read"));
+        }
+        drop(held);
+        second
+            .record_address(&peer.peer_id(), address, NOW)
+            .map_err(|error| error.to_string())?;
+        let record = second
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the lock was released")?;
+        if !record.is_paired() || record.last_address() != Some(address) {
+            return Err("the write after the lock did not land intact".to_owned());
+        }
+        // The file itself carries the disproof now: a store that reads nothing but the files sees
+        // it, so the fact outlives the process that met it.
+        let reopened = machine.reopen_records()?;
+        let record = reopened
+            .get(&peer.peer_id())
+            .ok_or("the record is gone after it was reopened")?;
+        if !record.disproved().contains(&wrong) || record.addresses().contains(&wrong) {
+            return Err(format!(
+                "the next write of the record did not carry the disproof of {wrong} to the file"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A proof beats an older disproof whatever order the two arrive in.
+///
+/// The dangerous order is the one a held lock makes: a dial meets another machine's key at an
+/// address and the disproof cannot be written, a handshake then proves the address is the peer's,
+/// and the write that finally lands the held disproof must not publish it. A false disproof is
+/// worse than a lost one — it removes a working address for good — so a strictly newer proof wins
+/// whatever order the two arrive in. Two facts of one whole second are neither newer than the
+/// other: the record keeps the one written last, and both directions of that tie are driven here.
+/// The other order, a disproof older than a proof already on file, is the same rule read the other
+/// way; it is checked against the cache the store answers from as well as the file, because a write
+/// that carries another held fact must not publish it either. A disproof newer than the proof is
+/// the newer news and does remove the address.
+pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        let worked = SocketAddr::from(([10, 0, 0, 51], 4_511));
+        store
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .record_address(&peer.peer_id(), worked, NOW)
+            .map_err(|error| error.to_string())?;
+        let disproved_at = NOW.plus(Duration::from_secs(10));
+        let proved_at = NOW.plus(Duration::from_secs(20));
+        // A disproof of the address that answered with the peer's key a moment ago, made while
+        // another writer holds the records' lock: it is held, not written.
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        match store.forget_address(&peer.peer_id(), worked, disproved_at) {
+            Err(error @ RecordError::Busy { .. }) => {
+                if !error.deferrable() {
+                    return Err("a disproof a held lock delayed was not deferrable".to_owned());
+                }
+            }
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        // A handshake at the address proves it is the peer's again while the disproof is still
+        // held. It cannot be written either, and it must outrank the disproof from this instant.
+        match store.record_address(&peer.peer_id(), worked, proved_at) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        drop(held);
+        store
+            .record_address(&peer.peer_id(), worked, proved_at)
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the lock was released")?;
+        if record.disproved().contains(&worked) {
+            return Err(format!(
+                "{worked} answered with the peer's key at {proved_at} and was still published as \
+                 disproved by a disproof of {disproved_at}"
+            ));
+        }
+        if !record.addresses().contains(&worked) {
+            return Err(format!("{worked} left the list a dial reads"));
+        }
+        // The other order: the proof is on file and a disproof older than it arrives. It is not
+        // applied at all — not to the cache this store answers from, and not to the file.
+        store
+            .forget_address(&peer.peer_id(), worked, disproved_at)
+            .map_err(|error| error.to_string())?;
+        let cached = store
+            .get(&peer.peer_id())
+            .ok_or("the record left the cache after the older disproof")?;
+        if cached.disproved().contains(&worked) || !cached.addresses().contains(&worked) {
+            return Err(format!(
+                "a disproof of {disproved_at} was applied to the cache over a proof of {proved_at}"
+            ));
+        }
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the older disproof")?;
+        if record.disproved().contains(&worked) || !record.addresses().contains(&worked) {
+            return Err(format!(
+                "a disproof of {disproved_at} removed an address a handshake proved at {proved_at}"
+            ));
+        }
+        // The same refused disproof with another fact of this peer held for publication: the write
+        // takes the lock, so it carries the held fact and must still neither apply nor publish the
+        // disproof the proof on file outranks.
+        let carried = SocketAddr::from(([10, 0, 0, 56], 4_516));
+        let carried_at = proved_at.plus(Duration::from_secs(5));
+        store
+            .record_address(&peer.peer_id(), carried, NOW)
+            .map_err(|error| error.to_string())?;
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        match store.record_address(&peer.peer_id(), carried, carried_at) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        drop(held);
+        store
+            .forget_address(&peer.peer_id(), worked, disproved_at)
+            .map_err(|error| error.to_string())?;
+        let cached = store
+            .get(&peer.peer_id())
+            .ok_or("the record left the cache after the write that carried a held fact")?;
+        if cached.disproved().contains(&worked) || !cached.addresses().contains(&worked) {
+            return Err(format!(
+                "a write carrying a held fact applied a disproof of {disproved_at} to the cache \
+                 over a proof of {proved_at}"
+            ));
+        }
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the write that carried a held fact")?;
+        if record.disproved().contains(&worked) || !record.addresses().contains(&worked) {
+            return Err(format!(
+                "a write carrying a held fact published a disproof of {disproved_at} over a proof \
+                 of {proved_at}"
+            ));
+        }
+        if !record.addresses().contains(&carried) || record.learned_at(carried) != Some(carried_at)
+        {
+            return Err(format!(
+                "the write carrying a held fact did not publish the proof of {carried}"
+            ));
+        }
+        // A disproof newer than the proof is the newer news, and the address goes.
+        let newer = proved_at.plus(Duration::from_secs(10));
+        store
+            .forget_address(&peer.peer_id(), worked, newer)
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the newer disproof")?;
+        if !record.disproved().contains(&worked) || record.addresses().contains(&worked) {
+            return Err(format!(
+                "a disproof of {newer} did not remove an address proved at {proved_at}"
+            ));
+        }
+        // A disproof carries no moment of its own, so a proof brings the address back whichever of
+        // the two was learned first: this one is older than the disproof that just removed it.
+        store
+            .record_address(&peer.peer_id(), worked, disproved_at)
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the older proof")?;
+        if record.disproved().contains(&worked) || !record.addresses().contains(&worked) {
+            return Err(format!(
+                "a proof of {disproved_at}, older than the disproof of {newer}, did not bring \
+                 {worked} back"
+            ));
+        }
+        // A proof written after a strictly newer disproof brings the address back.
+        store
+            .record_address(&peer.peer_id(), worked, newer.plus(Duration::from_secs(10)))
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the newer proof")?;
+        if record.disproved().contains(&worked) || !record.addresses().contains(&worked) {
+            return Err(format!(
+                "a proof written after the disproof of {newer} did not bring {worked} back"
+            ));
+        }
+        // A proof whose own write cannot land is held like a disproof: an older disproof cannot be
+        // published over it, and the next write of the record lands the proof.
+        let held_proof = SocketAddr::from(([10, 0, 0, 53], 4_513));
+        store
+            .record_address(&peer.peer_id(), held_proof, NOW)
+            .map_err(|error| error.to_string())?;
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        let proof_at = NOW.plus(Duration::from_secs(20));
+        let disproof_at = NOW.plus(Duration::from_secs(10));
+        match store.record_address(&peer.peer_id(), held_proof, proof_at) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        match store.forget_address(&peer.peer_id(), held_proof, disproof_at) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        drop(held);
+        // Any write lands what is held: the proof, and not the disproof that was made before it.
+        store
+            .record_failure(&peer.peer_id())
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the held proof")?;
+        if record.disproved().contains(&held_proof) {
+            return Err(format!(
+                "{held_proof} answered with the peer's key at {proof_at} and an older disproof of \
+                 {disproof_at} was published over it"
+            ));
+        }
+        if !record.addresses().contains(&held_proof) {
+            return Err(format!(
+                "the proof of {held_proof} a failed write held was not published"
+            ));
+        }
+        if record.learned_at(held_proof) != Some(proof_at) {
+            return Err(format!(
+                "the proof of {held_proof} landed with the moment {:?}, not {proof_at}",
+                record.learned_at(held_proof)
+            ));
+        }
+        // Durability: see `Machine::reopen_records`.
+        let reopened = machine.reopen_records()?;
+        let record = reopened
+            .get(&peer.peer_id())
+            .ok_or("the record of the held proof is not in the file")?;
+        if !record.addresses().contains(&held_proof)
+            || record.learned_at(held_proof) != Some(proof_at)
+        {
+            return Err(format!(
+                "a store opened afresh does not read the held proof of {held_proof} from the file"
+            ));
+        }
+        // The mirror: a held proof is not newer news than a disproof that lands after it when that
+        // disproof is the newer fact. The write's own decision is the last word in its own write, and
+        // the held proof is what is lost.
+        let landed = SocketAddr::from(([10, 0, 0, 54], 4_514));
+        store
+            .record_address(&peer.peer_id(), landed, NOW)
+            .map_err(|error| error.to_string())?;
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        match store.record_address(&peer.peer_id(), landed, NOW.plus(Duration::from_secs(10))) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        drop(held);
+        store
+            .forget_address(&peer.peer_id(), landed, NOW.plus(Duration::from_secs(20)))
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the landed disproof")?;
+        if !record.disproved().contains(&landed) || record.addresses().contains(&landed) {
+            return Err(format!(
+                "a disproof that is the newer news did not win over the held proof of {landed}"
+            ));
+        }
+        // Two facts of one whole second are neither newer than the other, so the record keeps the
+        // one written last: a disproof written after a proof of the same moment removes the
+        // address, and a proof written after a disproof of the same moment brings it back.
+        let tied = SocketAddr::from(([10, 0, 0, 52], 4_512));
+        store
+            .record_address(&peer.peer_id(), tied, NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .forget_address(&peer.peer_id(), tied, NOW)
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the tied disproof")?;
+        if !record.disproved().contains(&tied) || record.addresses().contains(&tied) {
+            return Err(format!(
+                "a disproof of {tied} written after a proof of the same moment was not applied"
+            ));
+        }
+        store
+            .record_address(&peer.peer_id(), tied, NOW)
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the tied proof")?;
+        if record.disproved().contains(&tied) || !record.addresses().contains(&tied) {
+            return Err(format!(
+                "a proof of {tied} written after a disproof of the same moment did not bring it back"
+            ));
+        }
+        // A held proof outranks a disproof that arrives later with an older moment. The disproof's
+        // own write lands — the lock is free — so it is the merge that must refuse it, not the hold.
+        let guarded = SocketAddr::from(([10, 0, 0, 55], 4_515));
+        let guarded_at = NOW.plus(Duration::from_secs(30));
+        let older = NOW.plus(Duration::from_secs(25));
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        match store.record_address(&peer.peer_id(), guarded, guarded_at) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        drop(held);
+        store
+            .forget_address(&peer.peer_id(), guarded, older)
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after a disproof older than a held proof")?;
+        if record.disproved().contains(&guarded) || !record.addresses().contains(&guarded) {
+            return Err(format!(
+                "{guarded} proved at {guarded_at} was removed by a disproof of {older} the store \
+                 was holding the proof against"
+            ));
+        }
+        if record.learned_at(guarded) != Some(guarded_at) {
+            return Err(format!(
+                "the held proof of {guarded} landed with the moment {:?}, not {guarded_at}",
+                record.learned_at(guarded)
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The address facts held in memory waiting for a write are bounded, not by the peers a machine
+/// knows: a fact about one peer beyond [`MAX_HELD_PEERS`] is dropped rather than held, and no more
+/// than [`MAX_REMEMBERED_ADDRESSES`] facts about one peer are kept, so a machine that keeps meeting
+/// wrong keys cannot grow that memory without limit.
+///
+/// The cost of a dropped fact is stated in [`MAX_HELD_PEERS`]: a lost disproof is one dial that
+/// meets the wrong key again — the address stays one a dial reads — while a lost proof leaves
+/// the record's older moment in place, so a disproof newer than that moment can still remove an
+/// address the machine had since proved. The case fills the bound with one fact each while another
+/// writer holds the lock, then asks for one more of each kind: everything within the bound is
+/// carried by the next write of that peer's record and read back from the file by a store opened
+/// afresh, the fact beyond it is not, and the dropped proof's address is then removed by a disproof
+/// the record would have refused if the proof had been held. It also fills one peer's list beyond
+/// [`MAX_REMEMBERED_ADDRESSES`] while the lock is held, and the fact held first is the one that
+/// goes.
+pub(crate) fn a_fact_beyond_the_held_bound_is_dropped() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        let mut peers = Vec::new();
+        for _ in 0..=MAX_HELD_PEERS {
+            peers.push(sim.machine().map_err(io_error)?);
+        }
+        let address = |index: usize| SocketAddr::from(([10, 0, 1, 1], 4_600 + index as u16));
+        let learned = |index: usize| SocketAddr::from(([10, 0, 2, 1], 4_700 + index as u16));
+        // The fact that ends up beyond the bound in this round is a disproof of an address the
+        // record remembers, so the case can show that dropping it leaves the address one a dial
+        // reads.
+        store
+            .record_address(
+                &peers[MAX_HELD_PEERS].peer_id(),
+                address(MAX_HELD_PEERS),
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        // Every disproof meets the lock another writer holds, so each one is held rather than
+        // written — up to the bound.
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        for (index, peer) in peers.iter().enumerate() {
+            // A proof for one peer and a disproof for the rest: the bound holds either kind of
+            // fact.
+            let written = if index == 0 {
+                store.record_address(&peer.peer_id(), address(index), NOW)
+            } else {
+                store.forget_address(&peer.peer_id(), address(index), NOW)
+            };
+            match written {
+                Err(RecordError::Busy { .. }) => {}
+                other => return Err(format!("a held record lock answers {other:?}")),
+            }
+        }
+        drop(held);
+        // The next write of each record lands what is held for it: every peer within the bound,
+        // and none beyond it.
+        for (index, peer) in peers.iter().enumerate() {
+            // A handshake at another address: it lands whatever the record holds without proving
+            // the address that met the wrong key.
+            store
+                .record_address(&peer.peer_id(), learned(index), NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        // Durability: see `Machine::reopen_records` — every fact within the bound is in the file,
+        // the one beyond it is not.
+        let reopened = machine.reopen_records()?;
+        for (index, peer) in peers.iter().enumerate() {
+            let record = reopened
+                .get(&peer.peer_id())
+                .ok_or("the record written for a peer is not in the file")?;
+            if index == 0 {
+                // The proof: in the list a dial reads, with the moment it was learned at.
+                if !record.addresses().contains(&address(index))
+                    || record.learned_at(address(index)) != Some(NOW)
+                {
+                    return Err(format!(
+                        "a store opened afresh does not read the held proof of {} from the file",
+                        address(index)
+                    ));
+                }
+            } else if index < MAX_HELD_PEERS {
+                if !record.disproved().contains(&address(index)) {
+                    return Err(format!(
+                        "a store opened afresh does not read the held disproof of {} from the file",
+                        address(index)
+                    ));
+                }
+            } else if !record.addresses().contains(&address(index))
+                || record.disproved().contains(&address(index))
+            {
+                return Err(format!(
+                    "a store opened afresh does not read {} as proved: the disproof of it dropped \
+                     at the bound of {MAX_HELD_PEERS} peers was applied",
+                    address(index)
+                ));
+            }
+        }
+        // The per-peer bound: more facts about one peer than that peer may hold, and the one held
+        // first is the one that goes.
+        let crowded = sim.machine().map_err(io_error)?;
+        let crowd = |index: usize| SocketAddr::from(([10, 0, 5, 1], 5_000 + index as u16));
+        store
+            .record_pairing(&crowded.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        for index in 0..=MAX_REMEMBERED_ADDRESSES {
+            match store.record_address(&crowded.peer_id(), crowd(index), NOW) {
+                Err(RecordError::Busy { .. }) => {}
+                other => return Err(format!("a held record lock answers {other:?}")),
+            }
+        }
+        drop(held);
+        // A write that carries what is held without proving anything itself.
+        store
+            .record_failure(&crowded.peer_id())
+            .map_err(|error| error.to_string())?;
+        // Durability again: the four kept facts are in the file, and the one that went is not.
+        let fresh = machine.reopen_records()?;
+        let record = fresh
+            .get(&crowded.peer_id())
+            .ok_or("the record of the peer with more facts than it may hold is not in the file")?;
+        if record.addresses().contains(&crowd(0)) {
+            return Err(format!(
+                "a store opened afresh reads {}: the fact held first was kept beyond the \
+                 {MAX_REMEMBERED_ADDRESSES} facts a peer may hold",
+                crowd(0)
+            ));
+        }
+        for index in 1..=MAX_REMEMBERED_ADDRESSES {
+            if !record.addresses().contains(&crowd(index)) {
+                return Err(format!(
+                    "a store opened afresh does not read {}: the fact held within the per-peer \
+                     bound was lost",
+                    crowd(index)
+                ));
+            }
+        }
+        // The proof half, which is the one whose loss can remove a working address. A record holds
+        // `worked` proved at `NOW`; a later proof of it is attempted while the bound is full, so it
+        // is dropped and the record keeps the older moment.
+        let proof_peer = sim.machine().map_err(io_error)?;
+        let worked = SocketAddr::from(([10, 0, 3, 1], 4_800));
+        store
+            .record_pairing(&proof_peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .record_address(&proof_peer.peer_id(), worked, NOW)
+            .map_err(|error| error.to_string())?;
+        let proved_later = NOW.plus(Duration::from_secs(10));
+        let disproof_between = NOW.plus(Duration::from_secs(5));
+        let another = |index: usize| SocketAddr::from(([10, 0, 4, 1], 4_900 + index as u16));
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        for (index, peer) in peers.iter().take(MAX_HELD_PEERS).enumerate() {
+            match store.record_address(&peer.peer_id(), another(index), NOW) {
+                Err(RecordError::Busy { .. }) => {}
+                other => return Err(format!("a held record lock answers {other:?}")),
+            }
+        }
+        match store.record_address(&proof_peer.peer_id(), worked, proved_later) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        drop(held);
+        let record = store
+            .reread(&proof_peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record of the peer whose proof was dropped is gone")?;
+        if record.learned_at(worked) != Some(NOW) {
+            return Err(format!(
+                "a proof of {worked} beyond the bound of {MAX_HELD_PEERS} peers was held: its \
+                 moment reads {:?}",
+                record.learned_at(worked)
+            ));
+        }
+        // The cost: a disproof newer than the moment the record kept removes an address this
+        // machine had since proved. Had the proof been held, the merge would have refused it.
+        store
+            .forget_address(&proof_peer.peer_id(), worked, disproof_between)
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&proof_peer.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record of the peer whose proof was dropped is gone")?;
+        if !record.disproved().contains(&worked) || record.addresses().contains(&worked) {
+            return Err(format!(
+                "a disproof of {worked} at {disproof_between} did not remove the address, so the \
+                 proof dropped at {proved_later} cost nothing"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// An address a record holds in both lists — what an older build's rewrite leaves, because it
+/// prepends to the address list and carries the disproved one forward as a field it does not know
+/// — is read as disproved alone, so the list a dial reads never holds it.
+pub(crate) fn a_disproved_address_a_record_holds_twice_is_not_dialled() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let address = SocketAddr::from(([10, 0, 0, 41], 4_411));
+        let store = machine.records();
+        store
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .record_address(&peer.peer_id(), address, NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .forget_address(&peer.peer_id(), address, NOW.plus(Duration::from_secs(1)))
+            .map_err(|error| error.to_string())?;
+        // The rewrite an older build makes: the single-address field names the address again,
+        // while the disproved list, a field it does not know, is carried forward as it stands.
+        let storage = machine.storage();
+        let mut bytes = storage.read_record(&peer.peer_id()).map_err(io_error)?;
+        bytes.extend_from_slice(&[0x03, 0x00, 0x07, 4]);
+        bytes.extend_from_slice(&[10, 0, 0, 41]);
+        bytes.extend_from_slice(&4_411u16.to_be_bytes());
+        storage
+            .write_record(&peer.peer_id(), &bytes)
+            .map_err(io_error)?;
+
+        let store = machine.reopen_records()?;
+        let record = store
+            .get(&peer.peer_id())
+            .ok_or("a record holding one address twice was not read")?;
+        if record.addresses().contains(&address) {
+            return Err(format!(
+                "{address} is in the list a dial reads and in the list of addresses that proved \
+                 another machine's key"
+            ));
+        }
+        if !record.disproved().contains(&address) {
+            return Err("the disproved address was lost".to_owned());
+        }
+        // A write of this build's keeps them apart, so the re-seat does not survive one.
+        store
+            .record_address(
+                &peer.peer_id(),
+                SocketAddr::from(([10, 0, 0, 42], 4_412)),
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let record = store.get(&peer.peer_id()).ok_or("the record vanished")?;
+        if record.addresses().contains(&address) {
+            return Err("a rewrite put the disproved address back".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A disproved address is remembered, survives a reopen, is removed by a completed handshake
+/// at it, and does not by itself keep a record's file.
+pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let address = SocketAddr::from(([10, 0, 0, 21], 4221));
+        let store = machine.records();
+        store
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .record_address(&peer.peer_id(), address, NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .forget_address(&peer.peer_id(), address, NOW.plus(Duration::from_secs(1)))
+            .map_err(|error| error.to_string())?;
+        let record = store.get(&peer.peer_id()).ok_or("the record vanished")?;
+        if record.addresses().contains(&address) {
+            return Err("a disproved address is still dialled".to_owned());
+        }
+        if !record.disproved().contains(&address) {
+            return Err("a disproved address was not remembered".to_owned());
+        }
+        // The fact is the file's, so a restart keeps it.
+        let store = machine.reopen_records()?;
+        let record = store
+            .get(&peer.peer_id())
+            .ok_or("the record did not survive")?;
+        if !record.disproved().contains(&address) {
+            return Err("the disproved address did not survive a reopen".to_owned());
+        }
+        // A completed handshake at the address makes it somebody's again.
+        store
+            .record_address(&peer.peer_id(), address, NOW)
+            .map_err(|error| error.to_string())?;
+        let record = store.get(&peer.peer_id()).ok_or("the record vanished")?;
+        if record.disproved().contains(&address) {
+            return Err("a handshake at a disproved address kept it disproved".to_owned());
+        }
+        if record.last_address() != Some(address) {
+            return Err("a handshake at a disproved address was not remembered".to_owned());
+        }
+        // A record holding only disproved addresses is still nothing to keep.
+        let stranger = sim.machine().map_err(io_error)?;
+        store
+            .begin_attempt(&stranger.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .forget_address(&stranger.peer_id(), address, NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .prune_expired(NOW.plus(Duration::from_mins(15)))
+            .map_err(|error| error.to_string())?;
+        if machine
+            .storage()
+            .record_exists(&stranger.peer_id())
+            .map_err(io_error)?
+        {
+            return Err("a record holding only disproved addresses kept its file".to_owned());
+        }
+        // Nothing at all is named by that peer: the records' lock is one file for the directory,
+        // so a ceremony with a stranger leaves no lock file of its own behind either.
+        if machine
+            .storage()
+            .names_record_file(&stranger.peer_id())
+            .map_err(io_error)?
+        {
+            return Err(
+                "a record holding only disproved addresses kept a file beside it".to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// A remembered address carries the moment it last answered, an older build's record reads as
+/// an unknown age rather than a lie, a moment for an address the list no longer holds is
+/// dropped, an unknown tag survives a rewrite, and a proof strictly older than the address's own
+/// moment changes nothing at all.
+pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let address = SocketAddr::from(([10, 0, 0, 11], 4111));
+        let learned = NOW.plus(Duration::from_secs(30));
+        let store = machine.records();
+        store
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .record_address(&peer.peer_id(), address, learned)
+            .map_err(|error| error.to_string())?;
+        let store = machine.reopen_records()?;
+        let record = store
+            .get(&peer.peer_id())
+            .ok_or("the record did not survive the store")?;
+        if record.learned_at(address) != Some(learned) {
+            return Err(format!(
+                "the moment reads {:?}, not the one the handshake proved",
+                record.learned_at(address)
+            ));
+        }
+        if record
+            .learned_at(SocketAddr::from(([10, 0, 0, 12], 4112)))
+            .is_some()
+        {
+            return Err("an address the record does not hold has a moment".to_owned());
+        }
+        // An older build's record: the key and the two address fields, and no moment tag.
+        let older = SocketAddr::from(([10, 0, 0, 13], 4113));
+        let mut bytes = b"mahbot-peer-record".to_vec();
+        bytes.push(1);
+        record_field(&mut bytes, 0x01, peer.peer_id().as_bytes());
+        record_field(&mut bytes, 0x03, &address_bytes(older));
+        let mut list = vec![1];
+        list.extend_from_slice(&address_bytes(older));
+        record_field(&mut bytes, 0x0c, &list);
+        machine
+            .storage()
+            .write_record(&peer.peer_id(), &bytes)
+            .map_err(io_error)?;
+        let store = machine.reopen_records()?;
+        let record = store
+            .get(&peer.peer_id())
+            .ok_or("an older build's record was not read")?;
+        if record.last_address() != Some(older) {
+            return Err("an older build's address was not read".to_owned());
+        }
+        if record.learned_at(older).is_some() {
+            return Err("an older build's record invented a moment".to_owned());
+        }
+        // A moment whose address the composed list does not hold is dropped on read, and an
+        // unknown tag is kept through a rewrite this build makes.
+        let stranger = SocketAddr::from(([10, 0, 0, 14], 4114));
+        let mut moments = vec![1];
+        moments.extend_from_slice(&address_bytes(stranger));
+        moments.extend_from_slice(&learned.unix_seconds().to_be_bytes());
+        record_field(&mut bytes, 0x0d, &moments);
+        record_field(&mut bytes, 0x7f, &[0xde, 0xad, 0xbe]);
+        machine
+            .storage()
+            .write_record(&peer.peer_id(), &bytes)
+            .map_err(io_error)?;
+        let store = machine.reopen_records()?;
+        let record = store
+            .get(&peer.peer_id())
+            .ok_or("the crafted record was not read")?;
+        if record.learned_at(stranger).is_some() {
+            return Err("a moment for an address not in the list was kept".to_owned());
+        }
+        store
+            .record_address(&peer.peer_id(), address, learned)
+            .map_err(|error| error.to_string())?;
+        let rewritten = machine
+            .storage()
+            .read_record(&peer.peer_id())
+            .map_err(io_error)?;
+        if !rewritten
+            .windows(3)
+            .any(|window| window == [0xde, 0xad, 0xbe])
+        {
+            return Err("a rewrite dropped a field this build does not know".to_owned());
+        }
+        // A proof strictly older than the address's own recorded moment changes nothing at all, not
+        // even the head of the list: the record keeps the newer moment and the order it had.
+        let newer = SocketAddr::from(([10, 0, 0, 15], 4115));
+        store
+            .record_address(
+                &peer.peer_id(),
+                newer,
+                learned.plus(Duration::from_secs(10)),
+            )
+            .map_err(|error| error.to_string())?;
+        store
+            .record_address(&peer.peer_id(), address, NOW)
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .get(&peer.peer_id())
+            .ok_or("the record vanished after an older proof")?;
+        if record.last_address() != Some(newer) {
+            return Err(format!(
+                "a proof older than the address's own moment moved the head of the list to {:?}",
+                record.last_address()
+            ));
+        }
+        if record.learned_at(address) != Some(learned) {
+            return Err(format!(
+                "a proof older than the address's own moment moved its moment to {:?}",
+                record.learned_at(address)
+            ));
         }
         Ok(())
     })
@@ -556,6 +1544,7 @@ pub(crate) fn peer_record_reads_unknown_fields() -> Result<(), String> {
             .record_address(
                 &peer.peer_id(),
                 std::net::SocketAddr::from(([10, 0, 0, 1], 1)),
+                NOW,
             )
             .map_err(|error| error.to_string())?;
         let rewritten = storage.read_record(&peer.peer_id()).map_err(io_error)?;
@@ -589,6 +1578,7 @@ pub(crate) fn peer_record_never_unpairs() -> Result<(), String> {
             .record_address(
                 &peer.peer_id(),
                 std::net::SocketAddr::from(([10, 0, 0, 2], 2)),
+                NOW,
             )
             .map_err(|error| error.to_string())?;
         store
@@ -621,7 +1611,7 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
         store
-            .record_address(&peer.peer_id(), peer.addr())
+            .record_address(&peer.peer_id(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
         // An unfinished attempt is recorded with its expiry, so the restart has one
         // more fact to keep.
@@ -998,6 +1988,7 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         let manager = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             None,
             sim.clock().runtime(),
             &left.transport,
@@ -1926,6 +2917,7 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
         match store.record_address(
             &peer.peer_id(),
             std::net::SocketAddr::from(([10, 0, 0, 1], 1)),
+            NOW,
         ) {
             Err(RecordError::TooLarge { .. }) => {}
             other => return Err(format!("an oversized write reads {other:?}")),

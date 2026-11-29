@@ -5,14 +5,14 @@
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::peer::{
-    ActionError, ActionId, ActionKind, ConnectFailure, Connections, KEEPER_SETTLE, ManagerError,
-    NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,
-    RecordStore, Recovery, Registration, Rights, Started, StopCause, TRUST_POLL, VANISH_BOUND,
-    Vanish,
+    ADDRESS_FRESH, ActionError, ActionId, ActionKind, ConnectFailure, Connections, KEEPER_SETTLE,
+    ManagerError, Moment, NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP,
+    RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore, Recovery, Registration, Rights, Started,
+    StopCause, TRUST_POLL, Timestamp, VANISH_BOUND, Vanish,
 };
 use mahbot_peers::tls::PeerPolicy;
 
@@ -25,7 +25,8 @@ use crate::sim::Sim;
 use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
-    BUDGET, carries, io_error, keep_findable, pair, round_trip, spawn_keeper, within,
+    BUDGET, carries, counted_dial, io_error, keep_findable, pair, round_trip, socket, spawn_keeper,
+    within,
 };
 
 /// A machine's manager, its endpoint and the accept loop the case spawned.
@@ -45,13 +46,20 @@ impl Managed {
         machine: &Machine,
         store: &RecordStore,
     ) -> Result<Self, String> {
-        Self::start_over(sim.clock().runtime(), beacon, machine, store)
+        Self::start_over(
+            sim.clock().runtime(),
+            crate::messages::manager_moment(sim),
+            beacon,
+            machine,
+            store,
+        )
     }
 
     /// The same manager over a runtime the caller names: a case that has to make the manager's
     /// own reader unable to run hands in a runtime that drops the tasks spawned through it.
     pub(super) fn start_over(
         runtime: Arc<dyn quinn::Runtime>,
+        moment: Arc<dyn Moment>,
         beacon: &TestBeacon,
         machine: &Machine,
         store: &RecordStore,
@@ -61,6 +69,7 @@ impl Managed {
             Connections::new(
                 &machine.identity,
                 store.clone(),
+                moment,
                 Some(beacon.client(machine)?),
                 runtime,
                 &machine.transport,
@@ -170,7 +179,7 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
         // cannot pass on what the pairing wrote: only the accept can correct it.
         let wrong = sim.link().alloc_addr();
         right_store
-            .record_address(&left.peer_id(), wrong)
+            .record_address(&left.peer_id(), wrong, NOW)
             .map_err(|error| error.to_string())?;
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -300,7 +309,7 @@ pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
         left_store
-            .record_address(&peer.peer_id(), silent_addr)
+            .record_address(&peer.peer_id(), silent_addr, NOW)
             .map_err(|error| error.to_string())?;
         let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
         let failure = within(
@@ -348,6 +357,7 @@ pub(crate) fn failures_are_distinct() -> Result<(), String> {
         let manager = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             Some(beacon.client(&left)?),
             sim.clock().runtime(),
             &left.transport,
@@ -364,6 +374,7 @@ pub(crate) fn failures_are_distinct() -> Result<(), String> {
         let dead_manager = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             Some(dead_beacon.client(&left)?),
             sim.clock().runtime(),
             &left.transport,
@@ -445,6 +456,7 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
             match Connections::new(
                 &machine.identity,
                 store.clone(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &transport,
@@ -475,6 +487,7 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
             match Connections::new(
                 &machine.identity,
                 store.clone(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &transport,
@@ -503,6 +516,7 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
         Connections::new(
             &machine.identity,
             store,
+            crate::messages::manager_moment(&sim),
             None,
             sim.clock().runtime(),
             &transport,
@@ -816,7 +830,7 @@ pub(crate) fn tie_break_drop_records_no_address() -> Result<(), String> {
         // the address is a hint, not a promise.
         let sentinel = SocketAddr::from(([10, 9, 9, 9], 1));
         large_store
-            .record_address(&small.peer_id(), sentinel)
+            .record_address(&small.peer_id(), sentinel, NOW)
             .map_err(|error| error.to_string())?;
         // The larger dials the smaller. Its handshake completes and loses the tie-break to the
         // connection the smaller started.
@@ -895,7 +909,7 @@ pub(crate) fn reconnect_cause_names_the_remembered_address() -> Result<(), Strin
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
         left_store
-            .record_address(&peer.peer_id(), silent_addr)
+            .record_address(&peer.peer_id(), silent_addr, NOW)
             .map_err(|error| error.to_string())?;
         let endpoint = left.endpoint().map_err(|error| error.to_string())?;
         // No beacon at all: the remembered address was tried, and the failure must
@@ -903,6 +917,7 @@ pub(crate) fn reconnect_cause_names_the_remembered_address() -> Result<(), Strin
         let manager = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             None,
             sim.clock().runtime(),
             &left.transport,
@@ -1015,7 +1030,7 @@ pub(crate) fn machine_restarts_over_the_same_root() -> Result<(), String> {
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
         store
-            .record_address(&peer.peer_id(), peer.addr())
+            .record_address(&peer.peer_id(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
         let second = machine.restart().await?;
         if machine.root_id() != root {
@@ -1198,7 +1213,7 @@ pub(crate) fn connect_with_tries_the_hint_first() -> Result<(), String> {
         // where the peer is now.
         let stale = sim.machine().map_err(io_error)?.addr();
         left_store
-            .record_address(&right.peer_id(), stale)
+            .record_address(&right.peer_id(), stale, NOW)
             .map_err(|error| error.to_string())?;
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         // No beacon on the dialing side: only the hint can make this work.
@@ -1206,6 +1221,7 @@ pub(crate) fn connect_with_tries_the_hint_first() -> Result<(), String> {
         let manager = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             None,
             sim.clock().runtime(),
             &left.transport,
@@ -1253,6 +1269,7 @@ pub(crate) fn closed_pair_is_not_trusted() -> Result<(), String> {
         let manager = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             None,
             sim.clock().runtime(),
             &left.transport,
@@ -1307,6 +1324,7 @@ pub(crate) fn an_unreadable_record_is_not_an_unpaired_machine() -> Result<(), St
         let manager = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             None,
             sim.clock().runtime(),
             &left.transport,
@@ -1654,8 +1672,13 @@ pub(crate) fn an_unmeasured_silence_is_not_concluded() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
-        let managed_left =
-            Managed::start_over(sim.clock().quiet_runtime(), &beacon, &left, &left_store)?;
+        let managed_left = Managed::start_over(
+            sim.clock().quiet_runtime(),
+            crate::messages::manager_moment(&sim),
+            &beacon,
+            &left,
+            &left_store,
+        )?;
         let keeper = spawn_keeper(&managed_left, &right);
         let first = wait_connected(&sim, &managed_left.connections, &right.peer_id(), None).await?;
         // The reader this manager started has not been heard from, so nothing here measures
@@ -1824,7 +1847,7 @@ pub(crate) fn keeper_bounds_a_peer_that_keeps_closing() -> Result<(), String> {
             ));
         }
         match last {
-            ConnectFailure::NoDirectPath { peer, cause, .. } if *peer == right.fingerprint() => {
+            ConnectFailure::Ended { peer, cause, .. } if *peer == right.fingerprint() => {
                 if cause.is_empty() {
                     return Err("the failure names no cause for the last close".to_owned());
                 }
@@ -2241,7 +2264,7 @@ fn pair_records(left: &Machine, right: &Machine) -> Result<RecordStore, String> 
             .record_pairing(&peer, NOW)
             .map_err(|error| error.to_string())?;
         store
-            .record_address(&peer, address)
+            .record_address(&peer, address, NOW)
             .map_err(|error| error.to_string())?;
     }
     Ok(left_store)
@@ -2490,23 +2513,24 @@ pub(crate) fn keeper_redials_a_used_connection() -> Result<(), String> {
 }
 
 /// A connection the pair got to use restarts the episode, so ordinary churn never adds up
-/// to the slow state: six closes across two settled connections are re-dialled inside the
+/// to the slow state: six closes across two used connections are re-dialled inside the
 /// settle window and the pair never reads an episode used up.
 ///
-/// The run is longer than one episode: two closes, a connection the peer keeps past
-/// [`KEEPER_SETTLE`], two more closes, another settled connection, and two closes again —
-/// six strikes, which is [`RECOVERY_DIALS`]. A keeper that counted them in a row would use
-/// the episode up at the sixth and wait [`RECOVERY_RECHECK`] before dialling again; this case
-/// therefore fails if the pair ever reads an episode used up, or if a close is not followed by
-/// a live connection well inside the re-check.
+/// The run is longer than one episode: two closes, a connection the pair carries traffic on, two
+/// more closes, another connection the pair carries on, and two closes again — six strikes, which
+/// is [`RECOVERY_DIALS`]. A keeper that counted them in a row would use the episode up at the
+/// sixth and wait [`RECOVERY_RECHECK`] before dialling again; this case therefore fails if the
+/// pair ever reads an episode used up, or if a close is not followed by a live connection well
+/// inside the re-check.
 pub(crate) fn keeper_resets_after_a_settled_connection() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (left, right, left_store, _) = paired_machines(&sim)?;
         // Six of the eight connections are closed a second after the peer takes them —
-        // inside the settle window, so each is a strike — and the third and sixth are kept
-        // past the window, so the pair got to use them and the episode starts over.
+        // inside the settle window, so each is a strike — and the third and sixth are kept past
+        // the window while the pair writes a stream on them, so the pair got to use those two and
+        // the episode starts over.
         let (closer, accepted) = closing_peer(&sim, &right, |_, index| {
             if index == 2 || index == 5 {
                 KEEPER_SETTLE + Duration::from_secs(1)
@@ -2523,6 +2547,10 @@ pub(crate) fn keeper_resets_after_a_settled_connection() -> Result<(), String> {
         let mut live_seen = false;
         let mut dark_since: Option<Duration> = None;
         let mut spent = Duration::ZERO;
+        // The two connections the peer keeps are the third and the sixth it takes, and the pair
+        // has to write on them for them to be use: a connection that merely outlived the window is
+        // paced, not settled.
+        let mut carried: Option<usize> = None;
         loop {
             let state = managed_left.connections.recovery(&right.peer_id());
             if matches!(state, Recovery::Exhausted { .. }) {
@@ -2536,6 +2564,18 @@ pub(crate) fn keeper_resets_after_a_settled_connection() -> Result<(), String> {
                 dark_since = None;
             } else if live_seen && dark_since.is_none() {
                 dark_since = Some(spent);
+            }
+            let taken = accepted.load(Ordering::SeqCst);
+            if (taken == 3 || taken == 6)
+                && carried != Some(taken)
+                && let Some(traffic) = managed_left.connections.traffic(&right.peer_id())
+                && traffic.exchange_done()
+            {
+                carried = Some(taken);
+                let connection = traffic.connection().clone();
+                tokio::spawn(async move {
+                    let _ = carries(&connection).await;
+                });
             }
             if let Some(since) = dark_since
                 && spent - since > allowance
@@ -2859,7 +2899,7 @@ pub(crate) fn a_second_keeper_does_not_restart_the_episode() -> Result<(), Strin
         // dial that is already spending one of its numbers.
         drive_until(&sim, Duration::from_secs(600), || {
             match managed_left.connections.recovery(&right.peer_id()) {
-                Recovery::Dialling { dial: reached } if reached > dial => {
+                Recovery::Dialling { dial: reached, .. } if reached > dial => {
                     dial = reached;
                     Ok(())
                 }
@@ -2897,7 +2937,7 @@ pub(crate) fn a_second_keeper_does_not_restart_the_episode() -> Result<(), Strin
             sim.clock().advance(SAMPLE).await;
             tokio::task::yield_now().await;
             let now = match managed_left.connections.recovery(&right.peer_id()) {
-                Recovery::Dialling { dial }
+                Recovery::Dialling { dial, .. }
                 | Recovery::Waiting { dial, .. }
                 | Recovery::Exhausted { dials: dial, .. } => dial,
                 _ => continue,
@@ -3076,7 +3116,7 @@ pub(crate) fn a_vanished_peer_is_noticed_within_the_bound() -> Result<(), String
         // A silence is a redial, not a failure counted against the pair: the episode is
         // not used up and the dial count is the one the redial is, not a run of strikes.
         let dial = match &state {
-            Recovery::Waiting { dial, .. } | Recovery::Dialling { dial } => *dial,
+            Recovery::Waiting { dial, .. } | Recovery::Dialling { dial, .. } => *dial,
             Recovery::Exhausted { dials, .. } => {
                 sim.link().resume(right.addr());
                 sim.link().resume(left.addr());
@@ -3115,8 +3155,9 @@ pub(crate) fn a_vanished_peer_is_noticed_within_the_bound() -> Result<(), String
 /// side sends arrives, and the connection ends from that silence — the transport's own timeout,
 /// or the keeper's reading of the peer's life, whichever notices first — inside the peer's
 /// shorter timeout and before this machine's own 30 s could have fired.
-/// A timeout is a peer that went quiet, not a dial that produced nothing, so the keeper
-/// re-dials at once and the pair comes back with nobody acting.
+/// A timeout is a peer that went quiet, not a dial that produced nothing, so no dial of the
+/// episode is counted against the pair; the redial waits the first stall gap and the pair comes
+/// back with nobody acting.
 pub(crate) fn a_shorter_peer_timeout_is_not_a_strike() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -3178,7 +3219,7 @@ pub(crate) fn a_shorter_peer_timeout_is_not_a_strike() -> Result<(), String> {
         }
         // Not a strike: the episode is not used up, and the count is the redial's.
         let dial = match &state {
-            Recovery::Waiting { dial, .. } | Recovery::Dialling { dial } => *dial,
+            Recovery::Waiting { dial, .. } | Recovery::Dialling { dial, .. } => *dial,
             Recovery::Exhausted { dials, .. } => {
                 sim.link().resume(right.addr());
                 sim.link().resume(left.addr());
@@ -3272,8 +3313,8 @@ pub(crate) fn a_silent_pair_without_a_keep_alive_is_noticed_within_the_bound() -
         let first = wait_connected(&sim, &managed_left.connections, &right.peer_id(), None).await?;
         // Neither machine says anything: the pair is quiet, as one behind an expired NAT
         // mapping is, and nothing but the transport's own timeout can notice. The keeper
-        // re-dials at once when it does, so the signal is the first connection ending rather
-        // than the pair being down.
+        // re-dials when it does — the loss is the first stall, one gap later, and not a strike —
+        // so the signal is the first connection ending rather than the pair being down.
         let mut spent = Duration::ZERO;
         loop {
             if first.close_reason().is_some() {
@@ -3562,10 +3603,12 @@ pub(crate) fn a_burst_of_stalled_handshakes_is_accepted() -> Result<(), String> 
 
 /// A record the operating system cannot read defers the dial, and does not end the pair.
 ///
-/// The records directory is replaced by a regular file, so every record read under this root
-/// fails the way an operating-system fault does — the bytes are not seen at all, rather than a
-/// file being refused. The manager classifies the fault as one that may pass, and the answer it
-/// reports is [`ConnectFailure::Deferred`] rather than a record that is insecure or malformed.
+/// The records directory is replaced by an empty directory no account may enter, so every record
+/// read under this root fails the way an operating-system fault does — the bytes are not seen at
+/// all, rather than a file being refused. The manager classifies the fault as one that may pass,
+/// and the answer it reports is [`ConnectFailure::Deferred`] rather than a record that is insecure
+/// or malformed.
+///
 /// Nothing is decided about the peer — the file is one a person must repair, and until they do
 /// the dial is deferred by one keeper round. The keeper therefore keeps running, the dial count
 /// does not advance (a deferred dial is not counted, so a fault that lasts an hour does not use
@@ -3754,15 +3797,15 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
 
 /// The same record fault while a connection is up is a deferral, not a refusal.
 ///
-/// The records directory is replaced by a regular file, so every record read fails the way an
-/// operating-system fault does on a unix host, and the left's keeper asks it every round. A dial a
-/// caller asks for anyway is answered [`ConnectFailure::Deferred`] naming the record, and that
-/// answer tears nothing down: the pair still holds the same connection. The keeper's own rounds
-/// defer too — nothing is trusted on a file nobody could read, and nothing is torn down for it
-/// either — so the connection stays the one the pair holds and still carries, the state names
-/// no stop, and the keeper goes on asking. A terminal refusal would have closed the connection
-/// and returned `StopCause::NotTrusted`. Once the records directory is back the pair is still
-/// connected and still carries.
+/// The records directory is replaced by an empty directory no account may enter, so every record
+/// read fails the way an operating-system fault does on a unix host, and the left's keeper asks it
+/// every round. A dial a caller asks for anyway is answered [`ConnectFailure::Deferred`] naming
+/// the record, and that answer tears nothing down: the pair still holds the same connection. The
+/// keeper's own rounds defer too — nothing is trusted on a file nobody could read, and nothing is
+/// torn down for it either — so the connection stays the one the pair holds and still carries, the
+/// state names no stop, and the keeper goes on asking. A terminal refusal would have closed the
+/// connection and returned `StopCause::NotTrusted`. Once the records directory is back the pair is
+/// still connected and still carries.
 #[cfg(unix)]
 pub(crate) fn a_transient_record_fault_keeps_the_connection() -> Result<(), String> {
     block_on(async {
@@ -3945,7 +3988,7 @@ pub(crate) fn the_recovery_state_is_readable() -> Result<(), String> {
         let exhausted = loop {
             let state = managed_left.connections.recovery(&right.peer_id());
             match &state {
-                Recovery::Dialling { dial } => {
+                Recovery::Dialling { dial, .. } => {
                     saw_dialling = true;
                     counts.push(*dial);
                 }
@@ -4109,6 +4152,7 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
         let connections = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             None,
             sim.clock().runtime(),
             &left.transport,
@@ -4240,6 +4284,7 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
         let fresh = Connections::new(
             &left.identity,
             left_store.clone(),
+            crate::messages::manager_moment(&sim),
             None,
             sim.clock().runtime(),
             &left.transport,
@@ -4324,6 +4369,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
             Connections::new(
                 &left.identity,
                 left_store.clone(),
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &left.transport,
@@ -4334,6 +4380,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
             Connections::new(
                 &right.identity,
                 right_store,
+                crate::messages::manager_moment(&sim),
                 None,
                 sim.clock().runtime(),
                 &right.transport,
@@ -4448,7 +4495,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
         // one on.
         left.reopen_records()
             .map_err(|error| error.to_string())?
-            .record_address(&right.peer_id(), right.addr())
+            .record_address(&right.peer_id(), right.addr(), NOW)
             .map_err(|error| error.to_string())?;
         sim.clock().advance(TRUST_POLL).await;
         let (state, failure) = left_manager
@@ -4815,7 +4862,7 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
                 .record_pairing(&peer, NOW)
                 .map_err(|error| error.to_string())?;
             store
-                .record_address(&peer, stale)
+                .record_address(&peer, stale, NOW)
                 .map_err(|error| error.to_string())?;
         }
         // The beacon goes away, and both sides lose the connection they held.
@@ -5116,6 +5163,1569 @@ pub(crate) fn presence_returns_after_the_beacon_restarts() -> Result<(), String>
             }
         })
         .await?;
+        Ok(())
+    })
+}
+
+/// A connection that completes, carries nothing and outlives the settle window is paced, not
+/// struck: the wait after each such loss is the growing stall gap — one second, two, four, and so
+/// on until the slow re-check, which it holds from the sixth loss on — the loss adds no dial to
+/// the episode and never uses it up, and the pair comes back by itself once the peer keeps what it
+/// is given.
+///
+/// The far side takes every connection and closes it a second after the window, so every loss is
+/// a connection the pair never used. A peer built with a shorter idle timeout than this machine's
+/// is the same loss one branch over — a timeout — and the wait is the same: this is what keeps an
+/// ordinary quiet drop from becoming a dial at handshake rate.
+pub(crate) fn an_empty_connection_is_paced() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (left, right, left_store, right_store) = paired_machines(&sim)?;
+        // Past the settle window and not a timeout: the connection was the pair's for longer than
+        // the window and still carried nothing.
+        let kept = KEEPER_SETTLE + Duration::from_secs(1);
+        let (closer, _accepted) = closing_peer(&sim, &right, move |_, _| kept)?;
+        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let keeper = spawn_keeper(&managed_left, &right);
+        // The wait after each loss: the first stall gap and each double after it, up to the slow
+        // re-check, which is the cap it holds from then on. Each loss also leaves the episode where
+        // it found it — no dial spent — which is what the count in the state says.
+        let mut expected = RECOVERY_FIRST_GAP;
+        let mut after = sim.clock().now();
+        let mut capped: Option<Duration> = None;
+        for loss in 1..=RECOVERY_DIALS + 1 {
+            let (counted, wait) =
+                stall_wait(&sim, &managed_left.connections, &right.peer_id(), after).await?;
+            if counted != 0 {
+                return Err(format!(
+                    "loss {loss} of a connection that carried nothing left the episode at \
+                     {counted} dials, not at none"
+                ));
+            }
+            match capped {
+                // Past the fifth stall the gap stops doubling and waits the slow re-check.
+                Some(previous) => {
+                    if wait > previous + Duration::from_millis(500)
+                        || wait + Duration::from_millis(500) < previous
+                    {
+                        return Err(format!(
+                            "loss {loss} of a connection that carried nothing waited {wait:?}, not \
+                             the capped {previous:?}"
+                        ));
+                    }
+                }
+                None if loss < RECOVERY_DIALS => {
+                    if wait > expected || wait + Duration::from_millis(500) < expected {
+                        return Err(format!(
+                            "loss {loss} of a connection that carried nothing waited {wait:?}, not \
+                             the {expected:?} stall gap"
+                        ));
+                    }
+                }
+                None => {
+                    // The sixth stall is past the last doubling: the wait is the slow re-check,
+                    // less this machine's spread of at most five seconds and the keeper round that
+                    // noticed the close. A gap that kept doubling would be 32 s here, and one that
+                    // waited past the re-check would show it too, so either is caught.
+                    if wait > RECOVERY_RECHECK || wait + Duration::from_secs(6) < RECOVERY_RECHECK {
+                        return Err(format!(
+                            "loss {loss} of a connection that carried nothing waited {wait:?}, not \
+                             the slow re-check the gap is capped at"
+                        ));
+                    }
+                    capped = Some(wait);
+                }
+            }
+            after = sim.clock().now() + wait;
+            expected = expected.saturating_mul(2);
+        }
+        // Never used up: a stall is not a dial of the episode, so the cap is never reached and the
+        // keeper keeps dialling at the stall's pace.
+        if let Recovery::Exhausted { dials, .. } =
+            managed_left.connections.recovery(&right.peer_id())
+        {
+            return Err(format!(
+                "connections that carried nothing used the episode up after {dials} dials"
+            ));
+        }
+        // The sentence is the pair's, not a refusal: the connection had a path and the pair was
+        // not refused, so nothing may say "no direct path".
+        if let Recovery::Waiting {
+            last: Some(failure),
+            ..
+        } = managed_left.connections.recovery(&right.peer_id())
+        {
+            let sentence = failure.to_string();
+            for needed in ["ended before the pair used it", "not refused"] {
+                if !sentence.contains(needed) {
+                    return Err(format!(
+                        "a quiet connection says {sentence:?}, without {needed:?}"
+                    ));
+                }
+            }
+            if sentence.contains("no direct path") {
+                return Err(format!(
+                    "a pair that had a path is described as having none: {sentence:?}"
+                ));
+            }
+        } else {
+            return Err("the pair does not read as waiting after a quiet connection".to_owned());
+        }
+        if keeper.is_finished() {
+            let end = keeper.await.map_err(|error| error.to_string())?;
+            return Err(format!("the keeper stopped on a quiet peer: {end}"));
+        }
+        // The peer stops closing and keeps what it is given: the pair comes back by itself, with
+        // nobody dialling and no keeper restarted.
+        closer.abort();
+        let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
+        within(&sim, Duration::from_secs(120), async {
+            loop {
+                if managed_left.connections.live(&right.peer_id()).is_some() {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        keeper.abort();
+        Ok(())
+    })
+}
+
+/// A used-up episode whose re-check dial produces a connection the pair never uses stays used up:
+/// the count keeps the cap, the wait is the slow re-check, and the state is never walked back to a
+/// count the pair never had.
+///
+/// The stall axis may delay a dial and never refund one: without this, the re-check dial's stall
+/// subtracts the dial it never spent, the pair reads `5 of 6` after having spent all six, and the
+/// next dial comes after the first stall gap instead of the re-check.
+pub(crate) fn a_used_up_episode_keeps_its_recheck() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (left, right, left_store, _) = paired_machines(&sim)?;
+        // The far side is paired and not running, so every dial reaches nothing and the episode
+        // is used up the ordinary way.
+        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let keeper = spawn_keeper(&managed_left, &right);
+        let Recovery::Exhausted {
+            dials,
+            until: before,
+            ..
+        } = wait_exhausted(&sim, &managed_left.connections, &right.peer_id()).await?
+        else {
+            return Err("the pair never used up its episode".to_owned());
+        };
+        if dials != RECOVERY_DIALS {
+            return Err(format!(
+                "the episode was used up after {dials} dials, not {RECOVERY_DIALS}"
+            ));
+        }
+        // The peer comes up and closes every connection after the settle window: the re-check
+        // dial now produces a connection the pair never uses, which is a stall and not a strike.
+        let kept = KEEPER_SETTLE + Duration::from_secs(1);
+        let (closer, accepted) = closing_peer(&sim, &right, move |_, _| kept)?;
+        let mut spent = Duration::ZERO;
+        loop {
+            let state = managed_left.connections.recovery(&right.peer_id());
+            // The stall axis may delay a dial and never refund one: nothing in this case wakes the
+            // pair or carries on the connection, so the state stays the used-up one and no reading
+            // may name a count below the cap it spent.
+            let counted = match &state {
+                Recovery::Exhausted { dials, .. } => Some(*dials),
+                _ => None,
+            };
+            if let Some(counted) = counted
+                && counted < RECOVERY_DIALS
+            {
+                return Err(format!(
+                    "the re-check of a used-up episode walked its count back to {counted} of \
+                     {RECOVERY_DIALS}"
+                ));
+            }
+            if let Recovery::Exhausted {
+                dials: after,
+                until,
+                last,
+            } = &state
+                && *after == RECOVERY_DIALS
+                && *until > before
+                && matches!(last, ConnectFailure::Ended { .. })
+            {
+                // The moment was stamped where the stall was written — the dial's own moment
+                // plus the keeper's round that noticed the close — so the wait a reader sees is
+                // the slow re-check less a few seconds: the per-machine spread is five seconds
+                // and the detection lag is one round. A stall gap would be one second here, the
+                // first of the run, so a bound of the re-check less ten seconds tells the two
+                // apart.
+                let wait = until.saturating_duration_since(sim.clock().now());
+                if wait > RECOVERY_RECHECK || wait + Duration::from_secs(10) < RECOVERY_RECHECK {
+                    return Err(format!(
+                        "the stall of a used-up episode's re-check left a {wait:?} wait, not the \
+                         {RECOVERY_RECHECK:?} slow re-check stamped at the dial"
+                    ));
+                }
+                break;
+            }
+            if spent > RECOVERY_RECHECK + Duration::from_secs(120) {
+                return Err(format!(
+                    "the re-check dial was never stalled: the pair reads `{state}` after {spent:?}"
+                ));
+            }
+            sim.clock().advance(Duration::from_millis(200)).await;
+            tokio::task::yield_now().await;
+            spent += Duration::from_millis(200);
+        }
+        if accepted.load(Ordering::SeqCst) == 0 {
+            return Err("the re-check dial never reached the peer".to_owned());
+        }
+        if keeper.is_finished() {
+            return Err("the keeper stopped when its re-check dial carried nothing".to_owned());
+        }
+        keeper.abort();
+        closer.abort();
+        Ok(())
+    })
+}
+
+/// A network change never gives an episode's count back: a used-up episode whose re-check dial is
+/// in flight is left used up with its count and its slow re-check, and only a pair with nothing in
+/// flight starts over.
+///
+/// The re-check is one dial of a used-up episode and not a fresh one, so news that this machine's
+/// own address moved must not give the episode's count back: a peer that keeps dropping a
+/// connection would otherwise be dialled at handshake rate every time the product reported a new
+/// network. A dial that was already running when the news arrived is left as it was for the same
+/// reason — its outcome is still coming, and it belongs to the episode that is used up, so the
+/// slow re-check that dial began is kept too. What the news does reach is a pair with nothing in
+/// flight: a used-up episode starts over with no count and no reason behind it, and a mid-episode
+/// wait goes back to its first dial.
+pub(crate) fn a_network_change_does_not_refund_a_used_up_episode() -> Result<(), String> {
+    block_on(async {
+        // The news arrives while the used-up episode's re-check is in flight: the episode stays
+        // used up, with its count and the slow re-check its dial began.
+        {
+            let sim = Sim::new().map_err(io_error)?;
+            let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+            let (left, right, left_store, _) = paired_machines(&sim)?;
+            // The far side is paired and not running, so every dial reaches nothing and the
+            // episode is used up the ordinary way.
+            let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
+            let keeper = spawn_keeper(&managed, &right);
+            let Recovery::Exhausted { dials, until, .. } =
+                wait_exhausted(&sim, &managed.connections, &right.peer_id()).await?
+            else {
+                return Err("the pair never used up its episode".to_owned());
+            };
+            keeper.abort();
+            // Past the slow re-check, so the product's next ask dials at once and the dial is the
+            // one in flight when the news arrives.
+            let wait = until.saturating_duration_since(sim.clock().now());
+            let mut waited = Duration::ZERO;
+            while waited < wait + Duration::from_secs(1) {
+                sim.clock().advance(Duration::from_secs(1)).await;
+                tokio::task::yield_now().await;
+                waited += Duration::from_secs(1);
+            }
+            let connections = Arc::clone(&managed.connections);
+            let endpoint = managed.endpoint.clone();
+            let peer = right.fingerprint();
+            let dial = tokio::spawn(async move { connections.ensure(&endpoint, &peer).await });
+            let mut spent = Duration::ZERO;
+            loop {
+                if matches!(
+                    managed.connections.recovery(&right.peer_id()),
+                    Recovery::Dialling { .. }
+                ) {
+                    break;
+                }
+                if spent > Duration::from_secs(120) {
+                    return Err(format!(
+                        "the re-check dial never began: the pair reads `{}`",
+                        managed.connections.recovery(&right.peer_id())
+                    ));
+                }
+                sim.clock().advance(Duration::from_millis(50)).await;
+                tokio::task::yield_now().await;
+                spent += Duration::from_millis(50);
+            }
+            managed.connections.network_changed();
+            // The dial is dropped as a service that stops is: nobody judges it.
+            dial.abort();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let state = managed.connections.recovery(&right.peer_id());
+            let Recovery::Exhausted {
+                dials: after,
+                until: recheck,
+                ..
+            } = &state
+            else {
+                return Err(format!(
+                    "a network change refunded a used-up episode whose re-check dial was in \
+                     flight: it reads `{state}`"
+                ));
+            };
+            if *after != dials {
+                return Err(format!(
+                    "a network change moved a used-up episode's count from {dials} to {after}"
+                ));
+            }
+            // The moment the dial began is still the pair's: the news did not replace it with the
+            // dial's own outcome, and nothing made it due at once.
+            let kept = recheck.saturating_duration_since(sim.clock().now());
+            if kept < RECOVERY_RECHECK / 2 {
+                return Err(format!(
+                    "a network change left a used-up episode whose re-check dial was in flight \
+                     waiting {kept:?}, not the slow re-check that dial began"
+                ));
+            }
+        }
+        // The news arrives at a used-up episode with nothing in flight: a fresh episode starts at
+        // once, remembering nothing.
+        {
+            let sim = Sim::new().map_err(io_error)?;
+            let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+            let (left, right, left_store, _) = paired_machines(&sim)?;
+            let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
+            let keeper = spawn_keeper(&managed, &right);
+            wait_exhausted(&sim, &managed.connections, &right.peer_id()).await?;
+            // A keeper waiting out the slow re-check has no dial in flight, and `recovery` would
+            // answer `Dialling` if one were.
+            keeper.abort();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let state = managed.connections.recovery(&right.peer_id());
+            if !matches!(state, Recovery::Exhausted { .. }) {
+                return Err(format!(
+                    "a pair with no dial in flight reads `{state}`, not a used-up episode"
+                ));
+            }
+            managed.connections.network_changed();
+            let now = sim.clock().now();
+            match managed.connections.recovery(&right.peer_id()) {
+                Recovery::Waiting {
+                    dial: 0,
+                    last: None,
+                    until,
+                } if until <= now => {}
+                other => {
+                    return Err(format!(
+                        "a network change left a used-up episode with no dial in flight reading \
+                         `{other}`, not a fresh episode due at once"
+                    ));
+                }
+            }
+        }
+        // The news arrives mid-episode with nothing in flight: the wait goes back to the first
+        // dial, and the count it had is not kept.
+        {
+            let sim = Sim::new().map_err(io_error)?;
+            let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+            let (left, right, left_store, _) = paired_machines(&sim)?;
+            let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
+            let keeper = spawn_keeper(&managed, &right);
+            // Two dials of the episode reached nothing: the pair is waiting out the second gap,
+            // and `recovery` would answer `Dialling` if a dial were in flight.
+            wait_count(&sim, &managed.connections, &right.peer_id(), 2).await?;
+            keeper.abort();
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            let state = managed.connections.recovery(&right.peer_id());
+            let Recovery::Waiting { dial: counted, .. } = &state else {
+                return Err(format!(
+                    "a pair mid-episode reads `{state}`, not a wait with no dial in flight"
+                ));
+            };
+            managed.connections.network_changed();
+            let now = sim.clock().now();
+            match managed.connections.recovery(&right.peer_id()) {
+                Recovery::Waiting { dial: 0, until, .. } if until <= now => {}
+                other => {
+                    return Err(format!(
+                        "a network change left a pair that had dialled {counted} times reading \
+                         `{other}`, not a fresh episode due at once"
+                    ));
+                }
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A re-check whose connection dies with nobody judging it still waits the slow re-check.
+///
+/// A product that only asks — a queue calling [`Connections::ensure`] once a round, with no keeper
+/// running — has nobody to judge the connection its dial made. The dial's wait has to run from the
+/// dial and not from its outcome, or the pair dials once more the instant the connection closes
+/// and the slow re-check becomes a dial every settle window.
+pub(crate) fn a_recheck_that_dies_unjudged_still_waits() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (left, right, left_store, _) = paired_machines(&sim)?;
+        // The far side is paired and not running, so every dial reaches nothing and the episode is
+        // used up the ordinary way.
+        let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let keeper = spawn_keeper(&managed, &right);
+        let Recovery::Exhausted { until, .. } =
+            wait_exhausted(&sim, &managed.connections, &right.peer_id()).await?
+        else {
+            return Err("the pair never used up its episode".to_owned());
+        };
+        // The keeper goes: from here on the product only asks, so nobody judges the connection a
+        // re-check dial makes.
+        keeper.abort();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        // The peer comes up and closes every connection after the settle window: the re-check dial
+        // produces a connection nobody judges.
+        let kept = KEEPER_SETTLE + Duration::from_secs(1);
+        let (closer, accepted) = closing_peer(&sim, &right, move |_, _| kept)?;
+        // Past the slow re-check, so the product's next ask is the re-check dial.
+        let wait = until.saturating_duration_since(sim.clock().now());
+        sim.clock().advance(wait + Duration::from_secs(1)).await;
+        let peer = right.fingerprint();
+        // One ask, driven to its answer: the re-check dial, and it produces a connection.
+        let _ = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if accepted.load(Ordering::SeqCst) == 0 {
+            return Err("the re-check dial never reached the peer".to_owned());
+        }
+        // The peer closes the connection after the settle window and nobody judges it: the pair
+        // has to wait out the re-check the dial began.
+        sim.clock().advance(kept + Duration::from_secs(1)).await;
+        let mut spent = Duration::ZERO;
+        let state = loop {
+            if managed.connections.live(&right.peer_id()).is_none() {
+                break managed.connections.recovery(&right.peer_id());
+            }
+            if spent > Duration::from_secs(120) {
+                return Err(format!(
+                    "the peer never closed the connection the re-check dial made: the pair still \
+                     holds it after {spent:?}"
+                ));
+            }
+            sim.clock().advance(Duration::from_millis(200)).await;
+            spent += Duration::from_millis(200);
+        };
+        let Recovery::Exhausted {
+            dials,
+            until: recheck,
+            ..
+        } = &state
+        else {
+            return Err(format!(
+                "a re-check whose connection nobody judged reads `{state}`, not a used-up episode"
+            ));
+        };
+        if *dials != RECOVERY_DIALS {
+            return Err(format!(
+                "a re-check whose connection nobody judged left the episode at {dials} dials, not \
+                 the {RECOVERY_DIALS} the cap has"
+            ));
+        }
+        // The moment the pair names was stamped where the dial began, so what the close leaves is
+        // most of a slow re-check and not a whole one measured from the close: the connection
+        // lived the settle window and a second more, and that much of the re-check is gone.
+        let remaining = recheck.saturating_duration_since(sim.clock().now());
+        if remaining < RECOVERY_RECHECK / 2 || remaining + KEEPER_SETTLE > RECOVERY_RECHECK {
+            return Err(format!(
+                "the connection the re-check dial made died and the pair then waited \
+                 {remaining:?}, not what a slow re-check stamped at the dial has left"
+            ));
+        }
+        // An ask before the re-check passes dials nothing: the wait is the re-check's, not the
+        // close's.
+        let before = accepted.load(Ordering::SeqCst);
+        let _ = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if accepted.load(Ordering::SeqCst) != before {
+            return Err(format!(
+                "an ask before the re-check dialled: the peer had accepted {before} connections \
+                 and has accepted {}",
+                accepted.load(Ordering::SeqCst)
+            ));
+        }
+        // At the moment the pair named, an ask dials: the re-check is what paces a used-up
+        // episode, not the settle window the connection died in.
+        sim.clock()
+            .advance(remaining + Duration::from_secs(1))
+            .await;
+        let _ = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        let after = accepted.load(Ordering::SeqCst);
+        if after <= before {
+            return Err(format!(
+                "an ask after the re-check did not dial: the peer had accepted {before} \
+                 connections and has accepted {after}"
+            ));
+        }
+        // Two dials in all — the re-check and the one its wait allowed — where a dial at the
+        // settle window's rate would have made many more.
+        if after > 2 {
+            return Err(format!(
+                "a used-up episode whose re-check made a connection nobody judged dialled {after} \
+                 times around one re-check, not the two its slow re-check allows"
+            ));
+        }
+        closer.abort();
+        Ok(())
+    })
+}
+
+/// The last dial of a live episode is not the used-up episode's re-check: a pair at its fifth
+/// dial whose sixth dial brings up a connection the peer then drops unused gives that dial back
+/// and waits the stall gap.
+///
+/// The count is what tells the two apart, and it must never jump to the cap for a dial that
+/// produced a connection: a pair reported as having spent six dials that reached nothing, when
+/// the sixth produced the connection the peer closed, is a false number and a slow re-check the
+/// pair did not earn.
+pub(crate) fn the_last_dial_of_a_live_episode_is_not_a_recheck() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (left, right, left_store, _) = paired_machines(&sim)?;
+        // The far side is paired and not running, so the dials of the episode reach nothing.
+        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let keeper = spawn_keeper(&managed_left, &right);
+        let until = wait_count(
+            &sim,
+            &managed_left.connections,
+            &right.peer_id(),
+            RECOVERY_DIALS - 1,
+        )
+        .await?;
+        // The peer comes up and closes every connection after the settle window: the last dial
+        // of the episode now produces a connection the pair never uses.
+        let kept = KEEPER_SETTLE + Duration::from_secs(1);
+        let (closer, accepted) = closing_peer(&sim, &right, move |_, _| kept)?;
+        let mut spent = Duration::ZERO;
+        loop {
+            let state = managed_left.connections.recovery(&right.peer_id());
+            if let Recovery::Waiting {
+                dial,
+                until: wait,
+                last: Some(ConnectFailure::Ended { .. }),
+            } = &state
+                && *wait > until
+            {
+                if *dial != RECOVERY_DIALS - 1 {
+                    return Err(format!(
+                        "a connection the last dial produced left the episode at {dial} dials, \
+                         not the {} it had before that dial",
+                        RECOVERY_DIALS - 1
+                    ));
+                }
+                let gap = wait.saturating_duration_since(sim.clock().now());
+                if gap >= RECOVERY_RECHECK / 2 {
+                    return Err(format!(
+                        "the last dial of a live episode waited {gap:?}, which is the used-up \
+                         episode's slow re-check and not the stall gap"
+                    ));
+                }
+                break;
+            }
+            if spent > RECOVERY_RECHECK + Duration::from_secs(120) {
+                return Err(format!(
+                    "the last dial of a live episode was never stalled: the pair reads \
+                     `{state}` after {spent:?}"
+                ));
+            }
+            sim.clock().advance(Duration::from_millis(200)).await;
+            tokio::task::yield_now().await;
+            spent += Duration::from_millis(200);
+        }
+        if accepted.load(Ordering::SeqCst) == 0 {
+            return Err("the last dial of the episode never reached the peer".to_owned());
+        }
+        if keeper.is_finished() {
+            return Err("the keeper stopped on the last dial of a live episode".to_owned());
+        }
+        keeper.abort();
+        closer.abort();
+        Ok(())
+    })
+}
+
+/// Wait until the pair is waiting with exactly `dial` dials behind it, answering the moment its
+/// next dial is due.
+async fn wait_count(
+    sim: &Sim,
+    connections: &Connections,
+    peer: &PeerId,
+    dial: u32,
+) -> Result<Instant, String> {
+    let mut spent = Duration::ZERO;
+    loop {
+        let state = connections.recovery(peer);
+        if let Recovery::Waiting {
+            dial: counted,
+            until,
+            ..
+        } = state
+            && counted == dial
+        {
+            return Ok(until);
+        }
+        if spent > Duration::from_secs(600) {
+            return Err(format!(
+                "the pair never reached {dial} dials: it reads `{}` after {spent:?}",
+                connections.recovery(peer)
+            ));
+        }
+        sim.clock().advance(Duration::from_millis(200)).await;
+        tokio::task::yield_now().await;
+        spent += Duration::from_millis(200);
+    }
+}
+
+/// The wait the pair names after the next connection that carried nothing, and the episode's count
+/// at that moment, read as soon as the stall is written.
+///
+/// Successive stalls are told apart by their `until` and not by the count: a stall never spends a
+/// dial, so the count is the same after every one of them. The state shows a stall for the length
+/// of the gap that follows it, so the first sample after the loss is within one step of the gap.
+async fn stall_wait(
+    sim: &Sim,
+    connections: &Connections,
+    peer: &PeerId,
+    after: Instant,
+) -> Result<(u32, Duration), String> {
+    let mut spent = Duration::ZERO;
+    loop {
+        if let Recovery::Waiting {
+            dial: counted,
+            until,
+            last: Some(ConnectFailure::Ended { .. }),
+        } = connections.recovery(peer)
+            && until > after
+        {
+            return Ok((counted, until.saturating_duration_since(sim.clock().now())));
+        }
+        if spent > Duration::from_secs(120) {
+            return Err(format!(
+                "no stall after {after:?} within {spent:?}: the pair reads `{}`",
+                connections.recovery(peer)
+            ));
+        }
+        sim.clock().advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+        spent += Duration::from_millis(100);
+    }
+}
+
+/// A pair whose remembered address answers with another machine's key, and whose beacon knows
+/// nothing, is answered `ConnectFailure::Disproved` naming the addresses — on the dial after the
+/// wrong key, and again after the store is reopened, because the fact is durable — and the record
+/// does not offer those addresses to a dial again.
+pub(crate) fn nowhere_left_to_dial_is_its_own_answer() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let impostor = sim.machine().map_err(io_error)?;
+        // The pair, and the address the record remembers is the impostor's — a stale mapping the
+        // peer's network has since given to another machine.
+        left.records()
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        left.records()
+            .record_address(&peer.peer_id(), impostor.addr(), NOW)
+            .map_err(|error| error.to_string())?;
+        // The impostor answers the handshake: this machine admits its key at the endpoint, so only
+        // the key the address proves can say it is not the peer.
+        left.trust(&impostor);
+        // And the impostor admits this machine's key, so the handshake completes and the key it
+        // proves is the only thing that says whose connection it is.
+        impostor.trust(&left);
+        let (closer, accepted) = closing_peer(&sim, &impostor, |_, _| Duration::from_secs(60))?;
+        let left_store = left.records();
+        let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let asked = peer.fingerprint();
+        // The dial that meets the wrong key answers it.
+        let first = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.connect(&managed.endpoint, &asked),
+        )
+        .await?;
+        match &first {
+            Err(ConnectFailure::WrongPeer { address, .. }) if *address == impostor.addr() => {}
+            other => {
+                return Err(format!(
+                    "the address that proved another machine's key was answered {other:?}"
+                ));
+            }
+        }
+        // The dial after it: every address this machine remembered was disproved and the beacon
+        // knows nothing, so the answer is this machine's own state and not the peer's.
+        let second = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.connect(&managed.endpoint, &asked),
+        )
+        .await?;
+        let sentence = match &second {
+            Err(
+                failure @ ConnectFailure::Disproved {
+                    peer: named,
+                    addresses,
+                },
+            ) => {
+                if *named != asked {
+                    return Err(format!("the refusal names {named}, not the peer asked for"));
+                }
+                if addresses != &[impostor.addr()] {
+                    return Err(format!(
+                        "the refusal names {addresses:?}, not the address that proved another \
+                         machine's key"
+                    ));
+                }
+                failure.to_string()
+            }
+            other => {
+                return Err(format!(
+                    "a pair with nowhere left to dial was answered {other:?}, not `Disproved`"
+                ));
+            }
+        };
+        // The sentence is this machine's problem and not the peer's, and it says what brings the
+        // pair back.
+        for needed in [
+            "this machine has nowhere left to dial",
+            "still paired",
+            "does not offer those addresses to a dial again",
+        ] {
+            if !sentence.contains(needed) {
+                return Err(format!("the refusal does not say {needed:?}: {sentence:?}"));
+            }
+        }
+        // The fact is durable: a store reopened over the root and a manager of its own answer the
+        // same, with no dial at all.
+        let reopened = left.reopen_records()?;
+        let manager = Arc::new(
+            Connections::new(
+                &left.identity,
+                reopened,
+                crate::messages::manager_moment(&sim),
+                Some(beacon.client(&left)?),
+                sim.clock().runtime(),
+                &left.transport,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        let third = within(
+            &sim,
+            Duration::from_secs(120),
+            manager.connect(&endpoint, &asked),
+        )
+        .await?;
+        match third {
+            Err(ConnectFailure::Disproved { addresses, .. })
+                if addresses == vec![impostor.addr()] => {}
+            other => {
+                return Err(format!(
+                    "after the store was reopened the pair was answered {other:?}, not the same \
+                     disproved address"
+                ));
+            }
+        }
+        // And the record does not offer the address again: one handshake answered in all, and the
+        // pair is still paired.
+        if accepted.load(Ordering::SeqCst) != 1 {
+            return Err(format!(
+                "the disproved address answered {} handshakes, not one",
+                accepted.load(Ordering::SeqCst)
+            ));
+        }
+        let record = left
+            .reopen_records()?
+            .get(&peer.peer_id())
+            .ok_or("the peer's record vanished")?;
+        if record.withdrawn_at().is_some() || record.attempt().is_some() {
+            return Err("the refusal took the pair with it".to_owned());
+        }
+        closer.abort();
+        Ok(())
+    })
+}
+
+/// A record that remembers an address which proved another machine's key *and* one that is still
+/// this machine's own answers `PeerUnknown`, naming the address it dialled — not `Disproved`,
+/// which would claim this machine has nowhere left to dial while it still has somewhere.
+///
+/// The dial after the wrong key dials the address that is still this machine's, fails at it, and
+/// reports it; the disproved one is gone from the list a dial reads and the record does not offer
+/// it to a dial again.
+pub(crate) fn one_disproved_address_is_not_nowhere_to_dial() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let impostor = sim.machine().map_err(io_error)?;
+        let dead = socket(9_998);
+        // Two remembered addresses: the impostor's, which the first dial disproves, and one
+        // nothing answers, which stays this machine's own.
+        let store = left.records();
+        store
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        for address in [impostor.addr(), dead] {
+            store
+                .record_address(&peer.peer_id(), address, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        left.trust(&impostor);
+        impostor.trust(&left);
+        let (closer, _accepted) = closing_peer(&sim, &impostor, |_, _| Duration::from_secs(60))?;
+        let managed = Managed::start(&sim, &beacon, &left, &store)?;
+        let asked = peer.fingerprint();
+        let first = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.connect(&managed.endpoint, &asked),
+        )
+        .await?;
+        match &first {
+            Err(ConnectFailure::WrongPeer { address, .. }) if *address == impostor.addr() => {}
+            other => {
+                return Err(format!(
+                    "the address that proved another machine's key was answered {other:?}"
+                ));
+            }
+        }
+        let before = sim.link().trace().len();
+        let second = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.connect(&managed.endpoint, &asked),
+        )
+        .await?;
+        match &second {
+            Err(ConnectFailure::PeerUnknown { peer: named, cause }) => {
+                if *named != asked {
+                    return Err(format!("the refusal names {named}, not the peer asked for"));
+                }
+                if !cause.contains(&dead.to_string()) {
+                    return Err(format!(
+                        "the refusal does not name the address this dial tried: {cause:?}"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a record with one disproved and one live address was answered {other:?}, not \
+                     `PeerUnknown`: this machine still has somewhere to dial"
+                ));
+            }
+        }
+        // The disproved address is not dialled from the record: it is out of the list a dial reads.
+        if since(&sim, before)
+            .iter()
+            .any(|event| event.to == impostor.addr())
+        {
+            return Err(format!(
+                "{} was dialled from the record after it proved another machine's key",
+                impostor.addr()
+            ));
+        }
+        closer.abort();
+        Ok(())
+    })
+}
+
+/// A disproved address is not barred for good. The record does not offer it to a dial, but the
+/// beacon naming it is new knowledge and is dialled once more — the punch dials the beacon's
+/// answer without consulting the disproved list — and the completed handshake there writes the
+/// address back as one a dial reads.
+pub(crate) fn a_beacon_naming_a_disproved_address_is_tried_once_more() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (left, right, left_store, right_store) = paired_machines(&sim)?;
+        // The peer keeps itself findable, as a running machine does, so the beacon holds the
+        // address the record is about to stop offering.
+        let _presence = keep_findable(&sim, &beacon, &right).await?;
+        // Another machine answered at that address once, so the record holds it as disproved and
+        // has no address of its own left to dial: the beacon's answer is the only way to the peer.
+        left_store
+            .forget_address(&right.peer_id(), right.addr(), NOW)
+            .map_err(|error| error.to_string())?;
+        let record = left_store
+            .get(&right.peer_id())
+            .ok_or("the pair's record vanished")?;
+        if !record.addresses().is_empty() {
+            return Err("the record still offers an address of its own".to_owned());
+        }
+        if !record.disproved().contains(&right.addr()) {
+            return Err(format!(
+                "the record does not hold {} as disproved, so nothing is tried once more",
+                right.addr()
+            ));
+        }
+        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
+        sim.clock().advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        let connection = within(
+            &sim,
+            Duration::from_secs(60),
+            managed_left
+                .connections
+                .connect(&managed_left.endpoint, &right.fingerprint()),
+        )
+        .await?
+        .map_err(|failure| {
+            format!("a beacon naming a disproved address did not bring the pair up: {failure}")
+        })?;
+        if connection.remote_address() != right.addr() {
+            return Err(format!(
+                "the connection reached {} instead of the address the beacon named",
+                connection.remote_address()
+            ));
+        }
+        // The completed handshake is what brings the address back: it is one a dial reads again and
+        // no longer one the record holds as disproved.
+        let record = left_store
+            .reread(&right.peer_id())
+            .map_err(|error| error.to_string())?
+            .ok_or("the pair's record vanished after the connection")?;
+        if record.disproved().contains(&right.addr()) {
+            return Err("the address a handshake proved stayed disproved".to_owned());
+        }
+        if record.last_address() != Some(right.addr()) {
+            return Err(format!(
+                "the address a handshake proved reads {:?}, not the one the beacon named",
+                record.last_address()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A remembered address whose moment is older than [`ADDRESS_FRESH`] is dialled in the punch stage
+/// beside the beacon's answer rather than before it, and a fresh one is dialled before the beacon;
+/// with no beacon configured an old address is still dialled instead of answering `Nowhere`.
+///
+/// The order is read from the link's own trace: what a person acts on is where this machine sent
+/// first, and the beacon's session is a destination like any other.
+pub(crate) fn a_stale_address_is_dialled_beside_the_beacon() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        // Paired and nothing remembered: the only addresses this machine can dial are the ones
+        // this case writes and the beacon's own answer.
+        let left_store = left.records();
+        let peer_store = peer.records();
+        for (store, id) in [(&left_store, peer.peer_id()), (&peer_store, left.peer_id())] {
+            store
+                .record_pairing(&id, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        // The peer is registered, so the beacon can name it; the address the record remembers is
+        // one nothing answers.
+        let _peer_presence = keep_findable(&sim, &beacon, &peer).await?;
+        let managed_peer = Managed::start(&sim, &beacon, &peer, &peer_store)?;
+        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let dead = socket(9_999);
+        let old = Timestamp::from_unix_seconds(NOW.unix_seconds() - ADDRESS_FRESH.as_secs() - 60);
+        // An old address is dialled beside the beacon's answer: the beacon is contacted first, and
+        // the address is still dialled.
+        left.records()
+            .record_address(&peer.peer_id(), dead, old)
+            .map_err(|error| error.to_string())?;
+        let before = sim.link().trace().len();
+        within(
+            &sim,
+            Duration::from_secs(120),
+            managed_left
+                .connections
+                .connect(&managed_left.endpoint, &peer.fingerprint()),
+        )
+        .await?
+        .map_err(|failure| format!("a stale remembered address failed the dial: {failure}"))?;
+        let trace = since(&sim, before);
+        let beacon_first = first_sent(&trace, beacon.address());
+        let dead_first = first_sent(&trace, dead);
+        match (beacon_first, dead_first) {
+            (Some(beacon_at), Some(dead_at)) if dead_at > beacon_at => {}
+            (beacon_at, dead_at) => {
+                return Err(format!(
+                    "an old address was not dialled beside the beacon's answer: the beacon was \
+                     contacted at datagram {beacon_at:?} and the address at {dead_at:?}"
+                ));
+            }
+        }
+        // A fresh one is dialled before the beacon is asked.
+        managed_left.connections.disconnect(&peer.peer_id());
+        sim.clock().advance(Duration::from_secs(1)).await;
+        sim.clock().settle().await;
+        left.records()
+            .record_address(&peer.peer_id(), dead, NOW)
+            .map_err(|error| error.to_string())?;
+        let before = sim.link().trace().len();
+        within(
+            &sim,
+            Duration::from_secs(120),
+            managed_left
+                .connections
+                .connect(&managed_left.endpoint, &peer.fingerprint()),
+        )
+        .await?
+        .map_err(|failure| format!("a fresh remembered address failed the dial: {failure}"))?;
+        let trace = since(&sim, before);
+        match (
+            first_sent(&trace, dead),
+            first_sent(&trace, beacon.address()),
+        ) {
+            (Some(dead_at), Some(beacon_at)) if dead_at < beacon_at => {}
+            (dead_at, beacon_at) => {
+                return Err(format!(
+                    "a fresh address was not dialled before the beacon: the address at \
+                     datagram {dead_at:?} and the beacon at {beacon_at:?}"
+                ));
+            }
+        }
+        // With no beacon configured an old address is still dialled: `Nowhere` is only right when
+        // there is nothing at all to dial.
+        let lone = sim.machine().map_err(io_error)?;
+        lone.records()
+            .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        // The peer knows the third machine too, so its accept is not a refusal of a stranger.
+        peer.records()
+            .record_pairing(&lone.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        lone.records()
+            .record_address(&peer.peer_id(), peer.addr(), old)
+            .map_err(|error| error.to_string())?;
+        let store = lone.records();
+        let manager = Arc::new(
+            Connections::new(
+                &lone.identity,
+                store,
+                crate::messages::manager_moment(&sim),
+                None,
+                sim.clock().runtime(),
+                &lone.transport,
+            )
+            .map_err(|error| error.to_string())?,
+        );
+        let endpoint = lone.endpoint().map_err(|error| error.to_string())?;
+        let answer = within(
+            &sim,
+            Duration::from_secs(120),
+            manager.connect(&endpoint, &peer.fingerprint()),
+        )
+        .await?;
+        match answer {
+            Ok(connection) if connection.remote_address() == peer.addr() => {}
+            other => {
+                return Err(format!(
+                    "a manager with no beacon and an old address was answered {other:?}, not the \
+                     peer reached at that address"
+                ));
+            }
+        }
+        drop(managed_peer);
+        Ok(())
+    })
+}
+
+/// A pair whose last completed handshake is older than [`ADDRESS_FRESH`] and whose beacon cannot
+/// be reached still dials the address that worked, and the connection comes up.
+///
+/// Freshness decides the order an address is dialled in and never whether it is dialled: a stale
+/// address is held back for "beside the beacon's answer", and a beacon that is down never gives
+/// one, so without this the pair would dial nothing at all — the one outcome the recovery rules
+/// exist to prevent.
+pub(crate) fn a_stale_address_is_dialled_when_the_beacon_is_down() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        // Paired both ways, so the peer's accept is not a refusal of a stranger.
+        let left_store = left.records();
+        let peer_store = peer.records();
+        for (store, id) in [(&left_store, peer.peer_id()), (&peer_store, left.peer_id())] {
+            store
+                .record_pairing(&id, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        // The only address this machine remembers is the peer's own, and the handshake that
+        // proved it is older than the freshness window.
+        let old = Timestamp::from_unix_seconds(NOW.unix_seconds() - ADDRESS_FRESH.as_secs() - 60);
+        left_store
+            .record_address(&peer.peer_id(), peer.addr(), old)
+            .map_err(|error| error.to_string())?;
+        let _managed_peer = Managed::start(&sim, &beacon, &peer, &peer_store)?;
+        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        // The beacon is gone: nothing is delivered to it any more, so the session this manager
+        // would open never answers.
+        beacon.kill();
+        let answer = within(
+            &sim,
+            Duration::from_secs(180),
+            managed_left
+                .connections
+                .connect(&managed_left.endpoint, &peer.fingerprint()),
+        )
+        .await?;
+        match answer {
+            Ok(connection) if connection.remote_address() == peer.addr() => Ok(()),
+            other => Err(format!(
+                "a pair with a stale address and a beacon that cannot be reached was answered \
+                 {other:?}, not the peer at the address that worked"
+            )),
+        }
+    })
+}
+
+/// The trace events recorded since `from` was taken.
+fn since(sim: &Sim, from: usize) -> Vec<crate::link::TraceEvent> {
+    sim.link().trace().into_iter().skip(from).collect()
+}
+
+/// The sequence number of the first datagram `trace` holds for `to`, if it holds one.
+///
+/// The sequence and not the clock: a clean link delivers at the same instant, so the order of two
+/// destinations is only in the numbers the link gave the datagrams.
+fn first_sent(trace: &[crate::link::TraceEvent], to: SocketAddr) -> Option<u64> {
+    trace
+        .iter()
+        .filter(|event| event.to == to)
+        .map(|event| event.seq)
+        .min()
+}
+
+/// The product's news that this machine's network changed re-registers it — the address the
+/// beacon observes for it changes — and closes what is live so the keeper dials again; the state
+/// stops saying the machine is registered until the fresh registration answers, the connection it
+/// closed is not counted as a strike, a pair a person stopped stays stopped, and a pair with an
+/// episode behind it but no keeper is started over too, because the wait it had is one this
+/// machine's own news made pointless.
+pub(crate) fn network_changed() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let other = sim.machine().map_err(io_error)?;
+        // This machine paired with both, each of them with this one.
+        for peer in [&right, &other] {
+            for (store, id) in [
+                (left.records(), peer.peer_id()),
+                (peer.records(), left.peer_id()),
+            ] {
+                store
+                    .record_pairing(&id, NOW)
+                    .map_err(|error| error.to_string())?;
+                let address = if id == peer.peer_id() {
+                    peer.addr()
+                } else {
+                    left.addr()
+                };
+                store
+                    .record_address(&id, address, NOW)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        let presence = Arc::new(keep_findable(&sim, &beacon, &left).await?);
+        let left_manager = Arc::new(
+            Connections::new(
+                &left.identity,
+                left.records(),
+                crate::messages::manager_moment(&sim),
+                Some(beacon.client(&left)?),
+                sim.clock().runtime(),
+                &left.transport,
+            )
+            .map_err(|error| error.to_string())?
+            .with_presence(Arc::clone(&presence)),
+        );
+        let left_endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        let left_accept = tokio::spawn(Arc::clone(&left_manager).serve(left_endpoint.clone()));
+        let managed_right = Managed::start(&sim, &beacon, &right, &right.records())?;
+        let managed_other = Managed::start(&sim, &beacon, &other, &other.records())?;
+        // A third machine this one is not paired with: a person's "no" — here, no record at all —
+        // is a stop, and a network change must not start it over.
+        let stopped = sim.machine().map_err(io_error)?;
+        let (state, _) = within(
+            &sim,
+            Duration::from_secs(120),
+            left_manager.ensure(&left_endpoint, &stopped.fingerprint()),
+        )
+        .await?;
+        if !matches!(state, Recovery::Stopped { .. }) {
+            return Err(format!("an unpaired peer is `{state}`, not a stop"));
+        }
+        // A fourth, paired but with nothing dialling it: no keeper, and its one dial has failed.
+        // It has an episode behind it, so the change starts it over — the wait it had is one this
+        // machine's own news has just made pointless — while a pair with no episode at all is left
+        // as it is.
+        let quiet = sim.machine().map_err(io_error)?;
+        for (store, id) in [
+            (left.records(), quiet.peer_id()),
+            (quiet.records(), left.peer_id()),
+        ] {
+            store
+                .record_pairing(&id, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        left.records()
+            .record_address(&quiet.peer_id(), quiet.addr(), NOW)
+            .map_err(|error| error.to_string())?;
+        let (state, _) = within(
+            &sim,
+            Duration::from_secs(120),
+            left_manager.ensure(&left_endpoint, &quiet.fingerprint()),
+        )
+        .await?;
+        if !matches!(state, Recovery::Waiting { dial: 1, .. }) {
+            return Err(format!(
+                "the pair with nothing dialling it is `{state}`, not the first dial of an episode"
+            ));
+        }
+        // A fifth, paired pair whose only dial was abandoned before it answered and which no keeper
+        // watches: the next reader settles it as a pair nothing watches, so it reads `Unwatched`
+        // with an entry on file — the state the change must leave alone.
+        let paused = sim.machine().map_err(io_error)?;
+        for (store, id) in [
+            (left.records(), paused.peer_id()),
+            (paused.records(), left.peer_id()),
+        ] {
+            store
+                .record_pairing(&id, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        left.records()
+            .record_address(&paused.peer_id(), paused.addr(), NOW)
+            .map_err(|error| error.to_string())?;
+        let abandoned = {
+            let manager = Arc::clone(&left_manager);
+            let endpoint = left_endpoint.clone();
+            let fingerprint = paused.fingerprint();
+            tokio::spawn(async move { manager.ensure(&endpoint, &fingerprint).await })
+        };
+        sim.clock().advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        abandoned.abort();
+        let _ = abandoned.await;
+        if left_manager.recovery(&paused.peer_id()) != Recovery::Unwatched {
+            return Err(format!(
+                "a pair whose only dial was abandoned and which no keeper watches reads `{}`, not \
+                 `Unwatched`",
+                left_manager.recovery(&paused.peer_id())
+            ));
+        }
+        let mut keepers = Vec::new();
+        for peer in [&right, &other] {
+            let manager = Arc::clone(&left_manager);
+            let endpoint = left_endpoint.clone();
+            let fingerprint = peer.fingerprint();
+            keepers.push(tokio::spawn(async move {
+                manager.keep_connected(&endpoint, &fingerprint).await
+            }));
+        }
+        let mut held = Vec::new();
+        for peer in [&right, &other] {
+            held.push(wait_connected(&sim, &left_manager, &peer.peer_id(), None).await?);
+        }
+        // Where the beacon last saw this machine, before its address moves.
+        let before = registered_at(&beacon, &left.peer_id())?;
+        let moved = left.rebind_next();
+        left_manager.network_changed();
+        // The state a person is shown is true at the instant it is read: the session was closed
+        // and nothing is registered, so `Registered` must not be the answer while the fresh
+        // registration is on its way.
+        if presence.state() == Registration::Registered {
+            return Err(
+                "a network change reported the machine as registered with no session".to_owned(),
+            );
+        }
+        // Our own act is not a strike: every pair starts over, and the episode is fresh.
+        for peer in [&right, &other] {
+            match left_manager.recovery(&peer.peer_id()) {
+                Recovery::Waiting {
+                    dial: 0,
+                    last: None,
+                    ..
+                } => {}
+                other => {
+                    return Err(format!(
+                        "a network change left the pair with {:?} reading `{other}`, not a fresh \
+                         episode",
+                        peer.peer_id()
+                    ));
+                }
+            }
+        }
+        // A pair a person stopped is still stopped: moving this machine is not a person's act.
+        if !matches!(
+            left_manager.recovery(&stopped.peer_id()),
+            Recovery::Stopped { .. }
+        ) {
+            return Err(format!(
+                "a network change reopened a stopped pair: it reads `{}`",
+                left_manager.recovery(&stopped.peer_id())
+            ));
+        }
+        // A pair with an episode behind it and no keeper is started over: the change made its wait
+        // pointless, and the caller that dials it finds it due at once.
+        if !matches!(
+            left_manager.recovery(&quiet.peer_id()),
+            Recovery::Waiting {
+                dial: 0,
+                last: None,
+                ..
+            }
+        ) {
+            return Err(format!(
+                "a network change left a pair with nothing dialling it reading `{}`, not a fresh \
+                 episode",
+                left_manager.recovery(&quiet.peer_id())
+            ));
+        }
+        // A pair with no episode at all — its only dial was abandoned and no keeper watches it —
+        // is left as it is: it already answers that its next dial is due now, and a change that
+        // moved it would report a wait nothing acts on.
+        if left_manager.recovery(&paused.peer_id()) != Recovery::Unwatched {
+            return Err(format!(
+                "a network change moved a pair with no episode behind it: it reads `{}`",
+                left_manager.recovery(&paused.peer_id())
+            ));
+        }
+        // The registration is renewed on a new session, so the beacon observes the new address.
+        within(&sim, Duration::from_secs(120), async {
+            loop {
+                let now = beacon
+                    .registry()
+                    .lock()
+                    .expect("the beacon registry is not poisoned")
+                    .snapshot()
+                    .iter()
+                    .find(|(id, _)| *id == left.peer_id())
+                    .map(|(_, address)| *address);
+                if now == Some(moved) {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "the beacon still observes {before:?} for this machine after its address moved to \
+                 {moved}"
+            )
+        })??;
+        // And the state a person reads is registered again once the fresh registration answered:
+        // the unregistered answer is the moment between the two, not the new resting state.
+        within(&sim, Duration::from_secs(120), async {
+            loop {
+                if presence.state() == Registration::Registered {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            format!(
+                "the machine never reported itself registered again: it reads `{}`",
+                presence.state()
+            )
+        })??;
+        // And every pair the manager had dialled is dialled again, on a new connection.
+        for (peer, was) in [(&right, held[0].stable_id()), (&other, held[1].stable_id())] {
+            wait_connected(&sim, &left_manager, &peer.peer_id(), Some(was)).await?;
+        }
+        for keeper in &keepers {
+            if keeper.is_finished() {
+                return Err("a keeper stopped on this machine's own network change".to_owned());
+            }
+        }
+        for keeper in keepers {
+            keeper.abort();
+        }
+        left_accept.abort();
+        drop(managed_right);
+        drop(managed_other);
+        left_endpoint.close(0u32.into(), b"the case is done");
+        Ok(())
+    })
+}
+
+/// The address the beacon holds for `peer`, if it holds one.
+fn registered_at(beacon: &TestBeacon, peer: &PeerId) -> Result<SocketAddr, String> {
+    beacon
+        .registry()
+        .lock()
+        .expect("the beacon registry is not poisoned")
+        .snapshot()
+        .iter()
+        .find(|(id, _)| id == peer)
+        .map(|(_, address)| *address)
+        .ok_or_else(|| format!("the beacon holds no registration for {peer:?}"))
+}
+
+/// A pair nothing has asked about for longer than the stated period loses its bookkeeping — the
+/// dead connection it last adopted and the state of its recovery, a stop included — so a manager
+/// that is used stays bounded, and a peer that comes back is a peer that was gone: its next
+/// episode is a fresh one.
+///
+/// A pair with a keeper running keeps its entry, and so does a pair the case is reading: asking
+/// about a pair is what keeps it. The walk that releases the pair is the keeper's own round,
+/// because a keeper is the one thing a product is told to run for every pair: nothing else the
+/// product calls is needed for the bound.
+pub(crate) fn a_pair_nothing_asks_about_is_released() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (left, right, left_store, _) = paired_machines(&sim)?;
+        // The peer takes every connection and drops it inside the window: each dial is a strike,
+        // so the pair has an episode and a dead connection on file.
+        let (closer, _accepted) = closing_peer(&sim, &right, |_, _| Duration::from_secs(1))?;
+        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let keeper = spawn_keeper(&managed_left, &right);
+        let dials = counted_dial(&sim, &managed_left.connections, &right.peer_id()).await?;
+        if dials != 1 {
+            return Err(format!(
+                "the dial that met a connection which carried nothing is numbered {dials}, not 1"
+            ));
+        }
+        // A keeper running for the pair keeps its entry: the period passes and the pair is still
+        // watched, with its episode where the keeper left it.
+        sim.clock().advance(RECOVERY_FORGET).await;
+        tokio::task::yield_now().await;
+        if !managed_left.connections.watched(&right.peer_id()) {
+            return Err("a keeper running for the pair lost its entry".to_owned());
+        }
+        if matches!(
+            managed_left.connections.recovery(&right.peer_id()),
+            Recovery::Unwatched
+        ) {
+            return Err("a pair a keeper watches was released".to_owned());
+        }
+        // The keeper goes and the peer stops answering: nothing asks about the pair again.
+        keeper.abort();
+        if keeper.await.is_ok() {
+            return Err("the keeper ran to its answer instead of being dropped".to_owned());
+        }
+        closer.abort();
+        sim.clock().advance(Duration::from_secs(1)).await;
+        sim.clock().settle().await;
+        sim.clock().advance(RECOVERY_FORGET).await;
+        // The next ask walks the maps and releases it: the dead connection and the episode are
+        // gone. The ask is about another peer, because a pair that is being asked about is one the
+        // walk keeps. It is a keeper round, because the keeper is the one thing a product is told
+        // to run for every pair: a product that runs nothing else is still bounded. The walk is
+        // rate-limited to one per `TRUST_POLL`, and this read happens at the instant the keeper's
+        // own walk ran, so the read cannot perform one and what it answers is what the keeper left.
+        let bystander = sim.machine().map_err(io_error)?;
+        let cause = managed_left
+            .connections
+            .keep_connected(&managed_left.endpoint, &bystander.fingerprint())
+            .await;
+        if !matches!(cause, StopCause::NotTrusted(NotTrustedCause::NoRecord)) {
+            return Err(format!(
+                "a keeper for an unpaired peer answered `{cause}`, not the record's refusal"
+            ));
+        }
+        if managed_left.connections.recovery(&right.peer_id()) != Recovery::Unwatched {
+            return Err(format!(
+                "a pair nothing asked about for {RECOVERY_FORGET:?} reads `{}`, not `Unwatched`",
+                managed_left.connections.recovery(&right.peer_id())
+            ));
+        }
+        if managed_left.connections.live(&right.peer_id()).is_some() {
+            return Err("the dead connection of a released pair is still reported".to_owned());
+        }
+        // A peer that comes back starts a fresh episode: the next dial is the first of one, not
+        // the next of the run that was released.
+        let (state, _) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed_left
+                .connections
+                .ensure(&managed_left.endpoint, &right.fingerprint()),
+        )
+        .await?;
+        match state {
+            Recovery::Waiting {
+                dial: 1,
+                last: Some(ConnectFailure::NoDirectPath { .. }),
+                ..
+            } => {}
+            other => {
+                return Err(format!(
+                    "the dial after a release is `{other}`, not the first of a fresh episode"
+                ));
+            }
+        }
+        // A stop is released too, and answered again from the record when a product asks: a
+        // decision nobody has asked about for the period is one the next ask re-derives.
+        let unpaired = sim.machine().map_err(io_error)?;
+        let stopped = |state: &Recovery| matches!(state, Recovery::Stopped { .. });
+        let (state, _) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed_left
+                .connections
+                .ensure(&managed_left.endpoint, &unpaired.fingerprint()),
+        )
+        .await?;
+        if !stopped(&state) {
+            return Err(format!("an unpaired peer is `{state}`, not a stop"));
+        }
+        sim.clock().advance(RECOVERY_FORGET * 2).await;
+        // The walk that releases it is another pair's ask: a pair being asked about is kept.
+        let _ = managed_left.connections.recovery(&right.peer_id());
+        if managed_left.connections.recovery(&unpaired.peer_id()) != Recovery::Unwatched {
+            return Err(format!(
+                "a stop nothing asked about for {RECOVERY_FORGET:?} reads `{}`, not `Unwatched`",
+                managed_left.connections.recovery(&unpaired.peer_id())
+            ));
+        }
+        let (state, _) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed_left
+                .connections
+                .ensure(&managed_left.endpoint, &unpaired.fingerprint()),
+        )
+        .await?;
+        if !stopped(&state) {
+            return Err(format!(
+                "the ask after a released stop is `{state}`, not the stop the record says"
+            ));
+        }
         Ok(())
     })
 }

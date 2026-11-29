@@ -189,7 +189,8 @@ impl Machine {
     /// Open a second store over the same root, reading what is on disk now.
     ///
     /// This is how a case proves durability: the machine's own store holds what
-    /// this process wrote, and a fresh open holds only what the files say.
+    /// this process wrote, and a store opened afresh holds no facts of its own, so
+    /// what it answers is what the files carry.
     ///
     /// # Errors
     ///
@@ -640,9 +641,9 @@ impl<'a> Storage<'a> {
         self.root.replace_records_dir_with_a_link()
     }
 
-    /// Replace the records directory with a regular file of the same name, so every record
-    /// read through this root fails the way an operating-system fault does: the bytes are not
-    /// seen at all, rather than a file being refused.
+    /// Replace the records directory with an empty directory of the same name that no account
+    /// may enter, so every record read through this root fails the way an operating-system fault
+    /// does: the bytes are not seen at all, rather than a file being refused.
     ///
     /// This is the harness's way to an operating-system fault, so a case never names a path.
     ///
@@ -650,7 +651,7 @@ impl<'a> Storage<'a> {
     ///
     /// The filesystem's refusal.
     #[cfg(unix)]
-    pub(crate) fn hide_records_dir(&self) -> io::Result<Hidden<'a>> {
+    pub fn hide_records_dir(&self) -> io::Result<Hidden<'a>> {
         self.root.hide_records_dir()
     }
 
@@ -731,6 +732,37 @@ impl<'a> Storage<'a> {
     /// The filesystem's refusal.
     pub fn lock_message(&self, peer: &PeerId) -> io::Result<std::fs::File> {
         self.root.lock_message(peer)
+    }
+
+    /// Hold the records' lock, as a second process on the same root does for the span of one
+    /// read-modify-publish. It is one lock for the directory, not one per peer.
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's refusal.
+    pub fn lock_record(&self) -> io::Result<std::fs::File> {
+        self.root.lock_record()
+    }
+
+    /// Whether anything in `peers/` is named by `peer` — its record, and nothing else: the
+    /// records' lock is one file for the directory.
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's refusal.
+    pub fn names_record_file(&self, peer: &PeerId) -> io::Result<bool> {
+        self.root.names_record_file(peer)
+    }
+
+    /// Move the whole `peers/` directory away and leave nothing in its place, as a mount that
+    /// went away leaves it. The returned guard puts it back on drop.
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's refusal.
+    #[cfg(unix)]
+    pub fn remove_records_dir(&self) -> io::Result<Hidden<'a>> {
+        self.root.remove_records_dir()
     }
 
     /// Give `peer`'s queue file a mode, as an installation whose root was never
