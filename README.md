@@ -388,7 +388,8 @@ that still holds.
 
 ## Building and testing
 
-The toolchain is pinned in `rust-toolchain.toml`; the crate's own floor is `rust-version = "1.96"`.
+The toolchain is pinned in `rust-toolchain.toml` at 1.99.1, and the manifests declare that same
+version as their minimum (`rust-version`).
 The workspace is the published library, the harness, the beacon library, the beacon server's binary
 and a Windows type-check crate. The workspace gates are:
 
