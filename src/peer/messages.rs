@@ -22,12 +22,12 @@
 //!
 //! # The queue is durable, and the offer is best effort
 //!
-//! [`Messages::send`] writes the message into this machine's queue for that peer before
-//! it returns, so a crash between composing and sending loses nothing. The offer is made
-//! over the pair's live direct connection, one bidirectional stream per offer, bounded by
-//! [`MESSAGE_BUDGET`], and repeated by `Messages::offer_loop` — run inside
-//! [`crate::peer::inbox::Inbox::serve`] — until the receiver answers or the message expires:
-//! a connection that drops mid-offer costs a retry, not the message.
+//! [`Machine::send`](crate::peer::Machine::send) writes the message into this machine's queue for
+//! that peer before it returns, so a crash between composing and sending loses nothing. The offer
+//! is made over the pair's live direct connection, one bidirectional stream per offer, bounded by
+//! [`MESSAGE_BUDGET`], and repeated by `Messages::offer_loop` — run inside `Inbox::serve` — until
+//! the receiver answers or the message expires: a connection that drops mid-offer costs a retry,
+//! not the message.
 //!
 //! # At least once, and what "already taken" means
 //!
@@ -81,8 +81,7 @@
 //! nowhere in this crate. A message is not a file: a whole file is its own thing on the same
 //! connection, [`crate::peer::transfer`], with its own stream, its own decision and its own
 //! answer set, and the one reader that tells a message from an action from a transfer on the
-//! pair's connection is [`crate::peer::inbox`]. The at-most-once command is
-//! [`crate::peer::actions`].
+//! pair's connection is the inbox. The at-most-once command is [`crate::peer::actions`].
 //!
 //! # The files
 //!
@@ -115,7 +114,7 @@ use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 
 use crate::beacon::{sleep, timeout};
 use crate::hex;
-use crate::identity::PeerId;
+use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
 use crate::peer::audit::{Act, AuditError, AuditLog, DropReason, Dropped, Entry, RefusedReason};
 use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
@@ -355,7 +354,7 @@ impl Answer {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Delivery {
     /// The transport's attested peer: the author, taken from the connection.
-    pub sender: PeerId,
+    pub sender: Fingerprint,
     /// What names and orders the message.
     pub envelope: Envelope,
     /// The body, exactly as it was composed.
@@ -450,7 +449,7 @@ pub struct Messages {
     runtime: Arc<dyn Runtime>,
     store: MessageStore,
     /// The sender's view of each receiver's throttle: when it may offer again.
-    throttled: Mutex<BTreeMap<PeerId, Timestamp>>,
+    throttled: Mutex<BTreeMap<Fingerprint, Timestamp>>,
     /// The receiver's token buckets, one per peer, in memory only.
     windows: Windows,
 }
@@ -496,7 +495,7 @@ impl Messages {
     ///
     /// [`MessageError::RootMissing`] when the root is not a directory, and
     /// [`MessageError::Insecure`] when `messages/` is reachable by another account.
-    pub fn open(
+    pub(crate) fn open(
         root: &Path,
         records: RecordStore,
         audit: AuditLog,
@@ -521,6 +520,9 @@ impl Messages {
 
     /// Compose a message for `peer` and queue it.
     ///
+    /// This is the machine runner's path and the product's verb is
+    /// [`Machine::send`](crate::peer::Machine::send).
+    ///
     /// The record is re-read first: a peer this machine no longer remembers, one whose
     /// trust it withdrew, or a pair closed by three failed comparisons is refused before
     /// anything is written — a message for a closed pair would otherwise wait out its
@@ -530,18 +532,19 @@ impl Messages {
     ///
     /// # Errors
     ///
-    /// [`MessageError::NotPaired`], [`MessageError::Withdrawn`] and [`MessageError::Closed`]
+    /// [`MessageError::Refused`] with [`Refusal::NotPaired`], [`Refusal::TrustWithdrawn`] or
+    /// [`Refusal::Closed`]
     /// for the record's answer, [`MessageError::Body`] for a body over [`MAX_BODY_BYTES`],
     /// [`MessageError::Full`] for a full queue, and the store's own refusals.
-    pub fn send(
+    pub(crate) fn send(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         composed_at: Timestamp,
         body: &[u8],
     ) -> Result<Envelope, MessageError> {
         let limits = self.rights.records().limits();
         let Some(record) = self.rights.records().reread(peer)? else {
-            return Err(MessageError::NotPaired { peer: *peer });
+            return Err(MessageError::Refused(Refusal::NotPaired));
         };
         if let Some(why) = record.untrusted(&limits) {
             return Err(why.into());
@@ -561,7 +564,7 @@ impl Messages {
     /// # Errors
     ///
     /// The store's own refusals.
-    pub fn pending(&self, peer: &PeerId) -> Result<Vec<Envelope>, MessageError> {
+    pub fn pending(&self, peer: &Fingerprint) -> Result<Vec<Envelope>, MessageError> {
         self.store.pending(peer)
     }
 
@@ -570,34 +573,49 @@ impl Messages {
     /// # Errors
     ///
     /// The store's and the record's own refusals.
-    pub fn state(&self, peer: &PeerId) -> Result<QueueState, MessageError> {
+    pub fn state(&self, peer: &Fingerprint) -> Result<QueueState, MessageError> {
+        self.queue(peer).map(|(state, _)| state)
+    }
+
+    /// The queue's state and its depth, read once.
+    ///
+    /// The state a product shows must be true at the instant it is read: asking [`Self::state`]
+    /// and [`Self::pending`] separately lets a message arrive between the two answers, so a read
+    /// could say the queue is empty while one message waits. One acquisition answers both.
+    ///
+    /// # Errors
+    ///
+    /// The store's and the record's own refusals.
+    pub(crate) fn queue(&self, peer: &Fingerprint) -> Result<(QueueState, usize), MessageError> {
         // The gate is read before the queue, so a pair this machine may not speak to is
         // answered by the record's word rather than the queue's contents; the queue is still
         // read, because "nothing to say" outranks "not allowed".
         let now = self.moment.now();
         let writing = self.rights.writing(peer, now)?;
-        if self.store.pending(peer)?.is_empty() {
-            return Ok(QueueState::Empty);
+        let depth = self.store.pending(peer)?.len();
+        if depth == 0 {
+            return Ok((QueueState::Empty, 0));
         }
-        match writing {
+        let state = match writing {
             Writing::Allowed(_) => match self.throttled_until(peer) {
-                Some(until) if until > now => Ok(QueueState::Throttled { until }),
-                _ => Ok(QueueState::Ready),
+                Some(until) if until > now => QueueState::Throttled { until },
+                _ => QueueState::Ready,
             },
-            Writing::Unbound => Ok(QueueState::WaitingForBinding),
-            Writing::Untrusted => Ok(QueueState::Untrusted),
-            Writing::Refused(refusal) => Ok(QueueState::NoRight { refusal }),
-        }
+            Writing::Unbound => QueueState::WaitingForBinding,
+            Writing::Untrusted => QueueState::Untrusted,
+            Writing::Refused(refusal) => QueueState::NoRight { refusal },
+        };
+        Ok((state, depth))
     }
 
     /// Drop what has expired, and what belongs to a peer whose trust is withdrawn.
     ///
     /// Every peer with a queue is visited; a queue that cannot be swept does not stop the
-    /// rest, and the first failure is returned at the end — the same shape as the record
-    /// store's own start-up sweep. `Messages::offer_loop` sweeps its own peer every
-    /// `SWEEP_EVERY` as well, so a product that runs only the services still expires its
-    /// queues and still drops a withdrawn pair's; this call is for start-up, and for the
-    /// peers no service is running for.
+    /// rest, and the first failure is returned at the end. The machine runner already calls
+    /// this on its own cadence — including for a peer whose runner has ended — so a product
+    /// does not have to call it to keep queues expiring; it is public for a repair tool that
+    /// wants a sweep at a moment of its own. `Messages::offer_loop` sweeps its own peer every
+    /// `SWEEP_EVERY` as well.
     ///
     /// # Errors
     ///
@@ -654,7 +672,7 @@ impl Messages {
         self: Arc<Self>,
         connections: Arc<Connections>,
         endpoint: &Endpoint,
-        peer: PeerId,
+        peer: Fingerprint,
         kept: &mut Offering,
     ) -> Result<Infallible, MessageError> {
         loop {
@@ -754,35 +772,37 @@ impl Messages {
 
     /// The directory under `root` that holds the queues.
     ///
-    /// Public for the same reason the record's is: a backup or a repair must be able to name
-    /// it on a root where opening would fail or create it.
+    /// Crate-internal for the same reason the record's is: a backup or a repair must be able
+    /// to name it on a root where opening would fail or create it, and asks
+    /// [`crate::peer::paths::messages`], which is the public spelling.
     #[must_use]
-    pub fn dir_in(root: &Path) -> PathBuf {
+    pub(crate) fn dir_in(root: &Path) -> PathBuf {
         store::dir_in(root)
     }
 
     /// The path of `peer`'s queue under `root`.
     ///
-    /// Public for the same reason [`Self::dir_in`] is: a caller that must name one queue
-    /// without opening the store — a repair, a backup — asks here instead of spelling the name.
+    /// Crate-internal for the same reason [`Self::dir_in`] is: a caller that must name one
+    /// queue without opening the store — a repair, a backup — asks
+    /// [`crate::peer::paths::message_queue`], which is the public spelling.
     #[must_use]
-    pub fn path_for(root: &Path, peer: &PeerId) -> PathBuf {
+    pub(crate) fn path_for(root: &Path, peer: &Fingerprint) -> PathBuf {
         store::path_in(&Self::dir_in(root), peer)
     }
 
     /// The lock file a writer of `peer`'s queue holds, beside the queue itself.
     ///
-    /// Public for the reason [`Self::path_for`] is: a backup or a repair must be able to tell
-    /// the file a writer locks from the queue it writes — the two are told apart by their
-    /// names, and neither is a queue. A second process names it here instead of spelling the
-    /// name.
+    /// Crate-internal for the reason [`Self::path_for`] is: a backup or a repair must be able
+    /// to tell the file a writer locks from the queue it writes — the two are told apart by
+    /// their names, and neither is a queue — and asks
+    /// [`crate::peer::paths::message_lock`], which is the public spelling.
     #[must_use]
-    pub fn lock_path_for(root: &Path, peer: &PeerId) -> PathBuf {
+    pub(crate) fn lock_path_for(root: &Path, peer: &Fingerprint) -> PathBuf {
         store::lock_in(&Self::dir_in(root), peer)
     }
 
     /// Sweep one peer's queue, answering what went.
-    fn sweep_peer(&self, peer: &PeerId) -> Result<Sweep, MessageError> {
+    fn sweep_peer(&self, peer: &Fingerprint) -> Result<Sweep, MessageError> {
         let now = self.moment.now();
         let withdrawn = self
             .rights
@@ -831,7 +851,7 @@ impl Messages {
     /// recorded, which is the wrong way round.
     fn settle(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         traffic: &Traffic,
         message: &Message,
         answer: Option<Answer>,
@@ -870,7 +890,7 @@ impl Messages {
     }
 
     /// Take one answered message off the queue, answering whether it left.
-    fn forget(&self, peer: &PeerId, id: &EnvelopeId) -> Result<bool, MessageError> {
+    fn forget(&self, peer: &Fingerprint, id: &EnvelopeId) -> Result<bool, MessageError> {
         match self.store.remove(peer, id) {
             Ok(()) => Ok(true),
             Err(MessageError::Busy { .. }) => Ok(false),
@@ -884,7 +904,7 @@ impl Messages {
     /// record, a queue or a log this machine cannot read or write, returned to whoever started
     /// the receiver rather than looking like a pair that takes nothing; the service that started
     /// it retries a fault of the moment and ends on a decision.
-    fn handle(&self, peer: &PeerId, bytes: &[u8]) -> Result<Option<Answer>, MessageError> {
+    fn handle(&self, peer: &Fingerprint, bytes: &[u8]) -> Result<Option<Answer>, MessageError> {
         let now = self.moment.now();
         let Ok(message) = Message::decode(bytes) else {
             return Ok(Some(Answer::Unreadable));
@@ -936,11 +956,11 @@ impl Messages {
     }
 
     /// When the receiver last asked this machine to wait until.
-    fn throttled_until(&self, peer: &PeerId) -> Option<Timestamp> {
+    fn throttled_until(&self, peer: &Fingerprint) -> Option<Timestamp> {
         self.throttled().get(peer).copied()
     }
 
-    fn throttled(&self) -> MutexGuard<'_, BTreeMap<PeerId, Timestamp>> {
+    fn throttled(&self) -> MutexGuard<'_, BTreeMap<Fingerprint, Timestamp>> {
         self.throttled
             .lock()
             .expect("the throttle map is not poisoned")
@@ -965,7 +985,7 @@ impl Messages {
     /// [`Self::settle`].
     pub(crate) async fn receive(
         &self,
-        peer: PeerId,
+        peer: Fingerprint,
         send: SendStream,
         mut recv: RecvStream,
         prefix: Vec<u8>,
@@ -1017,7 +1037,7 @@ async fn reply(runtime: &dyn Runtime, send: SendStream, answer: &Answer) {
 
 /// The act that records a queue's drop, for the store to append between two holdings of the
 /// queue.
-fn dropped_act(peer: &PeerId, dropped: &[Envelope], reason: DropReason) -> Act {
+fn dropped_act(peer: &Fingerprint, dropped: &[Envelope], reason: DropReason) -> Act {
     Act::MessagesDropped {
         peer: *peer,
         dropped: dropped
@@ -1032,7 +1052,7 @@ fn dropped_act(peer: &PeerId, dropped: &[Envelope], reason: DropReason) -> Act {
 }
 
 /// The act that records a message a receiver would not take.
-fn refused_act(peer: &PeerId, id: EnvelopeId, count: u64, reason: RefusedReason) -> Act {
+fn refused_act(peer: &Fingerprint, id: EnvelopeId, count: u64, reason: RefusedReason) -> Act {
     Act::MessageRefused {
         peer: *peer,
         id: *id.as_bytes(),
@@ -1049,9 +1069,9 @@ fn refused_act(peer: &PeerId, id: EnvelopeId, count: u64, reason: RefusedReason)
 impl From<Untrusted> for MessageError {
     fn from(why: Untrusted) -> Self {
         match why {
-            Untrusted::Withdrawn(peer) => Self::Withdrawn { peer },
-            Untrusted::Closed(peer) => Self::Closed { peer },
-            Untrusted::NotPaired(peer) => Self::NotPaired { peer },
+            Untrusted::Withdrawn(_) => Self::Refused(Refusal::TrustWithdrawn),
+            Untrusted::Closed(_) => Self::Refused(Refusal::Closed),
+            Untrusted::NotPaired(_) => Self::Refused(Refusal::NotPaired),
         }
     }
 }
@@ -1086,25 +1106,21 @@ pub enum MessageError {
     /// The queue would be larger than `MAX_MESSAGES_BYTES`, so it was not written.
     TooLarge { path: PathBuf, bytes: u64 },
     /// The peer's queue already holds [`MAX_QUEUE`] messages.
-    Full { peer: PeerId, limit: usize },
-    /// No record says a person paired this machine with the peer.
-    NotPaired { peer: PeerId },
-    /// This machine's trust in the peer was withdrawn.
-    Withdrawn { peer: PeerId },
-    /// The pair is closed on this machine — three comparisons failed — until a person
-    /// clears it.
-    Closed { peer: PeerId },
+    Full { peer: Fingerprint, limit: usize },
+    /// The pair is not working, in the one vocabulary: not paired, trust withdrawn, closed,
+    /// a record that cannot be read, or a host floor that refused.
+    Refused(Refusal),
     /// The body is longer than [`MAX_BODY_BYTES`].
     Body { bytes: usize, limit: usize },
     /// Another writer holds this peer's queue this instant: a second process on the root, or
     /// a second [`Messages`] over it — the rule is per store, not per process, so two layers
     /// in this process meet it too. Nothing was changed, and the same call is worth making
     /// again. One layer's own writes wait for each other instead.
-    Busy { peer: PeerId },
+    Busy { peer: Fingerprint },
     /// The caller's [`Deliveries::deliver`] panicked. The message is still queued and the
     /// service that started the stream task stopped: a panic is a bug, and a pair that
     /// went on receiving nothing would hide it. A restarted service takes messages again.
-    Delivery { peer: PeerId },
+    Delivery { peer: Fingerprint },
     /// The peer's record refused, in the record's own words: a record that cannot be read or
     /// parsed keeps its cause instead of becoming an I/O error.
     Record(RecordError),
@@ -1144,9 +1160,7 @@ impl MessageError {
             | Self::TooLarge { .. }
             | Self::Full { .. }
             | Self::RootMissing { .. }
-            | Self::NotPaired { .. }
-            | Self::Withdrawn { .. }
-            | Self::Closed { .. }
+            | Self::Refused(_)
             | Self::Body { .. }
             | Self::Delivery { .. }
             | Self::Frame { .. }
@@ -1206,21 +1220,7 @@ impl fmt::Display for MessageError {
                 "the queue for {} already holds {limit} messages",
                 peer.fingerprint()
             ),
-            Self::NotPaired { peer } => write!(
-                f,
-                "no record says a person paired this machine with {}",
-                peer.fingerprint()
-            ),
-            Self::Withdrawn { peer } => write!(
-                f,
-                "this machine's trust in {} was withdrawn",
-                peer.fingerprint()
-            ),
-            Self::Closed { peer } => write!(
-                f,
-                "the pair with {} is closed on this machine until a person clears it",
-                peer.fingerprint()
-            ),
+            Self::Refused(refusal) => refusal.fmt(f),
             Self::Body { bytes, limit } => {
                 write!(f, "the body is {bytes} bytes, more than {limit}")
             }
@@ -1257,9 +1257,7 @@ impl std::error::Error for MessageError {
             | Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::Full { .. }
-            | Self::NotPaired { .. }
-            | Self::Withdrawn { .. }
-            | Self::Closed { .. }
+            | Self::Refused(_)
             | Self::Body { .. }
             | Self::Busy { .. }
             | Self::Delivery { .. }
@@ -1321,8 +1319,7 @@ impl From<RightsError> for MessageError {
         match error {
             RightsError::Record(error) => error.into(),
             RightsError::Audit(error) => error.into(),
-            RightsError::NotPaired { peer } => Self::NotPaired { peer },
-            RightsError::Withdrawn { peer } => Self::Withdrawn { peer },
+            RightsError::Refused(refusal) => Self::Refused(refusal),
             other => Self::Rights(other),
         }
     }

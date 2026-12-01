@@ -35,10 +35,18 @@ members = ["harness", "beacon", "beacon-server", "windows-check"]
 # give the harness's tokio a `time` feature it deliberately does without.
 default-members = [".", "harness", "beacon"]
 
+[features]
+default = []
+# `internals` is a non-default feature for the workspace's own unshipped crates and its rig:
+# the harness, the beacon library and the beacon server enable it, so workspace-wide gates
+# compile and document the rig's view. It is never part of a published default build, and a
+# consumer build must not enable it.
+internals = []
+
+[workspace.dependencies]
 # The Windows access list is read and written by the key-file reader, and by the
 # `windows-check` crate that compiles that reader for both Windows targets here; one
 # declaration keeps the two from asking for different features.
-[workspace.dependencies]
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",

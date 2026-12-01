@@ -2,9 +2,8 @@
 //!
 //! These are the tests that must not pass vacuously. The inventory check runs
 //! every recorded case and refuses both a capability with no case and a case for
-//! a capability that no longer exists; each table asserts its host-independent
-//! floor at compile time, so what is compared here is exactly what the host
-//! composes. The invariant check scans every source file and refuses an empty
+//! a capability that no longer exists, over exactly the table the host composes.
+//! The invariant check scans every source file and refuses an empty
 //! scan, an invariant whose own control it fails to catch, and an invariant that
 //! does not hold. A source file may be exempt from named invariants: `check` itself
 //! keeps the exemption narrow (nothing the file still trips goes unreported), and
@@ -12,14 +11,16 @@
 //! Every scanned source must also belong to a declared scope, so a new crate cannot
 //! sit outside the claims about shipped code.
 //!
-//! The checks themselves are proven able to fail in-process by two cases in the
-//! witness table (`harness.check.*`), which the first test runs like any other.
+//! The checks themselves are proven able to fail in-process by the harness's own cases in the
+//! witness table, which the first test runs like any other.
 
 use mahbot_peers_harness::invariants::{
     ACCEPTOR_FILES, BINDING_FILE, ENTRY_FILE, EXEMPT, INBOX_FILE, INVARIANTS, SHIPPED_SCOPE,
     Source, UNSHIPPED_SCOPE, check as check_invariants, find, workspace_sources,
 };
-use mahbot_peers_harness::inventory::{capabilities, check};
+use mahbot_peers_harness::inventory::{
+    Violation, attribute_at, capabilities, cfg_gates_internals, check, seam_file_violations,
+};
 use mahbot_peers_harness::witnesses;
 
 #[test]
@@ -183,5 +184,129 @@ fn the_beacon_entry_crate_holds_only_the_entry_point() {
         entry_crate,
         [ENTRY_FILE],
         "a second source in the entry-point crate must be added to the beacon's no-state claim or exempted here"
+    );
+}
+
+/// The seam's own case file may drive fixtures built on the mechanism, but its text may name only
+/// public items. The check reads the file as code, so a comment or string that spells the path is
+/// not a reach, and a doctored file is refused once.
+#[test]
+fn the_seam_file_reaches_no_mechanism() {
+    let real = include_str!("../src/witnesses/seam.rs");
+    let clean = seam_file_violations(real);
+    assert!(
+        clean.is_empty(),
+        "the real seam file must be clean: {clean:?}"
+    );
+
+    // The file text with one reaching line appended. The real file's own text is used, so the
+    // refusal cannot be accused of inventing the seam.
+    let doctored = format!("{real}\nuse mahbot_peers::internals::peer::RecordStore;\n");
+    let report = seam_file_violations(&doctored);
+    assert_eq!(
+        report.len(),
+        1,
+        "the doctored file must be refused exactly once: {report:?}"
+    );
+    match &report[0] {
+        Violation::SeamFileReachesInternals => {}
+        other => panic!("the refusal must be the seam-file rule: {other:?}"),
+    }
+
+    // The scanner reads code, not prose: the same path in a comment and in a string literal is
+    // not a reach.
+    let prose = format!(
+        "{real}\n// use mahbot_peers::internals::peer::RecordStore;\n\
+         const _: &str = \"mahbot_peers::internals::peer::RecordStore\";\n"
+    );
+    let unreached = seam_file_violations(&prose);
+    assert!(
+        unreached.is_empty(),
+        "a comment or string that mentions the path is not a reach: {unreached:?}"
+    );
+}
+
+/// The one mechanism is a non-default feature, one module and one visibility switch: every item the
+/// workspace gates behind the `internals` feature is pinned by file, whole attribute and item, so a
+/// second gated item — a `mod`, a `use`, a `fn`, a `struct` or an `impl`, however the gate is
+/// spelled — fails.
+#[test]
+fn the_rig_mechanism_is_one() {
+    let manifest = include_str!("../../Cargo.toml");
+    assert!(
+        manifest.contains("default = []"),
+        "the manifest has no empty default feature list"
+    );
+    assert!(
+        manifest.contains("internals = []"),
+        "the manifest does not declare the `internals` feature"
+    );
+    let mechanism = include_str!("../../src/internals.rs");
+    assert!(
+        mechanism.contains("pub mod peer"),
+        "the mechanism is not one module re-exporting the closed surface"
+    );
+    // Every gated item in the workspace: the file, the whole attribute that gates it and the item.
+    fn gated(sources: &[Source]) -> Vec<(String, String, String)> {
+        let mut found = Vec::new();
+        for source in sources {
+            let lines: Vec<&str> = source.text.lines().collect();
+            let mut index = 0;
+            while index < lines.len() {
+                if !lines[index].trim().starts_with("#[") {
+                    index += 1;
+                    continue;
+                }
+                let (attribute, next) = attribute_at(&lines, index);
+                let item = lines[next..].iter().map(|line| line.trim()).find(|line| {
+                    !line.is_empty() && !line.starts_with("//") && !line.starts_with("#[")
+                });
+                if cfg_gates_internals(&attribute)
+                    && let Some(item) = item
+                {
+                    found.push((source.path.clone(), attribute, item.to_owned()));
+                }
+                index = next;
+            }
+        }
+        found.sort();
+        found
+    }
+
+    let sources = workspace_sources();
+    let mut internals = vec![
+        (
+            "src/lib.rs".to_owned(),
+            "#[cfg(feature = \"internals\")]".to_owned(),
+            "pub mod internals;".to_owned(),
+        ),
+        (
+            "src/identity.rs".to_owned(),
+            "#[cfg(feature = \"internals\")]".to_owned(),
+            "pub use key::{Identity, PeerId};".to_owned(),
+        ),
+        (
+            "src/identity.rs".to_owned(),
+            "#[cfg(not(feature = \"internals\"))]".to_owned(),
+            "pub(crate) use key::{Identity, PeerId};".to_owned(),
+        ),
+    ];
+    internals.sort();
+    assert_eq!(
+        gated(&sources),
+        internals,
+        "a second way into the internals is gated by a feature"
+    );
+}
+
+/// The inventory floor is the one capability count this workspace asserts, and it is the count
+/// the tables compose here. A shrinking list must not look like a pass.
+#[test]
+fn the_capability_inventory_holds_its_floor() {
+    let capabilities = capabilities();
+    assert!(
+        capabilities.len() >= 500,
+        "the inventory shrank to {} capabilities",
+        capabilities.len()
     );
 }

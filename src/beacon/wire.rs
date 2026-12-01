@@ -9,13 +9,17 @@
 //! The server's state machine and the client's request loop both speak these types,
 //! so the wire has one definition.
 
+// The server half of the wire set is used by the beacon crate through `internals`; a
+// default build has the client half only.
+#![cfg_attr(not(feature = "internals"), allow(dead_code))]
+
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 use std::time::Duration;
 
 use quinn::{RecvStream, SendStream};
 
 use super::{BeaconError, Introduction};
-use crate::identity::{PEER_ID_LEN, PeerId, SIGNATURE_LEN};
+use crate::identity::{Fingerprint, PEER_ID_LEN, PeerId, SIGNATURE_LEN};
 
 /// The protocol version every frame carries. The ALPN does not carry it: a change
 /// to the message set bumps this number only, so a peer that predates the change
@@ -212,7 +216,8 @@ pub enum Request {
     /// Hand an opaque signed payload to `to`, live.
     Introduce {
         to: PeerId,
-        signature: [u8; SIGNATURE_LEN],
+        /// The sender's ed25519 signature: 64 bytes.
+        signature: [u8; 64],
         payload: Vec<u8>,
     },
 }
@@ -223,7 +228,7 @@ impl Request {
     pub fn encode(&self) -> Vec<u8> {
         let (kind, body) = match self {
             Self::Register => (kind::REGISTER, Vec::new()),
-            Self::Lookup(id) => (kind::LOOKUP, id.as_bytes().to_vec()),
+            Self::Lookup(id) => (kind::LOOKUP, id.key_bytes().to_vec()),
             Self::ObservedAddress => (kind::OBSERVED_ADDRESS, Vec::new()),
             Self::Introduce {
                 to,
@@ -231,7 +236,7 @@ impl Request {
                 payload,
             } => {
                 let mut body = Vec::with_capacity(PEER_ID_LEN + SIGNATURE_LEN + 4 + payload.len());
-                body.extend_from_slice(to.as_bytes());
+                body.extend_from_slice(to.key_bytes());
                 body.extend_from_slice(signature);
                 body.extend_from_slice(
                     &u32::try_from(payload.len())
@@ -341,7 +346,7 @@ impl Response {
             Self::Address(address) => (kind::ADDRESS, encode_optional_address(*address)),
             Self::Observed(address) => (kind::OBSERVED, encode_address(*address)),
             Self::Delivered => (kind::DELIVERED, Vec::new()),
-            Self::UnknownPeer(id) => (kind::UNKNOWN_PEER, id.as_bytes().to_vec()),
+            Self::UnknownPeer(id) => (kind::UNKNOWN_PEER, id.key_bytes().to_vec()),
             Self::Refused(refusal) => (kind::REFUSED, vec![refusal.code()]),
         };
         Frame::new(PROTOCOL_VERSION, kind, body).encode()
@@ -395,7 +400,8 @@ pub enum Push {
     Introduction {
         from: PeerId,
         to: PeerId,
-        signature: [u8; SIGNATURE_LEN],
+        /// The sender's ed25519 signature: 64 bytes.
+        signature: [u8; 64],
         payload: Vec<u8>,
     },
 }
@@ -411,8 +417,8 @@ impl Push {
             payload,
         } = self;
         let mut body = Vec::with_capacity(2 * PEER_ID_LEN + SIGNATURE_LEN + 4 + payload.len());
-        body.extend_from_slice(from.as_bytes());
-        body.extend_from_slice(to.as_bytes());
+        body.extend_from_slice(from.key_bytes());
+        body.extend_from_slice(to.key_bytes());
         body.extend_from_slice(signature);
         body.extend_from_slice(
             &u32::try_from(payload.len())
@@ -516,7 +522,7 @@ impl<'a> Reader<'a> {
         let bytes = self.take(PEER_ID_LEN)?;
         let mut id = [0u8; PEER_ID_LEN];
         id.copy_from_slice(bytes);
-        Ok(PeerId::from_bytes(id))
+        Ok(Fingerprint::from_key_bytes(id))
     }
 
     fn signature(&mut self) -> Result<[u8; SIGNATURE_LEN], BeaconError> {

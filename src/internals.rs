@@ -1,0 +1,375 @@
+//! The workspace's own reach into what the published crate closes.
+//!
+//! One mechanism, enabled by a non-default feature. The harness, the beacon library and the
+//! beacon server use it; a consumer of the published crate does not see it. Nothing here is
+//! a product surface: the published surface is what the consumer-view gate builds.
+
+/// The beacon's wire set, client and server halves.
+pub mod beacon {
+    pub use crate::beacon::*;
+}
+/// The key-level methods a fingerprint answers, as the rig calls them.
+pub mod identity {
+    pub use crate::identity::{FINGERPRINT_LEN, Identity, PeerId};
+
+    use crate::identity::Fingerprint;
+
+    /// The key's 32 bytes: what a durable file name and the wire carry.
+    #[must_use]
+    pub fn key_bytes(fingerprint: &Fingerprint) -> &[u8] {
+        fingerprint.key_bytes()
+    }
+}
+/// The key file under a storage root, and the one create a product does not call.
+pub mod keyfile {
+    pub use crate::identity::keyfile::*;
+
+    /// Load the identity under `root`, creating it if nothing is there.
+    ///
+    /// The rig and the beacon binary start from a root they were given, and this is the
+    /// crate's own create: a product reaches the same key through its machine.
+    ///
+    /// # Errors
+    ///
+    /// Any [`KeyFileError`]: the root is missing, the file is reachable by another
+    /// account, or it holds something that is not a key.
+    pub fn load_or_create(
+        root: &std::path::Path,
+    ) -> Result<crate::identity::Identity, crate::identity::keyfile::KeyFileError> {
+        crate::identity::keyfile::load_or_create(root)
+    }
+}
+/// The transport, its errors and the refusal text.
+pub mod net {
+    pub use crate::net::*;
+
+    /// Build an endpoint that both accepts and initiates connections, pinned to `policy`.
+    ///
+    /// The transport's own method takes the identity and the policy a product cannot name,
+    /// so it is crate-visible and this is how the rig reaches it.
+    ///
+    /// # Errors
+    ///
+    /// Any [`TransportError`]: the idle timeout the transport carries is not one QUIC can
+    /// express, or the TLS configuration could not be built.
+    pub fn endpoint(
+        transport: &crate::net::Transport,
+        socket: std::sync::Arc<dyn quinn::AsyncUdpSocket>,
+        runtime: std::sync::Arc<dyn quinn::Runtime>,
+        me: &crate::identity::Identity,
+        policy: std::sync::Arc<dyn crate::tls::PeerPolicy>,
+    ) -> Result<quinn::Endpoint, crate::net::TransportError> {
+        transport.endpoint(socket, runtime, me, policy)
+    }
+}
+/// The TLS pinning.
+pub mod tls {
+    pub use crate::tls::*;
+}
+
+/// The peer layer as the workspace's rig names it: the public seam plus what it closes.
+///
+/// A closed name is re-exported where the rig uses it: at this module's root, or in the submodule
+/// that gathers one part of the layer.
+pub mod peer {
+    pub use crate::peer::access::MAX_LABEL_BYTES;
+    pub use crate::peer::actions::MAX_ACTIONS_BYTES;
+    pub use crate::peer::binding::EXCHANGE_BUDGET;
+    pub use crate::peer::connect::{
+        ADDRESS_FRESH, Connections, DIAL_BUDGET, KEEPER_SETTLE, RECOVERY_FORGET, Started,
+        TRUST_POLL, VANISH_BOUND, Vanish,
+    };
+    pub use crate::peer::inbox::{Inbox, InboxError};
+    pub use crate::peer::messages::MAX_MESSAGES_BYTES;
+    pub use crate::peer::presence::{MAX_HELD, MAX_PENDING, Presence};
+    pub use crate::peer::record::{MAX_RECORD_BYTES, RecordStore};
+    pub use crate::peer::recovery::{
+        ConnectFailure, NotTrustedCause, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,
+        Recovery, StopCause,
+    };
+    pub use crate::peer::rights::decision::{Decision, Question, Speaker};
+    /// The public seam as well, so a rig case names a peer type once: the glob is what a consumer
+    /// gets, and the explicit names above are the ones it does not.
+    pub use crate::peer::*;
+
+    /// A presence the rig keeps findable on its own, without a machine runner.
+    pub mod presence {
+        use crate::beacon::Beacon;
+        use crate::peer::presence::Presence;
+
+        /// Build a presence and start it registering at once.
+        ///
+        /// The machine runner builds one and starts it from its run future; the rig's
+        /// connection-level cases keep a machine findable directly.
+        #[must_use]
+        pub fn open(beacon: Beacon) -> Presence {
+            let presence = Presence::build(beacon);
+            Presence::start(&presence);
+            presence
+        }
+    }
+
+    /// The ceremony's internal half, which the rig drives turn by turn.
+    pub mod pair {
+        pub use crate::peer::pair::*;
+    }
+
+    /// The action layer's constructor, over a root the rig owns.
+    pub mod actions {
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use quinn::Runtime;
+
+        use crate::peer::actions::{ActionError, Actions, Executor};
+        use crate::peer::audit::AuditLog;
+        use crate::peer::moment::Moment;
+        use crate::peer::record::RecordStore;
+        use crate::peer::rights::Floor;
+
+        /// Open the action layer over `root`.
+        ///
+        /// # Errors
+        ///
+        /// Any [`ActionError`]: a gone root, or a memory that cannot be read or is not
+        /// private.
+        pub fn open(
+            root: &Path,
+            records: RecordStore,
+            audit: AuditLog,
+            floor: Arc<dyn Floor + Send + Sync>,
+            moment: Arc<dyn Moment + Send + Sync>,
+            executor: Arc<dyn Executor + Send + Sync>,
+            runtime: Arc<dyn Runtime>,
+        ) -> Result<Actions, ActionError> {
+            Actions::open(root, records, audit, floor, moment, executor, runtime)
+        }
+
+        /// Ask `peer` to run one action, exactly as the machine runner's verb does.
+        ///
+        /// The method takes the connection manager a product cannot name, so the product's
+        /// spelling is `Machine::request` and this is the rig's.
+        ///
+        /// # Errors
+        ///
+        /// Any [`ActionError`]: the record's or the log's refusal, the dial's failure, or a
+        /// request that may not have left.
+        pub async fn request(
+            actions: &Actions,
+            connections: &crate::peer::connect::Connections,
+            endpoint: &quinn::Endpoint,
+            peer: &crate::identity::Fingerprint,
+            id: crate::peer::actions::ActionId,
+            kind: crate::peer::actions::ActionKind,
+            body: &[u8],
+        ) -> Result<crate::peer::actions::ActionAnswer, crate::peer::actions::ActionError> {
+            actions
+                .request(connections, endpoint, peer, id, kind, body)
+                .await
+        }
+    }
+
+    /// The audit log's constructor, over a root the rig owns.
+    pub mod audit {
+        pub use crate::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
+
+        use crate::peer::audit::{AuditError, AuditLog};
+
+        /// Open the log under `root`, creating it if nothing is there.
+        ///
+        /// # Errors
+        ///
+        /// Any [`AuditError`]: a gone root, or a log that is not private or not readable.
+        pub fn open(root: &std::path::Path) -> Result<AuditLog, AuditError> {
+            AuditLog::open(root)
+        }
+    }
+
+    /// The connection manager's module path.
+    pub mod connect {
+        use crate::peer::connect::Connections;
+
+        /// Attach the rights the manager issues the default through, exactly as the machine
+        /// attaches its own, so the rig's manager behaves like the product's.
+        pub fn attach_rights(
+            connections: &Connections,
+            rights: std::sync::Arc<crate::peer::rights::Rights>,
+        ) {
+            connections.attach_rights(rights);
+        }
+    }
+
+    /// The message layer's constructor, over a root the rig owns.
+    pub mod messages {
+        use std::path::Path;
+        use std::sync::Arc;
+
+        use quinn::Runtime;
+
+        use crate::peer::audit::AuditLog;
+        use crate::peer::messages::{Deliveries, MessageError, Messages};
+        use crate::peer::moment::Moment;
+        use crate::peer::record::RecordStore;
+        use crate::peer::rights::Floor;
+
+        /// Open the message layer over `root`.
+        ///
+        /// # Errors
+        ///
+        /// Any [`MessageError`]: a gone root, or a queue that cannot be read or is not
+        /// private.
+        pub fn open(
+            root: &Path,
+            records: RecordStore,
+            audit: AuditLog,
+            floor: Arc<dyn Floor + Send + Sync>,
+            moment: Arc<dyn Moment + Send + Sync>,
+            deliveries: Arc<dyn Deliveries + Send + Sync>,
+            runtime: Arc<dyn Runtime>,
+        ) -> Result<Messages, MessageError> {
+            Messages::open(root, records, audit, floor, moment, deliveries, runtime)
+        }
+
+        /// Enqueue one message for `peer`, exactly as the machine runner's verb does.
+        ///
+        /// The product's spelling is `Machine::send`; this is the rig's.
+        ///
+        /// # Errors
+        ///
+        /// Any [`MessageError`]: the record's refusal, a body past its cap, or a full queue.
+        pub fn send(
+            messages: &Messages,
+            peer: &crate::identity::Fingerprint,
+            composed_at: crate::peer::record::Timestamp,
+            body: &[u8],
+        ) -> Result<crate::peer::messages::Envelope, MessageError> {
+            messages.send(peer, composed_at, body)
+        }
+    }
+
+    /// The one vocabulary's readings of the closed dial and service failures.
+    pub mod refusal {
+        use crate::peer::refusal::Refusal;
+
+        /// A dial's own failure, in the one vocabulary.
+        #[must_use]
+        pub fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Refusal {
+            crate::peer::refusal::from_connect(failure)
+        }
+    }
+
+    /// The decision's constructor, over a store and a log the rig owns.
+    pub mod rights {
+        use crate::peer::audit::AuditLog;
+        use crate::peer::record::RecordStore;
+
+        use crate::peer::rights::Rights;
+        use crate::peer::rights::decision::{Decision, Question};
+
+        /// Decide one question, in the plan's order.
+        ///
+        /// The product asks no question itself; the rig drives the decision to witness it.
+        ///
+        /// # Errors
+        ///
+        /// The record's or the log's own refusal.
+        pub fn decide(
+            rights: &Rights,
+            question: &Question,
+            floor: &dyn crate::peer::rights::Floor,
+            now: crate::peer::record::Timestamp,
+        ) -> Result<Decision, crate::peer::rights::RightsError> {
+            rights.decide(question, floor, now)
+        }
+
+        /// Issue the default for a pair that has just come into being.
+        ///
+        /// The machine runner makes the act; the rig drives it to witness what a product's
+        /// ceremony leaves behind.
+        ///
+        /// # Errors
+        ///
+        /// The record's or the log's own refusal.
+        pub fn on_acquaintance(
+            rights: &Rights,
+            pair: &crate::peer::access::Pair,
+            now: crate::peer::record::Timestamp,
+        ) -> Result<Option<crate::peer::access::Right>, crate::peer::rights::RightsError> {
+            rights.on_acquaintance(pair, now)
+        }
+
+        /// Record every right whose term has passed, answering how many rows ended.
+        ///
+        /// The machine runner sweeps on its own cadence; the rig drives one sweep to witness
+        /// that a term passing with no question asked still leaves a record.
+        ///
+        /// # Errors
+        ///
+        /// The record's or the log's own refusal.
+        pub fn end_expired(
+            rights: &Rights,
+            now: crate::peer::record::Timestamp,
+        ) -> Result<usize, crate::peer::rights::RightsError> {
+            rights.end_expired(now)
+        }
+
+        /// The decision over `records` and `audit`.
+        #[must_use]
+        pub fn new(records: RecordStore, audit: AuditLog) -> Rights {
+            Rights::new(records, audit)
+        }
+
+        /// The log this decision writes to, exactly as the machine runner's verb does.
+        ///
+        /// The product's spelling is `Machine::audit`; this is the rig's.
+        #[must_use]
+        pub const fn audit(rights: &Rights) -> &AuditLog {
+            rights.audit()
+        }
+    }
+
+    /// The transfer layer's constructor, over a root the rig owns.
+    pub mod transfer {
+        use std::sync::Arc;
+
+        use quinn::Runtime;
+
+        use crate::peer::audit::AuditLog;
+        use crate::peer::moment::Moment;
+        use crate::peer::record::RecordStore;
+        use crate::peer::rights::Floor;
+        use crate::peer::transfer::{Sink, Transfers};
+
+        /// The transfer layer over `records` and `audit`.
+        #[must_use]
+        pub fn open(
+            records: RecordStore,
+            audit: AuditLog,
+            floor: Arc<dyn Floor + Send + Sync>,
+            moment: Arc<dyn Moment + Send + Sync>,
+            sink: Option<Arc<dyn Sink + Send + Sync>>,
+            runtime: Arc<dyn Runtime>,
+        ) -> Transfers {
+            Transfers::open(records, audit, floor, moment, sink, runtime)
+        }
+
+        /// Offer one whole file to `peer`, exactly as the machine runner's verb does.
+        ///
+        /// The method takes the connection manager a product cannot name, so the product's
+        /// spelling is `Machine::offer` and this is the rig's.
+        ///
+        /// # Errors
+        ///
+        /// Any [`crate::peer::transfer::TransferError`]: an empty file, the record's refusal, or a limit this machine
+        /// has already reached with the peer.
+        pub fn send(
+            transfers: &Arc<Transfers>,
+            connections: &Arc<crate::peer::connect::Connections>,
+            endpoint: &quinn::Endpoint,
+            peer: &crate::identity::Fingerprint,
+            offering: crate::peer::transfer::Offering,
+        ) -> Result<crate::peer::transfer::Transfer, crate::peer::transfer::TransferError> {
+            transfers.send(connections, endpoint, peer, offering)
+        }
+    }
+}

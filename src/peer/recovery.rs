@@ -26,7 +26,7 @@
 //! What paces them is how many connections in a row ended without the pair using them: the same
 //! growing gap, capped at the slow re-check, and no dial of the episode spent. So a pair that
 //! cannot keep a connection is dialled at a decreasing rate instead of at handshake rate, while a
-//! peer that takes a connection and drops it inside [`crate::peer::KEEPER_SETTLE`] is still the
+//! peer that takes a connection and drops it inside `KEEPER_SETTLE` is still the
 //! strike the episode bounds, and a connection the pair used ends both. The state says which of
 //! the two happened: [`ConnectFailure::Ended`] is a connection the pair held and lost unused, and
 //! it says so rather than borrowing the words of a dial that reached nothing.
@@ -39,7 +39,7 @@
 //!   start or a caller running the keeper again, a hint carrying a fresh address for the peer,
 //!   and a person's requested action. Those are news — somebody has just been told where the
 //!   peer is, or a person asked again — and news starts the run of dials over. A person's
-//!   action is handed in through [`Connections::wake`](crate::peer::Connections::wake), and a
+//!   action is handed in through `Connections::wake`, and a
 //!   hint through the dial that carries it. A hint is a claim and not proof: waiting a minute
 //!   to test an address a caller has just been given is a bound nobody needs, so the episode
 //!   starts over on the claim, while the dial that reaches the peer is what disproves a stop.
@@ -92,7 +92,7 @@
 //! It is not an audit entry. The audit answers who allowed what, and a connection retry is
 //! nobody's decision: filling the log with them would drown it and would let a refusing
 //! peer exhaust the room kept for a person. Retrying is *visible* — [`Recovery`] is
-//! readable at any time through [`crate::peer::Connections::recovery`] — and it is not
+//! readable at any time through `Connections::recovery` — and it is not
 //! durable: a restart begins a fresh episode, which is the same answer a durable state
 //! would give and one fewer thing that can be wrong on disk.
 
@@ -142,10 +142,10 @@ pub enum ConnectFailure {
     /// decided from the handshake alone, never from text, and it is not [`Self::NotTrusted`]:
     /// nothing is decided about the peer, which may be somewhere else entirely.
     ///
-    /// [`crate::peer::Connections::connect_with`] answers it even when the pair holds a connection:
+    /// `Connections::connect_with` answers it even when the pair holds a connection:
     /// the pair being up says nothing about an address that answered with another machine's key,
-    /// and a caller that wants the connection reads it from [`crate::peer::Connections::live`].
-    /// [`crate::peer::Connections::ensure`] answers it beside [`crate::peer::Recovery::Connected`]
+    /// and a caller that wants the connection reads it from `Connections::live`.
+    /// `Connections::ensure` answers it beside [`crate::peer::Recovery::Connected`]
     /// when its own dial met it, because that caller asks for the policy's pace and a pair that is
     /// already up has nothing to pace.
     ///
@@ -179,8 +179,8 @@ pub enum ConnectFailure {
     ///
     /// Not [`Self::NoDirectPath`]: the handshake completed, so there was a path a moment ago, and
     /// the pair is not refused — it comes back by itself. How it is paced depends on how it ended,
-    /// which is [`crate::peer::Connections`]'s rule and not this value's: a connection the peer
-    /// closed at once, inside [`crate::peer::KEEPER_SETTLE`] and not by a timeout, and one this
+    /// which is `Connections`'s rule and not this value's: a connection the peer
+    /// closed at once, inside `KEEPER_SETTLE` and not by a timeout, and one this
     /// machine closed itself, spend a dial of the episode and can use it up; a timeout and a
     /// connection that outlived the window are paced on the stall axis and spend none. It is
     /// reported so a product can tell a peer whose network keeps dropping an idle connection from
@@ -372,7 +372,7 @@ const RECHECK_SPREAD: Duration = Duration::from_secs(5);
 /// moments practically never coincide; the whole of the spread is still a bound a product may
 /// show.
 pub(crate) fn recheck(me: &PeerId) -> Duration {
-    let key = me.as_bytes();
+    let key = me.key_bytes();
     let share = u64::from(u32::from_be_bytes([key[0], key[1], key[2], key[3]]));
     RECOVERY_RECHECK.saturating_sub(Duration::from_micros(share % RECHECK_SPREAD_MICROS))
 }
@@ -430,13 +430,13 @@ pub enum Recovery {
     /// episode is on file, and the next dial a caller asks for is due at once. A pair whose
     /// bookkeeping was released after a long quiet reads this again.
     ///
-    /// A caller may dial — [`crate::peer::Connections::ensure`] is how a waiting message and a
+    /// A caller may dial — `Connections::ensure` is how a waiting message and a
     /// requested action do, and the policy paces those dials like any other. A dial that fails
     /// leaves the pair reading [`Self::Waiting`] or [`Self::Exhausted`] instead, whether or not
     /// a keeper watches, because the count is what bounds a peer that keeps dropping the
     /// connection. A dial that reached the peer leaves this state as it was: a pair no keeper
     /// watches has no run of dials behind it and nothing will re-dial it, and
-    /// [`crate::peer::Connections::watched`] is what says so. A pair a keeper ran for and then
+    /// `Connections::watched` is what says so. A pair a keeper ran for and then
     /// stopped reads [`Self::Stopped`], because a stop is a decision rather than an absence.
     Unwatched,
     /// The pair has a live connection.
@@ -445,12 +445,12 @@ pub enum Recovery {
     ///
     /// This state is stored while a dial runs — the beacon leg and the handshake — and while the
     /// connection that dial made, or one the peer dialled in, is being judged in the
-    /// [`crate::peer::KEEPER_SETTLE`] window. A connection the dial made that ended inside that
+    /// `KEEPER_SETTLE` window. A connection the dial made that ended inside that
     /// window having carried nothing, and not by a timeout, is that dial failed, which the fold
     /// counts — and so is one this machine closed itself, whatever the window says. One that ended
     /// by a timeout or after the window is paced on the stall axis instead and spends no dial. A
     /// caller that does not run a keeper never has to end it —
-    /// [`crate::peer::Connections::recovery`] settles a dial whose connection died before anybody
+    /// `Connections::recovery` settles a dial whose connection died before anybody
     /// judged it — and it answers [`Self::Connected`] as soon as the connection is live.
     Dialling {
         /// How many of this episode's dials have reached nothing, this one counted. A dial of a
@@ -462,7 +462,7 @@ pub enum Recovery {
     /// The next dial is due at `until`.
     ///
     /// A keeper makes that dial. A pair nobody watches is dialled only by a caller that asks —
-    /// [`crate::peer::Connections::ensure`] — and [`crate::peer::Connections::watched`] says
+    /// `Connections::ensure` — and `Connections::watched` says
     /// which of the two it is; the moment is the same either way, because it is the policy's,
     /// not the keeper's. The wait it names is the episode's own gap after a dial that produced no
     /// connection, and the growing stall gap after a connection the pair did not use: the count in
@@ -485,7 +485,7 @@ pub enum Recovery {
     /// The state also covers the re-check itself while it is in flight: the re-check is one dial
     /// of a used-up episode and not a fresh one, so it does not become [`Self::Dialling`] — and a
     /// stall of it therefore keeps the pair used up instead of giving back a dial the episode does
-    /// not have. [`crate::peer::Connections::recovery`] reports it as dialling for as long as the
+    /// not have. `Connections::recovery` reports it as dialling for as long as the
     /// dial runs.
     Exhausted {
         /// When the next single dial is due.
@@ -500,7 +500,7 @@ pub enum Recovery {
     ///
     /// A stop is a decision and not a network state that passes — this machine does not
     /// trust the peer, or there is nowhere to dial it — so nothing waits it out. It is not
-    /// permanent either: [`crate::peer::Connections::ensure`] re-opens it once its cause has
+    /// permanent either: `Connections::ensure` re-opens it once its cause has
     /// gone, and so does a keeper the caller runs again.
     Stopped {
         /// What stopped it.
@@ -511,23 +511,31 @@ pub enum Recovery {
 /// Why no timer dials a pair again by itself.
 ///
 /// A stop is a decision and not a network state that passes, so no timer waits it out. It is
-/// not permanent either: [`crate::peer::Connections::ensure`] re-opens it once its cause has
+/// not permanent either: `Connections::ensure` re-opens it once its cause has
 /// gone and dials once, and self-recovery resumes when the caller runs
-/// [`crate::peer::Connections::keep_connected`] again —
-/// [`crate::peer::Connections::watched`] says which of the two it is. Nothing inside the
+/// `Connections::keep_connected` again —
+/// `Connections::watched` says which of the two it is. Nothing inside the
 /// crate restarts a stopped keeper by itself.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StopCause {
     /// This machine does not trust the peer, or the record that would say it does cannot
     /// be read. A person decides trust, so no event and no timer re-opens it: only a
-    /// person's restoration, which [`crate::peer::Connections::ensure`] notices.
+    /// person's restoration, which `Connections::ensure` notices.
     NotTrusted(NotTrustedCause),
     /// There is no beacon configured and the record remembers no address: configuration,
     /// not a network state that can pass. What re-opens it is proof that the peer is
     /// somewhere — a dial that reached it, or the peer's own connection, whose source
     /// address the record then holds.
     Nowhere,
+    /// Every address this machine remembered answered with another machine's key, and the
+    /// beacon has no registration for the peer. A runner that is told to end on a wrong key
+    /// stops here; a manager that is not keeps the pair and tries again when the beacon learns
+    /// something.
+    Disproved {
+        /// The addresses that answered with another machine's key, newest first.
+        addresses: Vec<SocketAddr>,
+    },
 }
 
 impl Recovery {
@@ -551,7 +559,7 @@ impl Recovery {
     ///
     /// The check and the mark are one step, so two callers reading a waiting state cannot both
     /// take the same dial. A caller that keeps the state also has to keep the fact that a dial is
-    /// running — [`crate::peer::Connections`] does, and refuses to begin a second one while its
+    /// running — `Connections` does, and refuses to begin a second one while its
     /// first is in flight — so this marks the state only.
     ///
     /// A used-up episode is the one state not marked: it stays [`Self::Exhausted`] while its
@@ -613,7 +621,7 @@ impl Recovery {
     ///
     /// A peer that went quiet is not a strike. A connection that carried nothing and then ended —
     /// a peer whose own idle timeout closed a quiet pair, or one that outlived
-    /// [`crate::peer::KEEPER_SETTLE`] and still carried nothing — is the peer's silence, not a dial
+    /// `KEEPER_SETTLE` and still carried nothing — is the peer's silence, not a dial
     /// that produced nothing, and calling it a strike would turn a peer built with a shorter idle
     /// timeout than this machine's into a refusal. It is still paced: the caller measures the wait
     /// from how many connections in a row ended without the pair using them, so a peer that keeps
@@ -882,6 +890,13 @@ impl fmt::Display for StopCause {
         match self {
             Self::NotTrusted(cause) => write!(f, "this machine does not trust the peer: {cause}"),
             Self::Nowhere => write!(f, "{NOWHERE}, so there is nothing to dial"),
+            Self::Disproved { addresses } => write!(
+                f,
+                "every remembered address answered with another machine's key ({} address{}), \
+                 and the beacon has no registration for the peer",
+                addresses.len(),
+                if addresses.len() == 1 { "" } else { "es" }
+            ),
         }
     }
 }
@@ -890,7 +905,7 @@ impl std::error::Error for StopCause {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotTrusted(cause) => Some(cause),
-            Self::Nowhere => None,
+            Self::Nowhere | Self::Disproved { .. } => None,
         }
     }
 }
@@ -902,6 +917,7 @@ impl StopCause {
         match self {
             Self::NotTrusted(cause) => ConnectFailure::NotTrusted { peer, cause },
             Self::Nowhere => ConnectFailure::Nowhere { peer },
+            Self::Disproved { addresses } => ConnectFailure::Disproved { peer, addresses },
         }
     }
 }

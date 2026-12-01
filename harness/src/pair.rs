@@ -14,10 +14,11 @@
 
 use std::sync::Arc;
 
-use mahbot_peers::beacon::{Beacon, Session};
 use mahbot_peers::identity::{Fingerprint, Identity, PeerId};
-use mahbot_peers::peer::PAIR_FLIGHT_TIMEOUT;
-use mahbot_peers::peer::pair::{Ceremony, Comparison, Outcome, Turn};
+use mahbot_peers::internals::beacon::{Beacon, Session};
+use mahbot_peers::internals::peer::pair::{
+    Ceremony, Comparison, Outcome, PAIR_FLIGHT_TIMEOUT, Turn,
+};
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig};
 
 use crate::beacon::TestBeacon;
@@ -93,9 +94,8 @@ impl Mediator {
             .observed_address()
             .await
             .map_err(|error| error.to_string())?;
-        let (mut right_ceremony, first) =
-            Ceremony::initiate(me, right.fingerprint(), Some(address), false)
-                .map_err(|error| error.to_string())?;
+        let (mut right_ceremony, first) = Ceremony::initiate(me, right, Some(address), false)
+            .map_err(|error| error.to_string())?;
         self.session
             .introduce(right, &first)
             .await

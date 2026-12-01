@@ -10,8 +10,8 @@
 
 use std::net::SocketAddr;
 
-use mahbot_peers::beacon::Frame;
 use mahbot_peers::identity::Identity;
+use mahbot_peers::internals::beacon::Frame;
 use quinn::{Connection, Endpoint};
 
 use crate::beacon::TestBeacon;
@@ -49,8 +49,9 @@ impl RawClient {
     /// client never takes it further, which is what a peer that walked away
     /// mid-handshake looks like from the server.
     pub fn start(machine: &Machine, beacon: &TestBeacon) -> Result<quinn::Connecting, String> {
-        let config = mahbot_peers::beacon::client_config(&machine.identity, beacon.key())
-            .map_err(|error| error.to_string())?;
+        let config =
+            mahbot_peers::internals::beacon::client_config(&machine.identity, beacon.key())
+                .map_err(|error| error.to_string())?;
         Self::start_with(machine, beacon.address(), config)
     }
 
@@ -61,7 +62,11 @@ impl RawClient {
     ) -> Result<quinn::Connecting, String> {
         let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
         endpoint
-            .connect_with(config, address, mahbot_peers::beacon::SERVER_NAME)
+            .connect_with(
+                config,
+                address,
+                mahbot_peers::internals::beacon::SERVER_NAME,
+            )
             .map_err(|error| error.to_string())
     }
 

@@ -12,8 +12,9 @@
 //! The layer reads no clock, and every moment here is [`NOW`]: nothing in these cases waits on
 //! a term or a window, so the simulation's own time is only what an await costs.
 
-use mahbot_peers::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
-use mahbot_peers::peer::{
+use mahbot_peers::internals::peer::actions;
+use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
+use mahbot_peers::internals::peer::{
     Act, ActionAnswer, ActionError, ActionId, ActionKind, Authority, Capability, Limits, NoFloor,
     Step,
 };
@@ -260,18 +261,16 @@ pub(crate) fn a_closed_pair_is_refused_before_the_dial() -> Result<(), String> {
             .laptop_managed
             .connections
             .disconnect(&ready.main.peer_id());
-        let refused = ready
-            .laptop_messages
-            .actions
-            .request(
-                &ready.laptop_managed.connections,
-                &ready.laptop_managed.endpoint,
-                &ready.main.peer_id(),
-                id(1),
-                ActionKind::COMMAND,
-                b"echo",
-            )
-            .await;
+        let refused = actions::request(
+            &ready.laptop_messages.actions,
+            &ready.laptop_managed.connections,
+            &ready.laptop_managed.endpoint,
+            &ready.main.peer_id(),
+            id(1),
+            ActionKind::COMMAND,
+            b"echo",
+        )
+        .await;
         let text = match refused {
             Ok(outcome) => {
                 return Err(format!(
@@ -601,7 +600,7 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
 }
 
 /// The layer's own sweep answers `busy` when another writer holds the memory: the public
-/// maintenance call a product makes on its own schedule reports the contention rather than
+/// maintenance call a repair tool makes on its own schedule reports the contention rather than
 /// waiting for it, and the same call once the writer lets go compacts the file.
 pub(crate) fn a_sweep_of_a_held_memory_is_busy() -> Result<(), String> {
     block_on(async {

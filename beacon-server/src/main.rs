@@ -26,7 +26,7 @@ use mahbot_beacon::clock::Clock;
 use mahbot_beacon::config::{self, Invocation, USAGE};
 use mahbot_beacon::core::Registry;
 use mahbot_beacon::server::BeaconServer;
-use mahbot_peers::identity::keyfile;
+use mahbot_peers::internals::keyfile;
 use quinn::{Endpoint, EndpointConfig};
 
 fn main() -> ExitCode {

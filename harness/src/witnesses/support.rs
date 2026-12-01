@@ -8,12 +8,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
-use mahbot_peers::identity::PeerId;
-use mahbot_peers::peer::{
-    Account, Binding, ConnectFailure, Connections, Floor, Instance, Label, Pair, Presence,
-    Recovery, Registration, StopCause,
-};
-use mahbot_peers::tls::PeerPolicy;
+use mahbot_peers::internals::identity::PeerId;
+#[cfg(unix)]
+pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
+use mahbot_peers::internals::peer::presence::open as open_presence;
+use mahbot_peers::internals::peer::{ConnectFailure, Connections, Presence, Recovery, StopCause};
+use mahbot_peers::internals::tls::PeerPolicy;
+use mahbot_peers::peer::{Account, Binding, Floor, Instance, Label, Pair, Registration};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::udp::RecvMeta;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, EndpointConfig};
@@ -56,7 +57,7 @@ pub(super) fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
 /// Run a machine's presence and wait until the beacon holds its registration.
 ///
 /// A running machine keeps itself findable: the presence registers by itself and stays
-/// registered until it is dropped. A case that needs it registered before the next step asks here
+/// registered until it is stopped. A case that needs it registered before the next step asks here
 /// rather than guessing how many scheduler turns a handshake and a registration take.
 ///
 /// One `Presence` per machine per case: a second one would displace the first's registration, and
@@ -67,7 +68,7 @@ pub(super) async fn keep_findable(
     beacon: &TestBeacon,
     machine: &Machine,
 ) -> Result<Presence, String> {
-    let presence = Presence::new(beacon.client(machine)?);
+    let presence = open_presence(beacon.client(machine)?);
     let registry = beacon.registry();
     let peer = machine.peer_id();
     within(sim, Duration::from_secs(120), async {
@@ -170,7 +171,7 @@ pub(super) fn pair(peer: &Machine, assistant: &Label) -> Pair {
     Pair::new(peer.peer_id(), assistant)
 }
 
-/// Run the manager's keeper for `peer` on its own task, as a product does.
+/// Run the manager's keeper for `peer` on its own task, as the peer runner does.
 pub(super) fn spawn_keeper(
     managed: &Managed,
     peer: &Machine,
@@ -289,7 +290,7 @@ async fn connect(
 /// by hand waits for it: its own stream would otherwise be taken for the exchange's.
 pub(super) async fn wait_live(
     sim: &Sim,
-    connections: &mahbot_peers::peer::Connections,
+    connections: &mahbot_peers::internals::peer::Connections,
     peer: &PeerId,
 ) -> Result<Connection, String> {
     within(sim, Duration::from_secs(120), async {
@@ -427,8 +428,12 @@ pub(crate) fn temp_root() -> Result<tempfile::TempDir, String> {
 /// A machine's server-side TLS configuration, pinning the peers it trusts.
 pub(crate) fn server_tls(machine: &Machine) -> Result<rustls::ServerConfig, String> {
     let policy: Arc<dyn PeerPolicy> = Arc::clone(&machine.trust) as Arc<dyn PeerPolicy>;
-    mahbot_peers::tls::server_config(&machine.identity, policy, mahbot_peers::tls::ALPN)
-        .map_err(|error| error.to_string())
+    mahbot_peers::internals::tls::server_config(
+        &machine.identity,
+        policy,
+        mahbot_peers::internals::tls::ALPN,
+    )
+    .map_err(|error| error.to_string())
 }
 
 /// An endpoint over a machine's own socket, carrying a TLS configuration the case

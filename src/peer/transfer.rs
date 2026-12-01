@@ -115,12 +115,13 @@ use quinn::{Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt};
 
 use crate::beacon::{sleep, timeout};
 use crate::hex;
-use crate::identity::PeerId;
+use crate::identity::Fingerprint;
 use crate::peer::access::{Label, LabelError, Pair, Right};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::connect::{Connections, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
+use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Admission, FileIngress, Floor, Rights, RightsError, Step};
 use crate::peer::stream;
 use crate::peer::window::Windows;
@@ -136,7 +137,7 @@ pub const MAX_TRANSFER_NAME_BYTES: usize = crate::peer::access::MAX_LABEL_BYTES;
 /// How many bytes the sender reads from its source and writes to the stream at a time.
 ///
 /// One chunk is also the most of a file this machine holds while it moves one: the transport
-/// holds the rest, under the credit [`crate::net::MAX_STREAM_BYTES`] names.
+/// holds the rest, under the credit `crate::net::MAX_STREAM_BYTES` names.
 pub const TRANSFER_CHUNK: usize = 64 * 1024;
 
 /// How long a transfer with a live connection may stop moving bytes before it is abandoned.
@@ -239,7 +240,7 @@ pub(crate) const TRANSFER_ANSWER_BUDGET: Duration = Duration::from_secs(30);
 ///
 /// The receiver's count and its record of the new transfer are one decision under one lock, so
 /// two offers that arrive together cannot both take the last place — which is what keeps
-/// [`crate::net::MAX_STREAM_BYTES`] twice over a real bound on the connection's credit.
+/// `crate::net::MAX_STREAM_BYTES` twice over a real bound on the connection's credit.
 pub const MAX_RUNNING_TRANSFERS: usize = 2;
 
 /// How many transfers one peer may start per [`TRANSFER_START_WINDOW`].
@@ -429,7 +430,7 @@ pub enum Stored {
 /// has to produce the digest anyway — so what is left is remembering three numbers and answering.
 pub trait Sink: Send + Sync {
     /// How many bytes this sink holds for `name`, and the digest they were assembled toward.
-    fn held(&self, peer: &PeerId, name: &TransferName) -> Held;
+    fn held(&self, peer: &Fingerprint, name: &TransferName) -> Held;
 
     /// Take `bytes`, which belong at `offset` in `name`, sent by `peer`.
     ///
@@ -438,7 +439,7 @@ pub trait Sink: Send + Sync {
     /// of a name is where it learns what the bytes are being assembled toward.
     fn write(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         name: &TransferName,
         toward: &Digest,
         offset: u64,
@@ -451,7 +452,7 @@ pub trait Sink: Send + Sync {
     /// once every byte has arrived: a digest other than the one offered is
     /// [`TransferFailure::DigestMismatch`], and `None` is [`TransferFailure::StoreFailed`],
     /// because a product that cannot say what it assembled has not stored the file.
-    fn assembled(&self, peer: &PeerId, name: &TransferName) -> Option<Digest>;
+    fn assembled(&self, peer: &Fingerprint, name: &TransferName) -> Option<Digest>;
 }
 
 /// One file a product offers a peer.
@@ -784,16 +785,14 @@ enum Look {
 /// Why a transfer could not be started, read or believed.
 #[derive(Debug)]
 pub enum TransferError {
-    /// The peer is not one this machine paired with.
-    NotPaired { peer: PeerId },
-    /// A person withdrew this machine's trust in the peer.
-    Withdrawn { peer: PeerId },
-    /// The pair is closed by three failed comparisons.
-    Closed { peer: PeerId },
+    /// The pair is not working, in the one vocabulary.
+    Refused(Refusal),
     /// This machine already has [`MAX_RUNNING_TRANSFERS`] transfers with the peer.
-    Limit { peer: PeerId },
+    Limit { peer: Fingerprint },
     /// The file is empty. A zero-length file is refused locally, before anything is sent.
     Empty,
+    /// This machine was built without a source, so it cannot offer a file.
+    NoSource,
     /// The record refused, in its own words.
     Record(RecordError),
     /// The log refused, in its own words.
@@ -818,11 +817,7 @@ impl TransferError {
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
-            Self::NotPaired { .. }
-            | Self::Withdrawn { .. }
-            | Self::Closed { .. }
-            | Self::Limit { .. }
-            | Self::Empty => false,
+            Self::Refused(_) | Self::Limit { .. } | Self::Empty | Self::NoSource => false,
         }
     }
 }
@@ -830,19 +825,13 @@ impl TransferError {
 impl fmt::Display for TransferError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotPaired { peer } => write!(f, "{peer:?} is not a paired peer"),
-            Self::Withdrawn { peer } => write!(f, "trust in {peer:?} is withdrawn"),
-            Self::Closed { peer } => {
-                write!(
-                    f,
-                    "the pair with {peer:?} is closed until a person clears it"
-                )
-            }
+            Self::Refused(refusal) => refusal.fmt(f),
             Self::Limit { peer } => write!(
                 f,
                 "this machine already has {MAX_RUNNING_TRANSFERS} transfers with {peer:?}"
             ),
             Self::Empty => f.write_str("a zero-length file is not a transfer"),
+            Self::NoSource => f.write_str("this machine has no source to offer a file from"),
             Self::Record(error) => error.fmt(f),
             Self::Audit(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
@@ -873,9 +862,9 @@ impl From<RightsError> for TransferError {
 impl From<Untrusted> for TransferError {
     fn from(why: Untrusted) -> Self {
         match why {
-            Untrusted::Withdrawn(peer) => Self::Withdrawn { peer },
-            Untrusted::Closed(peer) => Self::Closed { peer },
-            Untrusted::NotPaired(peer) => Self::NotPaired { peer },
+            Untrusted::Withdrawn(_) => Self::Refused(Refusal::TrustWithdrawn),
+            Untrusted::Closed(_) => Self::Refused(Refusal::Closed),
+            Untrusted::NotPaired(_) => Self::Refused(Refusal::NotPaired),
         }
     }
 }
@@ -1147,9 +1136,9 @@ impl Bounds {
 
 /// The transfer layer of one machine.
 ///
-/// Built once per storage root, like the layers it decides with, and run by the product: the
-/// sending side is [`Self::send`], and the receiving side is reached through
-/// [`crate::peer::inbox::Inbox`], which is the one reader of a pair's connection.
+/// Built once per storage root by the machine runner, like the layers it decides with: the sending
+/// side is [`Machine::offer`](crate::peer::Machine::offer), and the receiving side is reached
+/// through the inbox, which is the one reader of a pair's connection.
 pub struct Transfers {
     rights: Rights,
     floor: Arc<dyn Floor + Send + Sync>,
@@ -1157,12 +1146,12 @@ pub struct Transfers {
     sink: Option<Arc<dyn Sink + Send + Sync>>,
     runtime: Arc<dyn Runtime>,
     /// How many of this machine's own transfers each peer has, waiting or running.
-    outgoing: Mutex<BTreeMap<PeerId, usize>>,
+    outgoing: Mutex<BTreeMap<Fingerprint, usize>>,
     /// The transfers this machine authorised, so a resume is not decided again.
-    remembered: Mutex<BTreeMap<(PeerId, TransferName), Authorised>>,
+    remembered: Mutex<BTreeMap<(Fingerprint, TransferName), Authorised>>,
     /// The names one stream is answering right now: a second offer of a name under decision
     /// is answered `running`, so two streams never write one file's offsets.
-    deciding: Mutex<BTreeSet<(PeerId, TransferName)>>,
+    deciding: Mutex<BTreeSet<(Fingerprint, TransferName)>>,
     /// The receiver's start limit, one window per peer, in memory only.
     windows: Windows,
 }
@@ -1210,7 +1199,7 @@ impl Authorised {
 /// One of this machine's places for the peer, given back when the transfer's task ends.
 struct Place {
     transfers: Arc<Transfers>,
-    peer: PeerId,
+    peer: Fingerprint,
 }
 
 impl Drop for Place {
@@ -1228,7 +1217,7 @@ impl Drop for Place {
 /// One stream's hold on a transfer's name, released when the stream's task ends.
 struct Claim<'a> {
     transfers: &'a Transfers,
-    key: (PeerId, TransferName),
+    key: (Fingerprint, TransferName),
 }
 
 impl Drop for Claim<'_> {
@@ -1245,15 +1234,14 @@ impl Transfers {
     /// Build the layer over the records and the log the decision reads.
     ///
     /// The records and the log must be built from the **same** storage root, and the floor
-    /// and the moment must be the ones the message and action layers were given: a product
-    /// that wires a different floor into each gets a host policy that allows messages and
-    /// refuses files in one place and not the other. The sink is the product's; `None` is a
-    /// product with nowhere to put a file, and a peer that holds the right meets that at the
-    /// floor — the crate never reads the product's configuration as a rights fact. That floor is
-    /// this layer's own: it refuses `put files on me` when there is no sink, and answers the
-    /// product's floor for every other permission.
+    /// and the moment must be the ones the message and action layers were given: a floor that
+    /// differs from the other two would allow messages and refuse files in one place and not the
+    /// other. The sink is the product's; `None` is a product with nowhere to put a file, and a
+    /// peer that holds the right meets that at the floor — the crate never reads the product's
+    /// configuration as a rights fact. That floor is this layer's own: it refuses `put files on
+    /// me` when there is no sink, and answers the product's floor for every other permission.
     #[must_use]
-    pub fn open(
+    pub(crate) fn open(
         records: RecordStore,
         audit: AuditLog,
         floor: Arc<dyn Floor + Send + Sync>,
@@ -1282,6 +1270,9 @@ impl Transfers {
 
     /// Offer a whole file to `peer`, and return the handle that moves it.
     ///
+    /// This is the machine runner's path — it takes the manager and the endpoint no product can
+    /// name — and the product's verb is [`Machine::offer`](crate::peer::Machine::offer).
+    ///
     /// The file is not read here: the transfer's task reads it, one [`TRANSFER_CHUNK`] at a
     /// time, once the pair's connection is up and the receiver has answered. A pair that is
     /// down is a reason to dial, through the same recovery machinery the message queue uses,
@@ -1291,14 +1282,14 @@ impl Transfers {
     /// # Errors
     ///
     /// [`TransferError::Empty`] for a zero-length file,
-    /// [`TransferError::NotPaired`]/[`TransferError::Withdrawn`]/[`TransferError::Closed`] for
+    /// [`TransferError::Refused`] for
     /// the record's answer, [`TransferError::Limit`] when this machine already has
     /// [`MAX_RUNNING_TRANSFERS`] transfers with the peer, and the record's own refusals.
-    pub fn send(
+    pub(crate) fn send(
         self: &Arc<Self>,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
-        peer: &PeerId,
+        peer: &Fingerprint,
         offering: Offering,
     ) -> Result<Transfer, TransferError> {
         if offering.length == 0 {
@@ -1306,7 +1297,7 @@ impl Transfers {
         }
         let limits = self.rights.records().limits();
         let Some(record) = self.rights.records().reread(peer)? else {
-            return Err(TransferError::NotPaired { peer: *peer });
+            return Err(TransferError::Refused(Refusal::NotPaired));
         };
         if let Some(why) = record.untrusted(&limits) {
             return Err(why.into());
@@ -1356,7 +1347,7 @@ impl Transfers {
     /// name is not authorised afresh while the sender keeps asking. Answers whether there was a
     /// transfer to stop: one that is over, was never authorised, or has been silent for
     /// [`TRANSFER_WAIT`] and is therefore already dead is left as it is.
-    pub fn stop_incoming(&self, peer: &PeerId, name: &TransferName) -> bool {
+    pub fn stop_incoming(&self, peer: &Fingerprint, name: &TransferName) -> bool {
         // The same expiry the product's own view runs, so a transfer that is dead is answered
         // as dead whether or not the product has looked at it.
         let now = self.moment.now();
@@ -1389,7 +1380,7 @@ impl Transfers {
     /// not remembered as one. The refusal is in [`crate::peer::audit`], with the permission and
     /// the step, written before the sender was answered.
     #[must_use]
-    pub fn incoming(&self, peer: &PeerId) -> Vec<Incoming> {
+    pub fn incoming(&self, peer: &Fingerprint) -> Vec<Incoming> {
         self.expire(self.moment.now());
         self.remembered
             .lock()
@@ -1403,13 +1394,13 @@ impl Transfers {
             .collect()
     }
 
-    fn outgoing(&self) -> MutexGuard<'_, BTreeMap<PeerId, usize>> {
+    fn outgoing(&self) -> MutexGuard<'_, BTreeMap<Fingerprint, usize>> {
         self.outgoing
             .lock()
             .expect("the outgoing transfers are not poisoned")
     }
 
-    fn remembered(&self) -> MutexGuard<'_, BTreeMap<(PeerId, TransferName), Authorised>> {
+    fn remembered(&self) -> MutexGuard<'_, BTreeMap<(Fingerprint, TransferName), Authorised>> {
         self.remembered
             .lock()
             .expect("the remembered transfers are not poisoned")
@@ -1422,7 +1413,7 @@ impl Transfers {
     /// arriving together are answered by one of them and refused as `running` by the other,
     /// rather than both authorised to write the product's sink at the same offsets. The claim
     /// is released when the stream's task ends, however it ends.
-    fn claim(&self, key: (PeerId, TransferName)) -> Option<Claim<'_>> {
+    fn claim(&self, key: (Fingerprint, TransferName)) -> Option<Claim<'_>> {
         let mut deciding = self
             .deciding
             .lock()
@@ -1469,7 +1460,7 @@ impl Transfers {
         &self,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
-        peer: PeerId,
+        peer: Fingerprint,
         offering: &Offering,
         shared: &Shared,
     ) -> TransferState {
@@ -2098,7 +2089,7 @@ impl Transfers {
     /// the transport's attested sender.
     pub(crate) async fn receive(
         &self,
-        peer: PeerId,
+        peer: Fingerprint,
         mut send: SendStream,
         mut recv: RecvStream,
         prefix: Vec<u8>,
@@ -2243,10 +2234,10 @@ impl Transfers {
     /// together.
     fn judge(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         now: Timestamp,
         offer: &wire::Offer,
-        key: &(PeerId, TransferName),
+        key: &(Fingerprint, TransferName),
     ) -> Result<Decided, TransferError> {
         // A transfer that resumes after a reconnect is the same transfer: the decision stands,
         // and only the binding is asked again. One that is over is not a resume — a failed or
@@ -2390,7 +2381,7 @@ impl Transfers {
     /// land, and it holds none of this machine's places for the peer.
     fn remember(
         &self,
-        key: &(PeerId, TransferName),
+        key: &(Fingerprint, TransferName),
         pair: Pair,
         right: Right,
         offer: &wire::Offer,
@@ -2415,8 +2406,8 @@ impl Transfers {
     /// `key` would be a third alongside. The entry under `key` is not counted, because a new
     /// decision replaces it.
     fn running_elsewhere(
-        remembered: &BTreeMap<(PeerId, TransferName), Authorised>,
-        key: &(PeerId, TransferName),
+        remembered: &BTreeMap<(Fingerprint, TransferName), Authorised>,
+        key: &(Fingerprint, TransferName),
     ) -> usize {
         remembered
             .iter()
@@ -2430,7 +2421,7 @@ impl Transfers {
     /// transfer already holds — and record it as running from `have`.
     fn occupy(
         &self,
-        key: &(PeerId, TransferName),
+        key: &(Fingerprint, TransferName),
         offer: &wire::Offer,
         run: &Run,
         now: Timestamp,
@@ -2460,7 +2451,7 @@ impl Transfers {
 
     /// Forget one transfer under its name: the decision to run it was withdrawn before its first
     /// byte moved.
-    fn forget(&self, key: &(PeerId, TransferName)) {
+    fn forget(&self, key: &(Fingerprint, TransferName)) {
         self.remembered().remove(key);
     }
 
@@ -2480,7 +2471,7 @@ impl Transfers {
         send: &mut SendStream,
         recv: &mut RecvStream,
         have: u64,
-        key: &(PeerId, TransferName),
+        key: &(Fingerprint, TransferName),
     ) -> Option<TransferAnswer> {
         let mut offset = have;
         let mut buffer = vec![0u8; TRANSFER_CHUNK];
@@ -2638,13 +2629,13 @@ impl Transfers {
     }
 
     /// Whether this machine's own person stopped the transfer under `key`.
-    fn stopped(&self, key: &(PeerId, TransferName)) -> bool {
+    fn stopped(&self, key: &(Fingerprint, TransferName)) -> bool {
         self.remembered()
             .get(key)
             .is_some_and(|authorised| authorised.stopped_here)
     }
 
-    fn update(&self, key: &(PeerId, TransferName), state: TransferState) {
+    fn update(&self, key: &(Fingerprint, TransferName), state: TransferState) {
         let now = self.moment.now();
         if let Some(authorised) = self.remembered().get_mut(key) {
             // A transfer this machine's person stopped stays stopped: the chunk that was
@@ -2660,7 +2651,7 @@ impl Transfers {
     }
 
     /// Whether the pair this transfer was authorised under is still this machine's pair.
-    fn same_pair(&self, peer: &PeerId, pair: &Pair) -> Result<bool, TransferError> {
+    fn same_pair(&self, peer: &Fingerprint, pair: &Pair) -> Result<bool, TransferError> {
         let Some(record) = self.rights.records().reread(peer)? else {
             return Ok(false);
         };

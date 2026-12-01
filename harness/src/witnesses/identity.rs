@@ -10,8 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mahbot_peers::identity::access::{
     Account, Dacl, DaclEntry, Entry, Insecurity, Object, acl_refusal, dacl_refusal, unix_refusal,
 };
-use mahbot_peers::identity::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::identity::{FINGERPRINT_LEN, Fingerprint, Identity};
+use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
+use mahbot_peers::peer::paths;
 
 use crate::root;
 use crate::witnesses::support::temp_root;
@@ -55,7 +56,7 @@ pub(crate) fn identity_fingerprint_is_spki() -> Result<(), String> {
     if Fingerprint::from_spki(fingerprint.as_bytes()) != Some(fingerprint) {
         return Err("the fingerprint does not parse back to itself".to_owned());
     }
-    if fingerprint.peer_id() != identity.peer_id() {
+    if fingerprint != identity.peer_id() {
         return Err("the peer id is not the key inside the fingerprint".to_owned());
     }
     if Fingerprint::from_spki(&fingerprint.as_bytes()[..43]).is_some() {
@@ -100,12 +101,12 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     }
     // Losing the key is the one way to become a new machine, and it is the
     // operator's act: nothing the library does deletes or rewrites the file.
-    fs::remove_file(keyfile::file_in(first_root.path())).map_err(|error| error.to_string())?;
+    fs::remove_file(paths::identity(first_root.path())).map_err(|error| error.to_string())?;
     let replaced = load(first_root.path())?;
     if replaced.fingerprint() == first.fingerprint() {
         return Err("a root whose key file was deleted kept its identity".to_owned());
     }
-    let bytes = fs::read(keyfile::file_in(first_root.path())).map_err(|error| error.to_string())?;
+    let bytes = fs::read(paths::identity(first_root.path())).map_err(|error| error.to_string())?;
     // The format is the permanent contract: PKCS#8 v2, which for ed25519 is 83
     // bytes and carries the public key beside the seed.
     if bytes.len() != 83 {
@@ -137,7 +138,7 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
 pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
     for round in 0..8 {
         let root = temp_root()?;
-        let path = keyfile::file_in(root.path());
+        let path = paths::identity(root.path());
         // Set once both creators are done, so the observer can stop: it samples
         // through the whole creation instead of guessing how long to wait, and it
         // never waits on anything but this flag, so a creator that fails ends the
@@ -248,7 +249,7 @@ pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
     let root = temp_root()?;
-    let path = keyfile::file_in(root.path());
+    let path = paths::identity(root.path());
     let identity = load(root.path())?;
     let key = fs::read(&path).map_err(|error| error.to_string())?;
     if let Some(mode) = insecure_mode(&path) {
@@ -284,7 +285,7 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
     // A link is never followed: the file it names is somebody else's file, and its
     // permissions are not the permissions that were checked.
     let elsewhere = temp_root()?;
-    let target = keyfile::file_in(elsewhere.path());
+    let target = paths::identity(elsewhere.path());
     fs::copy(&path, &target).map_err(|error| error.to_string())?;
     fs::remove_file(&path).map_err(|error| error.to_string())?;
     symlink(&target, &path)?;
@@ -672,7 +673,7 @@ pub(crate) fn windows_dacl_rule_is_exact() -> Result<(), String> {
 /// an access list rather than a mode.
 pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
     let root = temp_root()?;
-    let path = keyfile::file_in(root.path());
+    let path = paths::identity(root.path());
     load(root.path())?;
     // A real document of the older form, not bytes that merely happen to be 48: the
     // documented refusal of PKCS#8 v1 is the one thing here that would otherwise rest
@@ -721,7 +722,7 @@ fn pkcs8_v1(seed: [u8; 32]) -> Vec<u8> {
 #[cfg(target_os = "macos")]
 pub(crate) fn key_file_refuses_an_extended_entry() -> Result<(), String> {
     let root = temp_root()?;
-    let path = keyfile::file_in(root.path());
+    let path = paths::identity(root.path());
     let identity = load(root.path())?;
     let key = fs::read(&path).map_err(|error| error.to_string())?;
 
@@ -862,10 +863,10 @@ pub(crate) fn one_rendering_round_trips() -> Result<(), String> {
     }
     // A peer id is the key inside the fingerprint, so its one rendering is the same
     // string: a machine has one spelling.
-    if format!("{:?}", fingerprint.peer_id()) != shown {
+    if format!("{:?}", fingerprint) != shown {
         return Err(format!(
             "the peer id renders as `{:?}`, the fingerprint as `{shown}`",
-            fingerprint.peer_id()
+            fingerprint
         ));
     }
     Ok(())
@@ -889,7 +890,7 @@ pub(crate) fn no_key_rotation_is_proven() -> Result<(), String> {
     // The permanent contract, spelled out where a change to it cannot pass: the
     // path the crate builds is the root plus `identity.key`, and the scan's needle
     // is that same name.
-    let path = mahbot_peers::identity::keyfile::file_in(Path::new("root"));
+    let path = mahbot_peers::peer::paths::identity(Path::new("root"));
     if path != Path::new("root").join("identity.key") {
         return Err(format!(
             "the key file is at {}, not directly in the root",

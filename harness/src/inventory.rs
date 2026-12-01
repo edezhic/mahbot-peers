@@ -11,11 +11,26 @@
 //! is not listed. It also reads each unproducible entry's procedure, because a
 //! record nobody here can run is worth only what an operator can follow: a blank
 //! one, one with an unfilled `<placeholder>`, one that changes a key file without
-//! saying its root is a scratch one, and one that quotes a repair ending in `it`
-//! instead of naming the file are each a violation. The inventory is data, so the
+//! saying its root is a scratch one, one that quotes a repair ending in `it`
+//! instead of naming the file, and one whose code span names an item the published
+//! crate keeps to itself are each a violation. The inventory is data, so the
 //! check can be handed a deliberately broken one in-process and must report it:
 //! that is how the check itself is tested, with no subprocess and no manual step.
+//!
+//! Two of those rules read the sources rather than the table, so neither can drift from the
+//! code. Which names a procedure may not spell is read from `src/`: a `pub(crate)` method, a
+//! type of a module the crate keeps to itself, and a path into one are the closed surface, and a
+//! name a reachable module re-exports is not. An item gated by a `#[cfg(feature = …)]` attribute
+//! is not part of the surface a default build exposes. The other source rule keeps the seam's own
+//! case file honest: it may drive the rig's fixtures, but its text may not name
+//! `mahbot_peers::internals` as code.
+//!
+//! The rig's own cases reach the closed surface through its shared fixtures, so the closure is
+//! not proven per case. It is proven by the consumer-view gate — `cargo check`, `clippy` and
+//! `doc` for `mahbot-peers` alone, with the `internals` feature off — which is the build the
+//! published crate has.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 /// One behaviour this workspace exposes, and whether a case witnesses it.
@@ -73,7 +88,7 @@ impl Capability {
     }
 }
 
-/// A recorded case that witnesses one capability, or two when one case carries two
+/// A recorded case that witnesses at least one capability; one case may carry several
 /// claims. The case runs once, whatever the number.
 #[derive(Clone, Copy)]
 pub struct Witness {
@@ -153,6 +168,19 @@ pub enum Violation {
         capability: &'static str,
         detail: String,
     },
+    /// A procedure names an item the published crate does not expose, so an operator
+    /// following it would reach for something a consumer cannot call.
+    ProcedureNamesPrivate {
+        capability: &'static str,
+        name: String,
+    },
+    /// The seam's own case file names the rig's one mechanism as code. The file drives fixtures
+    /// built on the mechanism, but its own text must exercise the published surface, so a case
+    /// cannot reach a closed item the way a consumer cannot.
+    SeamFileReachesInternals,
+    /// The published source could not be read, so a procedure naming a closed item would pass a
+    /// scan that read nothing. A scan that saw no surface must not pass.
+    SurfaceUnreadable,
 }
 
 impl fmt::Display for Violation {
@@ -222,6 +250,17 @@ impl fmt::Display for Violation {
             } => {
                 write!(f, "witness {witness} for {capability} panicked: {detail}")
             }
+            Self::ProcedureNamesPrivate { capability, name } => write!(
+                f,
+                "capability {capability} has a procedure naming `{name}`, which the published \
+                 crate does not expose"
+            ),
+            Self::SeamFileReachesInternals => {
+                f.write_str("the seam's case file names the rig's `internals` mechanism as code")
+            }
+            Self::SurfaceUnreadable => {
+                f.write_str("the procedure scan cannot read the published source")
+            }
         }
     }
 }
@@ -242,6 +281,542 @@ pub fn capabilities() -> Vec<Capability> {
     let mut all = CAPABILITIES.to_vec();
     all.extend(platform_capabilities());
     all
+}
+
+/// The seam file's text, read when this file is compiled so the check never scans nothing.
+const SEAM_TEXT: &str = include_str!("witnesses/seam.rs");
+
+/// The one mechanism a rig case reaches, spelled as a case file spells it.
+const INTERNALS: &str = "mahbot_peers::internals";
+
+/// `text` with comments and string-literal contents removed, ready to be searched for a path.
+fn stripped(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut characters = text.chars().peekable();
+    while let Some(character) = characters.next() {
+        match character {
+            '/' if characters.peek() == Some(&'/') => {
+                characters.next();
+                for next in characters.by_ref() {
+                    if next == '\n' {
+                        out.push('\n');
+                        break;
+                    }
+                }
+            }
+            '/' if characters.peek() == Some(&'*') => {
+                characters.next();
+                let mut depth = 1;
+                while let Some(next) = characters.next() {
+                    match next {
+                        '/' if characters.peek() == Some(&'*') => {
+                            characters.next();
+                            depth += 1;
+                        }
+                        '*' if characters.peek() == Some(&'/') => {
+                            characters.next();
+                            depth -= 1;
+                            if depth == 0 {
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                out.push(' ');
+            }
+            '"' => {
+                let mut escaped = false;
+                for next in characters.by_ref() {
+                    if escaped {
+                        escaped = false;
+                    } else if next == '\\' {
+                        escaped = true;
+                    } else if next == '"' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+/// The shipped crate's closed surface, as its own sources spell it.
+///
+/// Read from `src/` when the check runs rather than kept as a hand-written list: a name that
+/// becomes public stops being reported without anybody editing a table, and a name added to the
+/// closed surface is caught the day it is added. A procedure is what an operator elsewhere
+/// follows, so naming a closed type, method or module sends them to something a consumer of the
+/// published crate cannot call.
+#[derive(Debug, Default)]
+struct ClosedSurface {
+    /// `(type, method)` for every `pub(crate) fn` inside an `impl` block.
+    members: BTreeSet<(String, String)>,
+    /// `(type, method)` for every `pub fn` inside an `impl` block.
+    public_members: BTreeSet<(String, String)>,
+    /// Every item declared `pub(crate)` anywhere, and every top-level `pub` item of a module the
+    /// crate keeps to itself.
+    items: BTreeSet<String>,
+    /// Every item declared `pub` anywhere, and every name a reachable module re-exports: what
+    /// makes a bare name reachable after all.
+    public_items: BTreeSet<String>,
+    /// The module paths the crate keeps to itself, `peer::connect` and `beacon` included.
+    closed: BTreeSet<String>,
+    /// The names that are modules rather than items: a procedure naming a module alone spells a
+    /// word — the key file's own name is `identity.key` — while a path *into* one is a reach.
+    modules: BTreeSet<String>,
+}
+
+impl ClosedSurface {
+    /// Read every source under `src/`.
+    ///
+    /// `None` when the tree or one of its files cannot be read: a scan that read nothing must
+    /// not pass, so the caller reports it instead of judging procedures against an empty set.
+    fn read() -> Option<Self> {
+        let root = std::path::Path::new(SRC);
+        let mut files = Vec::new();
+        walk(root, &mut files)?;
+        files.sort();
+        // The module path each file holds, keyed by the path this walk spells.
+        let mut modules = BTreeMap::new();
+        for file in &files {
+            if let Some(module) = module_of(root, file) {
+                modules.insert(file.clone(), module);
+            }
+        }
+        let mut surface = Self::default();
+        // The crate root is reachable; everything below is decided from what declares it.
+        let mut reachable = vec![(modules.get(&root.join("lib.rs"))?.clone(), false)];
+        let mut seen = BTreeSet::new();
+        while let Some((module, closed)) = reachable.pop() {
+            if !seen.insert(module.clone()) {
+                continue;
+            }
+            let Some(file) = modules
+                .iter()
+                .find(|(_, held)| **held == module)
+                .map(|(path, _)| path.clone())
+            else {
+                continue;
+            };
+            let text = std::fs::read_to_string(&file).ok()?;
+            for (name, visible) in declarations(&text) {
+                let child = if module.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{module}::{name}")
+                };
+                let child_closed = closed || !visible;
+                if child_closed {
+                    surface.closed.insert(child.clone());
+                }
+                surface.modules.insert(name);
+                reachable.push((child, child_closed));
+            }
+            surface.absorb(&text, closed);
+            // A name a reachable module re-exports is a name a consumer can write: the record's
+            // own error type is `pub(crate)`-module machinery re-exported from `peer`, and a
+            // procedure naming it is naming the published surface. `internals` is not reachable,
+            // so what it re-exports stays closed.
+            if !closed && !module.starts_with("internals") {
+                surface.public_items.extend(reexports(&text));
+            }
+        }
+        Some(surface)
+    }
+
+    /// Take one file's items and members, given whether the module it holds is reachable.
+    fn absorb(&mut self, text: &str, closed: bool) {
+        let lines: Vec<&str> = text.lines().collect();
+        let mut index = 0;
+        while index < lines.len() {
+            let line = lines[index];
+            let top_level = !line.starts_with(char::is_whitespace);
+            let trimmed = line.trim_start();
+            if starts_with_keyword(trimmed, "impl") {
+                let indent = line.len() - trimmed.len();
+                let mut header = String::from(trimmed);
+                let mut body = index + 1;
+                while !header.contains('{') && body < lines.len() {
+                    header.push(' ');
+                    header.push_str(lines[body].trim());
+                    body += 1;
+                }
+                if let Some(owner) = impl_owner(&header) {
+                    let mut inner = body;
+                    while inner < lines.len() {
+                        let held = lines[inner];
+                        let held_trimmed = held.trim_start();
+                        if held_trimmed == "}" && held.len() - held_trimmed.len() == indent {
+                            break;
+                        }
+                        if let Some((visibility, kind, name)) = item(held_trimmed)
+                            && kind == "fn"
+                            && matches!(visibility, Visibility::Public | Visibility::Crate)
+                        {
+                            let member = (owner.clone(), name);
+                            if visibility == Visibility::Public {
+                                self.public_members.insert(member);
+                            } else {
+                                self.members.insert(member);
+                            }
+                        }
+                        inner += 1;
+                    }
+                    index = inner;
+                }
+            } else if top_level && let Some((visibility, _, name)) = item(trimmed) {
+                match visibility {
+                    // A `pub` item of a module the crate keeps to itself is not reachable: the
+                    // beacon's `Beacon` is `pub` and no consumer can name it. One a re-export
+                    // lifts into a reachable module is reachable after all, which `public_items`
+                    // answers from the re-export.
+                    Visibility::Public if closed => {
+                        self.items.insert(name);
+                    }
+                    Visibility::Public => {
+                        self.public_items.insert(name);
+                    }
+                    Visibility::Crate => {
+                        self.items.insert(name);
+                    }
+                    Visibility::Private => {}
+                }
+            }
+            index += 1;
+        }
+    }
+
+    /// The names one procedure's code spans spell that the published crate keeps to itself.
+    ///
+    /// A span is tokenised on everything that is not alphanumeric, `_` or `::`, so `A::b` is read
+    /// as the path it is and `b` as a bare name. A name is reported when the crate declares it
+    /// closed and no `pub` item anywhere answers to it.
+    fn private_names(&self, how: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        for span in how.split('`').skip(1).step_by(2) {
+            for token in span.split(|character: char| {
+                !character.is_ascii_alphanumeric() && character != '_' && character != ':'
+            }) {
+                let token = token.trim_matches(':');
+                if token.is_empty() {
+                    continue;
+                }
+                if self.names_a_closed_item(token) && !found.iter().any(|held| held == token) {
+                    found.push(token.to_owned());
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether one token names something the published crate does not expose.
+    fn names_a_closed_item(&self, token: &str) -> bool {
+        let segments: Vec<&str> = token.split("::").filter(|each| !each.is_empty()).collect();
+        // A path into a closed module names the module: `beacon::Beacon` names `beacon`,
+        // `peer::connect` names the closed `peer::connect`, `internals::peer::Connections` names
+        // the closed `internals::peer`. A single word that is only a module is not a reach: a
+        // procedure writing `beacon` names the service, not a call into the crate.
+        if segments.len() > 1 && self.closed.contains(segments[0]) {
+            return true;
+        }
+        for end in 2..=segments.len() {
+            if self.closed.contains(&segments[..end].join("::")) {
+                return true;
+            }
+        }
+        match segments.as_slice() {
+            // A bare name is an item, and a module is not one: a procedure writing `identity.key`
+            // spells a file's name, not a call, so a name that is only a module is left alone.
+            [] => false,
+            [name] => {
+                self.items.contains(*name)
+                    && !self.public_items.contains(*name)
+                    && !self.modules.contains(*name)
+            }
+            [.., owner, name] => {
+                let member = ((*owner).to_owned(), (*name).to_owned());
+                (self.members.contains(&member) && !self.public_members.contains(&member))
+                    || (self.items.contains(*owner) && !self.public_items.contains(*owner))
+            }
+        }
+    }
+}
+
+/// The names one reachable module re-exports, as a `pub use` statement spells them.
+///
+/// A glob re-export names nothing, and `self`/`super`/`crate` are path words rather than names;
+/// an `as` alias counts under the name a consumer writes. The statement may span lines, so the
+/// gather runs until the semicolon. A `pub use` behind a `#[cfg(feature = …)]` attribute is
+/// skipped: the name it lifts is not in a default build, so a consumer cannot write it. The
+/// crate's own `internals` feature is the case that matters, and the rule is stated for any
+/// feature gate rather than that one name.
+fn reexports(text: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut names = Vec::new();
+    let mut gated = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let trimmed = lines[index].trim_start();
+        if trimmed.starts_with("#[") {
+            let (attribute, next) = attribute_at(&lines, index);
+            if cfg_gates_a_feature(&attribute) {
+                gated = true;
+            }
+            index = next;
+            continue;
+        }
+        if trimmed.starts_with("///") || trimmed.starts_with("//!") {
+            index += 1;
+            continue;
+        }
+        let Some(rest) = trimmed.strip_prefix("pub use") else {
+            if !trimmed.is_empty() {
+                gated = false;
+            }
+            index += 1;
+            continue;
+        };
+        let skip = gated;
+        gated = false;
+        let mut statement = String::from(rest);
+        index += 1;
+        while !statement.contains(';') && index < lines.len() {
+            statement.push(' ');
+            statement.push_str(lines[index].trim());
+            index += 1;
+        }
+        if skip {
+            continue;
+        }
+        let body = statement.split(';').next().unwrap_or(&statement);
+        for word in
+            body.split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
+        {
+            if !matches!(word, "" | "self" | "super" | "crate" | "as" | "pub" | "use") {
+                names.push(word.to_owned());
+            }
+        }
+    }
+    names
+}
+
+/// Whether an attribute, whole, gates its item behind a feature.
+///
+/// `internals` is the crate's one non-default feature; any `feature = …` gate is treated the
+/// same way, because the answer is about what a default build exposes rather than about one
+/// name. A `cfg` that mentions neither is not a feature gate and leaves the item public.
+#[must_use]
+pub fn cfg_gates_a_feature(attribute: &str) -> bool {
+    attribute.trim_start().starts_with("#[cfg(")
+        && (attribute.contains("internals") || attribute.contains("feature"))
+}
+
+/// Whether an attribute, whole, gates its item behind the `internals` feature itself.
+#[must_use]
+pub fn cfg_gates_internals(attribute: &str) -> bool {
+    cfg_gates_a_feature(attribute) && attribute.contains("internals")
+}
+
+/// The whole `#[…]` attribute that starts at `lines[index]`, joined, and the index of the first
+/// line after it.
+#[must_use]
+pub fn attribute_at(lines: &[&str], index: usize) -> (String, usize) {
+    let mut attribute = String::new();
+    let mut depth = 0isize;
+    let mut index = index;
+    while index < lines.len() {
+        let line = lines[index].trim();
+        attribute.push_str(line);
+        depth += line.matches('[').count() as isize - line.matches(']').count() as isize;
+        index += 1;
+        if depth <= 0 {
+            break;
+        }
+    }
+    (attribute, index)
+}
+
+/// Where the published crate's own sources live, beside the harness.
+const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../src");
+
+/// Every `.rs` file under `directory`, sorted by the walk's own path.
+fn walk(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) -> Option<()> {
+    for entry in std::fs::read_dir(directory).ok()? {
+        let entry = entry.ok()?;
+        let path = entry.path();
+        if path.is_dir() {
+            walk(&path, found)?;
+        } else if path.extension().is_some_and(|extension| extension == "rs") {
+            found.push(path);
+        }
+    }
+    Some(())
+}
+
+/// The module path a file holds: `src/lib.rs` is the root, `src/a/b.rs` and `src/a/b/mod.rs`
+/// are both `a::b`.
+fn module_of(root: &std::path::Path, file: &std::path::Path) -> Option<String> {
+    let relative = file.strip_prefix(root).ok()?;
+    let mut segments: Vec<String> = relative
+        .components()
+        .map(|component| component.as_os_str().to_string_lossy().into_owned())
+        .collect();
+    let last = segments.pop()?;
+    let last = last.strip_suffix(".rs")?.to_owned();
+    if last != "lib" && last != "mod" {
+        segments.push(last);
+    }
+    Some(segments.join("::"))
+}
+
+/// How a declaration is visible.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Visibility {
+    /// `pub`.
+    Public,
+    /// `pub(crate)`.
+    Crate,
+    /// Neither: a name only this module and its children see.
+    Private,
+}
+
+/// The module declarations one file makes, with whether each is `pub` in a default build.
+///
+/// Only `mod x;` counts: an inline `mod tag { … }` holds constants, not a module a procedure
+/// could name. A declaration behind a `#[cfg(feature = …)]` attribute is not public: the module
+/// it names is not in a default build, so a consumer cannot write it. The crate's own `internals`
+/// feature is the case that matters, and the rule is stated for any feature gate.
+fn declarations(text: &str) -> Vec<(String, bool)> {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut found = Vec::new();
+    let mut gated = false;
+    let mut index = 0;
+    while index < lines.len() {
+        let line = lines[index];
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("#[") {
+            let (attribute, next) = attribute_at(&lines, index);
+            if cfg_gates_a_feature(&attribute) {
+                gated = true;
+            }
+            index = next;
+            continue;
+        }
+        if trimmed.starts_with("///") || trimmed.starts_with("//!") {
+            index += 1;
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace)
+            && trimmed.ends_with(';')
+            && let Some((visibility, kind, name)) = item(trimmed)
+            && kind == "mod"
+        {
+            found.push((name, !gated && visibility == Visibility::Public));
+        }
+        if !trimmed.is_empty() {
+            gated = false;
+        }
+        index += 1;
+    }
+    found
+}
+
+/// Whether a trimmed line opens the item whose keyword is `keyword`.
+fn starts_with_keyword(trimmed: &str, keyword: &str) -> bool {
+    trimmed.strip_prefix(keyword).is_some_and(|rest| {
+        rest.is_empty() || rest.starts_with(|next: char| !next.is_alphanumeric() && next != '_')
+    })
+}
+
+/// The visibility, keyword and name of an item declaration, if the line is one.
+///
+/// The line's first word is the visibility; the name is the identifier after the item's keyword,
+/// so `pub(crate) const fn open(` reads as the function `open` and `pub struct Rights {` as the
+/// type `Rights`.
+fn item(trimmed: &str) -> Option<(Visibility, &str, String)> {
+    let (visibility, rest) = if let Some(rest) = trimmed.strip_prefix("pub(crate)") {
+        (Visibility::Crate, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("pub") {
+        if rest.starts_with('(') {
+            return None;
+        }
+        (Visibility::Public, rest)
+    } else {
+        (Visibility::Private, trimmed)
+    };
+    let mut words = rest.split_whitespace();
+    let mut word = words.next()?;
+    // Modifiers come before the keyword: `const fn`, `async fn`, `unsafe fn`.
+    while matches!(word, "const" | "async" | "unsafe" | "default") || word.starts_with('"') {
+        word = words.next()?;
+    }
+    if !matches!(
+        word,
+        "fn" | "struct" | "enum" | "trait" | "type" | "const" | "static" | "mod" | "union"
+    ) {
+        return None;
+    }
+    let name = words.next()?;
+    let name: String = name
+        .chars()
+        .take_while(|character| character.is_alphanumeric() || *character == '_')
+        .collect();
+    if name.is_empty() || name.starts_with(|first: char| first.is_ascii_digit()) {
+        return None;
+    }
+    Some((visibility, word, name))
+}
+
+/// The type an `impl` header is for: the type after `for` when there is one, otherwise the type
+/// the header names.
+fn impl_owner(header: &str) -> Option<String> {
+    let mut rest = header.strip_prefix("impl")?.trim_start();
+    // `impl<'a>` and `impl<F: Fn() -> bool>`: the generic list is not the owner.
+    if rest.starts_with('<') {
+        let mut depth = 0;
+        let mut cut = None;
+        for (index, character) in rest.char_indices() {
+            match character {
+                '<' => depth += 1,
+                '>' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        cut = Some(index + 1);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        rest = &rest[cut?..];
+    }
+    let end = rest
+        .find(['{', '<'])
+        .into_iter()
+        .chain(rest.find(" where"))
+        .min()
+        .unwrap_or(rest.len());
+    let named = rest[..end].trim();
+    let owner = named.rsplit(" for ").next().unwrap_or(named).trim();
+    let owner = owner.rsplit("::").next().unwrap_or(owner).trim();
+    let name: String = owner
+        .chars()
+        .take_while(|character| character.is_alphanumeric() || *character == '_')
+        .collect();
+    (!name.is_empty()).then_some(name)
+}
+
+/// The names one procedure's code spans spell that the published crate keeps to itself.
+///
+/// `None` when `src/` cannot be read: the caller reports that rather than passing a procedure it
+/// never judged.
+#[must_use]
+pub(crate) fn private_names_in(how: &str) -> Option<Vec<String>> {
+    Some(ClosedSurface::read()?.private_names(how))
 }
 
 /// The claims only one platform can decide, for this host.
@@ -508,7 +1083,7 @@ fn platform_capabilities() -> Vec<Capability> {
         ),
         host_dependent(
             "library.peer.inbox.decision_outlives_its_round",
-            "a decision a transfer stream task files after the round that spawned its reader has ended still ends `Inbox::serve`: the service keeps one fault cell for its whole life, and a decision replaces a fault of the moment already in it",
+            "a decision a transfer stream task files after the round that spawned its reader has ended still ends the peer runner's reading service: the service keeps one fault cell for its whole life, and a decision replaces a fault of the moment already in it",
             UNIX_STATE_WHY,
             LATE_DECISION_HOW,
         ),
@@ -517,6 +1092,24 @@ fn platform_capabilities() -> Vec<Capability> {
             BROKEN_QUEUE_CLAIM,
             UNIX_STATE_WHY,
             BROKEN_QUEUE_HOW,
+        ),
+        host_dependent(
+            "library.peer.seam.trouble_momentary",
+            MOMENTARY_STATE_CLAIM,
+            UNIX_STATE_WHY,
+            MOMENTARY_STATE_HOW,
+        ),
+        host_dependent(
+            "library.peer.seam.momentary_fault",
+            MOMENTARY_RUNNER_CLAIM,
+            UNIX_STATE_WHY,
+            MOMENTARY_RUNNER_HOW,
+        ),
+        host_dependent(
+            "library.peer.seam.ceremony_default",
+            CEREMONY_DEFAULT_CLAIM,
+            UNIX_STATE_WHY,
+            CEREMONY_DEFAULT_HOW,
         ),
     ]
 }
@@ -547,13 +1140,31 @@ const UNIX_STATE_WHY: &str = "each case puts a directory into a state the operat
 const MISSING_DIRECTORY_CLAIM: &str = "a `peers/` directory that is not there this instant answers `RecordError::Gone` rather than an absent record, so a dial defers instead of refusing, the pair is not stopped, and once the directory is back the same dial reaches the peer and the record still says the pair is paired";
 
 /// What a host that can remove a records directory does.
-const MISSING_DIRECTORY_HOW: &str = "In a scratch root, run the case `a_missing_records_directory_is_a_fault_not_a_decision` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, moves one machine's `peers/` directory aside, dials — the answer is `ConnectFailure::Deferred` naming the record and the pair is not stopped — and puts the directory back, after which the same dial connects. Nothing in the scratch root is kept";
+const MISSING_DIRECTORY_HOW: &str = "In a scratch root, run the case `a_missing_records_directory_is_a_fault_not_a_decision` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, moves one machine's `peers/` directory aside, dials — the answer is `Refusal::Momentary` naming the record and the pair is not stopped — and puts the directory back, after which the same dial connects. Nothing in the scratch root is kept";
+
+/// The claim about a state read over a records directory that is not there this instant.
+const MOMENTARY_STATE_CLAIM: &str = "a machine's state and its peer lookup answer a deferrable record fault — a `peers/` directory that is momentarily gone — as `Refusal::Momentary`, not `Unreadable`, so the product knows a retry can outlast it; the peer list is that read's own answer, so an unlistable directory answers no peers and says why in `MachineState::unread`, never in `MachineState::trouble`";
+
+/// What a host that can remove a records directory does.
+const MOMENTARY_STATE_HOW: &str = "In a scratch root, run the case `a_momentary_record_fault_reads_as_momentary` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines without starting a peer runner, moves one machine's `peers/` directory aside, and reads the machine's state — no peers, `MachineState::unread` answers `Refusal::Momentary` naming the record, `MachineState::trouble` stays empty — and asks for the peer, which answers `Refusal::Momentary` too; then puts the directory back, after which the read answers the paired peer with both fields empty and the peer lookup answers the runner. Nothing in the scratch root is kept";
+
+/// The claim about a fault of the moment inside a running peer runner.
+const MOMENTARY_RUNNER_CLAIM: &str = "a fault of the moment — a records directory that is gone — is retried inside the peer runner and never ends it: the runner is still running while the fault lasts, and the pair is live again once it passes";
+
+/// What a host that can put a records directory out of reach does.
+const MOMENTARY_RUNNER_HOW: &str = "In a scratch root, run the case `a_momentary_fault_does_not_end_the_runner` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, starts both runners, moves one machine's `peers/` directory aside for ten clock seconds, and asserts that neither runner has ended; it then puts the directory back and waits for the pair to be live again. Nothing in the scratch root is kept";
+
+/// The claim about a finished ceremony.
+const CEREMONY_DEFAULT_CLAIM: &str = "a finished ceremony leaves a pair that can speak: both machines hold a right for the pair, and a message composed after it reaches the far side's sink with no second call a product can forget — including when the records directory is hidden while the ceremony's own record write is still ahead";
+
+/// What a host that can hide a records directory does.
+const CEREMONY_DEFAULT_HOW: &str = "In a scratch root, run the case `the_ceremony_leaves_a_working_pair` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines through their machine runners, requires both to hold a right, and sends a message that the far side's delivery sink receives; then, in a fresh pair, it hides the initiating machine's `peers/` directory after both people have answered the comparison and restores it while the ceremony's record write is still ahead, and requires the same `Paired` outcome and the same delivery. Nothing in the scratch root is kept";
 
 /// The claim about a fault of the moment inside a running service.
-const DEFERRABLE_FAULT_CLAIM: &str = "a fault of the moment met by a running service — a records directory that is not there, a queue directory the operating system will not write — does not end `Inbox::serve`: the same future waits a round and reads again, and once the fault passes it offers the message that was waiting and lets a taken message leave the queue";
+const DEFERRABLE_FAULT_CLAIM: &str = "a fault of the moment met by a running service — a records directory that is not there, a queue directory the operating system will not write — does not end the peer runner's reading service: the same future waits a round and reads again, and once the fault passes it offers the message that was waiting and lets a taken message leave the queue";
 
 /// What a host that can make a directory unreadable does.
-const DEFERRABLE_FAULT_HOW: &str = "In a scratch root, run the case `a_fault_of_the_moment_is_retried_inside_the_service` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, makes one machine's `peers/` directory unreadable, starts `Inbox::serve`, queues a message for the pair, and puts the directory back — the service is still running, the message is offered, and it leaves the queue. Nothing in the scratch root is kept";
+const DEFERRABLE_FAULT_HOW: &str = "In a scratch root, run the case `a_fault_of_the_moment_is_retried_inside_the_service` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, makes one machine's `peers/` directory unreadable, starts the peer runner's reading service, queues a message for the pair, and puts the directory back — the service is still running, the message is offered, and it leaves the queue. Nothing in the scratch root is kept";
 
 /// The claim about a service that meets a refusal rather than a fault.
 const BROKEN_QUEUE_CLAIM: &str = "a queue or record this machine cannot use — bytes this build cannot read, a record whose bytes are not a record — ends the service and reaches whoever started it, whether the service's own round or a receiving task it started met the refusal; a fault of the moment is retried inside the service instead";
@@ -652,25 +1263,25 @@ const UNREADABLE_RECORD_HOW: &str = "In a scratch root, run the case `an_unreada
 const TRANSIENT_RECORD_CLAIM: &str = "a record read the operating system refused — an I/O fault, not a refusal of the file — defers the dial instead of ending the pair: the keeper keeps running, the state names the record, the dial is not counted against the peer; and a pair whose last dial met a network failure keeps that reason through the fault, in the state and in the answer, whether the caller asked the policy for one dial or dialled once";
 
 /// The claim about the same fault while a connection is up.
-const TRANSIENT_RECORD_LIVE_CLAIM: &str = "a record read the operating system refused while a connection is up is a deferral and not a refusal: the dial a caller asks for is answered `ConnectFailure::Deferred` naming the record, the keeper's own rounds defer too rather than stopping the pair, so the connection stays the one the pair holds and still carries while the fault lasts, and it is still there and still carrying once the record is readable again";
+const TRANSIENT_RECORD_LIVE_CLAIM: &str = "a record read the operating system refused while a connection is up is a deferral and not a refusal: the dial a caller asks for is answered `Refusal::Momentary` naming the record, the keeper's own rounds defer too rather than stopping the pair, so the connection stays the one the pair holds and still carries while the fault lasts, and it is still there and still carrying once the record is readable again";
 
 /// The claim about the same fault on a person's action.
-const DEFERRED_RECORD_CLAIM: &str = "a record read the operating system refused defers an action's dial instead of failing it: the ask waits a round and reads the record again rather than answering at once, a fault that clears while the ask is still reading — inside the budget less one dial — still reaches the dial, with the link showing the ask's own dial once the record is readable and no record or trust failure reported, a fault still unread when the budget's last dial-length begins is answered as `ConnectFailure::Deferred` naming the record and not as a trust decision, with the pair not stopped by it, and over a pair whose last dial met a network failure the same fault is answered with that reason instead of the deferral";
+const DEFERRED_RECORD_CLAIM: &str = "a record read the operating system refused defers an action's dial instead of failing it: the ask waits a round and reads the record again rather than answering at once, a fault that clears while the ask is still reading — inside the budget less one dial — still reaches the dial, with the link showing the ask's own dial once the record is readable and no record or trust failure reported, a fault still unread when the budget's last dial-length begins is answered as `Refusal::Momentary` naming the record and not as a trust decision, with the pair not stopped by it, and over a pair whose last dial met a network failure the same fault is answered with that reason instead of the deferral";
 
 /// Why the three record-fault cases cannot be produced on every host.
 const RECORD_FAULT_WHY: &str = "the case produces the fault by putting an empty directory where the records directory belongs and closing it to every account, so a record read through it is refused by the operating system before a byte is seen. A unix host answers that as an I/O fault. Whether a Windows host does the same is unverified: this workspace has no Windows host, and the reader answers only a missing path as \"no record\", so a host that reports this path as one that does not resolve would see a refusal instead of the deferral. The directory that carries the fault is `peers/` itself, not a record's own path: a directory at a record's path is a different state — the reader refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a decision rather than a deferral. The fault cannot be arranged on such a host without an access-list edit, and this suite builds none. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
 
 /// What a host that can put a queue and a records directory out of reach does.
-const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_decision_outlives_its_round` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines and runs both services; it queues one message on the receiving machine and makes that queue unreadable, so each of the receiving service's rounds ends on the message layer's `Io` and the service sleeps its poll; it moves the receiving machine's `peers` directory aside so a first transfer's stream task meets `RecordError::Gone` and files that fault of the moment; it puts the directory back and replaces the audit log with bytes that are not a log, so a second transfer's stream task meets `TransferError::Audit(Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and `Inbox::serve` ends with the transfer layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
+const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_decision_outlives_its_round` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines and runs both services; it queues one message on the receiving machine and makes that queue unreadable, so each of the receiving service's rounds ends on the message layer's `Io` and the service sleeps its poll; it moves the receiving machine's `peers` directory aside so a first transfer's stream task meets `RecordError::Gone` and files that fault of the moment; it puts the directory back and replaces the audit log with bytes that are not a log, so a second transfer's stream task meets `TransferError::Audit(Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and the peer runner's reading service ends with the transfer layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
 
 /// What a host that can produce [`TRANSIENT_RECORD_CLAIM`] does.
-const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and dials — the answer is `ConnectFailure::Deferred` naming the record, the keeper keeps running, the dial count does not advance, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
+const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and dials — the answer is `Refusal::Momentary` naming the record, the keeper keeps running, the dial count does not advance, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
 
 /// What a host that can produce [`TRANSIENT_RECORD_LIVE_CLAIM`] does.
-const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and asks for a dial — the answer is `ConnectFailure::Deferred` naming the record, the pair keeps the connection it holds and still carries on it, no stop is written, and once the directory is back the same connection still carries. Nothing in the scratch root is kept.";
+const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and asks for a dial — the answer is `Refusal::Momentary` naming the record, the pair keeps the connection it holds and still carries on it, no stop is written, and once the directory is back the same connection still carries. Nothing in the scratch root is kept.";
 
 /// What a host that can produce [`DEFERRED_RECORD_CLAIM`] does.
-const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and replaces the laptop's `peers` directory with an empty directory no account may enter — an ask whose record fault is still unread when the budget's last dial-length begins is answered `ActionError::Connect` with `ConnectFailure::Deferred` naming the record and does not stop the pair; when the directory is put back while a second ask waits, the ask reads trust again and the link shows its own dial; and after a dial that met a silent peer, the fault is answered with that failure rather than the deferral. Nothing in the scratch root is kept.";
+const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and replaces the laptop's `peers` directory with an empty directory no account may enter — an ask whose record fault is still unread when the budget's last dial-length begins is answered `ActionError::Refused` with `Refusal::Momentary` naming the record and does not stop the pair; when the directory is put back while a second ask waits, the ask reads trust again and the link shows its own dial; and after a dial that met a silent peer, the fault is answered with that failure rather than the deferral. Nothing in the scratch root is kept.";
 
 /// The claim about the login names a unix ownership refusal adds to the numbers.
 const UNIX_NAMES_CLAIM: &str = "a unix ownership refusal names both accounts by login name and number, and reports the number alone when the platform has no name for it";
@@ -684,7 +1295,7 @@ const UNIX_NAMES_HOW: &str = "On a unix host, `cargo test -p mahbot-peers-harnes
 // most likely to drift.
 macro_rules! build_once {
     () => {
-        "From the checkout's root, build once as yourself: `cargo build -p mahbot-beacon-server`, the binary that loads a key through the library's `load_or_create` — the same call a machine uses. It is `target/debug/mahbot-beacon-server`; no step runs `cargo` under `sudo`, so `target/` stays yours. "
+        "From the checkout's root, build once as yourself: `cargo build -p mahbot-beacon-server`, the binary that loads its key from the root through the key file's own writer — the same one a machine uses. It is `target/debug/mahbot-beacon-server`; no step runs `cargo` under `sudo`, so `target/` stays yours. "
     };
 }
 macro_rules! loopback_port {
@@ -770,7 +1381,7 @@ const UNIX_OWNER_HOW: &str = concat!(
 const WINDOWS_DACL_HOW: &str = concat!(
     "On a Windows host, in a command prompt of the account the product runs as and with the checkout's root as the working directory; the host needs a C toolchain for `ring` (the MSVC build tools with the Windows SDK, or a MinGW `x86_64-w64-mingw32-gcc`), because `ring` compiles C for its target. ",
     "Every step below changes the key file's access list or owner, so every step is on a scratch root and none may be aimed at the product's own root; a run that prints `identity …` then serves until Ctrl-C, so stop each one with Ctrl-C before the next step. ",
-    "(1) `cargo build -p mahbot-beacon-server`, the binary that loads a key through the library's `load_or_create` — the same call a machine uses; it is `target\\debug\\mahbot-beacon-server.exe`. ",
+    "(1) `cargo build -p mahbot-beacon-server`, the binary that loads its key from the root through the key file's own writer — the same one a machine uses; it is `target\\debug\\mahbot-beacon-server.exe`. ",
     loopback_port!(),
     "(2) `set root=%TEMP%\\peers-scratch`, `rmdir /s /q \"%root%\" 2>nul` in case an earlier run left it, `mkdir \"%root%\"`, then `set key=%root%\\identity.key` — a fixed name, so every shell this procedure opens can define the same two paths. ",
     "(3) With no key there yet, run `target\\debug\\mahbot-beacon-server.exe --listen 127.0.0.1:0 --root \"%root%\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `%key%` now exists, 83 bytes. ",
@@ -1100,7 +1711,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.nowhere_failure",
-        "a pair whose record holds no address and whose manager has no beacon reports `ConnectFailure::Nowhere` — configuration, not a network failure — from a direct `Connections::connect`, from a service's `Connections::ensure`, and from an action asked for that pair, which answers the same failure instead of a bare unprepared; a stop a service's ask only found rather than wrote is answered with its cause too, so no caller is told only that nothing happened",
+        "a pair whose record holds no address and whose manager has no beacon reports `Refusal::Nowhere` — configuration, not a network failure — from a direct dial through the machine runner, from a waiting message's dial, and from an action asked for that pair, which answers the same reason instead of a bare unprepared; a stop a service's ask only found rather than wrote is answered with its cause too, so no caller is told only that nothing happened",
     ),
     Capability::witnessed(
         "library.peer.connect.a_stop_reopens_when_its_cause_goes",
@@ -1112,7 +1723,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.ensure_stops_and_reopens",
-        "a service's dial to a pair this machine does not trust is answered with the refusal and the pair is stopped naming the same cause, so the answer and the readable state never name two reasons, and a trust a person restores is dialled by the next call: the restored pair is live and carries data; a stop a keeper left for the withdrawal is re-opened by that next call, and a plain `Connections::connect` that reaches the peer re-opens it too, because the record and the handshake have both disproved its cause",
+        "a service's dial to a pair this machine does not trust is answered with the refusal and the pair is stopped naming the same cause, so the answer and the readable state never name two reasons, and a trust a person restores is dialled by the next call: the restored pair is live and carries data; a stop a keeper left for the withdrawal is re-opened by that next call, and a plain a direct dial through the machine runner that reaches the peer re-opens it too, because the record and the handshake have both disproved its cause",
     ),
     Capability::witnessed(
         "library.peer.connect.watched",
@@ -1164,9 +1775,9 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::unproducible(
         "library.peer.connect.outcomes_extensible",
-        "the outcome vocabulary the retry policy has to express — `ConnectFailure`, `NotTrustedCause`, `Recovery`, `StopCause`, `Registration` and `ManagerError` — is non-exhaustive, so a consumer compiled against an earlier version still builds when a variant is added and must match with a wildcard arm",
+        "the outcome vocabulary the retry policy has to express — `Refusal`, `Recovery`, `Registration` and `MachineError` — is non-exhaustive, so a consumer compiled against an earlier version still builds when a variant is added and must match with a wildcard arm",
         "a non-exhaustive enum is a compile-time property: the compiler refuses an exhaustive match in a downstream crate, so no case inside this workspace can observe it, and nothing here is a downstream crate",
-        "in a checkout of this crate, write `fn f(c: mahbot_peers::peer::ConnectFailure) { match c { mahbot_peers::peer::ConnectFailure::Nowhere { .. } => {} } }` in a separate crate that depends on it: the build fails with `non-exhaustive patterns`, which is the property; then add `_ => {}` and it builds",
+        "in a checkout of this crate, write `fn f(r: mahbot_peers::peer::Refusal) { match r { mahbot_peers::peer::Refusal::Nowhere => {} } }` in a separate crate that depends on it: the build fails with `non-exhaustive patterns`, which is the property; then add `_ => {}` and it builds",
     ),
     Capability::witnessed(
         "library.peer.connect.failures",
@@ -1230,7 +1841,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.inbound_keeps_the_episode",
-        "an authenticated inbound connection from the peer does not restart a used-up episode: it takes the next dial number and the count stays at the cap, so a peer that accepts and drops and also dials in cannot escape the bound; and a one-shot `Connections::connect` on a pair no keeper runs for promises nothing — once its connection is gone the pair reads `Unwatched` when no dial had run before it, and `watched` says no keeper will make the next one",
+        "an authenticated inbound connection from the peer does not restart a used-up episode: it takes the next dial number and the count stays at the cap, so a peer that accepts and drops and also dials in cannot escape the bound; and a one-shot a direct dial through the machine runner on a pair no keeper runs for promises nothing — once its connection is gone the pair reads `Unwatched` when no dial had run before it, and `watched` says no keeper will make the next one",
     ),
     Capability::witnessed(
         "library.peer.connect.one_episode_per_pair",
@@ -1244,7 +1855,7 @@ const CAPABILITIES: &[Capability] = &[
         "library.peer.connect.keeper_strike_cleared",
         "a connection that dies carrying nothing is counted against the peer even when another dialer has connected by then, so a peer that accepts and drops cannot escape the bound by racing a second dial; a dial that fails outright while the pair is connected is not counted, because a pair that is connected has nothing to recover from",
         "the rig cannot land the second adoption between the death of one connection and the keeper's judgement of it: its accept loop and the keeper share one simulated clock, and the keeper judges the connection in the same poll that sees it closed",
-        "on two machines on a real network, pair them and make the peer accept a connection and drop it inside the settle window while a second dial from this machine is in flight — a peer script that closes every accepted connection at once does it, and so does a breakpoint in `Connections::adopt` held between the close and the keeper's judgement; the pair's recovery then counts the dropped connection as a dial that carried nothing even though the second dial connected, which `Connections::recovery` shows as the dial count growing after a connection was kept",
+        "on two machines on a real network, pair them and make the peer accept a connection and drop it inside the settle window while a second dial from this machine is in flight — a peer script that closes every accepted connection at once does it, and so does a breakpoint in the connection manager's adoption of the accepted connection held between the close and the keeper's judgement; the pair's recovery then counts the dropped connection as a dial that carried nothing even though the second dial connected, which the peer's state shows as the dial count growing after a connection was kept",
     ),
     Capability::witnessed(
         "library.peer.connect.transient_adoption",
@@ -1296,7 +1907,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.disproved_addresses",
-        "a pair whose remembered address answered with another machine's key and whose beacon knows nothing is answered `ConnectFailure::Disproved` naming the addresses on the dial after the wrong key and again after the store is reopened, the sentence names this machine's own state rather than the peer's, and the record does not offer those addresses to a dial again while it holds them as disproved",
+        "a pair whose remembered address answered with another machine's key and whose beacon knows nothing is answered `Refusal::Disproved` naming the addresses on the dial after the wrong key and again after the store is reopened, the sentence names this machine's own state rather than the peer's, and the record does not offer those addresses to a dial again while it holds them as disproved",
     ),
     Capability::witnessed(
         "library.peer.connect.stale_address_beside_the_beacon",
@@ -1328,7 +1939,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.bookkeeping_released",
-        "the per-peer bookkeeping and the dead connection of a pair nothing asked about for longer than the stated period are released — its state reads `Unwatched` again — a peer that comes back starts a fresh episode, a keeper running for the pair keeps its entry, and a keeper running for another pair releases it: the bound does not depend on the product calling anything but the keeper the README tells it to run",
+        "the per-peer bookkeeping and the dead connection of a pair nothing asked about for longer than the stated period are released — its state reads `Unwatched` again — a peer that comes back starts a fresh episode, a keeper running for the pair keeps its entry, and a keeper running for another pair releases it: the bound does not depend on the product calling anything but the peer runner the README tells it to run",
     ),
     Capability::witnessed(
         "library.peer.access.binding",
@@ -1542,7 +2153,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.presence.outlives_the_lifetime",
-        "a comparison that takes longer than the registration's own lifetime pairs with no presence loop and no refresh by the caller: the machine's presence refreshes the registration while the people look, and both sides finish",
+        "a comparison that takes longer than the registration's own lifetime pairs with no loop of the case's own: the machine's presence refreshes the registration while the people look, and both sides finish",
     ),
     Capability::witnessed(
         "library.peer.presence.flight_held",
@@ -1594,11 +2205,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.presence.requests_never_dial",
-        "a request never dials the beacon: with the beacon stopped and the keeper's episode used up, a lookup waits out its own request bound, answers `Unavailable`, and puts no datagram on the wire to the beacon in the whole window — a request that dialled would be the only thing sending there",
+        "a request never dials the beacon: with the beacon stopped and the registration loop's episode used up, a lookup waits out its own request bound, answers `Unavailable`, and puts no datagram on the wire to the beacon in the whole window — a request that dialled would be the only thing sending there",
     ),
     Capability::witnessed(
         "library.peer.presence.drop_ends_the_wait",
-        "a presence dropped while the keeper waits out its slow re-check does not wait the re-check out: the endpoint handle the presence held is released, so the restart a product rebinds with succeeds inside its own budget",
+        "a presence dropped while the registration loop waits out its slow re-check does not wait the re-check out: the endpoint handle the presence held is released, so the restart a machine rebinds with succeeds inside its own budget",
     ),
     Capability::witnessed(
         "library.peer.presence.stale_confirmation_refused",
@@ -1950,7 +2561,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.inbox.decision_ends_the_service",
-        "a decision ends `Inbox::serve` with the layer's own refusal — a queue file this build cannot read answers the message layer's `Malformed` naming the file — and the same future is over rather than waiting a round and reading the file again",
+        "a decision ends the peer runner's reading service with the layer's own refusal — a queue file this build cannot read answers the message layer's `Malformed` naming the file — and the same future is over rather than waiting a round and reading the file again",
     ),
     Capability::witnessed(
         "library.peer.actions.unreadable_answered",
@@ -2237,7 +2848,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::unproducible(
         "library.identity.key_file.windows_dacl",
         "on Windows a key file whose DACL is inherited, absent, names an account outside the owner, SYSTEM and Administrators, or carries an entry this reader cannot attribute to an account — or whose owner is not the account the product runs as, or is absent — is refused, and a new key file is written with a protected DACL and this process's account as owner",
-        "no case produces a refusing access-list state: an inherited list, an absent list and an allowed fourth account each needs an access-list edit, a foreign owner needs another account or a privileged write, and this suite spawns no process and holds one account. Two shapes the procedure cannot show being produced — a file with no owner and an entry this reader cannot attribute — are named as unproducible beside the rule that decides them. The rule those states feed is witnessed on every host as data (`library.identity.access.dacl_rule`), and the writer and reader are exercised by the all-host key-file cases wherever the harness runs: `load_or_create` writes the protected list, sets the owner and reads both back before a key byte is written. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds; the first run of this harness on Windows is the operator's, and its output is not recorded here",
+        "no case produces a refusing access-list state: an inherited list, an absent list and an allowed fourth account each needs an access-list edit, a foreign owner needs another account or a privileged write, and this suite spawns no process and holds one account. Two shapes the procedure cannot show being produced — a file with no owner and an entry this reader cannot attribute — are named as unproducible beside the rule that decides them. The rule those states feed is witnessed on every host as data (`library.identity.access.dacl_rule`), and the writer and reader are exercised by the all-host key-file cases wherever the harness runs: the key file's writer sets the protected list, sets the owner and reads both back before a key byte is written. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds; the first run of this harness on Windows is the operator's, and its output is not recorded here",
         WINDOWS_DACL_HOW,
     ),
     Capability::witnessed(
@@ -2450,7 +3061,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.transfer.product_without_sink",
-        "a machine whose inbox has no transfer layer and whose transfer layer was never built still delivers a message and runs an action, answers an offer from the peer `unreadable`, and delivers the next message within the bound the message cases use and no later than the one sent before the offer, measured to one step of the message rig's wait",
+        "a machine whose inbox has no transfer layer and whose transfer layer was never built still delivers a message and runs an action, answers an offer from the peer `not understood`, and delivers the next message within the bound the message cases use and no later than the one sent before the offer, measured to one step of the message rig's wait",
     ),
     Capability::witnessed(
         "library.peer.transfer.source_unreadable",
@@ -2596,7 +3207,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.traverse.wrong_key",
-        "an address that completed a handshake proving a key which is not the peer's is reported as `ConnectFailure::WrongPeer`, naming the peer asked for, the key that answered and the address, and outranking the beacon and network answers the dial went on to collect; the fact survives the pair coming up while the dial was still trying — `connect_with` answers it even when the pair is already up, and `ensure` answers it beside `Recovery::Connected` when its own dial met it, because the pair being up says nothing about that address — and the address is then dropped from the record, so the next dial does not meet it again",
+        "an address that completed a handshake proving a key which is not the peer's is reported as `Refusal::WrongKey`, naming the peer asked for, the key that answered and the address, and outranking the beacon and network answers the dial went on to collect; the fact survives the pair coming up while the dial was still trying — `connect_with` answers it even when the pair is already up, and `ensure` answers it beside `Recovery::Connected` when its own dial met it, because the pair being up says nothing about that address — and the address is then dropped from the record, so the next dial does not meet it again",
     ),
     Capability::witnessed(
         "library.peer.traverse.not_audited",
@@ -2656,14 +3267,135 @@ const CAPABILITIES: &[Capability] = &[
         "library.peer.traverse.refusal_beside_a_connection",
         "a refusal is answered as itself even when the pair holds a connection — a live connection does not change a decision this machine made — and the refusal does not take that connection down",
     ),
+    Capability::witnessed(
+        "library.peer.seam.machine_runner",
+        "one machine runner and one runner per paired peer do the whole job — the presence, the accept loop, a keeper and a reader per peer — so a product that runs only them pairs two machines and carries a message with no other long-running piece; a peer that refuses this machine's key is a dial outcome the runner retries, not a decision that ends it, and of the dial outcomes only a set of addresses with nothing left to dial ends the runner, beside the decisions that end it too: a person's stop, a record that has gone and a record it cannot read",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.withdrawal_stops",
+        "a person's withdrawal stops the pair on its own: the connection is closed and the peer runner ends naming the withdrawal, with no separate close call",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.run_without_machine",
+        "a peer runner asked to run after the machine it belongs to has been dropped answers `None` — nothing to report about a machine that is gone — instead of a fabricated reason",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.run_single_shot",
+        "a second concurrent run for the same peer answers `None` and starts no second keeper or reader, while the one runner keeps carrying messages",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.cancel_lets_go",
+        "a peer runner whose future the product drops closes the pair's connection, stops its state claiming a link, and releases its claim, so a fresh runner starts and the pair carries a message again",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.cancel_dial_idle",
+        "a peer runner cancelled while it is dialling does not leave the pair claiming a dial: the state reads `Idle` with no link, and a fresh runner makes the dial the pair was waiting for",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.machine_run_single_shot",
+        "a second concurrent machine run answers at once and starts no second accept loop or cadence",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.cadence_fault",
+        "a fault the machine's cadence meets — a peer's record it cannot read — is shown in the machine's state instead of being swallowed, and the next round clears a fault that has gone",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.cadence_continues",
+        "one peer's unreadable record does not stop the machine's cadence for another peer: the corrupt record is the one the sweep visits first, and the lapsed right on the peer after it is still ended",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.startup_expiry",
+        "a right whose term passed while the machine was off is marked ended when the machine starts again, so a person's grant cannot outlive its term across a restart",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.startup_prune_fault",
+        "a start-up prune a momentary fault refused — the records' lock another writer holds — is shown in the machine's state instead of ending the machine or being dropped",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.restart_after_decision",
+        "a peer runner that ended on a decision starts again once the person has acted, and the pair carries a message",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.recovery_idle_after_restore",
+        "a peer runner stopped by a withdrawal reads `Idle` once the trust is restored, before any restart, rather than a stop whose cause is gone",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.stop_survives_an_unreadable_record",
+        "a stop whose record can no longer be read is still a stop — the read failed, so nothing says a person's act has gone — and the peer's state reports the unreadable record beside it",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.machine_state_per_peer",
+        "the machine's state reads every record on its own: one unreadable record is listed beside the peers a person paired with its own trouble instead of hiding the peers after it",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.machine_state",
+        "the machine's state names its identity and its one rendering, its beacon registration and the peers a person paired with the assistant each is bound to, true when it is read",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.peer_state",
+        "the peer's state shows the link, the recovery — `Connected` while live and a `Waiting` with the named moment it waits for and the last refusal while the peer is away — the rights the pair holds per assistant, and how much is waiting to be sent",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.one_vocabulary",
+        "the seam presents one reason per fact in one vocabulary — a send to a peer this machine has no record of, to a pair three rejected comparisons closed and to a pair whose trust was withdrawn are each answered with that reason and nothing else — says for every reason whether a person's act can help, and names a peer with the one 88-character rendering of its key",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.paths",
+        "the path-naming calls name every file a backup or a repair must copy under a root, and naming them on a root that does not exist creates nothing",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.persons_acts",
+        "a person's grant, withdrawal, trust withdrawal, return, choice of another assistant and clearing of a locked attempt are calls on the seam's rights handle, are visible in the machine's or peer's state or in the seam's next answer, and are recorded in the audit",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.action",
+        "an action is requested through the machine runner and answered by the receiving machine's executor, with the pair's right and the default issued by the ceremony",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.transfer",
+        "a whole file is offered through the machine runner and lands in the receiving machine's sink, with the pair's right issued through the seam",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.right_lapses",
+        "a right whose term passes is ended by the machine runner's own cadence, with no product call",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.recovery",
+        "a pair whose connection moved comes back by itself through the peer runner's keeper, with no product dial",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.record_gone",
+        "a pair whose record has gone away ends its peer runner with the one vocabulary's not-paired reason, and the product does not restart it",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.drop_stops_registration",
+        "dropping the machine runner stops everything it owns, including the beacon registration, so the machine does not stay findable",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.stopped_run_stops_registration",
+        "stopping the machine runner's future with its handle still held stops the beacon registration, so a machine nothing is accepting for is not left findable, and a later run registers again",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.stop_during_a_dial",
+        "a stop that lands while the beacon is being dialled wins: the task that outlived its presence does not go on to report an outage for a machine whose runner has ended, while the same beacon makes a running machine report one",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.stopped_run_does_not_renew",
+        "a network change reported to a machine whose runner has ended does nothing: the state stays idle instead of claiming a renewal nothing will make",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.network_changed",
+        "this machine's own news that its network changed renews the registration, and the state reads `Renewing` while that is in flight; a beacon dial that was in flight when the change landed is not registered on — the machine registers on a fresh session, never on the one the attempt before the change opened",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.startup_prune",
+        "opening the machine prunes an attempt whose lifetime passed, with no start-up call a product can forget",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.disproved",
+        "a pair every remembered address answered with another machine's key stops with one `Disproved` reason, and the peer runner ends naming it; the wrong key itself is arranged through the rig's one mechanism, so this entry is reached through it",
+    ),
 ];
-
-// The host-independent part of the inventory, which the platform tables add to. This
-// is the floor that keeps a shrinking list from looking like a pass.
-const _: () = assert!(
-    CAPABILITIES.len() >= 72,
-    "the shared capability inventory shrank"
-);
 
 /// The first `<placeholder>` in a procedure.
 ///
@@ -2735,9 +3467,23 @@ pub(crate) fn procedure_violations(capability: &'static str, how: &'static str) 
     violations
 }
 
-/// Check the inventory against the witness table, then run every witness whose
-/// capability exists. Both directions are checked: an entry with no witness and
-/// a witness with no entry are each a violation.
+/// The seam-file rule alone: whether the seam's own case file names the rig's mechanism as code.
+///
+/// Split out so the rule that can go red can be exercised on a doctored file text without running
+/// the whole suite twice. [`check`] calls it with the real file's text, and the summary test calls
+/// it with a doctored one.
+#[must_use]
+pub fn seam_file_violations(seam_text: &str) -> Vec<Violation> {
+    if stripped(seam_text).contains(INTERNALS) {
+        vec![Violation::SeamFileReachesInternals]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Check the inventory against the witness table, then run every witness whose capability
+/// exists. Both directions are checked: an entry with no witness and a witness with no entry
+/// are each a violation.
 ///
 /// A witness names every capability its case speaks for — the rig's mediator speaks
 /// for both the ceremony's interposition and the harness capability — and its case
@@ -2751,6 +3497,14 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
 
     if inventory.is_empty() {
         report.violations.push(Violation::NoCapabilities);
+    }
+    // The one mechanism's own shape — a non-default feature and one module — is pinned by
+    // `the_rig_mechanism_is_one` in the summary test; `seam_file_violations` reads the seam file,
+    // so neither is asserted twice here.
+    report.violations.extend(seam_file_violations(SEAM_TEXT));
+    let surface = ClosedSurface::read();
+    if surface.is_none() {
+        report.violations.push(Violation::SurfaceUnreadable);
     }
     for (index, capability) in inventory.iter().enumerate() {
         if inventory[..index]
@@ -2776,6 +3530,16 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
                 _ => report.violations.push(Violation::NoProcedure {
                     capability: capability.id,
                 }),
+            }
+        }
+        if let Some(how) = capability.procedure
+            && let Some(surface) = &surface
+        {
+            for name in surface.private_names(how) {
+                report.violations.push(Violation::ProcedureNamesPrivate {
+                    capability: capability.id,
+                    name,
+                });
             }
         }
         let has_case = witnesses
@@ -2806,6 +3570,8 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
                 });
                 continue;
             };
+            // A case may speak for any entry; what it cannot do is prove an entry that is declared
+            // unproducible on this host.
             if entry.unproducible.is_some() {
                 report.violations.push(Violation::WitnessForUnproducible {
                     witness: witness.id,

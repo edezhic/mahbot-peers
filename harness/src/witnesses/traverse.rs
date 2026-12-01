@@ -10,9 +10,11 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::beacon::{Beacon, Refusal, Response};
-use mahbot_peers::peer::{
-    ConnectFailure, Connections, NotTrustedCause, PAIR_FLIGHT_TIMEOUT, Recovery, StopCause,
+use mahbot_peers::internals::beacon::{Beacon, Refusal, Response};
+use mahbot_peers::internals::identity::key_bytes;
+use mahbot_peers::internals::peer::pair::{Ceremony, PAIR_FLIGHT_TIMEOUT};
+use mahbot_peers::internals::peer::{
+    ConnectFailure, Connections, NotTrustedCause, Recovery, StopCause,
 };
 use quinn::{Connection, Endpoint};
 
@@ -500,10 +502,10 @@ pub(crate) fn the_outcome_table() -> Result<(), String> {
                 // A person waits no longer than the stated bound, and the punch fits inside it
                 // rather than extending it.
                 let waited = sim.clock().elapsed().saturating_sub(started);
-                if waited > mahbot_peers::peer::DIAL_BUDGET {
+                if waited > mahbot_peers::internals::peer::DIAL_BUDGET {
                     return Err(format!(
                         "`{name}` answered after {waited:?}, past the stated bound {DIAL_BUDGET:?}",
-                        DIAL_BUDGET = mahbot_peers::peer::DIAL_BUDGET
+                        DIAL_BUDGET = mahbot_peers::internals::peer::DIAL_BUDGET
                     ));
                 }
                 // The refusal is the honest one: no direct path, never a beacon claim.
@@ -900,7 +902,7 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
         body.extend_from_slice(&41_000u16.to_be_bytes());
         let mut bytes = b"mahbot-peer-record".to_vec();
         bytes.push(1);
-        bytes.extend_from_slice(&super::support::field(0x01, peer.peer_id().as_bytes()));
+        bytes.extend_from_slice(&super::support::field(0x01, key_bytes(&peer.peer_id())));
         bytes.extend_from_slice(&super::support::field(0x03, &body));
         bytes.extend_from_slice(&super::support::field(0x04, &[0]));
         machine
@@ -950,7 +952,7 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
         }
         let mut bytes = b"mahbot-peer-record".to_vec();
         bytes.push(1);
-        bytes.extend_from_slice(&super::support::field(0x01, peer.peer_id().as_bytes()));
+        bytes.extend_from_slice(&super::support::field(0x01, key_bytes(&peer.peer_id())));
         bytes.extend_from_slice(&super::support::field(0x03, &body));
         bytes.extend_from_slice(&super::support::field(0x04, &[0]));
         bytes.extend_from_slice(&super::support::field(0x0c, &list));
@@ -1014,13 +1016,8 @@ pub(crate) fn a_coordination_payload_never_reaches_a_ceremony() -> Result<(), St
             return Err("an unrecognised payload woke a ceremony".to_owned());
         }
         // The control: a real ceremony flight reaches the same claim.
-        let (_, opening) = mahbot_peers::peer::Ceremony::initiate(
-            sender.peer_id(),
-            target.fingerprint(),
-            None,
-            false,
-        )
-        .map_err(|error| error.to_string())?;
+        let (_, opening) = Ceremony::initiate(sender.peer_id(), target.fingerprint(), None, false)
+            .map_err(|error| error.to_string())?;
         push(&sim, &beacon, &sender, &target, &opening).await?;
         sim.clock().advance(Duration::from_secs(2)).await;
         let flight = within(&sim, Duration::from_secs(30), claim.next()).await?;
@@ -1729,10 +1726,10 @@ pub(crate) fn the_candidate_ceiling_is_enforced() -> Result<(), String> {
     block_on(async {
         for (count, expected) in [
             (
-                mahbot_peers::peer::MAX_CANDIDATES,
-                mahbot_peers::peer::MAX_CANDIDATES,
+                mahbot_peers::internals::peer::MAX_CANDIDATES,
+                mahbot_peers::internals::peer::MAX_CANDIDATES,
             ),
-            (mahbot_peers::peer::MAX_CANDIDATES + 1, 1),
+            (mahbot_peers::internals::peer::MAX_CANDIDATES + 1, 1),
         ] {
             let sim = Sim::new().map_err(io_error)?;
             let beacon = TestBeacon::start(&sim).map_err(io_error)?;
@@ -1954,7 +1951,7 @@ pub(crate) fn a_punch_of_many_candidates_is_one_dial() -> Result<(), String> {
         let endpoint = left.endpoint().map_err(|error| error.to_string())?;
         // Eight candidates that answer nothing, and the peer's own observed address blocked:
         // the punch has nowhere to reach the peer.
-        let candidates = dead_addresses(mahbot_peers::peer::MAX_CANDIDATES);
+        let candidates = dead_addresses(mahbot_peers::internals::peer::MAX_CANDIDATES);
         push(
             &sim,
             &beacon,
@@ -2317,7 +2314,7 @@ async fn wait_for_state(
 
 /// A coordination payload from the peer brings a used-up episode's next dial forward, and the
 /// episode stays used up: its count does not move, and a second payload inside
-/// [`PUNCH_REARM`](mahbot_peers::peer::PUNCH_REARM) does not move the wait again.
+/// [`PUNCH_REARM`](mahbot_peers::internals::peer::PUNCH_REARM) does not move the wait again.
 ///
 /// Two machines behind NAT that have both spent their episodes are exactly the pair a punch is
 /// for: refusing a used-up episode would leave them falling back to two independent
@@ -2581,7 +2578,7 @@ pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String>
 ///
 /// The machine is behind a network, so the address the beacon observes is not the address it sits
 /// at and is not one the product could have declared. It declares eight addresses of its own that
-/// answer nothing: the candidate set holds [`mahbot_peers::peer::MAX_CANDIDATES`] of them, so an
+/// answer nothing: the candidate set holds [`mahbot_peers::internals::peer::MAX_CANDIDATES`] of them, so an
 /// observed address offered behind them would be cut, and the dial below would reach nothing.
 pub(crate) fn it_offers_the_address_the_beacon_observed() -> Result<(), String> {
     block_on(async {

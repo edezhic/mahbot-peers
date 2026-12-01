@@ -17,8 +17,9 @@
 //! returns them and the product acts — fixes the file's privacy, clears the closed pair,
 //! restores the trust, looks at what the connection presented. A connection that does not
 //! present the peer's key is a decision too, and ends the service rather than receiving nothing
-//! under the pair's name. The crate itself restarts nothing: what a product ran, a product
-//! starts again.
+//! under the pair's name. The crate itself restarts nothing: a runner that ended with a decision
+//! is started again by the product, through [`Machine::peer`](crate::peer::Machine::peer) and
+//! [`Peer::run`](crate::peer::Peer::run).
 //!
 //! # Why one reader
 //!
@@ -71,15 +72,15 @@ const RECEIVER_IDLE: Duration = Duration::from_secs(10);
 
 /// The receiving half of one machine's peer layer.
 ///
-/// Built once per storage root, like the layers it reads, and run once per paired peer. A
-/// product that wants messages alone still builds an [`Actions`] over the same root; its
-/// executor is never called unless a peer sends an action.
+/// The machine runner builds it once per storage root, beside the layers it reads, and each peer's
+/// runner serves it for that peer. The action layer is built even when the product wants messages
+/// alone: its executor is never called unless a peer sends an action.
 pub struct Inbox {
     messages: Arc<Messages>,
     actions: Arc<Actions>,
-    /// The transfer layer, when the product has one. A product that only wants messages and
-    /// actions keeps [`Self::new`] and gets the older peer's answer to an offer: a frame
-    /// nobody recognises is a message the layer cannot read.
+    /// The transfer layer, when the machine was built with a sink. Without one the inbox answers
+    /// an offer the way an older peer does: a frame nobody recognises is a message the layer
+    /// cannot read.
     transfers: Option<Arc<Transfers>>,
     runtime: Arc<dyn Runtime>,
 }
@@ -97,14 +98,14 @@ impl Inbox {
     /// Build the inbox over the message and action layers and the runtime they answer on.
     ///
     /// The two layers must be opened with the **same** [`Floor`](crate::peer::Floor) and the
-    /// same [`Moment`](crate::peer::Moment): a product that wires a different floor into each
-    /// gets messages and actions judged by different host policies, and one that wires two
-    /// clocks measures a single peer's acts against two different presents. A transfer layer
-    /// added through [`Self::with_transfers`] must be opened with that same floor and moment too,
-    /// so a file and a message meet one host policy and one clock. `runtime` must be the one every
-    /// layer was opened with, so the inbox's prefix and stream waits and each layer's own timeouts
-    /// are measured by the same executor. The inbox cannot check any of this — the layers hold
-    /// trait objects — so it is the caller's obligation.
+    /// same [`Moment`](crate::peer::Moment): a machine that wires a different floor into each gets
+    /// messages and actions judged by different host policies, and one that wires two clocks
+    /// measures a single peer's acts against two different presents. A transfer layer added through
+    /// [`Self::with_transfers`] must be opened with that same floor and moment too, so a file and a
+    /// message meet one host policy and one clock. `runtime` must be the one every layer was opened
+    /// with, so the inbox's prefix and stream waits and each layer's own timeouts are measured by
+    /// the same executor. The machine runner opens all four that way; the inbox cannot check it —
+    /// the layers hold trait objects — so the obligation stays with the caller.
     #[must_use]
     pub fn new(messages: Arc<Messages>, actions: Arc<Actions>, runtime: Arc<dyn Runtime>) -> Self {
         Self {
@@ -117,10 +118,9 @@ impl Inbox {
 
     /// The same inbox, answering whole-file transfers as well.
     ///
-    /// The transfer layer must be opened over the same records and log as the other two, and
-    /// its floor and moment must be the same: a product that wires a different floor into it
-    /// gets a host policy that allows messages and refuses files in one place and not the
-    /// other.
+    /// The transfer layer must be opened over the same records and log as the other two, and its
+    /// floor and moment must be the same: a floor that differs from the other two would let
+    /// messages through and refuse files in one place and not the other.
     #[must_use]
     pub fn with_transfers(mut self, transfers: Arc<Transfers>) -> Self {
         self.transfers = Some(transfers);
@@ -158,7 +158,7 @@ impl Inbox {
     /// `accept_bi` on the same connection.
     ///
     /// A round that answers a decision returns it and this future is over. Nothing here restarts
-    /// a service that ended, and nothing supervises one: the product starts it again, and
+    /// a service that ended, and nothing supervises one: the peer runner starts it, and
     /// [`InboxError`] says what it should do first. The cell that carries a reader's answer belongs
     /// to the whole service and not to the round that started the reader, so a decision filed after
     /// its round ended still ends the service instead of being retried for ever.
@@ -166,13 +166,14 @@ impl Inbox {
     /// # Errors
     ///
     /// The first decision any service met, in its own words. A fault of the moment is never
-    /// returned, because it is retried here.
+    /// returned, because it is retried here, and the loop answers nothing else: the `Ok` arm is
+    /// [`Infallible`].
     pub async fn serve(
         self: Arc<Self>,
         connections: Arc<Connections>,
         endpoint: Endpoint,
         peer: PeerId,
-    ) -> Result<(), InboxError> {
+    ) -> Result<Infallible, InboxError> {
         // One cell for the whole service and not one per round: a reader or a stream task a round
         // started outlives the round, and a decision it files after the round ended must still end
         // the service. A per-round cell would drop it, and the service would retry a decision for
@@ -206,7 +207,7 @@ impl Inbox {
                 Arc::clone(&self.messages)
                     .offer_loop(Arc::clone(&connections), &endpoint, peer, &mut queue)
                     .await
-                    .map_err(InboxError::Messages)
+                    .map_err(|error| InboxError::Messages(Box::new(error)))
             };
             match stream::either(reader, offer).await {
                 // A fault of the moment: the round is over, one round passes, and a fresh one
@@ -239,14 +240,14 @@ impl Inbox {
         loop {
             // A person's trust withdrawal is the way out of a full action journal, so the
             // memory goes with the trust. The sweep is here, not in the action layer's own
-            // service, because the inbox is the one service a product runs per peer.
+            // service, because the inbox is the one reading service a peer's runner runs.
             let now = self.actions.now();
             if swept.due(now) {
                 // A memory another writer holds this instant is compacted on a later round;
                 // it must not end the service the peer is served by.
                 match self.actions.sweep(&peer) {
                     Ok(()) | Err(ActionError::Busy { .. }) => {}
-                    Err(error) => return Err(InboxError::Actions(error)),
+                    Err(error) => return Err(InboxError::Actions(Box::new(error))),
                 }
             }
             if let Some(error) = fault.take() {
@@ -296,21 +297,21 @@ impl Inbox {
             self.actions
                 .receive(peer, send, recv, prefix)
                 .await
-                .map_err(InboxError::Actions)
+                .map_err(|error| InboxError::Actions(Box::new(error)))
         } else if prefix.starts_with(transfer::OFFER_MAGIC)
             && let Some(transfers) = &self.transfers
         {
             transfers
                 .receive(peer, send, recv, prefix)
                 .await
-                .map_err(InboxError::Transfers)
+                .map_err(|error| InboxError::Transfers(Box::new(error)))
         } else {
             // Everything else is a message, including a frame this build does not know —
             // which is exactly how an older peer answers a transfer offer.
             self.messages
                 .receive(peer, send, recv, prefix)
                 .await
-                .map_err(InboxError::Messages)
+                .map_err(|error| InboxError::Messages(Box::new(error)))
         };
         if let Err(error) = result {
             fault.set(error);
@@ -332,7 +333,11 @@ async fn reader(
     if presented != Some(peer.fingerprint()) {
         // Nothing read on this connection could be attributed to the pair, so the service ends
         // with that refusal rather than receiving nothing for the connection's life.
-        fault.set(InboxError::WrongPeer { peer, presented });
+        fault.set(InboxError::WrongPeer {
+            peer,
+            presented,
+            address: connection.remote_address(),
+        });
         return;
     }
     while running.load(Ordering::SeqCst) {
@@ -418,25 +423,25 @@ fn deferrable(error: &InboxError) -> bool {
 ///
 /// Every answer this type gives is a decision. A fault of the moment is retried inside
 /// [`Inbox::serve`] and never surfaces here, so a service that returned one of these is over
-/// until the product starts it again, and the product's answer is to act on it rather than to
-/// try again: fix the privacy of the file the layer named, clear the closed pair, restore the
-/// trust a person withdrew, look at the key the connection presented, replace a file this build
-/// cannot read. The layer's own words in the [`Display`](fmt::Display) of each variant say which
-/// of those it is.
+/// until a runner is started for the pair again, and the product's answer is to act on it rather
+/// than to try again: fix the privacy of the file the layer named, clear the closed pair, restore
+/// the trust a person withdrew, look at the key the connection presented, replace a file this
+/// build cannot read. The layer's own words in the [`Display`](fmt::Display) of each variant say
+/// which of those it is.
 #[derive(Debug)]
 pub enum InboxError {
     /// The message layer answered a decision, in its own words: a queue whose privacy or bytes a
     /// person must fix, a pair that is not paired, withdrawn or closed, a full queue, a caller's
     /// delivery that panicked. A fault of the moment never arrives here.
-    Messages(MessageError),
+    Messages(Box<MessageError>),
     /// The action layer answered a decision, in its own words: a memory whose privacy or bytes a
     /// person must fix, a pair this machine may not act for, an execution the machine's own code
     /// panicked in. A fault of the moment never arrives here.
-    Actions(ActionError),
+    Actions(Box<ActionError>),
     /// The transfer layer answered a decision, in its own words: a pair this machine may not
     /// receive a file from, a file that is empty, and the running-transfer limit. A fault of the
     /// moment never arrives here.
-    Transfers(TransferError),
+    Transfers(Box<TransferError>),
     /// The pair's connection presents a key that is not the peer's, or none at all. Nothing
     /// read on it could be attributed to the pair, so the service ends instead of receiving
     /// nothing for the connection's life.
@@ -445,6 +450,8 @@ pub enum InboxError {
         peer: PeerId,
         /// The key the connection presented, if any.
         presented: Option<Fingerprint>,
+        /// The address the connection is at.
+        address: std::net::SocketAddr,
     },
 }
 
@@ -454,12 +461,16 @@ impl fmt::Display for InboxError {
             Self::Messages(error) => error.fmt(f),
             Self::Actions(error) => error.fmt(f),
             Self::Transfers(error) => error.fmt(f),
-            Self::WrongPeer { peer, presented } => {
+            Self::WrongPeer {
+                peer,
+                presented,
+                address,
+            } => {
                 let presented =
                     presented.map_or_else(|| "no key".to_owned(), |key| key.to_string());
                 write!(
                     f,
-                    "the connection for {} presents {presented}, not the peer",
+                    "the connection for {} at {address} presents {presented}, not the peer",
                     peer.fingerprint()
                 )
             }
@@ -470,9 +481,9 @@ impl fmt::Display for InboxError {
 impl std::error::Error for InboxError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Messages(error) => Some(error),
-            Self::Actions(error) => Some(error),
-            Self::Transfers(error) => Some(error),
+            Self::Messages(error) => Some(&**error),
+            Self::Actions(error) => Some(&**error),
+            Self::Transfers(error) => Some(&**error),
             Self::WrongPeer { .. } => None,
         }
     }

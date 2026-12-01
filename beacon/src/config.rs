@@ -10,9 +10,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mahbot_peers::beacon::{ALPN, BeaconError, transport_config};
-use mahbot_peers::identity::{Fingerprint, Identity};
-use mahbot_peers::tls::{self, PeerPolicy};
+use mahbot_peers::identity::Fingerprint;
+use mahbot_peers::internals::beacon::{ALPN, BeaconError, transport_config};
+use mahbot_peers::internals::identity::Identity;
+use mahbot_peers::internals::tls::{self, PeerPolicy};
 
 /// What the binary tells its operator, verbatim.
 pub const USAGE: &str = "\

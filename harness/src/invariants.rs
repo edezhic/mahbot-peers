@@ -300,6 +300,10 @@ pub const MACHINE_FILE: &str = "harness/src/machine.rs";
 /// mint a key.
 pub const KEY_FILE_SOURCE: &str = "src/identity/keyfile.rs";
 
+/// The one other source that may name `file_in`: the seam's path module calls it to name the
+/// key file for a backup or a repair, and builds no path of its own.
+pub const KEY_PATH_SOURCE: &str = "src/peer/paths.rs";
+
 /// The module that owns the key file, as a directory scope: the invariant that no
 /// source replaces it covers these files, and reaching the key from anywhere else
 /// would take its name, which `identity.key_file_name_is_one_place` forbids.
@@ -435,7 +439,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "identity.key_file_name_is_one_place",
-        claim: "the quoted literal `\"identity.key\"` and the bare name `file_in` — the function that builds the key's path — appear in one source file the crates ship, the key file's own module. Prose that mentions the name reaches no file, and `file_in` is matched at identifier boundaries, so a longer name that ends in it does not count",
+        claim: "the quoted literal `\"identity.key\"` appears in one source file the crates ship, the key file's own module, and the bare name `file_in` — the function that builds the key's path — appears only there and in the seam's path module, which calls it and builds nothing. Prose that mentions the name reaches no file, and `file_in` is matched at identifier boundaries, so a longer name that ends in it does not count",
         scope: SHIPPED_SCOPE,
         control: r#"let key = root.join("identity.key");"#,
         check: key_file_name_is_one_place,
@@ -729,10 +733,14 @@ fn key_file_name_is_one_place(source: &Source) -> Vec<Finding> {
     }
     // The literal a new code path would write, and the function it would use to
     // build the key's path: either is a second way to the key, which is what this
-    // claim forbids. The function is matched by its bare name, so
-    // `keyfile::file_in(..)`, a brace import and an alias all count; a longer name
-    // that merely ends in it (`tempfile_in`) does not.
+    // claim forbids. The seam's path module is the one caller allowed: it names the
+    // key file for a backup and builds no path. The function is matched by its bare
+    // name, so `keyfile::file_in(..)`, a brace import and an alias all count; a longer
+    // name that merely ends in it (`tempfile_in`) does not.
     let mut findings = forbidden(source, &[KEY_FILE_NAME]);
+    if source.path == KEY_PATH_SOURCE {
+        return findings;
+    }
     for (line, text) in code_lines(&source.text) {
         if names_file_in(text) {
             findings.push(Finding {

@@ -12,13 +12,13 @@ use std::time::Duration;
 
 use mahbot_beacon::core::REGISTRATION_TTL;
 use mahbot_beacon::server::EXCHANGE_TIMEOUT;
-use mahbot_peers::beacon::{
+use mahbot_peers::identity::PeerId;
+use mahbot_peers::internals::beacon::{
     BEACON_IDLE_TIMEOUT, BEACON_KEEP_ALIVE, BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Frame,
     Introduction, MAX_CONCURRENT_STREAMS, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
     Push, Refusal, Request, Response, Session,
 };
-use mahbot_peers::identity::PeerId;
-use mahbot_peers::net::Transport;
+use mahbot_peers::internals::net::{self, Transport};
 use quinn::AsyncUdpSocket;
 use rustls::SignatureScheme;
 use rustls::client::ResolvesClientCert;
@@ -88,14 +88,14 @@ pub(crate) fn observed_address_is_the_peer_path() -> Result<(), String> {
         // A session on another socket reports that socket: the answer tracks the
         // path it was asked over, not some ambient notion of "my address".
         let side_socket = sim.link().attach_next();
-        let side_endpoint = Transport::default()
-            .endpoint(
-                Arc::clone(&side_socket) as Arc<dyn AsyncUdpSocket>,
-                sim.clock().runtime(),
-                &first.identity,
-                Arc::new(TrustSet::default()),
-            )
-            .map_err(|error| error.to_string())?;
+        let side_endpoint = net::endpoint(
+            &Transport::default(),
+            Arc::clone(&side_socket) as Arc<dyn AsyncUdpSocket>,
+            sim.clock().runtime(),
+            &first.identity,
+            Arc::new(TrustSet::default()),
+        )
+        .map_err(|error| error.to_string())?;
         let side = Beacon::new(
             side_endpoint,
             sim.clock().runtime(),
@@ -713,7 +713,7 @@ pub(crate) fn unauthenticated_caller_gets_nothing() -> Result<(), String> {
         let config = client_config(
             &machine,
             beacon.key(),
-            mahbot_peers::beacon::ALPN,
+            mahbot_peers::internals::beacon::ALPN,
             Some(Arc::new(NoCertificate)),
         )?;
         let answered = match within(
@@ -969,7 +969,12 @@ pub(crate) fn beacon_alpn_is_its_own() -> Result<(), String> {
 
         // A client that pins the beacon's key but offers the peer layer's ALPN
         // must not complete: the two services are separate protocols.
-        let config = client_config(&machine, beacon.key(), mahbot_peers::tls::ALPN, None)?;
+        let config = client_config(
+            &machine,
+            beacon.key(),
+            mahbot_peers::internals::tls::ALPN,
+            None,
+        )?;
         match within(
             &sim,
             BUDGET,

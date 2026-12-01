@@ -17,13 +17,15 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::peer::{
+use mahbot_peers::internals::peer::actions;
+use mahbot_peers::internals::peer::messages;
+use mahbot_peers::internals::peer::{
     ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, ActionKind, Authority,
     Capability, ConnectFailure, EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW,
-    NoFloor, Recovery,
+    NoFloor, Recovery, Refusal,
 };
 #[cfg(unix)]
-use mahbot_peers::peer::{ActionId, DIAL_BUDGET, TRUST_POLL};
+use mahbot_peers::internals::peer::{ActionId, DIAL_BUDGET, TRUST_POLL};
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
@@ -91,16 +93,20 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
                 reorder: 10,
             },
         });
-        ready
-            .laptop_messages
-            .messages
-            .send(&ready.main.peer_id(), NOW, b"a message")
-            .map_err(|error| error.to_string())?;
-        ready
-            .main_messages
-            .messages
-            .send(&ready.laptop.peer_id(), NOW, b"a message")
-            .map_err(|error| error.to_string())?;
+        messages::send(
+            &ready.laptop_messages.messages,
+            &ready.main.peer_id(),
+            NOW,
+            b"a message",
+        )
+        .map_err(|error| error.to_string())?;
+        messages::send(
+            &ready.main_messages.messages,
+            &ready.laptop.peer_id(),
+            NOW,
+            b"a message",
+        )
+        .map_err(|error| error.to_string())?;
         ready.main_messages.executions.run(b"done");
         ready.laptop_messages.executions.run(b"other");
         ready
@@ -118,7 +124,8 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
         let back = within(
             &sim,
             LONG,
-            ready.main_messages.actions.request(
+            actions::request(
+                &ready.main_messages.actions,
                 &ready.main_managed.connections,
                 &ready.main_managed.endpoint,
                 &ready.laptop.peer_id(),
@@ -137,7 +144,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             return Err(format!(
                 "the main's message sink was handed `{}` from {}",
                 String::from_utf8_lossy(&delivered[0].body),
-                delivered[0].sender.fingerprint()
+                delivered[0].sender
             ));
         }
         let returned = wait_for(&sim, &ready.laptop_messages.collected, 1, LONG).await?;
@@ -145,7 +152,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             return Err(format!(
                 "the laptop's message sink was handed `{}` from {}",
                 String::from_utf8_lossy(&returned[0].body),
-                returned[0].sender.fingerprint()
+                returned[0].sender
             ));
         }
         let handed = wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
@@ -317,11 +324,13 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
         ready
             .laptop_messages
             .serve(&ready.laptop_managed.connections, &ready.main);
-        ready
-            .laptop_messages
-            .messages
-            .send(&ready.main.peer_id(), NOW, b"a message beside the flood")
-            .map_err(|error| error.to_string())?;
+        messages::send(
+            &ready.laptop_messages.messages,
+            &ready.main.peer_id(),
+            NOW,
+            b"a message beside the flood",
+        )
+        .map_err(|error| error.to_string())?;
         let delivered = wait_for(&sim, &ready.main_messages.collected, 1, LONG).await?;
         if delivered[0].body != b"a message beside the flood" {
             return Err(format!(
@@ -436,17 +445,17 @@ pub(crate) fn an_action_asked_while_the_pair_is_away_waits_for_the_dial() -> Res
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.peer_id();
         let asked = tokio::spawn(async move {
-            actions
-                .request(
-                    &connections,
-                    &endpoint,
-                    &peer,
-                    id(1),
-                    ActionKind::COMMAND,
-                    b"a command",
-                )
-                .await
-                .map_err(|error| error.to_string())
+            actions::request(
+                &actions,
+                &connections,
+                &endpoint,
+                &peer,
+                id(1),
+                ActionKind::COMMAND,
+                b"a command",
+            )
+            .await
+            .map_err(|error| error.to_string())
         });
         sim.clock().advance(Duration::from_secs(2)).await;
         if asked.is_finished() {
@@ -501,7 +510,7 @@ pub(crate) fn a_failed_dial_holds_nothing() -> Result<(), String> {
                 ));
             }
         };
-        if !text.contains("the action could not be sent") {
+        if !text.contains("the beacon does not know the peer") {
             return Err(format!("the failed dial is reported as `{text}`"));
         }
         let marks = ready
@@ -528,7 +537,7 @@ pub(crate) fn a_failed_dial_holds_nothing() -> Result<(), String> {
 ///
 /// The pair's connection is taken away and the peer's address is silenced, so the ask's dial
 /// spends the connect budget and the beacon then says the peer is not registered: the answer
-/// is [`ActionError::Connect`] naming that failure — not a bare "nothing was ready" — and the
+/// is `ActionError::Refused` naming that failure — not a bare "nothing was ready" — and the
 /// pair made the one dial, which is what the layer's wait on the policy's own moment is for.
 pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Result<(), String> {
     block_on(async {
@@ -550,24 +559,22 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.peer_id();
         let asked = tokio::spawn(async move {
-            actions
-                .request(
-                    &connections,
-                    &endpoint,
-                    &peer,
-                    id(1),
-                    ActionKind::COMMAND,
-                    b"a command",
-                )
-                .await
+            actions::request(
+                &actions,
+                &connections,
+                &endpoint,
+                &peer,
+                id(1),
+                ActionKind::COMMAND,
+                b"a command",
+            )
+            .await
         });
         let answered = within(&sim, LONG, asked)
             .await?
             .map_err(|error| format!("the request's task did not finish: {error}"))?;
         match &answered {
-            Err(ActionError::Connect(ConnectFailure::PeerUnknown { peer, cause }))
-                if *peer == ready.main.fingerprint() =>
-            {
+            Err(ActionError::Refused(Refusal::PeerUnknown { cause })) => {
                 if cause.is_empty() {
                     return Err("the failure names no cause for the dial".to_owned());
                 }
@@ -685,23 +692,24 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.peer_id();
         let slow = tokio::spawn(async move {
-            actions
-                .request(
-                    &connections,
-                    &endpoint,
-                    &peer,
-                    id(1),
-                    ActionKind::COMMAND,
-                    b"a slow command",
-                )
-                .await
-                .map_err(|error| error.to_string())
+            actions::request(
+                &actions,
+                &connections,
+                &endpoint,
+                &peer,
+                id(1),
+                ActionKind::COMMAND,
+                b"a slow command",
+            )
+            .await
+            .map_err(|error| error.to_string())
         });
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
         let fast = within(
             &sim,
             LONG,
-            third_messages.actions.request(
+            actions::request(
+                &third_messages.actions,
                 &third_managed.connections,
                 &third_managed.endpoint,
                 &ready.main.peer_id(),
@@ -792,17 +800,17 @@ pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.peer_id();
         let asked = tokio::spawn(async move {
-            actions
-                .request(
-                    &connections,
-                    &endpoint,
-                    &peer,
-                    id(2),
-                    ActionKind::COMMAND,
-                    b"echo",
-                )
-                .await
-                .map_err(|error| error.to_string())
+            actions::request(
+                &actions,
+                &connections,
+                &endpoint,
+                &peer,
+                id(2),
+                ActionKind::COMMAND,
+                b"echo",
+            )
+            .await
+            .map_err(|error| error.to_string())
         });
         let ending = single_ending(&sim, &ready.main_messages, LONG).await?;
         let Err(text) = ending else {
@@ -864,17 +872,17 @@ pub(crate) fn an_action_in_flight_is_not_the_pairs_traffic() -> Result<(), Strin
         let endpoint = ready.main_managed.endpoint.clone();
         let peer = ready.laptop.peer_id();
         asked.push(tokio::spawn(async move {
-            actions
-                .request(
-                    &connections,
-                    &endpoint,
-                    &peer,
-                    id(1),
-                    ActionKind::COMMAND,
-                    b"nobody answers this",
-                )
-                .await
-                .map_err(|error| error.to_string())
+            actions::request(
+                &actions,
+                &connections,
+                &endpoint,
+                &peer,
+                id(1),
+                ActionKind::COMMAND,
+                b"nobody answers this",
+            )
+            .await
+            .map_err(|error| error.to_string())
         }));
         within(&sim, LONG, connection.accept_bi())
             .await?
@@ -931,17 +939,17 @@ pub(crate) fn an_answered_action_is_the_pairs_traffic() -> Result<(), String> {
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.peer_id();
         let asked = tokio::spawn(async move {
-            actions
-                .request(
-                    &connections,
-                    &endpoint,
-                    &peer,
-                    id(1),
-                    ActionKind::COMMAND,
-                    b"echo",
-                )
-                .await
-                .map_err(|error| error.to_string())
+            actions::request(
+                &actions,
+                &connections,
+                &endpoint,
+                &peer,
+                id(1),
+                ActionKind::COMMAND,
+                b"echo",
+            )
+            .await
+            .map_err(|error| error.to_string())
         });
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
         let traffic = ready
@@ -1230,12 +1238,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .await
             .map_err(|error| format!("the request's task failed: {error}"))?;
         match &answered {
-            Err(error @ ActionError::Connect(ConnectFailure::Deferred { peer, detail })) => {
-                if *peer != ready.main.fingerprint() {
-                    return Err(format!(
-                        "the deferral names {peer}, not the peer the action was asked of"
-                    ));
-                }
+            Err(error @ ActionError::Refused(Refusal::Momentary { detail })) => {
                 if !detail.contains(&record) {
                     return Err(format!("the deferral does not name the record: {detail}"));
                 }
@@ -1306,8 +1309,10 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             Err(ActionError::Io { .. })
             | Err(ActionError::Insecure { .. })
             | Err(ActionError::Record(_))
-            | Err(ActionError::Connect(ConnectFailure::Deferred { .. }))
-            | Err(ActionError::Connect(ConnectFailure::NotTrusted { .. })) => {
+            | Err(ActionError::Refused(Refusal::Momentary { .. }))
+            | Err(ActionError::Refused(Refusal::TrustWithdrawn))
+            | Err(ActionError::Refused(Refusal::NotPaired))
+            | Err(ActionError::Refused(Refusal::Unreadable { .. })) => {
                 return Err(format!(
                     "a fault that cleared while the ask waited was still reported as a record or \
                      trust failure: {answered:?}"
@@ -1331,7 +1336,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         let first = within(&sim, LONG, asked)
             .await?
             .map_err(|error| format!("the request's task did not finish: {error}"))?;
-        if !matches!(&first, Err(ActionError::Connect(_))) {
+        if !matches!(&first, Err(ActionError::Refused(_))) {
             return Err(format!(
                 "an ask that met a silent peer was answered `{first:?}`, not the failure its \
                  dial met"
@@ -1368,7 +1373,9 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .await
             .map_err(|error| format!("the request's task failed: {error}"))?;
         match &answered {
-            Err(ActionError::Connect(named)) if *named == real => {}
+            Err(ActionError::Refused(named))
+                if *named == mahbot_peers::internals::peer::refusal::from_connect(real.clone()) => {
+            }
             other => {
                 return Err(format!(
                     "a record fault over a pair whose last dial met `{real}` was answered \
@@ -1406,16 +1413,16 @@ fn ask(ready: &Ready, id: ActionId) -> tokio::task::JoinHandle<Result<ActionAnsw
     let endpoint = ready.laptop_managed.endpoint.clone();
     let peer = ready.main.peer_id();
     tokio::spawn(async move {
-        actions
-            .request(
-                &connections,
-                &endpoint,
-                &peer,
-                id,
-                ActionKind::COMMAND,
-                b"a command",
-            )
-            .await
+        actions::request(
+            &actions,
+            &connections,
+            &endpoint,
+            &peer,
+            id,
+            ActionKind::COMMAND,
+            b"a command",
+        )
+        .await
     })
 }
 

@@ -9,9 +9,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 #[cfg(unix)]
-use mahbot_peers::peer::ActionError;
-use mahbot_peers::peer::actions::MAX_ACTIONS_BYTES;
-use mahbot_peers::peer::{
+use mahbot_peers::internals::peer::ActionError;
+use mahbot_peers::internals::peer::MAX_ACTIONS_BYTES;
+use mahbot_peers::internals::peer::actions;
+use mahbot_peers::internals::peer::{
     ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, ActionKind, Authority, Capability,
     EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES, NoFloor, Timestamp,
 };
@@ -276,17 +277,17 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.peer_id();
         let asked = tokio::spawn(async move {
-            actions
-                .request(
-                    &connections,
-                    &endpoint,
-                    &peer,
-                    id(1),
-                    ActionKind::COMMAND,
-                    b"echo",
-                )
-                .await
-                .map_err(|error| error.to_string())
+            actions::request(
+                &actions,
+                &connections,
+                &endpoint,
+                &peer,
+                id(1),
+                ActionKind::COMMAND,
+                b"echo",
+            )
+            .await
+            .map_err(|error| error.to_string())
         });
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
         // The laptop is gone before the answer reaches it: the action ran and nobody heard.
@@ -378,17 +379,17 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.peer_id();
         let first = tokio::spawn(async move {
-            actions
-                .request(
-                    &connections,
-                    &endpoint,
-                    &peer,
-                    id(1),
-                    ActionKind::COMMAND,
-                    b"echo",
-                )
-                .await
-                .map_err(|error| error.to_string())
+            actions::request(
+                &actions,
+                &connections,
+                &endpoint,
+                &peer,
+                id(1),
+                ActionKind::COMMAND,
+                b"echo",
+            )
+            .await
+            .map_err(|error| error.to_string())
         });
         // The identifier is remembered before the run it describes, so the repeat below is
         // answered while the first execution is still holding.
@@ -627,7 +628,7 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
         if one.peer != ready.laptop.peer_id() {
             return Err(format!(
                 "the action is attributed to {} instead of the transport's peer",
-                one.peer.fingerprint()
+                one.peer
             ));
         }
         let known = pair(&ready.laptop, &label("admin")?);

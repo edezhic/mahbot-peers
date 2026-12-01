@@ -1,236 +1,326 @@
 # mahbot-peers
 
-The peer layer between mahbot instances: machines connect directly, with no
-relay in the path, and remember each other by key. This crate is the network
-half — it knows keys, addresses, byte counts, the messages one machine queues for
-another, the actions one asks another to run, and the bytes of a whole file in
-flight; the product knows people, accounts, rights, what a message means, what an
-action runs, where a file lands, how it is named on disk and what happens to a
-partial one. The screen is not here.
+The peer layer between mahbot instances: machines connect directly, with no relay in the path,
+and remember each other by key. This crate is the network half — keys, addresses, byte counts, the
+messages one machine queues for another, the actions one asks another to run, and the bytes of a
+whole file in flight; the product knows people, accounts, rights, what a message means, what an
+action runs, where a file lands and what happens to a partial one. The screen is not here.
 
-The public modules are `identity`, `tls`, `net`, `beacon` and `peer`; `peer`'s module doc lists
-its layers and what each is for.
+The seam is `mahbot_peers::peer`: one `Machine` built from the product's supplies and run, and
+one `Peer` runner per peer a person paired. The public modules are `identity` and `peer`;
+`Transport` and `TransportError` are re-exported at the root for `MachineConfig`.
 
 ## What you supply, and what the crate does not do
 
-The library reads no ambient state. A caller hands in a storage root, an
-`Identity`, a `quinn::AsyncUdpSocket`, a `quinn::Runtime`, and every durable
-moment as a `Timestamp`; waits are measured by the injected runtime's timer. It
-opens no socket, builds no runtime and resolves no path or configuration.
+The library reads no ambient state. `Machine::open` takes a `MachineConfig`: the storage root,
+the `quinn::AsyncUdpSocket` and `quinn::Runtime` the endpoint runs over, an optional
+`BeaconConfig { address, pinned }`, the `Moment` every layer records from, the `Deliveries` and
+`Executor` for inbound messages and actions, an optional `Source` and `Sink` for files, the
+host's `Floor`, the addresses the product knows this machine has, the record's `Limits`, the
+`Transport`, and `MachineConfig::binding` — the account, the instance and the assistant every new
+pair is bound to until a person chooses another. It opens no socket, builds no runtime and
+resolves no path or configuration.
 
-The crate never hashes a transferred file and never turns its name into a path. It
-never invents an identity, an account name or a label: the labels it stores are the
-product's, and a peer's key never becomes a name. It does not execute a message, an
-action body or a file: an action body goes to the product's `Executor`, a file's
-bytes to its `Sink`, and a message body is opaque.
+It mints the machine's key only when the root has none, and never a second one. It never hashes a
+transferred file or turns its name into a path, never invents an account name or label, and never
+executes a message, an action body or a file: an action goes to the product's `Executor`, a
+file's bytes to its `Sink`, and a message body is opaque. The product runs the runners:
+`Machine::run` once, and one `Peer::run` for each peer where `machine.peer` answers `Ok`; the
+crate spawns only on the runtime it was handed, and a future the product stops stays stopped.
 
-The product runs the pieces the crate hands back: `Connections::serve` for
-accepts, one `Connections::keep_connected` per paired peer, one `Presence` per
-machine, and one `Inbox::serve` per paired peer when messages, actions or
-transfers are wanted. The crate spawns only on the runtime it was handed.
-
-Every refusal is a typed error, never a log line a caller can continue past. A key
-file's or a storage root's refusal names the path, the fact and, where the rule
-appends one, a runnable command; `identity::access` is the exact wording table.
+Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
+vocabulary for a pair that is not working, and `Refusal::person_can_help` says whether a person's
+act can change it. A key file's or a storage root's refusal names the path, the fact and, where
+the rule appends one, a runnable command; `identity::access` is the exact wording table.
 
 ## The storage root
 
 One root is one machine. Everything the crate keeps durably is under it:
 
-- `identity.key` — the machine's ed25519 identity (`identity::keyfile`).
-- `peers/<64 hex>.record` — the durable peer records (`peer::record`), and the one lock file
+- `identity.key` — the machine's ed25519 identity (`peer::paths::identity`).
+- `peers/<64 hex>.record` — the durable peer records, and the one lock file
   `peers/lock` every record write holds across its read and publish.
 - `audit.log` — the append-only record of what happened (`peer::audit`).
 - `messages/` — the queues one machine keeps for a peer (`peer::messages`).
 - `actions/` — the executed identifiers and unknown marks (`peer::actions`).
 
-All five are private to the account the product runs as, and the five formats are
-permanent. A transfer is not a sixth: it adds no format of its own, and
-its authorisation is an audit entry.
+All five are private to the account the product runs as, and the five formats are permanent. A
+transfer is not a sixth: it adds no format of its own, and its authorisation is an audit entry.
 
 ## The identity
 
-A machine is one ed25519 key, and the unit of identity is the storage root: two
-roots are two peers, even on one machine. `identity` states the key, the
-fingerprint derived from it and its one rendering.
+A machine is one ed25519 key, and the unit of identity is the storage root: two roots are two
+peers, even on one machine. `identity` states the key, the fingerprint derived from it and its
+one rendering.
 
-The key file's name, format, guarantees, typed refusals, one create and one
-rendering are a permanent compatibility contract, because a key is never rotated
-and there is no migration; `identity::keyfile` states them. Two consequences a
-product must plan for: a copy of a root is the same machine, so a peer that
-presents this machine's own key is refused as a clone; and deleting the key is
-the only deliberate way to become a new machine.
+The key file's name, format, guarantees, typed refusals, one create and one rendering are a
+permanent contract, because a key is never rotated and there is no migration.
+`identity::{KeyFileError, Malformed}` are the typed refusals, and `peer::paths::identity(root)` is
+the one public spelling for the key file's path; the module that reads and mints it is
+crate-internal. A copy of a root is the same machine, so a peer that presents this machine's own
+key is refused as a clone; deleting the key is the only deliberate way to become a new machine.
 
-## The transport
+## The machine runner
 
-`net` builds the endpoint over the socket and runtime you hand in; `tls` is the
-pinning: TLS 1.3 with raw public keys, the peer's fingerprint in place of a
-certificate chain.
+The endpoint is TLS 1.3 with raw public keys, the peer's fingerprint in place of a certificate
+chain; `Transport` builds it over the socket and runtime in `MachineConfig`.
+
+`Machine::open` mints or loads the identity, opens the record store, the log, the rights, the
+message, action and transfer layers and the inbox over them, builds the endpoint and the connection
+manager, and prunes expired pairing attempts and ends lapsed rights at start-up. A missing root is
+refused, not created. It builds the beacon registration stopped: the registration belongs to
+`Machine::run`, so a machine that is not running is not findable. `Machine::peer` is what hands out
+one runner per paired peer. The machine runner's own cadence prunes expired attempts, expires
+lapsed rights, and sweeps every peer's message queue and every listed peer's action memory,
+including a peer whose runner has ended; a product has no call for any of them.
+
+`Machine::run` takes `self: &Arc<Self>` and returns a `'static`, `Send` future that is the accept
+loop and the cadence that prunes expired attempts, expires lapsed rights, and sweeps every peer's
+message queue and every listed peer's action memory. It is single-shot: a second concurrent call
+answers at once and starts no second accept loop or cadence. The future holds only a weak
+reference, so dropping the product's `Arc<Machine>` closes the endpoint and stops the beacon
+registration, and this future then ends; it also ends when the endpoint closes for any other
+reason. The registration belongs to the future: it is kept while the runner runs and stopped when
+the runner ends, however it ends — a closed endpoint or a product that drops the future — so a
+machine nothing is accepting for is never left looking findable at the beacon. A later run
+registers again.
+
+The addresses the product knows this machine has arrive in `MachineConfig.declared`; nothing here
+reads an interface. `machine.network_changed()` tells the machine runner the network changed; the
+runner re-registers at the beacon and starts a fresh recovery episode for the affected pairs,
+without counting a strike.
+
+Each paired peer gets its runner from `machine.peer(&fingerprint)`: the same peer answers the same
+`Arc<Peer>` until it is dropped, and `Refusal::NotPaired`, `TrustWithdrawn`, `Closed`, `Unreadable`
+or `Momentary` when the record says the peer has none. `Arc<Peer>::run` runs the keeper and the
+reading service in a `Send` future, ends with `Some(reason)` on the decision that ended it or `None`
+when there is nothing to report about the peer — the machine was dropped, or this runner was
+already running — and retries a fault of the moment inside itself. A peer runner is single-shot: a
+second concurrent call on the same runner answers `None`. A runner ended by a withdrawal or a
+closure stays ended until the product asks for it again. A peer that refuses this machine's key
+does not end the runner: an address taken over by another machine can change, so it is a dial
+outcome the recovery policy retries, not a decision about the pair.
+
+## What the product calls, runs and shows
+
+A person's acts are on `machine.rights()`: `grant`, `withdraw`, `withdraw_trust`, `restore_trust`,
+`clear_attempt_lock` and `bind`. The ceremony (`machine.pair`) binds the peer to
+`MachineConfig.binding` and issues the default; `machine.rights().bind` is the person's act that
+moves a peer to another assistant, which is a new pair. Rights whose term passed are marked ended
+by the machine runner's own cadence, and a product has no call for it. `withdraw_trust` is the
+person's act; the peer runner's keeper sees the withdrawal, closes the live connection and ends,
+with no second call from the product.
+
+- `machine.pair(opening, person)` runs a ceremony and, on success, binds the peer and issues the
+  default, so the pair can speak with no second call. The machine runner must be running: a
+  ceremony rides the machine's beacon registration, and the registration belongs to the run.
+- `machine.send(peer, composed_at, body)`, `machine.request(peer, id, kind, body)` and
+  `machine.offer(peer, name, length, digest)` are the message, action and file entries.
+- `machine.audit().entries()` reads the log.
+- `peer::paths::{records, record, record_lock, audit, messages, message_queue, message_lock,
+  actions, action_memory, action_lock, identity}` names what the crate owns on a root without
+  opening it, for a backup or a repair.
+
+Run `Machine::run` once, and `Peer::run` once for each peer where `machine.peer(&peer)` answers
+`Ok` — not once per entry of `machine.state().peers`, because that list also carries withdrawn and
+closed peers, whose `machine.peer` answers `Err`. For those peers, show the `Refusal` that
+`machine.peer` answered instead of running anything. Spawn both on the runtime the product
+supplied. `Peer::run` returns `Option<Refusal>`: `None` is nothing to report about the peer — the
+machine was dropped, or this runner was already running — and `Some(reason)` is the decision that
+ended it. No task dials a peer outside the runner the product started, and a pair whose runner has
+ended is dialled again only when the product runs it again; restarting is the product's decision.
+
+`machine.state()` gives the identity, an optional `Registration` (`Idle` — not registered, whether
+because the runner is not running or because no dial has answered yet — `Registered`, `Renewing`,
+`Unreachable { retry_at, dials, last }`), `Vec<PairedPeer>` and two faults of its own, `trouble`
+and `unread`. Each `PairedPeer` carries the peer, the assistant it is bound to and its own
+`trouble` — why this machine could not read that peer's record — so one unreadable record is
+shown beside the peer it belongs to instead of hiding the rest. The machine's `trouble` is what
+its own work could not do — the start-up prune or rights expiry, or a cadence round's attempt
+prune, rights expiry, message sweep or action-memory sweep — and its `unread` is what the read
+itself could not do: a records directory that could not be listed, which is why `peers` is then
+empty. Both are in the same `Refusal` vocabulary and may be `Refusal::Momentary` (a fault the
+runner retries); each is `None` when its own work succeeded. `peer.state()` gives `Some(PeerState)`
+— `link`, `recovery`, `last`, `rights`, `queued`, `waiting` and `trouble` — read now, or `None`
+once the machine is dropped. Its `trouble` is what this machine could not read or find for the peer at that instant —
+a record or a queue it could not read, or `NotPaired` when the record has gone — in that same
+vocabulary. Both are true at the instant they are read: the registration while a re-registration
+is in flight, and the last refusal while the pair happens to be connected.
+
+The layer handles `Messages`, `Actions`, `Transfers`, `Rights` and `AuditLog` are public and
+obtained from the machine. Their constructors are crate-internal, so the seam is the only way in.
 
 ## The peer record and the pair
 
-A peer record has two levels, the machine's and the connection's (`peer::access`),
-in one file per peer under `peers/`. Its format is additive and versioned, and
-`peer::record` states it and the rules every write keeps.
+A peer record has two levels, the machine's and the connection's (`peer::access`), in one file
+per peer under `peers/`. Its format is additive and versioned, and the record's own module states
+it and the rules every write keeps.
 
-The record keeps two lists of addresses — the ones a handshake proved, each with the moment it
-last did, and the ones that answered with another machine's key, which the record does not offer to
-a dial again while it holds them as disproved, though a fresh statement from the beacon, the caller
-or the peer is new knowledge and is tried once more — and `peer::record` states the tags, the rules
-that keep them disjoint, which of the two facts is the newer news and what reads them.
+The record keeps the addresses a handshake proved, each with the moment it last did, and the ones
+that answered with another machine's key, which are not offered to a dial while held as disproved,
+though a fresh statement from the beacon, the caller or the peer is new knowledge and is tried
+once more. The record's module states the tags, the rules that keep them disjoint, which fact is
+newer and what reads them.
 
-Every write takes the records' one lock file, `peers/lock` (`RecordStore::lock_path`), so the second
-process a self-update leaves on one root cannot lose a record; the record is what survives that
-window, a live connection does not, and whichever process ends up running re-dials the pair.
-Nothing waits on that lock without a bound: a person's act takes it first and tries it for a bounded
-time, and so does the pairing ceremony a person's comparison drives; every other write — a claim,
-the start-up prune, an ending, a proof, a disproof — answers `RecordError::Busy` at once.
-`RecordError::deferrable` is the crate's one rule for what a retry may outlast; everything else is a
-decision.
+Every write takes `peers/lock` (`peer::paths::record_lock`), so a second process on one root
+cannot lose a record. A person's act and the ceremony try it for a bounded time; every other write
+— a claim, the runner's prune, an ending, a proof, a disproof — answers `RecordError::Busy` at
+once. `RecordError::deferrable` is the one rule for what a retry may outlast.
 
-`peer::access` defines the pair and the binding. The decision is the connected
-machine's: `Rights::bind` writes it durably there and issues the pair's default,
-and the other side keeps a `Claim` that grants nothing. A product that moves a
-machine to another assistant must treat it as a new pair.
+A finished ceremony binds the peer to the assistant in `MachineConfig.binding` and issues the
+pair's default; `Rights::bind` remains the act that moves the machine to another assistant, which
+is a new pair, and the other side keeps a `Claim` that grants nothing.
 
 ## The acquaintance ceremony
 
-Two people make two machines acquainted by comparing six symbols. `peer::pair` is
-the ceremony's contract, and `Limits` states what an unfinished attempt costs and
-what a rejection counts.
+Two people make two machines acquainted by comparing six symbols. `machine.pair(opening, person)`
+runs it: `Opening` is `Initiate(fingerprint)` or `Respond`, `Person` answers the comparison, and
+`Outcome` says how it ended. `Comparison`, `Role`, `PairError` and `COMPARISON_SYMBOLS` are the
+rest; commit-then-reveal, `Limits` and the beacon flights are unchanged.
 
 ## Rights
 
-A right is `(peer, assistant, capability, term, issuer, withdrawn)`. The five
-capabilities and the closed list are `peer::access`'s; three are served today —
-write to me, work on me and put files on me.
+A right is `(peer, assistant, capability, term, issuer, withdrawn)`. The five capabilities and
+the closed list are `peer::access`'s; three are served today — write to me, work on me and put
+files on me.
 
-`peer::rights` is the decision and the contract: the order of its questions, who
-may write a right, the default a pair comes into being with, what withdrawal and
-return do, and what the audit records. The floor is yours to implement: `Floor`
-is asked after a right exists, and can only refuse.
+`machine.rights()` is the handle and `peer::rights` the contract: the order of its questions, who
+may write a right, the default a pair comes into being with, what withdrawal and return do, and
+what the audit records. The floor is yours: `Floor` is in `MachineConfig`, is asked after a right
+exists, and can only refuse.
 
-## The audit
+`machine.audit()` is the private append-only log, and `machine.audit().entries()` reads it;
+`peer::audit` states what is recorded, the ordering, the torn tail, the cap and the room a person
+keeps below it. Its refusal codes are a frozen on-disk format: the one vocabulary changes names,
+never those bytes.
 
-`peer::audit` is the private append-only log under the storage root. The module states
-what is recorded, the ordering, the torn tail, the cap and the room a person keeps below
-it.
+## What closes
 
-## The connection manager
+The seam is the only documented way in. Gone from the public surface: `Connections` and
+`ManagerError`, `Traffic`, `Started`, `Vanish`, `Inbox`, `Presence`, `Flights`, `ConnectFailure`,
+`StopCause`, `NotTrustedCause`, the recovery constants (`RECOVERY_FIRST_GAP`, `RECOVERY_DIALS`,
+`RECOVERY_RECHECK`, `RECOVERY_FORGET`), the dial and accept bounds (`DIAL_BUDGET`, `VANISH_BOUND`,
+`ACCEPT_IN_FLIGHT`, `ADDRESS_FRESH`), `Beacon`, `Session`, the `tls` and `net` internals, the whole
+of `identity::keyfile` (including `load_or_create` and `file_in`), and `PeerId`. The
+ceremony's `pair::Ceremony`, `pair::Turn` and `pair::run` are no longer re-exported or named by the
+seam.
 
-`Connections` is the per-machine manager: one connection per pair, the dial, the punch
-and the keeper. `peer::connect` is the contract — the dial's order, the punch and its
-18-row outcome table, and what a withdrawn trust stops without the caller reloading —
-and `peer::recovery` states the answer set and which answers are retried.
+The layer handles no longer carry the product's verbs: `Actions::request`, `Messages::send`,
+`Transfers::send` and `Rights::audit` are gone, and the verbs are `Machine::{send, request, offer,
+audit}`. `Machine::declare` and `Machine::peer_state` are gone too: declared addresses arrive in
+`MachineConfig.declared`, and a peer's state is `Peer::state() -> Option<PeerState>`.
 
-`Connections::new` takes the product's `Moment` beside the store: it is the clock a remembered
-address is stamped with, and it must be the same one the product hands its other layers.
-`Connections::network_changed` is the product's news that this machine's own address moved — a new
-address, a new external mapping, or both. It renews the machine's registration through the presence
-the manager was given, so the address peers are told is the new one, and it closes what is live
-without counting it a strike. A pair that is waiting or used up starts a fresh episode, with its
-next dial due now; a pair with a dial already in flight keeps the episode that dial belongs to,
-because its outcome is still coming. A pair a person stopped stays stopped — moving this
-machine does not clear a withdrawn trust or a pair with nowhere to dial — and a pair with no
-episode behind it is left alone, because it already answers that its next dial is due now.
-Nothing here reads an interface: `Connections::declares` and `Connections::network_changed` are the
-only ways the crate learns what this machine's addresses are and when they moved.
+`PeerId` is the key inside a fingerprint: internal now, left only in durable file names and on the
+wire, while the product names a peer with `Fingerprint` and only with it, 88 lowercase hex
+characters.
 
-A refusal's text is diagnostic: it may have been written by the far side, so a product
-decides neither trust nor a retry from it.
+### What stays public, and why
+
+`Transport` is public because it is in `MachineConfig`, and a product may tune the idle timeout
+and the keep-alive. `Rights::rights` is a fresh read of one pair's rows, and `Rights::bound_pair`
+is the pair a person's act names, so both are the seam's own vocabulary. `Recovery` is the seam's
+projection of the internal pacing, and it carries the dial's own failure — a `Refusal` — for the
+layers that show it. `Rights::decide`, `Question`, `Decision`, `Speaker`, `on_acquaintance` and
+`end_expired` are closed: the seam's layers and the machine runner own them, and a product that
+asked would be deciding for the pair. The layer handles (`Messages`, `Actions`, `Transfers`,
+`Rights`, `AuditLog`) are public but their constructors are crate-internal, so the machine runner
+is the only way in. `Messages::sweep` and `Actions::sweep` stay public as a repair tool's manual
+sweep — the machine runner's cadence already performs both, so a product that never calls them
+loses nothing. `Refusal::Step` and `Refusal::step` are the audit log's frozen step numbering, not
+a product decision: a refusal read back from the log carries it. The one two-phase attach is
+`Connections::attach_rights`, used by both the machine runner and the rig, and it is not on the
+published surface either. `internals` is the rig's one mechanism, behind a non-default feature,
+enabled by the harness, the beacon library and the beacon server, and not a product surface. The
+consumer build keeps dead-code detection everywhere except the eight modules whose items the rig
+alone calls (`beacon`, `beacon/wire`, `net`, `peer/connect`, `peer/pair`, `peer/record`,
+`peer/rights`, `tls`): their
+`cfg_attr(not(feature = "internals"), allow(dead_code))` is what lets one source compile as the
+published crate and as the rig's view, and it is the one place the shipped build does not flag an
+item nobody calls.
 
 ## Recovery
 
-Run `Connections::keep_connected` once per paired peer, and show what
-`Connections::recovery` reports; `Connections::watched` says whether a keeper will act on
-a pair. A product with news the crate cannot see hands it in through `Connections::wake`;
-`Connections::ensure` makes one dial only when the policy is due, which is how a queue or
-a transfer dials without hammering the peer. The crate starts nothing that dials on its own, nothing
-that outlives what the product runs, and nothing on a runtime it was not given: the accept loop, a
-keeper and a service are futures the product spawns, and one the product stops stays stopped until
-the product starts it again. What it does run is work on the runtime it was handed — the presence's
-registration and push loops, one task per accepted connection, the liveness reader, one per
-accepted stream and one per outgoing transfer — and every one of them ends with the thing that
-started it.
+Recovery is the peer runner's, not a schedule the product keeps. `PeerState.recovery` is a
+`Recovery`: `Idle` when nothing is dialling — the runner has not been started, a runner the
+product started was cancelled, or a stop's cause a person has since removed; `Connected`;
+`Dialling { dial }`; `Waiting { until, dial, last }`;
+`Exhausted { until, dials, last }` once an episode is used up and the pair is dialled once a
+re-check; or `Stopped { cause }`, a stop that still holds and that nothing dials past by itself.
 
-A pair is paced on two axes, and neither of them is a loop: an episode of dials that reached
-nothing, and a growing wait for a connection the pair never used. `peer::recovery` is the contract —
-which loss spends a dial of the episode, which is paced and spends none, what a connection the pair
-used does to both, and the numbers.
+The dial order is unchanged: the caller's hint, then every address the record proved recently,
+then the beacon — and, at the beacon, the punch that lets two machines behind network address
+translation meet. `MAX_CANDIDATES` bounds one punch, `PUNCH_REARM` is the least time between two
+re-arms, and a coordination payload from the peer brings the next dial forward.
 
-A product shows that state and promises no schedule of its own: `Recovery::Waiting` and
-`Recovery::Exhausted` name a moment a keeper acts on, a pair nobody watches waits for the caller
-that asks, and a stop is a decision nothing waits out. `ConnectFailure::Disproved` is this
-machine's own state — every address it remembered answered with another machine's key and the
-beacon has no registration for the peer — and it is retried, because the beacon may learn where the
-peer is and the peer may dial in.
-
-A coordination payload from the peer brings the pair's next dial forward, a used-up episode's
-included, and `PUNCH_REARM` is the only bound on that: two machines that have both spent their
-episodes still meet each other's punch. The bookkeeping of a pair nothing has asked about for ten
-quiet minutes is released, so the manager does not grow with every peer it ever dialled, and a peer
-that comes back starts a fresh episode. `ADDRESS_FRESH` is how long a remembered address is
-preferred over asking the beacon for the peer: it decides the order an address is dialled in, and
-never whether it is dialled at all, so a stale one is still tried when the beacon cannot be asked.
+`Refusal::Momentary` is the one answer the runner retries inside itself. A dial outcome —
+`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `PeerUnknown` — is retried by the recovery
+policy and does not end the runner either; the product shows it as the last refusal. The runner
+ends on a decision: a pair a person stopped, a record that has gone or cannot be read, a peer with
+nowhere left to dial (`Disproved`), or a frame the reading service must refuse. The product shows
+that reason and, where `person_can_help` is true, waits for the person. A refusal's text may have
+been written by the far side, so nothing decides trust
+or a retry from it. `Refusal::Untrusted` is only the audit log's frozen code 2 read back: that code
+is written for `NotPaired`, `Closed`, `TrustWithdrawn` and `Unreadable` alike, so a log this build
+wrote reads back as `Untrusted`, and nothing this build decides live produces it.
 
 ## Presence at the beacon
 
-Build one `Presence` per machine and keep it for as long as the machine runs. Reach
-the beacon through it rather than through a `Session` of your own, and hand it to the
-ceremony and to `Connections::with_presence`. `peer::presence` is the exact contract.
+The machine runner owns the machine's one registration at the beacon: it registers when the run
+starts, stays registered while the run lasts, takes the beacon up again after an outage, and is the
+one reader of what the beacon pushes. When the run ends the registration is stopped, and the state
+reads `Idle` — not registered — so a machine nothing is accepting for is not shown as findable.
+The product does not build or hold one. `MachineState.registration` is what a person is
+shown: `Idle`, `Registered`, `Renewing`, or `Unreachable { retry_at, dials, last }`.
+`machine.network_changed()` tells the machine runner the network changed; the runner re-registers
+and reports `Renewing` until the beacon answers.
 
-`Presence::renew` is the product's news that this machine's address moved: it registers again on a
-fresh session and reports `Registration::Renewing` until that registration answers, so a state a
-person is shown is true at the instant it is read. `peer::presence` states the session, the address
-the beacon observed and the state.
-
-## The beacon
-
-The beacon is introduction and address service and nothing else; `beacon`
-states what it never sees and what makes it safe to rely on. `peer::connect`
-states what it does see: the candidate list a punch relays, private local
-addresses included, because an introduction is signed and not encrypted. The
-product pins the beacon's address and key.
-
-A restart loses every registration by construction, and `beacon::wire` is the
-closed message set.
+The beacon is introduction and address service and nothing else; the client half is crate-internal
+and its wire set is closed. It sees the candidate list a punch relays, private local addresses
+included, because an introduction is signed and not encrypted. The product pins its address and key
+in `BeaconConfig`; without one `machine.pair` answers `PairError::NoBeacon`. The library in
+`beacon/` is the server half.
 
 ## Messages
 
-A body is opaque: escape it, and take the author from `Delivery::sender`, the
-connection's attested peer — never from anything in the body. Store durably inside
-`Deliveries::deliver` and deduplicate on the identifier. Do not re-send after a restart:
-the queue is durable. `peer::messages` is the exact contract.
+A body is opaque: escape it, and take the author from `Delivery::sender`, the connection's
+attested peer — never from anything in the body. Store durably inside `Deliveries::deliver` and
+deduplicate on the identifier. Do not re-send after a restart: the queue is durable.
+`machine.send` is the enqueue, `machine.messages()` the handle, and `peer::messages` the contract.
 
-One service per peer answers for all three layers: `Inbox::serve` reads the pair's connection and
-hands each frame to the message, action or transfer layer. A fault of the moment — a queue, memory,
-record or log this machine cannot reach this instant, another writer holding one, a directory that
-is not there — is retried inside that service: the round ends, a round passes, and a fresh one
-reads the files again. A decision — a file whose privacy or bytes are wrong, a pair that is not
-paired or is withdrawn or closed — ends the service with the layer's own refusal, and the product
-acts on it and starts the service again. Every answer `InboxError` gives is a decision, and nothing
-in the crate restarts a service.
+The peer runner reads the pair's connection and hands each frame to its layer. A fault of the
+moment is retried inside the runner; a decision — bad bytes, a pair not paired, withdrawn or
+closed — ends it with a `Refusal`.
 
-## Actions
-
-At most once is the caller's: remember an operation's identifier before asking, and never
-reuse one for a different operation. `peer::actions` is the exact contract.
+At most once is the caller's: remember an operation's identifier before asking, and never reuse it
+for a different operation. `machine.request` is the ask, `machine.actions()` the handle, and
+`peer::actions` the contract; `ACTION_BUDGET` is the record read plus one dial.
 
 ## Files
 
-A whole file moves over the pair's own connection, and the direction is one: a machine
-offers a file and it lands on the peer. Nothing fetches. The product supplies a `Source` and
-a `Sink`, and, at offer time, the file's length and the SHA-256 it must have; `peer::transfer`
-states what each must answer, and `Transfers::open` what a machine with no sink refuses.
+A whole file moves over the pair's own connection, and the direction is one: a machine offers a
+file and it lands on the peer. Nothing fetches. The product supplies a `Source` and a `Sink`, and,
+at offer time, the length and the SHA-256 the file must have; `machine.offer` is the offer,
+`machine.transfers()` the handle, and `peer::transfer` states what each must answer. A transfer
+layer opened with no sink refuses `PUT_FILES` at its own floor, and a machine built with no sink
+leaves that layer out of its inbox, so an offer it receives is answered as a message this build
+cannot read. A product with no sink must not grant `Capability::PUT_FILES`.
 
-A transfer's name is the product's, scoped to one peer; `TransferName` states what it may be.
-A product with no sink must not grant `Capability::PUT_FILES`.
+## Two processes on one root
+
+A self-update can leave two processes on one root, so the promise is about what is written, not
+what is live. Nothing durable is lost or corrupted: the record lock and each queue's or memory's
+lock keep every write whole, a pairing is never dropped, an action never runs twice, a message is
+never delivered twice or lost from the queue, and the key is never replaced.
+
+Not promised: that a live connection survives, that the machine is continuously findable, that the
+two do not displace each other's beacon registration, or that both accept at once. The connection
+is re-dialled by whichever process ends up running; restarting a runner is the product's decision,
+not a step it must remember.
 
 ## The beacon server
 
-`beacon/` is the server library (`mahbot-beacon`, `publish = false`) and
-`beacon-server/` is its process entry point (`mahbot-beacon-server`). Neither is
-published; the owner runs the binary:
+`beacon/` is the server library (`mahbot-beacon`, `publish = false`) and `beacon-server/` its
+process entry point (`mahbot-beacon-server`). Neither is published; the owner runs:
 
 ```sh
 cargo build -p mahbot-beacon-server
@@ -239,117 +329,68 @@ target/debug/mahbot-beacon-server \
   --listen 0.0.0.0:4433 --root "$HOME/.mahbot-beacon"
 ```
 
-The key is the beacon's identity and lives in that directory as `identity.key` —
-the same name, format and privacy rule as a machine's, created once and never
-replaced. It is printed at start as a fingerprint; that is the key the product
-pins. Keep the directory out of the checkout: `.gitignore` covers `*.key` as a
-second line of defence.
+The key is the beacon's identity and lives there as `identity.key` — the same name, format and
+privacy rule as a machine's, created once and never replaced. It is printed at start as a
+fingerprint; that is the key the product pins. Keep the directory out of the checkout:
+`.gitignore` covers `*.key` as a second line of defence.
 
 ## What 0.1.0 contains
 
-This release changes the public surface, which nothing published before this one had to. The accept
-path takes the manager's endpoint: `Inbox::serve` and the message service are given it so that a
-queued message can cause a dial. `Presence` keeps its own registration: it registers when it is
-built and refreshes itself, and `Presence::state` reports a `Registration` — no answer from the
-beacon yet, registered, or the beacon unreachable with the moment the next try was due — so a
-product can show a beacon outage instead of looking as though nothing were wrong. The policy has a
-module of its own, `peer::recovery`, because the state a product shows and the failures it reports
-are one contract: `Recovery`, `StopCause`, `ConnectFailure` and `NotTrustedCause` live there — the
-last two moved from `peer::connect` and are still re-exported from `peer` — together with the stated
-numbers a caller plans against, `RECOVERY_FIRST_GAP`, `RECOVERY_DIALS` and `RECOVERY_RECHECK`, which
-is the bound the slow re-check never exceeds, and `DIAL_BUDGET`, the longest one dial may take,
-which `ACTION_BUDGET` holds back so that a record read cannot cost the dial. `ACTION_BUDGET` is the
-action's own record-read window plus one dial: a caller waiting on an action waits for those two
-and nothing else, and neither is spent to pay for the other. `ConnectFailure` gained
-`Nowhere` — no beacon and no remembered address, which is configuration rather than a network
-state — and `Deferred` — this machine could not read the peer's record just now, which is not a
-statement about the peer and not a claim that a dial was made. `Connections` gained `wake` (a person
-asking again starts a fresh episode), `ensure` (one dial, paced by the policy, which is how a queued
-message or a requested action dials), `recovery` and `watched` (the state, and whether a keeper will
-act on it), and `vanish_bound`, whose `Vanish` is a reading rather than a bare duration.
-`VANISH_BOUND` is the floor of the bound that reading states, public because a caller choosing a
-keep-alive acts on it. `ACCEPT_IN_FLIGHT` is the cap on half-finished handshakes one machine carries
-at once — public because the lane count it replaced was, and because a caller opening a public
-address needs the number. `Keeper`, `ACCEPT_LANES` and `KEEPER_UNSTABLE_LIMIT` are gone, and
-`Connections::keep_connected` answers the `StopCause` it stopped for. `Presence` is no longer
-`Clone` — it holds the registration it reports — so a product keeps it once, behind whatever it
-already shares, rather than copying it. One registration per machine, and one reader:
-`Presence::new` starts the registration and the reader itself, and `Presence::run` is gone, because
-a loop the caller can cancel is a registration the caller can lose while a ceremony is using it.
-`pair::run` takes a `&Presence` instead of a `Session`, so a caller no longer registers a session of
-its own to run a ceremony. `Presence` gained `lookup`, `observed_address`, `introduce`, `runtime`,
-`flights` and `openings`, and `Flights` is new: `next` for the next introduction of the peer the
-handle is bound to, and a borrow of the presence so a handle cannot outlive the registration it
-reads. `MAX_HELD` is public because it is the hold's stated bound, and `openings` hands held
-openings out newest first. `MAX_PENDING` is public for the same reason: it is how many of one peer's
-flights wait for its ceremony, and they wait in the order the peer sent them — a newer flight does
-not displace an undelivered older one below the bound, and at the bound the oldest goes. Only an
-opening is held, because only an opening can start a ceremony, and a flight is aged by the wait its
-sender is under — the machine-flight timeout for a machine flight, the attempt's own lifetime for
-a confirmation. Dropping the presence ends both of its tasks; a dial already in flight is the one
-wait a drop does not cancel, and its bound is `BEACON_REQUEST_TIMEOUT`. A ceremony that waits to be
-called keeps waiting for as long as its person might still start on the other machine, and it names
-no cause about the peer: a machine that is not registered cannot be reached by the other side at
-all, and says so through `Presence::state`, which is where a product reads a beacon outage during a
-ceremony.
+This release cuts the public seam to one machine runner and one runner per paired peer, a
+breaking change: the pieces a product used to wire by hand are no longer the surface.
 
-The punch adds its own surface. `Connections::with_presence` hands the manager the machine's one
-`Presence`, shared as an `Arc` with the ceremony that compares under the same registration — which
-is what lets the manager step aside while a ceremony with that peer is running — so a candidate
-list can travel both ways; a manager built without one still sends its candidates and dials the
-beacon's address, but cannot receive the peer's, so its punch is one-sided. `Connections::declares`
-states the addresses the product knows this machine has — the only way a private candidate is
-dialled, because nothing here reads the interfaces. `ConnectFailure::NoDirectPath` carries
-`candidates`, every address the dial failed at, in the order it tried them and without repeats. A
-key that is not the peer's is the one address fault that leaves the refusal and becomes an answer of
-its own: `ConnectFailure::WrongPeer` carries the peer asked for, the key that answered and the
-address it answered from. `connect_with` answers it even when the pair holds a connection, and
-`ensure` answers it beside `Recovery::Connected` when its own dial met it, because `ensure` asks for
-the policy's pace and a pair that is already up has nothing to pace.
+New on the seam: `peer::Machine`/`MachineConfig`, `MachineError`, `MachineState`, `PairedPeer`,
+`peer::Peer`, `PeerState`, `Link`, `Recovery`, `BeaconConfig`, `peer::runner`, `peer::refusal`,
+`peer::paths`, and `identity::{KeyFileError, Malformed}`. `Machine::open` owns the identity, the
+endpoint and the layers, and prunes expired attempts and ends lapsed rights at start-up;
+`Machine::peer` hands each paired peer its runner. `Machine::run` owns the beacon registration and
+is the accept loop and the cadence that prunes expired attempts, expires lapsed rights, and sweeps
+every peer's message queue and every listed peer's action memory; `Machine::pair` binds and issues
+the default; `Machine::network_changed` tells the machine runner, which re-registers and restarts
+affected pairs; a withdrawal makes the peer runner's keeper close the live connection and end
+within one keeper round after `withdraw_trust`.
 
-The record, the recovery policy and the services add the bounds a caller plans against:
-`peer::{MAX_CANDIDATES, MAX_REMEMBERED_ADDRESSES, MAX_HELD_PEERS, PUNCH_REARM, ADDRESS_FRESH,
-RECOVERY_FORGET}` — the most candidates one punch may dial, the most addresses one record keeps (a
-permanent format bound, so a later build that needs more adds a record tag rather than raising it),
-the most peers whose address facts one store holds in memory while their write is pending, the least
-time between two re-arms of a punch, the window that decides whether a remembered address is dialled
-before the beacon or beside it, and how long a pair's bookkeeping is kept after nothing has asked
-about it — and the names a backup or a repair needs without opening anything:
-`RecordStore::{path_for, lock_path}`, `Messages::{path_for, lock_path_for}`,
-`Actions::{path_for, lock_path_for}` and `AuditLog::path_in`. `deferrable` is one word with one rule
-across `RecordError`, `MessageError`, `ActionError`, `TransferError`, `AuditError` and `RightsError`,
-stated with the record above.
+The product's verbs are `Machine::{send, request, offer, audit}`, and a peer's state is
+`Peer::state() -> Option<PeerState>`. The layer handles (`Messages`, `Actions`, `Transfers`,
+`Rights`, `AuditLog`) are public, but `Actions::request`, `Messages::send`, `Transfers::send` and
+`Rights::audit` are not: the machine's verbs are the way in. `Machine::declare`, `Machine::identity`
+and `Machine::peer_state` are gone; declared addresses arrive in `MachineConfig.declared`, the
+identity is `MachineState.identity`, and `peer::paths::identity(root)` is the one public spelling
+for the key file's path.
 
-The record's own additions are `PeerRecord::{learned_at, disproved}` — record tags `0x0d` and
-`0x0e`, additive, so an older build rewrites them back rather than refusing the file — and
-`RecordStore::{record_address, forget_address}`, which now take the moment a handshake proved the
-address and the moment a dial disproved it. `peer::record` states which of two facts about one
-address is the newer news, and that a disproof carries no moment of its own, so a proof always
-brings a disproved address back.
-`RecordError` gained `Gone` and `Busy`, `ConnectFailure` gained `Ended` (a connection that ended
-before the pair used it) and `Disproved` (every remembered address answered with another machine's
-key and the beacon knows nothing: this machine's own state, named so a person can act), and
-`Registration` gained `Renewing`.
-`Connections::new` takes a `Moment`, `Connections::network_changed` and `Presence::renew` are new,
-and `Inbox::serve` retries a fault of the moment inside itself and returns only a decision.
+`Refusal` replaces the layer-specific `NotPaired`, `Withdrawn` and `Closed` spellings and the two
+wrong-key shapes; `Refusal::person_can_help` is the one answer to whether a person can change it.
+`Refusal::Untrusted` is only the audit log's frozen code 2 read back, not a live decision.
+`Fingerprint` is the one key type the product names a peer with — 88 lowercase hex characters —
+and `PeerId` is internal.
 
-Two caller-facing bounds moved, and one internal one did. `DIAL_BUDGET` 60 s → 80 s, because the
-punch's window grew to cover the peer's own earlier stages; `ACTION_BUDGET` 90 s → 110 s, so that
-the action's record read keeps the 30 s it always had instead of paying for the longer dial. An
-action therefore waits at most 110 s, and its record read still gets 30 s of that. `PUNCH_WINDOW`
-5 s → 25 s is internal: it paces the punch and no caller waits on it.
+`Transport` is still `pub` because `MachineConfig` carries it, but `Transport::endpoint` is not:
+the endpoint is the machine's. Every layer constructor is crate-internal, and the published surface
+has no `*_for_rig` constructor; `identity::keyfile` is crate-internal, so `keyfile::file_in` is too,
+and `peer::paths::identity(root)` is the one public spelling for the key file's path. `Identity`,
+`PeerId`, the record store and the ceremony's state machine are not reachable from the published
+crate. `internals` is the non-default feature the workspace's own unshipped crates and rig enable,
+not part of a default build and not a product surface.
 
-`BeaconError::UnknownPeer`'s text says the beacon did not hand the payload over where it used to say
-the peer was not reachable, which the beacon's one answer does not prove; a ceremony flight it did
-not take is that same error on `PairError::Beacon`, so one sentence covers one fact.
+The two runners answer what a product needs to show. `Peer::run` returns `Option<Refusal>`: `None`
+is nothing to report about the peer — the machine was dropped, or this runner was already running
+— and `Some(reason)` is the decision that ended it. `Peer::state` returns `Option<PeerState>`,
+`None` once the machine is gone.
 
-`PairError::FlightTimeout` names the wait that ended and nothing about why nothing arrived.
+The states carry four fault slots in one vocabulary: `PairedPeer::trouble` is why one peer's record
+could not be read, `MachineState.trouble` is what the machine's own start-up work or cadence could
+not do, `MachineState.unread` is what the state read itself could not do, and `PeerState.trouble`
+is what this machine could not read or find for that peer. Each may be `Refusal::Momentary` (a fault the
+runner retries) or a decision, and each is `None` when its own work succeeded. `Recovery::Idle`
+says nothing is dialling: the runner has not been started, a runner the product started was
+cancelled, or a stop's cause a person has since removed; `Recovery::Stopped { cause }` is a stop
+that still holds.
 
 ## Building and testing
 
 The toolchain is pinned in `rust-toolchain.toml`; the crate's own floor is `rust-version = "1.96"`.
 The workspace is the published library, the harness, the beacon library, the beacon server's binary
-and a Windows type-check crate. The gates are:
+and a Windows type-check crate. The workspace gates are:
 
 ```sh
 cargo test
@@ -359,28 +400,52 @@ cargo package --offline -p mahbot-peers   # needs a committed tree
 cargo build -p mahbot-beacon-server
 ```
 
-`windows-check` type-checks and lints the Windows reader for both Windows targets on a host that
-is not Windows.
+`harness`, `beacon` and `beacon-server` enable `mahbot-peers/internals`, and `harness` and `beacon`
+are default workspace members, so `cargo test`, `cargo clippy --workspace` and `cargo doc
+--workspace` compile and document the rig's view, not a consumer's. Run the consumer-view gate by
+hand alongside them:
 
-The default suite needs no external host, no service and no wall-clock waiting, and keeps no
-process-global state, so it runs in parallel.
+```sh
+cargo check -p mahbot-peers
+cargo clippy -p mahbot-peers --lib -- -D warnings
+RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mahbot-peers
+```
+
+These see the default feature set only; a consumer build must not enable `internals`.
+
+`windows-check` type-checks and lints the Windows reader for both Windows targets on a host that
+is not Windows. The default suite needs no external host, no service and no wall-clock waiting,
+and keeps no process-global state, so it runs in parallel.
 
 ## Dependencies
 
-`quinn` 0.11 over `rustls` 0.23 with the `ring` provider. `quinn`'s `Endpoint`, `AsyncUdpSocket`
-and `Runtime` appear in the crate's public API, so a consumer must depend on the same `quinn` 0.11
-line rather than its own copy. No runtime feature is enabled on `quinn` in the library, the harness
-or the beacon library: the library is handed a runtime and a socket by its caller, so it adds no
+`quinn` 0.11 over `rustls` 0.23 with the `ring` provider. `quinn`'s `AsyncUdpSocket` and
+`Runtime` appear in `MachineConfig`, so a consumer must depend on the same `quinn` 0.11 line
+rather than its own copy. No runtime feature is enabled on `quinn` in the library, the harness or
+the beacon library: the library is handed a runtime and a socket by its caller, so it adds no
 executor, socket or timer driver to a consumer's graph. Only the beacon server's binary enables
-`quinn/runtime-tokio`. (`quinn` still depends on `tokio` itself for its synchronization primitives;
-what is absent is the runtime around it.)
-
-Three dependencies are the private files': `tempfile`, `libc` on unix and `windows-sys` on
-Windows.
+`quinn/runtime-tokio`. (`quinn` still depends on `tokio` for synchronization; what is absent is
+the runtime.) Three dependencies are the private files': `tempfile`, `libc` on unix and
+`windows-sys` on Windows.
 
 ## How this repository proves itself
 
-Every capability is witnessed by a recorded case or declared unproducible with the
-reason and the procedure that produces it, and every row of the outcome table in
-`peer::connect` is a recorded case or a declared gap with its reason. `harness/`
-is that rig, and it is never published.
+Every capability is a recorded case or a declared unproducible with its reason and procedure, and
+every row of the internal dial outcome table is a recorded case or a declared gap. `harness/` is
+that rig, and is never published. `harness/src/witnesses/seam.rs` is product-only: the file itself
+never names `mahbot_peers::internals`, and the inventory refuses that file if its text names the
+mechanism as code — `seam_rig.rs` is where states a consumer cannot arrange are driven. The rig's
+shared fixtures — its machine handle, beacon and record helpers — are built on that mechanism, so
+every case reaches closed items through them, the seam file included; the rule is one fact about
+that one file rather than a mark per case, because a mark would be `Rig` for almost every case and
+prove nothing. What proves the closure instead is the consumer-view gate: `cargo check`, `cargo
+clippy` and `cargo doc` for `mahbot-peers` alone, with `internals` off, which is the build the
+published crate has. The check also refuses a procedure that names a non-public item, so an
+operator's steps stay things a consumer can call.
+
+Nothing here was measured on a real network: the suite opens no socket and starts no process, so
+the topology, the translation model and the dial order are simulated and what a real router does
+is not observed. The two-host procedure is `library.peer.connect.real_network` in
+`harness/src/inventory.rs`: two hosts behind different home routers, one root each, a reachable
+beacon, a six-symbol pairing, one dial and a keeper left running; `ss -u` shows no relay, and the
+record then holds the punched address.

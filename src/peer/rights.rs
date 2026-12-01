@@ -3,7 +3,7 @@
 //!
 //! # The one question
 //!
-//! Everything the peer layer records exists to answer [`Rights::decide`], in the
+//! Everything the peer layer records exists to answer `Rights::decide`, in the
 //! plan's order and no other: authenticate, right, the host's own floor. The answer
 //! names either the right that allowed it or the step and the reason that refused,
 //! and a reason is one of six: not authenticated, the machine is not trusted, no
@@ -27,7 +27,7 @@
 //! ended, and it renews nothing; a right a person withdrew or one that ended stays
 //! on file, and its presence is what stops the default acting again. The default is
 //! not reachable through [`Rights::grant`]: its two moments are
-//! [`Rights::on_acquaintance`] (and [`Rights::bind`]) and [`Rights::restore_trust`].
+//! `Rights::on_acquaintance` (and [`Rights::bind`]) and [`Rights::restore_trust`].
 //!
 //! # The host's own floor
 //!
@@ -65,7 +65,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use crate::identity::PeerId;
+use crate::identity::Fingerprint;
 use crate::peer::access::{
     Authority, Binding, Capability, Issuer, Pair, PersonName, Right, Standing,
 };
@@ -74,115 +74,72 @@ use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::store::Locking;
 
 /// One step of the plan's order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Step {
-    /// The connection proved no key, or not this pair's machine.
-    Authenticate,
-    /// The pair holds no right the question could use.
-    Right,
-    /// The host's own floor.
-    Floor,
-}
-
-impl fmt::Display for Step {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Authenticate => f.write_str("authenticate"),
-            Self::Right => f.write_str("right"),
-            Self::Floor => f.write_str("the host's floor"),
-        }
-    }
-}
+pub use crate::peer::refusal::Step;
 
 /// Why the answer is no.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Refusal {
-    /// The connection did not prove the pair's machine.
-    NotAuthenticated,
-    /// The machine is not trusted: no pairing, a closed pair, or a withdrawn trust.
-    Untrusted,
-    /// The pair holds no right for this capability.
-    NoRight,
-    /// A person withdrew the right.
-    Withdrawn { at: Timestamp },
-    /// The right's term passed, at `at`. The moment is the term's end, so the same
-    /// ending reads the same however often it is asked.
-    Ended { at: Timestamp },
-    /// The host's floor refused what the right gives, in the host's own words.
-    Floor { reason: String },
-}
+///
+/// The rights step's variants are the ones a decision can produce; the rest of the one
+/// vocabulary lives beside them so a product reads one type everywhere.
+pub use crate::peer::refusal::Refusal;
 
-impl Refusal {
-    /// The step that refused.
-    #[must_use]
-    pub const fn step(&self) -> Step {
-        match self {
-            Self::NotAuthenticated | Self::Untrusted => Step::Authenticate,
-            Self::NoRight | Self::Withdrawn { .. } | Self::Ended { .. } => Step::Right,
-            Self::Floor { .. } => Step::Floor,
+/// The decision's question and answer, kept out of the product's path.
+///
+/// The seam asks no rights question itself: its layers do, and the product sees only the
+/// acts and the state. The module is crate-visible so the workspace's own rig can drive the
+/// decision; a consumer cannot name it.
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) mod decision {
+    use crate::identity::Fingerprint;
+    use crate::peer::access::{Capability, Pair, Right};
+
+    use super::Refusal;
+
+    /// Who is asking: the key a completed handshake proved, or nobody.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Speaker {
+        /// The key a completed handshake proved. The caller takes it from the
+        /// connection, never from a message.
+        Authenticated(Fingerprint),
+        /// No completed handshake stands behind the question.
+        Unauthenticated,
+    }
+
+    /// The one question: may this connection, as this assistant, exercise this
+    /// capability on this machine now?
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub struct Question {
+        /// Who is asking.
+        pub speaker: Speaker,
+        /// The pair the product names: the machine and the assistant it is connected
+        /// to. On the machine that decided the binding that is the binding's pair; on
+        /// the other side it is the pair the claim names for its own person.
+        pub pair: Pair,
+        /// What is asked for.
+        pub capability: Capability,
+    }
+
+    /// The answer.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub enum Decision {
+        /// The right that allowed it.
+        Allowed { right: Right },
+        /// The step and reason that refused.
+        Refused { refusal: Refusal },
+    }
+
+    impl Decision {
+        /// The right that allowed it, if it did.
+        #[must_use]
+        pub const fn allowed(&self) -> Option<&Right> {
+            match self {
+                Self::Allowed { right } => Some(right),
+                Self::Refused { .. } => None,
+            }
         }
     }
 }
 
-impl fmt::Display for Refusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        // The step names itself and the reason says what it refused, so the floor's
-        // reason is the host's own words and not a second mention of the step.
-        let reason = match self {
-            Self::NotAuthenticated => "the connection is not authenticated".to_owned(),
-            Self::Untrusted => "the machine is not trusted".to_owned(),
-            Self::NoRight => "no right for this pair".to_owned(),
-            Self::Withdrawn { at } => format!("the right was withdrawn at {at}"),
-            Self::Ended { at } => format!("the right ended at {at}"),
-            Self::Floor { reason } => reason.clone(),
-        };
-        write!(f, "{}: {reason}", self.step())
-    }
-}
-
-/// Who is asking: the key a completed handshake proved, or nobody.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Speaker {
-    /// The key a completed handshake proved. The caller takes it from the
-    /// connection, never from a message.
-    Authenticated(PeerId),
-    /// No completed handshake stands behind the question.
-    Unauthenticated,
-}
-
-/// The one question: may this connection, as this assistant, exercise this
-/// capability on this machine now?
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Question {
-    /// Who is asking.
-    pub speaker: Speaker,
-    /// The pair the product names: the machine and the assistant it is connected
-    /// to. On the machine that decided the binding that is the binding's pair; on
-    /// the other side it is the pair the claim names for its own person.
-    pub pair: Pair,
-    /// What is asked for.
-    pub capability: Capability,
-}
-
-/// The answer.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Decision {
-    /// The right that allowed it.
-    Allowed { right: Right },
-    /// The step and reason that refused.
-    Refused { refusal: Refusal },
-}
-
-impl Decision {
-    /// The right that allowed it, if it did.
-    #[must_use]
-    pub const fn allowed(&self) -> Option<&Right> {
-        match self {
-            Self::Allowed { right } => Some(right),
-            Self::Refused { .. } => None,
-        }
-    }
-}
+pub(crate) use decision::{Decision, Question, Speaker};
 
 /// Whether this machine may speak to a peer now, and as which pair.
 ///
@@ -322,11 +279,11 @@ pub struct Closed {
 
 /// This machine's rights, the decision and the record of it.
 ///
-/// Cheap to clone: the record and the log are handles. The caller builds both from
-/// one storage root, and nothing here checks that it did: a mismatched pair is a caller
-/// error, and making construction fallible for it would charge every correct caller
-/// for a state only a bug produces.
-#[derive(Clone, Debug)]
+/// Cheap to clone: the record and the log are handles. The machine runner builds both from one
+/// storage root, and nothing here checks that it did: a mismatched pair is a construction
+/// mistake, and making construction fallible for it would charge every correct construction for
+/// a state only a bug produces.
+#[derive(Clone)]
 pub struct Rights {
     records: RecordStore,
     audit: AuditLog,
@@ -341,8 +298,11 @@ pub struct Rights {
 
 impl Rights {
     /// Build the decision over a record and the log that records it.
+    ///
+    /// Crate-internal: a product gets its rights from the machine runner, which is the one
+    /// handle whose withdrawal closes the pair. The rig builds one over a store it already has.
     #[must_use]
-    pub fn new(records: RecordStore, audit: AuditLog) -> Self {
+    pub(crate) fn new(records: RecordStore, audit: AuditLog) -> Self {
         Self {
             records,
             audit,
@@ -375,7 +335,7 @@ impl Rights {
     /// A question naming a pair the binding does not is refused at the right step.
     /// On the other side there is no binding, and the pair is the one the claim names
     /// for its own person — [`Pair::of_claim`] — which is that person's act.
-    pub fn decide(
+    pub(crate) fn decide(
         &self,
         question: &Question,
         floor: &dyn Floor,
@@ -392,30 +352,42 @@ impl Rights {
         }
         let record = self.records.reread(pair.peer())?;
         let Some(record) = record else {
-            return self.refuse(question, Refusal::Untrusted, now);
+            return self.refuse(question, Refusal::NotPaired, now);
         };
-        if !record.trusted(&self.records.limits()) {
-            return self.refuse(question, Refusal::Untrusted, now);
+        if let Some(untrusted) = record.untrusted(&self.records.limits()) {
+            return self.refuse(question, untrusted.into(), now);
         }
         if record
             .binding()
             .is_some_and(|binding| binding.fact().assistant() != pair.assistant())
         {
-            return self.refuse(question, Refusal::NoRight, now);
+            return self.refuse(
+                question,
+                Refusal::NoRight {
+                    capability: question.capability,
+                },
+                now,
+            );
         }
         let Some(right) = record.right(pair, question.capability).cloned() else {
-            return self.refuse(question, Refusal::NoRight, now);
+            return self.refuse(
+                question,
+                Refusal::NoRight {
+                    capability: question.capability,
+                },
+                now,
+            );
         };
         match right.standing(now) {
             Standing::Live => {}
             Standing::Withdrawn(at) => {
-                return self.refuse(question, Refusal::Withdrawn { at }, now);
+                return self.refuse(question, Refusal::RightWithdrawn { at }, now);
             }
             Standing::Ended(at) => {
                 if right.ended_at().is_none() {
                     self.note_ending(pair, question.capability, now).map(drop)?;
                 }
-                return self.refuse(question, Refusal::Ended { at }, now);
+                return self.refuse(question, Refusal::RightEnded { at }, now);
             }
         }
         if let Some(reason) = floor.refuses(pair, question.capability) {
@@ -438,7 +410,11 @@ impl Rights {
     /// # Errors
     ///
     /// The record's own refusal.
-    pub(crate) fn writing(&self, peer: &PeerId, now: Timestamp) -> Result<Writing, RightsError> {
+    pub(crate) fn writing(
+        &self,
+        peer: &Fingerprint,
+        now: Timestamp,
+    ) -> Result<Writing, RightsError> {
         let Some(record) = self.records.reread(peer)? else {
             return Ok(Writing::Untrusted);
         };
@@ -448,12 +424,14 @@ impl Rights {
         if let Some(binding) = record.binding() {
             let pair = Pair::of_binding(*peer, binding);
             let Some(right) = record.right(&pair, Capability::WRITE) else {
-                return Ok(Writing::Refused(Refusal::NoRight));
+                return Ok(Writing::Refused(Refusal::NoRight {
+                    capability: Capability::WRITE,
+                }));
             };
             return Ok(match right.standing(now) {
                 Standing::Live => Writing::Allowed(pair),
-                Standing::Withdrawn(at) => Writing::Refused(Refusal::Withdrawn { at }),
-                Standing::Ended(at) => Writing::Refused(Refusal::Ended { at }),
+                Standing::Withdrawn(at) => Writing::Refused(Refusal::RightWithdrawn { at }),
+                Standing::Ended(at) => Writing::Refused(Refusal::RightEnded { at }),
             });
         }
         if let Some(claim) = record.claim() {
@@ -469,7 +447,7 @@ impl Rights {
     /// pair is the binding's when this machine decided one, the claim's otherwise; with neither
     /// there is no pair to name, so the answer is [`Admission::Unbound`] — nothing decided,
     /// nothing recorded — and the sender offers again rather than losing its message to a state
-    /// that is about to change. A peer with no record at all is [`Refusal::Untrusted`], the
+    /// that is about to change. A peer with no record at all is [`Refusal::NotPaired`], the
     /// authenticate step's answer.
     ///
     /// # Errors
@@ -477,7 +455,7 @@ impl Rights {
     /// The record's and the log's own refusals.
     pub(crate) fn may_take_message(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
@@ -498,7 +476,7 @@ impl Rights {
     /// The record's and the log's own refusals.
     pub(crate) fn may_run_action(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
@@ -525,7 +503,7 @@ impl Rights {
     /// The record's and the log's own refusals.
     pub(crate) fn may_take_file(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
@@ -535,7 +513,7 @@ impl Rights {
     /// The one admission every service asks: a fresh record, the pair it names, the decision.
     fn admission(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         capability: Capability,
         floor: &dyn Floor,
         now: Timestamp,
@@ -543,7 +521,7 @@ impl Rights {
         let Some(record) = self.records.reread(peer)? else {
             // No record is no acquaintance: the handshake would already have refused this
             // peer, so the answer is the one the authenticate step gives.
-            return Ok(Admission::Refused(Refusal::Untrusted));
+            return Ok(Admission::Refused(Refusal::NotPaired));
         };
         let pair = record
             .binding()
@@ -595,9 +573,9 @@ impl Rights {
     /// A person's grant sets the term it names and becomes the row's issuer, so a
     /// guest assistant a person widens past "write to me" records that person's act.
     /// The default is not reachable here: its two moments are
-    /// [`Self::on_acquaintance`] and [`Self::restore_trust`], so there is one path to
+    /// `Self::on_acquaintance` and [`Self::restore_trust`], so there is one path to
     /// its one act per pair. A grant for a pair the binding does not name is kept — a
-    /// person's act is not unmade — and [`Self::decide`] refuses it while the machine
+    /// person's act is not unmade — and `Self::decide` refuses it while the machine
     /// is bound to another assistant; a move back to that assistant resumes the
     /// pair's rows.
     ///
@@ -728,12 +706,14 @@ impl Rights {
 
     /// Issue the default for a pair that has just come into being.
     ///
-    /// The product calls this when two machines become acquainted. The pair is the
-    /// binding's whenever this machine decided one, and the caller's otherwise — the
-    /// other side of a connection, where the pair comes from the claim. `None` means
-    /// the default already acted for the pair, so nothing was written and nothing was
-    /// recorded: the default never acts again.
-    pub fn on_acquaintance(
+    /// The machine runner calls this as part of the act that makes two machines acquainted —
+    /// the ceremony's bind, and a claim that arrives for a peer a person already paired. A
+    /// product has no call here: the ceremony and the runner are the one path. The pair is
+    /// the binding's whenever this machine decided one, and
+    /// the caller's otherwise — the other side of a connection, where the pair comes from
+    /// the claim. `None` means the default already acted for the pair, so nothing was
+    /// written and nothing was recorded: the default never acts again.
+    pub(crate) fn on_acquaintance(
         &self,
         pair: &Pair,
         now: Timestamp,
@@ -751,7 +731,7 @@ impl Rights {
     /// starts from the default and inherits nothing from the pair the machine left.
     pub fn bind(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         binding: Binding,
         now: Timestamp,
     ) -> Result<Option<Right>, RightsError> {
@@ -799,20 +779,15 @@ impl Rights {
         Ok(right)
     }
 
-    /// A person withdraws trust in a whole machine: the rights it held are removed,
-    /// its next handshake is refused, and the connection manager stops reaching for
-    /// it.
+    /// A person withdraws trust in a whole machine: the rights it held are removed, its next
+    /// handshake is refused, and the peer's runner stops reaching for it.
     ///
-    /// Nothing on this call depends on who holds which handle. The manager reads the
-    /// record from disk on every round — before a dial, before a handshake and while a
-    /// connection is up — so a withdrawal written through this handle, another one, or
-    /// the other process the self-update window keeps on this root stops it, and the
-    /// live connection is closed within one keeper round, which is at most
-    /// [`crate::peer::TRUST_POLL`]: the settle window only cuts a round shorter. A caller
-    /// that wants it closed now calls [`crate::peer::Connections::disconnect`] in the
-    /// same act; the keeper then stops with [`crate::peer::NotTrustedCause::Withdrawn`].
-    /// A manager that is not running for the pair is not reached at all, and a product
-    /// that dials on demand asks the record again before each dial.
+    /// Nothing on this call depends on who holds which handle. The runner reads the record
+    /// from disk on every round — before a dial, before a handshake and while a connection is
+    /// up — so a withdrawal written through this handle, another one, or the other process the
+    /// self-update window keeps on this root stops it: the live connection is closed and the
+    /// peer's runner ends with [`Refusal::TrustWithdrawn`] within one keeper round, which is
+    /// at most `TRUST_POLL`. A pair no runner watches is not reached at all.
     ///
     /// The withdrawal is one record publish — the flag, the rights and the default
     /// markers together — so there is no state in which the trust is gone and the
@@ -827,14 +802,14 @@ impl Rights {
     /// comparison.
     pub fn withdraw_trust(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         by: PersonName,
         now: Timestamp,
     ) -> Result<usize, RightsError> {
         let _acts = self.acts();
         let record = self.existing(peer)?;
         if !record.is_paired() {
-            return Err(RightsError::NotPaired { peer: *peer });
+            return Err(RightsError::Refused(Refusal::NotPaired));
         }
         if record.is_withdrawn() {
             // The act is over and its entry says how many rows it removed. A record that
@@ -846,7 +821,7 @@ impl Rights {
                 .locked(peer, Locking::Bounded)?
                 .withdraw_trust(now)?
             {
-                return Err(RightsError::NotPaired { peer: *peer });
+                return Err(RightsError::Refused(Refusal::NotPaired));
             }
             return Ok(0);
         }
@@ -864,8 +839,9 @@ impl Rights {
             },
         })?;
         if !locked.withdraw_trust(now)? {
-            return Err(RightsError::NotPaired { peer: *peer });
+            return Err(RightsError::Refused(Refusal::NotPaired));
         }
+        drop(locked);
         Ok(rights)
     }
 
@@ -906,7 +882,7 @@ impl Rights {
     ///
     /// # Errors
     ///
-    /// [`RightsError::NotPaired`] for a machine this one never paired,
+    /// [`RightsError::Refused`] for a machine this one never paired,
     /// [`RightsError::NotWithdrawn`] for a return that is over, and the record's and
     /// the log's own errors.
     pub fn restore_trust(
@@ -918,7 +894,7 @@ impl Rights {
         let _acts = self.acts();
         let record = self.existing(pair.peer())?;
         if !record.is_paired() {
-            return Err(RightsError::NotPaired { peer: *pair.peer() });
+            return Err(RightsError::Refused(Refusal::NotPaired));
         }
         let pair = decided_pair(&record, pair);
         if record.is_withdrawn() {
@@ -952,7 +928,7 @@ impl Rights {
     /// happened.
     pub fn clear_attempt_lock(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         by: PersonName,
         now: Timestamp,
     ) -> Result<(), RightsError> {
@@ -972,18 +948,33 @@ impl Rights {
 
     /// Record every right whose term has passed, answering how many rows the sweep marked ended.
     ///
-    /// A product calls this at start-up and on whatever cadence it keeps, so a term
-    /// that passes with no question asked still leaves a record. The sweep covers the
-    /// peers this store has loaded; a record another process on the same root wrote is
-    /// swept by that process. An ending the log has no room for, or one whose record has gone
-    /// before the row could be marked, is not counted: the first still refuses because its term
-    /// passed, and the second has no record left to carry the row.
-    pub fn end_expired(&self, now: Timestamp) -> Result<usize, RightsError> {
+    /// The machine runner calls this at start-up and on its own cadence, so a term that
+    /// passes with no question asked still leaves a record. A product has no call here. The sweep
+    /// walks the records directory, not this handle's loaded copy, so a record another process on
+    /// the same root wrote has its lapsed rights ended here too. One peer the sweep cannot read
+    /// does not stop it for the rest: the first refusal is answered after every other peer has been
+    /// tried, as [`crate::peer::RecordStore::prune_expired`] answers its own. An ending the log has
+    /// no room for, or one whose record has gone before the row could be marked, is not counted:
+    /// the first still refuses because its term passed, and the second has no record left to
+    /// carry the row.
+    pub(crate) fn end_expired(&self, now: Timestamp) -> Result<usize, RightsError> {
         let _acts = self.acts();
         let mut ended = 0;
-        for peer in self.records.peers() {
-            let Some(record) = self.records.reread(&peer)? else {
-                continue;
+        let mut first_error = None;
+        let peers = match self.records.listed() {
+            Ok(peers) => peers,
+            Err(error) => return Err(RightsError::Record(error)),
+        };
+        for peer in peers {
+            let record = match self.records.reread(&peer) {
+                Ok(Some(record)) => record,
+                Ok(None) => continue,
+                Err(error) => {
+                    if first_error.is_none() {
+                        first_error = Some(RightsError::Record(error));
+                    }
+                    continue;
+                }
             };
             for right in record.rights().to_vec() {
                 if right.ended_at().is_some() || !matches!(right.standing(now), Standing::Ended(_))
@@ -991,12 +982,21 @@ impl Rights {
                     continue;
                 }
                 let pair = Pair::from_parts(peer, right.assistant().clone());
-                if self.note_ending(&pair, right.capability(), now)? {
-                    ended += 1;
+                match self.note_ending(&pair, right.capability(), now) {
+                    Ok(true) => ended += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        if first_error.is_none() {
+                            first_error = Some(error);
+                        }
+                    }
                 }
             }
         }
-        Ok(ended)
+        match first_error {
+            Some(error) => Err(error),
+            None => Ok(ended),
+        }
     }
 
     /// The rights on file for one pair, read fresh.
@@ -1011,9 +1011,13 @@ impl Rights {
             .unwrap_or_default())
     }
 
-    /// The log this decision writes, for the product that shows a person what happened.
+    /// The log this decision writes.
+    ///
+    /// Crate-internal: the product reads the same log through
+    /// [`Machine::audit`](crate::peer::Machine::audit), so the one path a caller names is the
+    /// machine's.
     #[must_use]
-    pub const fn audit(&self) -> &AuditLog {
+    pub(crate) const fn audit(&self) -> &AuditLog {
         &self.audit
     }
 
@@ -1023,7 +1027,7 @@ impl Rights {
     /// question names is that decision and not a label from a message. On the other
     /// side there is no binding, and the pair is the one its person names from the
     /// claim — [`Pair::of_claim`] — which is the person's act and not the crate's.
-    pub fn bound_pair(&self, peer: &PeerId) -> Result<Option<Pair>, RightsError> {
+    pub fn bound_pair(&self, peer: &Fingerprint) -> Result<Option<Pair>, RightsError> {
         let Some(record) = self.records.reread(peer)? else {
             return Ok(None);
         };
@@ -1075,7 +1079,7 @@ impl Rights {
     /// Answers whether the row was stamped ended: `false` is one it did not mark — the log had no
     /// room for the entry, so neither the entry nor the row is written; another writer held the
     /// lock, so both are deferred; or the record no longer carries a row that stands ended, where
-    /// the entry is written and the row is not — which a sweep must not count.
+    /// neither the entry nor the row is written — which a sweep must not count.
     fn note_ending(
         &self,
         pair: &Pair,
@@ -1087,6 +1091,11 @@ impl Rights {
             Err(RecordError::Busy { .. }) => return Ok(false),
             Err(error) => return Err(error.into()),
         };
+        // The record under this lock is the one the act decides on: a right another process ended
+        // first is not ended again, so the audit says it happened once.
+        if !locked.ends(pair, capability, now)? {
+            return Ok(false);
+        }
         if !self.record_softly(&Entry {
             at: now,
             act: Act::Ended {
@@ -1101,22 +1110,22 @@ impl Rights {
 
     /// The peer's record, read fresh, held to being a pair this machine may write
     /// rights for: paired, and not withdrawn.
-    fn paired(&self, peer: &PeerId) -> Result<PeerRecord, RightsError> {
+    fn paired(&self, peer: &Fingerprint) -> Result<PeerRecord, RightsError> {
         let record = self.existing(peer)?;
         if !record.is_paired() {
-            return Err(RightsError::NotPaired { peer: *peer });
+            return Err(RightsError::Refused(Refusal::NotPaired));
         }
         if record.is_withdrawn() {
-            return Err(RightsError::Withdrawn { peer: *peer });
+            return Err(RightsError::Refused(Refusal::TrustWithdrawn));
         }
         Ok(record)
     }
 
     /// The peer's record, read fresh, whatever state it is in.
-    fn existing(&self, peer: &PeerId) -> Result<PeerRecord, RightsError> {
+    fn existing(&self, peer: &Fingerprint) -> Result<PeerRecord, RightsError> {
         self.records
             .reread(peer)?
-            .ok_or(RightsError::NotPaired { peer: *peer })
+            .ok_or(RightsError::Refused(Refusal::NotPaired))
     }
 }
 
@@ -1140,13 +1149,12 @@ pub enum RightsError {
     Record(RecordError),
     /// The log could not be read or written.
     Audit(AuditError),
-    /// No record says a person paired this machine with the peer.
-    NotPaired { peer: PeerId },
-    /// This machine's trust in the peer was withdrawn; a person must restore it.
-    Withdrawn { peer: PeerId },
+    /// The pair is not working, in the one vocabulary: not paired, trust withdrawn, or a
+    /// record that cannot be read.
+    Refused(Refusal),
     /// The peer's trust is not withdrawn and the return's default has already acted
     /// for the pair, so the return is over.
-    NotWithdrawn { peer: PeerId },
+    NotWithdrawn { peer: Fingerprint },
     /// The write was refused before it changed anything; the log has the reason.
     Write(WriteRefusal),
     /// There is no such right on file to withdraw.
@@ -1167,8 +1175,7 @@ impl RightsError {
         match self {
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
-            Self::NotPaired { .. }
-            | Self::Withdrawn { .. }
+            Self::Refused(_)
             | Self::NotWithdrawn { .. }
             | Self::Write(_)
             | Self::NoSuchRight { .. } => false,
@@ -1181,14 +1188,7 @@ impl fmt::Display for RightsError {
         match self {
             Self::Record(error) => write!(f, "{error}"),
             Self::Audit(error) => write!(f, "{error}"),
-            Self::NotPaired { peer } => write!(
-                f,
-                "{peer:?} is not paired on this machine, so it has no connection level"
-            ),
-            Self::Withdrawn { peer } => write!(
-                f,
-                "this machine's trust in {peer:?} is withdrawn; a person must restore it first"
-            ),
+            Self::Refused(refusal) => refusal.fmt(f),
             Self::NotWithdrawn { peer } => write!(
                 f,
                 "this machine's trust in {peer:?} is not withdrawn, and the return's default already acted for the pair"
@@ -1209,8 +1209,7 @@ impl std::error::Error for RightsError {
         match self {
             Self::Record(error) => Some(error),
             Self::Audit(error) => Some(error),
-            Self::NotPaired { .. }
-            | Self::Withdrawn { .. }
+            Self::Refused(_)
             | Self::NotWithdrawn { .. }
             | Self::Write(_)
             | Self::NoSuchRight { .. } => None,
@@ -1233,5 +1232,14 @@ impl From<AuditError> for RightsError {
 impl From<WriteRefusal> for RightsError {
     fn from(refusal: WriteRefusal) -> Self {
         Self::Write(refusal)
+    }
+}
+
+impl fmt::Debug for Rights {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Rights")
+            .field("records", &self.records)
+            .field("audit", &self.audit)
+            .finish_non_exhaustive()
     }
 }

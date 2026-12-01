@@ -79,7 +79,7 @@
 //! shrinks, and an ending or refusal skipped for want of room stays unrecorded. A product
 //! at the cap must decide what to keep before a person's own acts fill the reserve.
 //!
-//! A read is not a repair. [`AuditLog::open`] and every append cut a torn tail before
+//! A read is not a repair. `AuditLog::open` and every append cut a torn tail before
 //! they judge the cap, because they hold the file for writing; [`AuditLog::entries`]
 //! holds it shared and refuses a file past the cap instead. So a log another process
 //! pushed past its cap by a torn write is readable again after the next open or append,
@@ -91,7 +91,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crate::identity::PeerId;
+use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
 use crate::peer::access::{Capability, Issuer, Label, Pair, PersonName};
 use crate::peer::record::Timestamp;
@@ -226,14 +226,14 @@ pub enum Act {
     },
     /// A person withdrew trust in a machine; `rights` is how many rows it held.
     TrustWithdrawn {
-        peer: PeerId,
+        peer: Fingerprint,
         by: PersonName,
         rights: usize,
     },
     /// A person restored a withdrawn machine, and the default issued again.
-    TrustRestored { peer: PeerId, by: PersonName },
+    TrustRestored { peer: Fingerprint, by: PersonName },
     /// A person cleared the pairing attempt lock.
-    AttemptLockCleared { peer: PeerId, by: PersonName },
+    AttemptLockCleared { peer: Fingerprint, by: PersonName },
     /// A write was refused before it changed anything.
     WriteRefused {
         pair: Pair,
@@ -242,7 +242,7 @@ pub enum Act {
     },
     /// A message this machine dropped because a receiver refused it or could not read it.
     MessageRefused {
-        peer: PeerId,
+        peer: Fingerprint,
         /// The envelope's identifier, 16 bytes: the message is named without its body.
         id: [u8; 16],
         /// The envelope's count, so a person can order what was refused.
@@ -254,7 +254,7 @@ pub enum Act {
     /// Messages were dropped: what waited past the retention, or a whole queue whose peer's
     /// trust was withdrawn.
     MessagesDropped {
-        peer: PeerId,
+        peer: Fingerprint,
         /// What was dropped, oldest first.
         dropped: Vec<Dropped>,
         /// Why they went.
@@ -404,7 +404,7 @@ pub enum GrantKind {
 pub enum WriteRefusal {
     /// The write was attributed to a peer. Only this machine's person may write a
     /// right.
-    RemoteAuthority { peer: PeerId },
+    RemoteAuthority { peer: Fingerprint },
 }
 
 impl fmt::Display for WriteRefusal {
@@ -446,9 +446,10 @@ impl AuditLog {
     /// The log's name is this module's, so a caller that must name it without opening
     /// it — a repair, a backup, a log that is already torn — asks here instead of
     /// spelling `audit.log`. Opening would create the file when it is absent and repair
-    /// it when it is torn, which is not what such a caller is doing.
+    /// it when it is torn, which is not what such a caller is doing. Crate-internal:
+    /// [`crate::peer::paths::audit`] is the public spelling.
     #[must_use]
-    pub fn path_in(root: &Path) -> PathBuf {
+    pub(crate) fn path_in(root: &Path) -> PathBuf {
         root.join(FILE_NAME)
     }
 
@@ -463,7 +464,7 @@ impl AuditLog {
     /// is refused, and [`Self::entries`] is the read that does not.
     ///
     /// A log reachable by another account is refused, never trusted.
-    pub fn open(root: &Path) -> Result<Self, AuditError> {
+    pub(crate) fn open(root: &Path) -> Result<Self, AuditError> {
         if !root.is_dir() {
             return Err(AuditError::RootMissing {
                 path: root.to_owned(),
@@ -872,7 +873,7 @@ fn put_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), String> {
 /// The fields one act body carries, as they were read.
 #[derive(Default)]
 struct Fields {
-    peer: Option<PeerId>,
+    peer: Option<Fingerprint>,
     assistant: Option<Label>,
     capability: Option<Capability>,
     issuer: Option<Issuer>,
@@ -884,7 +885,7 @@ struct Fields {
     detail: Option<String>,
     kind: Option<GrantKind>,
     removed: Option<usize>,
-    remote: Option<PeerId>,
+    remote: Option<Fingerprint>,
     write_refusal: Option<u8>,
     message_id: Option<[u8; 16]>,
     action_id: Option<[u8; 16]>,
@@ -1032,11 +1033,11 @@ fn one_byte(tag: u8, body: &[u8]) -> Result<u8, String> {
     Ok(*byte)
 }
 
-fn read_peer(tag: u8, body: &[u8]) -> Result<PeerId, String> {
+fn read_peer(tag: u8, body: &[u8]) -> Result<Fingerprint, String> {
     let bytes: [u8; crate::identity::PEER_ID_LEN] = body
         .try_into()
         .map_err(|_| field_detail(tag, "is not a 32-byte key"))?;
-    Ok(PeerId::from_bytes(bytes))
+    Ok(Fingerprint::from_key_bytes(bytes))
 }
 
 /// One label field whole, or the act field's refusal naming the tag.
@@ -1135,19 +1136,19 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         }
         Act::TrustWithdrawn { peer, by, rights } => {
             bytes.push(code::TRUST_WITHDRAWN);
-            put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
+            put_field(&mut bytes, field_tag::PEER, peer.key_bytes())?;
             put_person(&mut bytes, by)?;
             let removed = u32::try_from(*rights).unwrap_or(u32::MAX);
             put_field(&mut bytes, field_tag::REMOVED, &removed.to_be_bytes())?;
         }
         Act::TrustRestored { peer, by } => {
             bytes.push(code::TRUST_RESTORED);
-            put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
+            put_field(&mut bytes, field_tag::PEER, peer.key_bytes())?;
             put_person(&mut bytes, by)?;
         }
         Act::AttemptLockCleared { peer, by } => {
             bytes.push(code::ATTEMPT_LOCK_CLEARED);
-            put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
+            put_field(&mut bytes, field_tag::PEER, peer.key_bytes())?;
             put_person(&mut bytes, by)?;
         }
         Act::WriteRefused {
@@ -1162,7 +1163,7 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             };
             put_field(&mut bytes, field_tag::WRITE_REFUSAL, &[refusal])?;
             if let Some(remote) = remote {
-                put_field(&mut bytes, field_tag::REMOTE, remote.as_bytes())?;
+                put_field(&mut bytes, field_tag::REMOTE, remote.key_bytes())?;
             }
         }
         Act::MessageRefused {
@@ -1288,12 +1289,12 @@ fn put_transfer_allowed(
 /// Append a refused message: the machine, the envelope and the class of the refusal.
 fn put_message_refused(
     act: &mut Vec<u8>,
-    peer: &PeerId,
+    peer: &Fingerprint,
     id: &[u8; 16],
     count: u64,
     reason: RefusedReason,
 ) -> Result<(), String> {
-    put_field(act, field_tag::PEER, peer.as_bytes())?;
+    put_field(act, field_tag::PEER, peer.key_bytes())?;
     put_field(act, field_tag::MESSAGE_ID, id)?;
     put_field(act, field_tag::COUNT, &count.to_be_bytes())?;
     put_field(act, field_tag::REASON, &[refused_reason_byte(reason)])
@@ -1302,11 +1303,11 @@ fn put_message_refused(
 /// Append a dropped queue: the machine, the messages and the reason.
 fn put_messages_dropped(
     act: &mut Vec<u8>,
-    peer: &PeerId,
+    peer: &Fingerprint,
     dropped: &[Dropped],
     reason: DropReason,
 ) -> Result<(), String> {
-    put_field(act, field_tag::PEER, peer.as_bytes())?;
+    put_field(act, field_tag::PEER, peer.key_bytes())?;
     put_dropped(act, dropped)?;
     put_field(act, field_tag::DROP, &[drop_reason_byte(reason)])
 }
@@ -1332,21 +1333,29 @@ fn put_refusal(
     put_field(act, field_tag::STEP, &[step_byte(refusal.step())])?;
     let reason = match refusal {
         Refusal::NotAuthenticated => 1,
-        Refusal::Untrusted => 2,
-        Refusal::NoRight => 3,
-        Refusal::Withdrawn { .. } => 4,
-        Refusal::Ended { .. } => 5,
+        // The log's code 2 is one coarse "not trusted" fact: the precise live vocabulary
+        // (`NotPaired`, `Closed`, `TrustWithdrawn`, `Unreadable`) is newer than the frozen
+        // format, so each of them is written as the code the format has for it.
+        Refusal::Untrusted
+        | Refusal::NotPaired
+        | Refusal::Closed
+        | Refusal::TrustWithdrawn
+        | Refusal::Unreadable { .. } => 2,
+        Refusal::NoRight { .. } => 3,
+        Refusal::RightWithdrawn { .. } => 4,
+        Refusal::RightEnded { .. } => 5,
         Refusal::Floor { .. } => 6,
+        _ => return Err("a connection reason is not a rights refusal".to_owned()),
     };
     put_field(act, field_tag::REASON, &[reason])?;
     match refusal {
-        Refusal::Withdrawn { at } | Refusal::Ended { at } => {
+        Refusal::RightWithdrawn { at } | Refusal::RightEnded { at } => {
             put_field(act, field_tag::AT, &at.unix_seconds().to_be_bytes())?;
         }
         Refusal::Floor { reason } => {
             put_field(act, field_tag::DETAIL, detail_bytes(reason))?;
         }
-        Refusal::NotAuthenticated | Refusal::Untrusted | Refusal::NoRight => {}
+        _ => {}
     }
     Ok(())
 }
@@ -1365,7 +1374,7 @@ fn detail_bytes(reason: &str) -> &[u8] {
 }
 
 fn put_pair(bytes: &mut Vec<u8>, pair: &Pair) -> Result<(), String> {
-    put_field(bytes, field_tag::PEER, pair.peer().as_bytes())?;
+    put_field(bytes, field_tag::PEER, pair.peer().key_bytes())?;
     let mut label = Vec::new();
     pair.assistant().encode_into(&mut label);
     put_field(bytes, field_tag::ASSISTANT, &label)
@@ -1480,9 +1489,11 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             let refusal = match (step, reason) {
                 (Step::Authenticate, 1) => Refusal::NotAuthenticated,
                 (Step::Authenticate, 2) => Refusal::Untrusted,
-                (Step::Right, 3) => Refusal::NoRight,
-                (Step::Right, 4) => Refusal::Withdrawn { at: fields.at()? },
-                (Step::Right, 5) => Refusal::Ended { at: fields.at()? },
+                (Step::Right, 3) => Refusal::NoRight {
+                    capability: fields.capability()?,
+                },
+                (Step::Right, 4) => Refusal::RightWithdrawn { at: fields.at()? },
+                (Step::Right, 5) => Refusal::RightEnded { at: fields.at()? },
                 (Step::Floor, 6) => Refusal::Floor {
                     reason: fields.detail.clone().unwrap_or_default(),
                 },
@@ -1584,7 +1595,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
 /// Why the log could not be read, written or believed.
 #[derive(Debug)]
 pub enum AuditError {
-    /// The storage root does not exist. It is never created here, so this is [`AuditLog::open`]'s
+    /// The storage root does not exist. It is never created here, so this is `AuditLog::open`'s
     /// loud refusal and not a state a retry passes.
     RootMissing { path: PathBuf },
     /// The operating system could not read the file.
@@ -1619,7 +1630,7 @@ impl AuditError {
     /// seen — and [`Self::Io`] is the same refusal on a write, so the entry was not written. A log
     /// has no `Busy` of its own: the lock it takes is on the file itself, and it waits rather than
     /// refusing. It has no directory inside the root that can go missing by itself either, so it
-    /// has no `Gone` to retry, and [`Self::RootMissing`] is not here: it is [`AuditLog::open`]'s
+    /// has no `Gone` to retry, and [`Self::RootMissing`] is not here: it is `AuditLog::open`'s
     /// refusal of a root that is not a directory, which a caller must see rather than retry.
     ///
     /// Everything else is a decision: a log another account can read, bytes that are not a log,

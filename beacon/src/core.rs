@@ -20,8 +20,8 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use mahbot_peers::beacon::{Push, Request, Response};
 use mahbot_peers::identity::PeerId;
+use mahbot_peers::internals::beacon::{Push, Request, Response};
 
 /// How long a registration lasts without a refresh. It is housekeeping, not an
 /// attempt limit: it never gates an acquaintance and says nothing about trust.

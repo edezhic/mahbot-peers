@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mahbot_beacon::config::{Config, Invocation};
 use mahbot_beacon::server::EXCHANGE_TIMEOUT;
-use mahbot_peers::beacon::{Request, Response};
+use mahbot_peers::internals::beacon::{Request, Response};
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;

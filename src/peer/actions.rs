@@ -30,22 +30,22 @@
 //! An action runs on the live connection and nowhere else. There is no sender-side
 //! queue, no retention and no store-and-forward, because holding an action until a connection
 //! appears is a retry wearing another name. If the pair is not connected when a person asks,
-//! [`Actions::request`] dials — the plan allows exactly that — and if the dial fails the caller
-//! is told the failure it already knows, with the action held nowhere. A request this machine
-//! could not get onto the wire — no stream could be opened, or the write did not finish — is
-//! [`ActionError::NotSent`], unless the receiver had already answered: that answer is read under
-//! a short courtesy bound and handed back, so a request the receiver answered is never reported
-//! as unsent. This layer keeps no mark for a request it did not get out, and a frame that may
-//! have been whole is stopped from running twice by the receiver's journal. Once the request is
-//! on the wire and no answer comes back, the action is marked unknown: the mark is durable, kept
-//! per peer, bounded like the rest of what this machine remembers, survives a restart, and is
-//! read back by [`Actions::unknown`]. A trace that cannot be kept is not claimed: the caller is
-//! answered [`ActionError::Untraced`], which names both the outcome and the storage refusal,
-//! and the receiver's journal still stops a repeat. While the mark is kept, the same identifier
-//! is never offered again by this crate. The memory keeps the newest marks and drops the oldest
-//! to make room; a repeat whose mark was dropped reaches the receiver, whose journal answers
-//! "already executed" for as long as it remembers, so at-most-once still holds and only this
-//! machine's trace is lost.
+//! [`Machine::request`](crate::peer::Machine::request) dials — the plan allows exactly that — and
+//! if the dial fails the caller is told the failure it already knows, with the action held
+//! nowhere. A request this machine could not get onto the wire — no stream could be opened, or
+//! the write did not finish — is [`ActionError::NotSent`], unless the receiver had already
+//! answered: that answer is read under a short courtesy bound and handed back, so a request the
+//! receiver answered is never reported as unsent. This layer keeps no mark for a request it did
+//! not get out, and a frame that may have been whole is stopped from running twice by the
+//! receiver's journal. Once the request is on the wire and no answer comes back, the action is
+//! marked unknown: the mark is durable, kept per peer, bounded like the rest of what this machine
+//! remembers, survives a restart, and is read back by [`Actions::unknown`]. A trace that cannot be
+//! kept is not claimed: the caller is answered [`ActionError::Untraced`], which names both the
+//! outcome and the storage refusal, and the receiver's journal still stops a repeat. While the
+//! mark is kept, the same identifier is never offered again by this crate. The memory keeps the
+//! newest marks and drops the oldest to make room; a repeat whose mark was dropped reaches the
+//! receiver, whose journal answers "already executed" for as long as it remembers, so
+//! at-most-once still holds and only this machine's trace is lost.
 //!
 //! # What the receiving machine decides, and in what order
 //!
@@ -147,15 +147,16 @@ use quinn::{Endpoint, RecvStream, Runtime, SendStream};
 
 use crate::beacon::{sleep, timeout};
 use crate::hex;
-use crate::identity::PeerId;
-use crate::peer::EXCHANGE_BUDGET;
+use crate::identity::Fingerprint;
 use crate::peer::FramingFault;
 use crate::peer::access::Pair;
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
+use crate::peer::binding::EXCHANGE_BUDGET;
 use crate::peer::connect::{Connections, DIAL_BUDGET, RecordRead, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::recovery::{ConnectFailure, NotTrustedCause, Recovery};
+use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step};
 use crate::peer::stream::{self, ReadFault};
 use crate::peer::window::Windows;
@@ -223,7 +224,7 @@ const ACTION_RECORD_READ: Duration = Duration::from_secs(30);
 /// inside it, reading the record included: reaching the pair, opening the stream, writing the
 /// frame and reading the answer share this budget, so a caller waits at most this long for one
 /// action's outcome. It is the read's own window plus one dial,
-/// [`DIAL_BUDGET`]: a record fault that clears costs at most the rounds it took, and the read
+/// `DIAL_BUDGET`: a record fault that clears costs at most the rounds it took, and the read
 /// never spends the budget's last dial-length — the time one dial can take, from the caller's
 /// hint and the remembered address, through the beacon, to the address the beacon names. A dial
 /// started in that length runs to its own end, so the read cannot be why the dial did not happen;
@@ -450,7 +451,7 @@ impl fmt::Debug for Action {
 }
 
 /// The answer to one action: what the receiving machine tells the sender, and what
-/// [`Actions::request`] returns.
+/// [`Machine::request`](crate::peer::Machine::request) returns.
 ///
 /// One vocabulary serves both, because the two are one fact: the receiver composes the answer,
 /// the sender reads it whole or not at all, and a caller is told exactly what the receiver
@@ -580,7 +581,7 @@ impl fmt::Debug for ActionAnswer {
 #[derive(Clone, PartialEq, Eq)]
 pub struct Execution {
     /// The transport's attested peer: the author, taken from the connection.
-    pub peer: PeerId,
+    pub peer: Fingerprint,
     /// The pair the action ran under: the machine and the assistant it is connected to.
     pub pair: Pair,
     /// The operation's identifier, as the sender named it.
@@ -688,7 +689,7 @@ impl Actions {
     ///
     /// [`ActionError::RootMissing`] when the root is not a directory, and
     /// [`ActionError::Insecure`] when `actions/` is reachable by another account.
-    pub fn open(
+    pub(crate) fn open(
         root: &Path,
         records: RecordStore,
         audit: AuditLog,
@@ -711,6 +712,9 @@ impl Actions {
 
     /// Ask `peer` to run one action, and answer what became of it.
     ///
+    /// This is the machine runner's path — it takes the manager and the endpoint no product can
+    /// name — and the product's verb is [`Machine::request`](crate::peer::Machine::request).
+    ///
     /// The record is read first: a peer this machine no longer remembers, one whose trust it
     /// withdrew, or a pair closed by three failed comparisons is refused before anything is
     /// sent. A body over [`MAX_ACTION_BODY_BYTES`] is refused, and an identifier already marked
@@ -718,16 +722,17 @@ impl Actions {
     ///
     /// # Errors
     ///
-    /// The record's three refusals ([`ActionError::NotPaired`], [`ActionError::Withdrawn`],
-    /// [`ActionError::Closed`]), a record whose bytes cannot be read, [`ActionError::Body`], the
-    /// dial's own failure — including the deferral a fault still unread when the budget's last
-    /// dial-length begins becomes — a request that may not have left, [`ActionError::Untraced`]
-    /// when the unknown trace could not be kept, and the log's and the decision's own refusals.
-    pub async fn request(
+    /// The record's three refusals — [`Refusal::NotPaired`], [`Refusal::TrustWithdrawn`] and
+    /// [`Refusal::Closed`], each answered as `ActionError::Refused` — a record whose bytes cannot
+    /// be read, [`ActionError::Body`], the dial's own failure — including the deferral a fault
+    /// still unread when the budget's last dial-length begins becomes — a request that may not
+    /// have left, [`ActionError::Untraced`] when the unknown trace could not be kept, and the
+    /// log's and the decision's own refusals.
+    pub(crate) async fn request(
         &self,
         connections: &Connections,
         endpoint: &Endpoint,
-        peer: &PeerId,
+        peer: &Fingerprint,
         id: ActionId,
         kind: ActionKind,
         body: &[u8],
@@ -747,7 +752,7 @@ impl Actions {
             match connections.standing(peer) {
                 RecordRead::Trusted(record) => break record,
                 RecordRead::Unreadable(error) => return Err(error.into()),
-                RecordRead::Refused(cause) => return Err(unpaired(*peer, cause)),
+                RecordRead::Refused(cause) => return Err(unpaired(cause)),
                 RecordRead::Deferred { detail } => {
                     let failure = ConnectFailure::Deferred {
                         peer: peer.fingerprint(),
@@ -757,7 +762,9 @@ impl Actions {
                         // The state is the truth, and the answer is derived from it, so a pair
                         // whose last dial met something else keeps that reason.
                         let (_, named) = connections.state_and_reason(peer);
-                        return Err(ActionError::Connect(named.unwrap_or(failure)));
+                        return Err(ActionError::Refused(crate::peer::refusal::from_connect(
+                            named.unwrap_or(failure),
+                        )));
                     }
                     connections.deferral_pause(Some(reading)).await;
                 }
@@ -819,7 +826,7 @@ impl Actions {
     /// # Errors
     ///
     /// The memory's own refusals.
-    pub fn unknown(&self, peer: &PeerId) -> Result<Vec<ActionMark>, ActionError> {
+    pub fn unknown(&self, peer: &Fingerprint) -> Result<Vec<ActionMark>, ActionError> {
         let since = self
             .rights
             .records()
@@ -830,14 +837,16 @@ impl Actions {
 
     /// Drop the memory a peer's most recent trust withdrawal made moot.
     ///
-    /// A product may call it on its own schedule; the inbox calls it once every `SWEEP_EVERY`
-    /// for the pairs it serves.
+    /// The machine runner calls this for every peer on its own cadence — including a peer
+    /// whose runner has ended — so a product does not have to call it; it is public for a
+    /// repair tool that wants a sweep at a moment of its own. The inbox also calls it once
+    /// every `SWEEP_EVERY` for the pairs it serves.
     ///
     /// # Errors
     ///
     /// [`ActionError::Busy`] when another writer holds the memory this instant, and the
     /// memory's and the record's own refusals.
-    pub fn sweep(&self, peer: &PeerId) -> Result<(), ActionError> {
+    pub fn sweep(&self, peer: &Fingerprint) -> Result<(), ActionError> {
         let Some(since) = self
             .rights
             .records()
@@ -856,36 +865,38 @@ impl Actions {
 
     /// The directory under `root` that holds the memories.
     ///
-    /// Public for the same reason the record's and the queue's are: a backup or a repair must
-    /// be able to name it on a root where opening would fail or create it.
+    /// Crate-internal for the same reason the record's and the queue's are: a backup or a
+    /// repair must be able to name it on a root where opening would fail or create it, and
+    /// asks [`crate::peer::paths::actions`], which is the public spelling.
     #[must_use]
-    pub fn dir_in(root: &Path) -> PathBuf {
+    pub(crate) fn dir_in(root: &Path) -> PathBuf {
         store::dir_in(root)
     }
 
     /// The path of `peer`'s memory under `root`.
     ///
-    /// Public for the same reason [`Self::dir_in`] is: a caller that must name one memory
-    /// without opening the store — a repair, a backup — asks here instead of spelling the name.
+    /// Crate-internal for the same reason [`Self::dir_in`] is: a caller that must name one
+    /// memory without opening the store — a repair, a backup — asks
+    /// [`crate::peer::paths::action_memory`], which is the public spelling.
     #[must_use]
-    pub fn path_for(root: &Path, peer: &PeerId) -> PathBuf {
+    pub(crate) fn path_for(root: &Path, peer: &Fingerprint) -> PathBuf {
         store::path_in(&Self::dir_in(root), peer)
     }
 
     /// The lock file a writer of `peer`'s memory holds, beside the memory itself.
     ///
-    /// Public for the reason [`Self::path_for`] is: a backup or a repair must be able to tell
-    /// the file a writer locks from the memory it writes, and a second process asks here
-    /// instead of spelling the name.
+    /// Crate-internal for the reason [`Self::path_for`] is: a backup or a repair must be able
+    /// to tell the file a writer locks from the memory it writes, and asks
+    /// [`crate::peer::paths::action_lock`], which is the public spelling.
     #[must_use]
-    pub fn lock_path_for(root: &Path, peer: &PeerId) -> PathBuf {
+    pub(crate) fn lock_path_for(root: &Path, peer: &Fingerprint) -> PathBuf {
         store::lock_in(&Self::dir_in(root), peer)
     }
 
     /// Answer one action request on `send`/`recv`, whose first bytes are `prefix`.
     pub(crate) async fn receive(
         &self,
-        peer: PeerId,
+        peer: Fingerprint,
         send: SendStream,
         mut recv: RecvStream,
         prefix: Vec<u8>,
@@ -941,7 +952,7 @@ impl Actions {
     /// Decide one decoded action and run it if it may be run, answering the sender.
     async fn decide_and_run(
         &self,
-        peer: PeerId,
+        peer: Fingerprint,
         action: Action,
         now: Timestamp,
         send: SendStream,
@@ -1031,7 +1042,7 @@ impl Actions {
     /// answers exactly once before returning.
     async fn run(
         &self,
-        peer: PeerId,
+        peer: Fingerprint,
         pair: Pair,
         action: Action,
         id: ActionId,
@@ -1098,7 +1109,7 @@ impl Actions {
     /// [`Self::unknown`] simply will not list it.
     fn mark_unknown(
         &self,
-        peer: &PeerId,
+        peer: &Fingerprint,
         id: ActionId,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
@@ -1115,7 +1126,7 @@ impl Actions {
     /// a storage fault alone would hide the outcome, and the answer alone would hide the fault.
     fn trace(
         &self,
-        peer: PeerId,
+        peer: Fingerprint,
         id: ActionId,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
@@ -1130,7 +1141,7 @@ impl Actions {
     /// service after the answer.
     async fn release_then_answer(
         &self,
-        peer: PeerId,
+        peer: Fingerprint,
         id: ActionId,
         since: Option<Timestamp>,
         answer: ActionAnswer,
@@ -1155,7 +1166,7 @@ impl Actions {
         &self,
         connections: &Connections,
         endpoint: &Endpoint,
-        peer: &PeerId,
+        peer: &Fingerprint,
         deadline: Instant,
     ) -> Result<Traffic, ActionError> {
         let left = deadline.saturating_duration_since(self.runtime.now());
@@ -1184,7 +1195,9 @@ impl Actions {
                     if let Some(failure) = failed
                         && !matches!(failure, ConnectFailure::Deferred { .. })
                     {
-                        return Err(ActionError::Connect(failure));
+                        return Err(ActionError::Refused(crate::peer::refusal::from_connect(
+                            failure,
+                        )));
                     }
                     match state {
                         // The policy is waiting out a gap: wait its own moment rather than
@@ -1233,7 +1246,9 @@ impl Actions {
             // registered" is what they need to see rather than "nothing was ready".
             let (_, named) = connections.state_and_reason(peer);
             return match named {
-                Some(failure) => Err(ActionError::Connect(failure)),
+                Some(failure) => Err(ActionError::Refused(crate::peer::refusal::from_connect(
+                    failure,
+                ))),
                 None => Err(ActionError::Unprepared { peer: *peer }),
             };
         };
@@ -1337,16 +1352,13 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
 /// read puts a record it could not read in [`RecordRead::Unreadable`], which carries the typed
 /// fault and is answered with it. The unreadable cause is mapped here too, so this stays one
 /// total mapping of [`NotTrustedCause`] and a new cause cannot be answered by accident.
-fn unpaired(peer: PeerId, cause: NotTrustedCause) -> ActionError {
+fn unpaired(cause: NotTrustedCause) -> ActionError {
     match cause {
-        NotTrustedCause::NoRecord => ActionError::NotPaired { peer },
-        NotTrustedCause::Closed => ActionError::Closed { peer },
-        NotTrustedCause::Withdrawn => ActionError::Withdrawn { peer },
+        NotTrustedCause::NoRecord => ActionError::Refused(Refusal::NotPaired),
+        NotTrustedCause::Closed => ActionError::Refused(Refusal::Closed),
+        NotTrustedCause::Withdrawn => ActionError::Refused(Refusal::TrustWithdrawn),
         NotTrustedCause::Unreadable { detail } => {
-            ActionError::Connect(ConnectFailure::NotTrusted {
-                peer: peer.fingerprint(),
-                cause: NotTrustedCause::Unreadable { detail },
-            })
+            ActionError::Refused(Refusal::Unreadable { detail })
         }
     }
 }
@@ -1400,18 +1412,10 @@ pub enum ActionError {
     },
     /// The memory would be larger than [`MAX_ACTIONS_BYTES`], so it was not written.
     TooLarge { path: PathBuf, bytes: u64 },
-    /// No record says a person paired this machine with the peer.
-    NotPaired { peer: PeerId },
-    /// This machine's trust in the peer was withdrawn.
-    Withdrawn { peer: PeerId },
-    /// The pair is closed on this machine — three comparisons failed — until a person clears it.
-    Closed { peer: PeerId },
+    /// The pair is not working, in the one vocabulary.
+    Refused(Refusal),
     /// The body is longer than [`MAX_ACTION_BODY_BYTES`].
     Body { bytes: usize, limit: usize },
-    /// The dial that the ask was an ordinary reason for failed, or the pair was still down when
-    /// the ask's budget ran out — the manager's own words either way, never a bare "nothing was
-    /// ready". Nothing was held anywhere: this layer has no queue.
-    Connect(ConnectFailure),
     /// The request may not have left this machine: the pair's connection could not open a
     /// stream, or the write did not finish. A stream that never opened certainly wrote nothing;
     /// a write that did not finish may have been whole on the wire, so a repeat is answered by
@@ -1419,15 +1423,15 @@ pub enum ActionError {
     /// receiver had already answered is not this: that answer is read under a short courtesy
     /// bound and handed back. Either way this layer keeps no mark, and the same call is worth
     /// making again.
-    NotSent { peer: PeerId },
+    NotSent { peer: Fingerprint },
     /// No connection to the pair was ready to carry the action within [`ACTION_BUDGET`]: a kept
     /// connection's binding exchange did not finish, or the dial kept landing on connections that
     /// did not stay live. The request was not offered, and nothing was held.
-    Unprepared { peer: PeerId },
+    Unprepared { peer: Fingerprint },
     /// Another writer holds this peer's memory this instant: a second process on the root, or a
     /// second [`Actions`] over it. Nothing was changed, and the same call is worth making again.
     /// [`Actions::sweep`] answers it; a request answers [`ActionAnswer::Busy`] instead.
-    Busy { peer: PeerId },
+    Busy { peer: Fingerprint },
     /// The action may have run, and this machine could not keep the unknown trace: its memory
     /// could not be read or written. The receiver's journal still stops a repeat from running
     /// twice, but nothing here can be read back. The memory's own fault is carried inside.
@@ -1437,7 +1441,7 @@ pub enum ActionError {
     /// at-most-once cannot survive.
     Untraced {
         /// The peer the action was asked of.
-        peer: PeerId,
+        peer: Fingerprint,
         /// The memory's own fault.
         source: Box<Self>,
     },
@@ -1445,7 +1449,7 @@ pub enum ActionError {
     /// remembered and the service that started the receiving task stops: a panic is a bug, and
     /// a pair that went on answering nothing would hide it. A restarted service takes actions
     /// again.
-    Execution { peer: PeerId },
+    Execution { peer: Fingerprint },
     /// The peer's record refused, in the record's own words.
     Record(RecordError),
     /// The log refused, in the log's own words. An append that fails before an execution is
@@ -1467,12 +1471,12 @@ impl ActionError {
     ///
     /// The rule is [`RecordError::deferrable`]'s, stated there once, and the match below is this
     /// layer's list of it. [`Self::Busy`] is a memory another writer holds — a file, not the
-    /// [`ActionAnswer::Busy`] that travels to the sender — and the three refusals this layer
-    /// carries defer exactly when the refusal inside them does. [`Self::Connect`] is a dial's
-    /// answer, and a dial's answers are decisions except the two the pair's own policy retries:
-    /// [`ConnectFailure::Deferred`], which is this machine's record fault and exactly what a retry
-    /// passes, and [`ConnectFailure::Ended`], a connection that ended before the pair used it and
-    /// that nothing of this action was sent on. [`Self::RootMissing`] is not here: it is
+    /// [`ActionAnswer::Busy`] that travels to the sender — and the refusals this layer carries
+    /// defer exactly when the refusal inside them does. A dial's answers are decisions except the
+    /// two the pair's own policy retries: [`Refusal::Momentary`], which is this machine's record
+    /// fault and exactly what a retry passes, and [`Refusal::Lost`], a connection that ended
+    /// before the pair used it and that nothing of this action was sent on. [`Self::RootMissing`]
+    /// is not here: it is
     /// `Actions::open`'s refusal of a root that is not a directory. Everything else is a decision,
     /// [`Self::Untraced`] above all: an action that may have run cannot be run again under a new
     /// identifier.
@@ -1480,20 +1484,16 @@ impl ActionError {
     pub fn deferrable(&self) -> bool {
         match self {
             Self::Io { .. } | Self::Busy { .. } => true,
+            Self::Refused(refusal) => {
+                matches!(refusal, Refusal::Momentary { .. } | Refusal::Lost { .. })
+            }
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
-            Self::Connect(failure) => matches!(
-                failure,
-                ConnectFailure::Deferred { .. } | ConnectFailure::Ended { .. }
-            ),
             Self::Insecure { .. }
             | Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::RootMissing { .. }
-            | Self::NotPaired { .. }
-            | Self::Withdrawn { .. }
-            | Self::Closed { .. }
             | Self::Body { .. }
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
@@ -1528,25 +1528,10 @@ impl fmt::Display for ActionError {
                 "{}: the memory would be {bytes} bytes, more than {MAX_ACTIONS_BYTES}; it was not written",
                 path.display()
             ),
-            Self::NotPaired { peer } => write!(
-                f,
-                "no record says a person paired this machine with {}",
-                peer.fingerprint()
-            ),
-            Self::Withdrawn { peer } => write!(
-                f,
-                "this machine's trust in {} was withdrawn",
-                peer.fingerprint()
-            ),
-            Self::Closed { peer } => write!(
-                f,
-                "the pair with {} is closed on this machine until a person clears it",
-                peer.fingerprint()
-            ),
+            Self::Refused(refusal) => refusal.fmt(f),
             Self::Body { bytes, limit } => {
                 write!(f, "the body is {bytes} bytes, more than {limit}")
             }
-            Self::Connect(failure) => write!(f, "the action could not be sent: {failure}"),
             Self::NotSent { peer } => write!(
                 f,
                 "the action for {} may not have left this machine: no stream could be opened, or \
@@ -1592,15 +1577,12 @@ impl std::error::Error for ActionError {
             Self::Record(error) => Some(error),
             Self::Audit(error) => Some(error),
             Self::Rights(error) => Some(error),
-            Self::Connect(failure) => Some(failure),
             Self::Untraced { source, .. } => Some(source.as_ref()),
             Self::RootMissing { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
             | Self::TooLarge { .. }
-            | Self::NotPaired { .. }
-            | Self::Withdrawn { .. }
-            | Self::Closed { .. }
+            | Self::Refused(_)
             | Self::Body { .. }
             | Self::NotSent { .. }
             | Self::Unprepared { .. }

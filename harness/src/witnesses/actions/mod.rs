@@ -70,7 +70,8 @@ pub(crate) mod rights;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::peer::{
+use mahbot_peers::internals::peer::actions;
+use mahbot_peers::internals::peer::{
     ACTION_ID_BYTES, ActionAnswer, ActionId, ActionKind, Authority, Capability, Execution, Floor,
     MAX_RESULT_BYTES, Pair, Timestamp,
 };
@@ -179,19 +180,17 @@ pub(super) async fn request(
     id: ActionId,
     body: &[u8],
 ) -> Result<ActionAnswer, String> {
-    ready
-        .laptop_messages
-        .actions
-        .request(
-            &ready.laptop_managed.connections,
-            &ready.laptop_managed.endpoint,
-            &ready.main.peer_id(),
-            id,
-            ActionKind::COMMAND,
-            body,
-        )
-        .await
-        .map_err(|error| error.to_string())
+    actions::request(
+        &ready.laptop_messages.actions,
+        &ready.laptop_managed.connections,
+        &ready.laptop_managed.endpoint,
+        &ready.main.peer_id(),
+        id,
+        ActionKind::COMMAND,
+        body,
+    )
+    .await
+    .map_err(|error| error.to_string())
 }
 
 /// Offer one frame's bytes over `connection` and read the answer, so a case can send a frame

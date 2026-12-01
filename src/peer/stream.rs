@@ -132,15 +132,15 @@ pub(crate) async fn write_reply(
     }
 }
 
-/// Poll `first` and `second` together, returning the first result either produces.
+/// Poll `first` and `second` together, returning the first value either produces.
 ///
-/// The two services of a pair — the message offer loop and the stream reader — belong to one
-/// task and one caller, so one ending reaches whoever started them. A future that returns
-/// `Ok` ends the pair's service; both are infinite loops that return only a refusal.
-pub(crate) async fn either<F, S, T, E>(first: F, second: S) -> Result<T, E>
+/// The two services of a pair — the keeper and the stream reader — belong to one task and one
+/// caller, so one ending reaches whoever started them. Both are infinite loops that return only
+/// a decision.
+pub(crate) async fn either<F, S, T>(first: F, second: S) -> T
 where
-    F: Future<Output = Result<T, E>>,
-    S: Future<Output = Result<T, E>>,
+    F: Future<Output = T>,
+    S: Future<Output = T>,
 {
     let mut first = pin!(first);
     let mut second = pin!(second);

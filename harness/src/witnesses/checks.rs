@@ -55,6 +55,10 @@ where
 /// produce: a capability that carries one on this host is judged even when this host
 /// witnesses the state it describes, so a stale procedure cannot hide behind a passing
 /// case. Each entry carries its own text, so there is no id to type twice.
+///
+/// The names a procedure may not spell are read from the crate's own sources, so the scan is
+/// proved able to fail here: a text naming a closed method, a closed type and a closed module
+/// must be reported, and the same names in prose must not be.
 pub(crate) fn procedures_are_runnable() -> Result<(), String> {
     let recorded: Vec<(&'static str, &'static str)> = crate::inventory::capabilities()
         .into_iter()
@@ -85,6 +89,43 @@ pub(crate) fn procedures_are_runnable() -> Result<(), String> {
                     .join("; ")
             ));
         }
+    }
+    // The derived name scan, against a text that spells what a consumer cannot call. The names
+    // are the shapes the scan has to tell apart: a `pub(crate)` method on a public type, a
+    // method on a type of a closed module, and a closed module's own path.
+    let closed = "`Messages::open`, `Beacon::new`, `Rights::new`, `Presence::build`, \
+                  `Connections::disconnect`, `peer::connect`, `PeerId`, `Identity`, \
+                  `internals::peer::Connections`, `internals::peer::RecordStore`, `beacon::Beacon`";
+    let reported =
+        crate::inventory::private_names_in(closed).ok_or("the procedure scan cannot read src/")?;
+    for name in [
+        "Messages::open",
+        "Beacon::new",
+        "Rights::new",
+        "Presence::build",
+        "Connections::disconnect",
+        "peer::connect",
+        "PeerId",
+        "Identity",
+        "internals::peer::Connections",
+        "internals::peer::RecordStore",
+        "beacon::Beacon",
+    ] {
+        if !reported.iter().any(|held| held == name) {
+            return Err(format!(
+                "the procedure scan does not report `{name}`; it reported {reported:?}"
+            ));
+        }
+    }
+    // A name the published crate does expose is not reported: the scan answers to the crate's
+    // own sources rather than to a list of words that look internal.
+    let open = "`Rights::grant`, `Machine::peer`, `Refusal::person_can_help`, `chmod 600 it`";
+    let reported =
+        crate::inventory::private_names_in(open).ok_or("the procedure scan cannot read src/")?;
+    if !reported.is_empty() {
+        return Err(format!(
+            "the procedure scan reports the published names {reported:?}"
+        ));
     }
     Ok(())
 }

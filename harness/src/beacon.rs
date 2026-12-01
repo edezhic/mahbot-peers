@@ -15,10 +15,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mahbot_beacon::config::server_config;
-use mahbot_beacon::core::Registry;
+use mahbot_beacon::core::{Action, ConnectionId, Registry};
 use mahbot_beacon::server::{BeaconServer, DEFAULT_MAX_CONNECTIONS};
-use mahbot_peers::beacon::Beacon;
-use mahbot_peers::identity::{Fingerprint, Identity};
+use mahbot_peers::identity::{Fingerprint, Identity, PeerId};
+use mahbot_peers::internals::beacon::{Beacon, Request};
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig};
 use rustls::client::ResolvesClientCert;
 
@@ -55,22 +55,22 @@ pub(crate) fn client_config(
 ) -> Result<quinn::ClientConfig, String> {
     let trust = TrustSet::default();
     trust.insert(key);
-    let policy: Arc<dyn mahbot_peers::tls::PeerPolicy> = Arc::new(trust);
+    let policy: Arc<dyn mahbot_peers::internals::tls::PeerPolicy> = Arc::new(trust);
     let tls = match resolver {
-        Some(resolver) => mahbot_peers::tls::client_config_with_resolver(
+        Some(resolver) => mahbot_peers::internals::tls::client_config_with_resolver(
             &machine.identity,
             resolver,
             policy,
             alpn,
         ),
-        None => mahbot_peers::tls::client_config(&machine.identity, policy, alpn),
+        None => mahbot_peers::internals::tls::client_config(&machine.identity, policy, alpn),
     }
     .map_err(|error| error.to_string())?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))
         .map_err(|error| format!("{error:?}"))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     config.transport_config(Arc::new(
-        mahbot_peers::beacon::transport_config().map_err(|error| error.to_string())?,
+        mahbot_peers::internals::beacon::transport_config().map_err(|error| error.to_string())?,
     ));
     Ok(config)
 }
@@ -142,6 +142,34 @@ impl TestBeacon {
         )
     }
 
+    /// The connection the beacon holds `peer`'s registration on, or `None` when it holds none.
+    ///
+    /// A read of the beacon's memory, not a request: it asks the registry the question a lookup
+    /// asks and reads the connection number from the answer an introduction would be delivered
+    /// on. `now` is zero, so the lazy expiry sweep drops nothing; nothing is registered, pushed
+    /// or sent, and a probe for an unknown peer answers `None`.
+    #[must_use]
+    pub fn registration_connection(&self, peer: &PeerId) -> Option<u64> {
+        let registry = self.registry();
+        let mut registry = registry
+            .lock()
+            .expect("the beacon registry is not poisoned");
+        match registry.handle(
+            *peer,
+            ConnectionId(u64::MAX),
+            SocketAddr::from(([192, 0, 2, 1], 1)),
+            Duration::ZERO,
+            Request::Introduce {
+                to: *peer,
+                signature: [0u8; 64],
+                payload: Vec::new(),
+            },
+        ) {
+            Action::Deliver { connection, .. } => Some(connection.0),
+            Action::Reply(_) => None,
+        }
+    }
+
     /// A client for `machine`, on the endpoint the machine also uses for peers.
     pub fn client(&self, machine: &Machine) -> Result<Beacon, String> {
         let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
@@ -183,7 +211,7 @@ impl TestBeacon {
         self.stop();
         // The wait covers a killed beacon too: its connection tasks and transport
         // state go only when the idle timeout expires.
-        let steps = mahbot_peers::beacon::BEACON_IDLE_TIMEOUT.as_secs() / 5 + 2;
+        let steps = mahbot_peers::internals::beacon::BEACON_IDLE_TIMEOUT.as_secs() / 5 + 2;
         for _ in 0..steps {
             if Arc::strong_count(&self.socket) == 1 {
                 break;

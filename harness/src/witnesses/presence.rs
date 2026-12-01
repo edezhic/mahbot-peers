@@ -1,20 +1,18 @@
 //! Presence cases: one registration per machine, one reader, and where a ceremony's flights go.
 //!
-//! The beacon keeps one registration per peer and the latest wins, so the two sessions a
-//! machine used to hold — one for its presence, one for a ceremony — displaced each other. Each
-//! case here pins one consequence of that, or one rule of the single registration and its one
-//! reader that replaced it.
+//! The beacon keeps one registration per peer and the latest wins, so each case here pins one rule
+//! of the machine's single registration and its one reader: a machine registers once, a ceremony's
+//! flights ride that registration, and a request waits for it rather than opening a second one.
 
 use std::task::Poll;
 use std::time::Duration;
 
 use mahbot_beacon::core::REGISTRATION_TTL;
-use mahbot_peers::beacon::{BeaconError, Introduction, Request};
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::peer::pair::{self, Ceremony, Opening};
-use mahbot_peers::peer::{
-    ConnectFailure, Connections, MAX_HELD, MAX_PENDING, PAIR_FLIGHT_TIMEOUT, Presence,
-    RECOVERY_DIALS, Registration,
+use mahbot_peers::internals::beacon::{BeaconError, Introduction, Request};
+use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, PAIR_FLIGHT_TIMEOUT};
+use mahbot_peers::internals::peer::{
+    ConnectFailure, Connections, MAX_HELD, MAX_PENDING, RECOVERY_DIALS, Registration,
 };
 
 use crate::beacon::TestBeacon;
@@ -144,7 +142,7 @@ pub(crate) fn a_ceremony_leaves_the_registration_where_it_was() -> Result<(), St
                 other => {
                     return Err(format!(
                         "a peer looking {} up after a ceremony found {other:?}, not {address}",
-                        peer.fingerprint()
+                        peer
                     ));
                 }
             }
@@ -174,9 +172,8 @@ pub(crate) fn a_refresh_during_a_comparison_keeps_the_flight() -> Result<(), Str
     ))
 }
 
-/// A comparison that takes longer than the registration's own lifetime pairs, with no presence
-/// loop and no refresh by the caller: the machine's presence refreshes the registration while the
-/// people look.
+/// A comparison that takes longer than the registration's own lifetime pairs, with no loop of the
+/// case's own: the machine's presence refreshes the registration while the people look.
 pub(crate) fn a_comparison_outlives_the_registration_lifetime() -> Result<(), String> {
     block_on(pair_after(
         REGISTRATION_TTL + Duration::from_secs(30),
@@ -922,7 +919,7 @@ pub(crate) fn one_session_releases_every_waiting_request() -> Result<(), String>
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?.peer_id();
-        let presence = Presence::new(beacon.client(&machine)?);
+        let presence = mahbot_peers::internals::peer::presence::open(beacon.client(&machine)?);
         let first = Woken::default();
         let second = Woken::default();
         let mut one = std::pin::pin!(presence.lookup(&peer));
@@ -1077,10 +1074,10 @@ pub(crate) fn a_confirmation_is_not_held_for_a_later_ceremony() -> Result<(), St
 /// A request never dials the beacon: it rides the machine's registration, or waits for one until
 /// its own bound runs out.
 ///
-/// The keeper's episode is used up first, so its next dial is the slow re-check — a minute away,
-/// longer than any request's own bound. A request that dialled would then be the only thing
-/// putting datagrams on the wire to the beacon while it waits, and the trace is where that shows:
-/// nothing goes there, and the answer is the request's own bound running out.
+/// The registration loop's episode is used up first, so its next dial is the slow re-check — a
+/// minute away, longer than any request's own bound. A request that dialled would then be the only
+/// thing putting datagrams on the wire to the beacon while it waits, and the trace is where that
+/// shows: nothing goes there, and the answer is the request's own bound running out.
 pub(crate) fn a_request_never_dials_the_beacon() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1089,8 +1086,8 @@ pub(crate) fn a_request_never_dials_the_beacon() -> Result<(), String> {
         let presence = keep_findable(&sim, &beacon, &machine).await?;
         let peer = sim.machine().map_err(io_error)?.peer_id();
         beacon.stop();
-        // Let the keeper fail its dials until the episode is used up, so nothing of its own is due
-        // while the request waits.
+        // Let the registration loop fail its dials until the episode is used up, so nothing of its
+        // own is due while the request waits.
         within(&sim, Duration::from_secs(300), async {
             while !matches!(
                 presence.state(),
@@ -1217,16 +1214,16 @@ pub(crate) fn a_stale_confirmation_is_not_obeyed_in_a_claimed_slot() -> Result<(
     })
 }
 
-/// A presence dropped while the keeper waits out its slow re-check does not wait the re-check out:
-/// the endpoint handle the presence held is released, so the restart a product rebinds with
-/// succeeds inside its own budget.
+/// A presence dropped while the registration loop waits out its slow re-check does not wait the
+/// re-check out: the endpoint handle the presence held is released, so the restart a machine
+/// rebinds with succeeds inside its own budget.
 ///
-/// That wait is the longest one a presence takes, and a product that drops its presence during an
+/// That wait is the longest one a presence takes, and a machine that stops its presence during an
 /// outage must be able to rebind its socket then, not a minute later. The restart proves the
-/// keeper's wait ended; the reader's own wait is shorter than the restart budget, so this case
+/// loop's wait ended; the reader's own wait is shorter than the restart budget, so this case
 /// cannot tell whether it ended early or ran its period out. A dial already in flight is the one
-/// wait a drop does not cancel; the bound it is under is stated on `Presence`, where a product
-/// reads it, and a product that needs the socket sooner closes its own endpoint handle.
+/// wait a drop does not cancel; the bound it is under is stated on `Presence`, which the machine
+/// runner reads.
 pub(crate) fn a_dropped_presence_ends_the_slow_recheck() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1234,8 +1231,8 @@ pub(crate) fn a_dropped_presence_ends_the_slow_recheck() -> Result<(), String> {
         let mut machine = sim.machine().map_err(io_error)?;
         let presence = keep_findable(&sim, &beacon, &machine).await?;
         beacon.stop();
-        // The keeper notices the closed session and fails its dials until the episode is used up,
-        // where the wait that follows is the slow re-check.
+        // The registration loop notices the closed session and fails its dials until the episode is
+        // used up, where the wait that follows is the slow re-check.
         within(&sim, Duration::from_secs(300), async {
             while !matches!(
                 presence.state(),
@@ -1247,8 +1244,8 @@ pub(crate) fn a_dropped_presence_ends_the_slow_recheck() -> Result<(), String> {
         })
         .await??;
         drop(presence);
-        // A restart is the product's way of rebinding: it waits for the transport to let go of the
-        // socket, so it succeeds only if both of the dropped presence's tasks ended.
+        // A restart is how a machine rebinds: it waits for the transport to let go of the socket,
+        // so it succeeds only if both of the dropped presence's tasks ended.
         machine.restart().await.map(|_| ()).map_err(|error| {
             format!("a dropped presence kept the socket through the outage: {error}")
         })

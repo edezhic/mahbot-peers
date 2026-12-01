@@ -191,8 +191,8 @@ pub(crate) fn classify(payload: &[u8]) -> Payload {
 
 /// Whether a candidate that arrived from the peer may be dialled.
 ///
-/// Which sources are filtered at all is [`crate::peer::Connections::declares`]'s rule; this is
-/// where the network half of it is applied.
+/// This is the only filter: the caller's hint and the address the beacon observed are dialled as
+/// they stand.
 ///
 /// Refused unconditionally: loopback, link-local, multicast, the limited broadcast
 /// (`255.255.255.255`), unspecified, and this machine's own endpoints — the address of the socket
@@ -205,8 +205,8 @@ pub(crate) fn classify(payload: &[u8]) -> Payload {
 /// names it makes this machine dial itself, the transport refuses its own key, and the dial
 /// reports the failure.
 ///
-/// A private candidate is admitted only through a declaration, as
-/// [`crate::peer::Connections::declares`] states; what counts as the same block is this function's:
+/// A private candidate is admitted only through a declaration; what counts as the same block is
+/// this function's:
 /// the same /8 for 10/8, the same /12 for 172.16/12, the same /16 for 192.168/16, the same /10 for
 /// the carrier-shared 100.64/10, and the same /7 for fc00::/7. The block is the whole of the /8,
 /// /12, /16, /10 or /7 above, not a subnet of it, and that is the accepted cost of needing one

@@ -8,16 +8,17 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mahbot_peers::beacon::Introduction;
 use mahbot_peers::identity::PeerId;
+use mahbot_peers::internals::beacon::Introduction;
+use mahbot_peers::internals::identity::key_bytes;
+use mahbot_peers::internals::peer::MAX_LABEL_BYTES;
 #[cfg(unix)]
-use mahbot_peers::peer::Recovery;
-use mahbot_peers::peer::access::MAX_LABEL_BYTES;
-use mahbot_peers::peer::pair::{self, Ceremony, Opening, Outcome};
-use mahbot_peers::peer::{
+use mahbot_peers::internals::peer::Recovery;
+use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, Outcome};
+use mahbot_peers::internals::peer::{
     Authority, COMPARISON_SYMBOLS, Capability, Comparison, ConnectFailure, Connections, Limits,
     MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, Malformed, NotTrustedCause, Pair, Person, Presence,
-    RecordError, RecordStore, Rights, Timestamp,
+    RecordError, RecordStore, Timestamp,
 };
 
 use crate::beacon::TestBeacon;
@@ -195,14 +196,11 @@ fn held(beacon: &TestBeacon, expected: &[(PeerId, SocketAddr)]) -> Result<(), St
             Some((_, found)) => {
                 return Err(format!(
                     "the beacon holds {} at {found}, not at {address}",
-                    peer.fingerprint()
+                    peer
                 ));
             }
             None => {
-                return Err(format!(
-                    "the beacon holds no registration for {}",
-                    peer.fingerprint()
-                ));
+                return Err(format!("the beacon holds no registration for {}", peer));
             }
         }
     }
@@ -305,6 +303,12 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             .any(|window| window == record.fingerprint().as_bytes())
         {
             return Err("the record stores the fingerprint beside the key".to_owned());
+        }
+        if !bytes
+            .windows(key_bytes(&record.fingerprint()).len())
+            .any(|window| window == key_bytes(&record.fingerprint()))
+        {
+            return Err("the record does not store the 32-byte key".to_owned());
         }
         // The address codec the record and the ceremony share reads both families.
         let v6 = std::net::SocketAddr::from((
@@ -1357,7 +1361,7 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         let older = SocketAddr::from(([10, 0, 0, 13], 4113));
         let mut bytes = b"mahbot-peer-record".to_vec();
         bytes.push(1);
-        record_field(&mut bytes, 0x01, peer.peer_id().as_bytes());
+        record_field(&mut bytes, 0x01, key_bytes(&peer.peer_id()));
         record_field(&mut bytes, 0x03, &address_bytes(older));
         let mut list = vec![1];
         list.extend_from_slice(&address_bytes(older));
@@ -1450,7 +1454,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
             .machine()
             .map_err(io_error)?
             .peer_id();
-        let path = RecordStore::path_for(root.path(), &peer);
+        let path = mahbot_peers::peer::paths::record(root.path(), &peer);
         drop(store);
 
         type Case = (&'static str, Vec<u8>, fn(&Malformed) -> bool);
@@ -2008,7 +2012,7 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
             other => return Err(format!("a closed pair connected as {other:?}")),
         }
         // A person clears it on this machine, through the audited act.
-        Rights::new(left_store.clone(), left.audit()?)
+        mahbot_peers::internals::peer::rights::new(left_store.clone(), left.audit()?)
             .clear_attempt_lock(&right.peer_id(), person("egor")?, NOW)
             .map_err(|error| error.to_string())?;
         if left_store.is_closed(&right.peer_id()) {
@@ -2195,7 +2199,7 @@ pub(crate) fn pairing_rejects_a_replayed_flight() -> Result<(), String> {
         let (mut second_left, mut second_right) =
             drive_to_confirmation(&left, &right, false, false)?;
         match second_left.receive(&first_right_confirm) {
-            Err(mahbot_peers::peer::PairError::BindingMismatch) => {}
+            Err(mahbot_peers::internals::peer::PairError::BindingMismatch) => {}
             other => {
                 return Err(format!(
                     "a replayed confirmation was accepted by the initiator: {other:?}"
@@ -2203,7 +2207,7 @@ pub(crate) fn pairing_rejects_a_replayed_flight() -> Result<(), String> {
             }
         }
         match second_right.receive(&first_left_confirm) {
-            Err(mahbot_peers::peer::PairError::BindingMismatch) => {}
+            Err(mahbot_peers::internals::peer::PairError::BindingMismatch) => {}
             other => {
                 return Err(format!(
                     "a replayed confirmation was accepted by the responder: {other:?}"
@@ -2216,7 +2220,7 @@ pub(crate) fn pairing_rejects_a_replayed_flight() -> Result<(), String> {
             Ceremony::initiate(left.peer_id(), right.fingerprint(), Some(left.addr()), true)
                 .map_err(|error| error.to_string())?;
         match third_left.receive(&old_paired) {
-            Err(mahbot_peers::peer::PairError::BindingMismatch) => {}
+            Err(mahbot_peers::internals::peer::PairError::BindingMismatch) => {}
             other => {
                 return Err(format!(
                     "a replayed already-paired flight was accepted: {other:?}"
@@ -2234,7 +2238,7 @@ pub(crate) fn pairing_rejects_a_replayed_flight() -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
         match fresh_left.receive(&old_paired) {
-            Err(mahbot_peers::peer::PairError::NotPaired) => {}
+            Err(mahbot_peers::internals::peer::PairError::NotPaired) => {}
             other => {
                 return Err(format!(
                     "a machine holding no record accepted an already-paired claim: {other:?}"
@@ -2403,8 +2407,8 @@ pub(crate) fn pairing_simultaneous_start_keeps_one() -> Result<(), String> {
         } else {
             (right_role, left_role)
         };
-        if smaller != mahbot_peers::peer::Role::Initiator
-            || larger != mahbot_peers::peer::Role::Responder
+        if smaller != mahbot_peers::internals::peer::Role::Initiator
+            || larger != mahbot_peers::internals::peer::Role::Responder
         {
             return Err(format!(
                 "the smaller fingerprint did not win: smaller {smaller:?}, larger {larger:?}"
@@ -2850,7 +2854,7 @@ pub(crate) fn an_ending_without_a_term_is_not_a_record() -> Result<(), String> {
         let mut record = b"mahbot-peer-record".to_vec();
         record.push(1);
         record.extend_from_slice(&[0x01, 0x00, 0x20]);
-        record.extend_from_slice(peer.peer_id().as_bytes());
+        record.extend_from_slice(key_bytes(&peer.peer_id()));
         record.push(0x0a);
         record.extend_from_slice(
             &u16::try_from(body.len())
@@ -2896,7 +2900,7 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
             .storage()
             .read_record(&peer.peer_id())
             .map_err(io_error)?;
-        let cap = usize::try_from(mahbot_peers::peer::record::MAX_RECORD_BYTES)
+        let cap = usize::try_from(mahbot_peers::internals::peer::MAX_RECORD_BYTES)
             .expect("the cap fits usize");
         let pad = cap
             .saturating_sub(6)
@@ -2997,7 +3001,7 @@ pub(crate) fn the_record_holds_many_pairs_at_their_largest() -> Result<(), Strin
             }
         }
         let storage = machine.storage();
-        let cap = usize::try_from(mahbot_peers::peer::record::MAX_RECORD_BYTES)
+        let cap = usize::try_from(mahbot_peers::internals::peer::MAX_RECORD_BYTES)
             .expect("the cap fits usize");
         let bytes = storage.read_record(&peer.peer_id()).map_err(io_error)?;
         if bytes.len() > cap {
@@ -3041,7 +3045,7 @@ pub(crate) fn the_record_holds_many_pairs_at_their_largest() -> Result<(), Strin
         // largest a single right's body can be, still fits inside the cap.
         let ninth = label(&longest_assistant(ACCUMULATED_PAIRS - 1))?;
         let at = NOW.plus(Duration::from_secs(1));
-        Rights::new(reopened, machine.audit()?)
+        mahbot_peers::internals::peer::rights::new(reopened, machine.audit()?)
             .grant(
                 &Pair::new(peer.peer_id(), &ninth),
                 Capability::WRITE,
@@ -3118,10 +3122,11 @@ pub(crate) fn peer_record_drops_an_empty_attempt() -> Result<(), String> {
         }
         // A person's clear on a peer this machine remembers nothing about is refused
         // and creates nothing either.
-        let rights = Rights::new(store.clone(), machine.audit()?);
+        let rights = mahbot_peers::internals::peer::rights::new(store.clone(), machine.audit()?);
         match rights.clear_attempt_lock(&stranger.peer_id(), person("egor")?, NOW) {
-            Err(mahbot_peers::peer::RightsError::NotPaired { peer })
-                if peer == stranger.peer_id() => {}
+            Err(mahbot_peers::internals::peer::RightsError::Refused(
+                mahbot_peers::internals::peer::Refusal::NotPaired,
+            )) => {}
             other => return Err(format!("a clear on an unknown peer reads {other:?}")),
         }
         if store.get(&stranger.peer_id()).is_some() || exists()? {
@@ -3240,10 +3245,10 @@ pub(crate) fn pairing_tolerates_a_reordered_opening() -> Result<(), String> {
 pub(crate) fn pairing_abandoned_comparison_expires() -> Result<(), String> {
     struct NeverAnswers;
 
-    impl mahbot_peers::peer::Person for NeverAnswers {
+    impl mahbot_peers::internals::peer::Person for NeverAnswers {
         fn ask(
             &mut self,
-            _: mahbot_peers::peer::Comparison,
+            _: mahbot_peers::internals::peer::Comparison,
         ) -> impl std::future::Future<Output = bool> + Send {
             std::future::pending()
         }

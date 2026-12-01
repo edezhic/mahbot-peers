@@ -29,16 +29,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::net::TransportError;
-use mahbot_peers::peer::RecordStore;
-use mahbot_peers::tls::PeerPolicy;
+use mahbot_peers::internals::net::{self, TransportError};
+use mahbot_peers::internals::peer::RecordStore;
+use mahbot_peers::internals::tls::PeerPolicy;
 use quinn::{Connection, Endpoint, Incoming};
 
 use crate::machine::Machine;
 
 /// The name rustls is given for a connection, from the library, so the rig and the
 /// crate cannot name the same service differently.
-pub const SERVER_NAME: &str = mahbot_peers::net::SERVER_NAME;
+pub const SERVER_NAME: &str = mahbot_peers::internals::net::SERVER_NAME;
 
 /// The fingerprints one machine trusts.
 #[derive(Debug, Default)]
@@ -141,7 +141,8 @@ impl Machine {
             trust: Arc::clone(&self.trust),
             records: self.records.clone(),
         });
-        let endpoint = self.transport.endpoint(
+        let endpoint = net::endpoint(
+            &self.transport,
             Arc::clone(&self.socket) as Arc<dyn quinn::AsyncUdpSocket>,
             self.clock.runtime(),
             &self.identity,

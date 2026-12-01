@@ -8,13 +8,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::peer::{
+use mahbot_peers::internals::net::TransportError;
+use mahbot_peers::internals::peer::actions;
+use mahbot_peers::internals::peer::{
     ADDRESS_FRESH, ActionError, ActionId, ActionKind, ConnectFailure, Connections, KEEPER_SETTLE,
-    ManagerError, Moment, NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP,
-    RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore, Recovery, Registration, Rights, Started,
+    Moment, NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP,
+    RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Started,
     StopCause, TRUST_POLL, Timestamp, VANISH_BOUND, Vanish,
 };
-use mahbot_peers::tls::PeerPolicy;
+use mahbot_peers::internals::tls::PeerPolicy;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
@@ -75,6 +77,15 @@ impl Managed {
                 &machine.transport,
             )
             .map_err(|error| error.to_string())?,
+        );
+        // The same rights the seam attaches, so a claim for a paired peer issues the default
+        // here too: the rig's manager behaves like the product's.
+        mahbot_peers::internals::peer::connect::attach_rights(
+            &connections,
+            Arc::new(mahbot_peers::internals::peer::rights::new(
+                store.clone(),
+                machine.audit().map_err(|error| error.to_string())?,
+            )),
         );
         // One accept loop: it hands each incoming connection to a task of its own, so a
         // stalled handshake never blocks the next accept.
@@ -449,7 +460,7 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let store = machine.records();
         for idle in [KEEPER_SETTLE, KEEPER_SETTLE - Duration::from_secs(1)] {
-            let transport = mahbot_peers::net::Transport {
+            let transport = mahbot_peers::internals::net::Transport {
                 idle_timeout: idle,
                 keep_alive: None,
             };
@@ -461,7 +472,9 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
                 sim.clock().runtime(),
                 &transport,
             ) {
-                Err(ManagerError::IdleTimeoutTooShort { idle_timeout }) if idle_timeout == idle => {
+                Err(TransportError::IdleTimeoutTooShort { idle_timeout })
+                    if idle_timeout == idle =>
+                {
                     continue;
                 }
                 Err(error) => {
@@ -480,7 +493,7 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
         // closed and re-dialled on every timeout.
         let idle = KEEPER_SETTLE + Duration::from_secs(1);
         for keep_alive in [idle, idle + Duration::from_secs(1)] {
-            let transport = mahbot_peers::net::Transport {
+            let transport = mahbot_peers::internals::net::Transport {
                 idle_timeout: idle,
                 keep_alive: Some(keep_alive),
             };
@@ -492,7 +505,7 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
                 sim.clock().runtime(),
                 &transport,
             ) {
-                Err(ManagerError::KeepAliveNotBelowIdle {
+                Err(TransportError::KeepAliveNotBelowIdle {
                     keep_alive: reported,
                     idle_timeout: reported_idle,
                 }) if reported == keep_alive && reported_idle == idle => continue,
@@ -509,7 +522,7 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
                 }
             }
         }
-        let transport = mahbot_peers::net::Transport {
+        let transport = mahbot_peers::internals::net::Transport {
             idle_timeout: idle,
             keep_alive: Some(idle - Duration::from_secs(1)),
         };
@@ -768,7 +781,7 @@ pub(crate) fn tie_break_closes_the_dropped_connection() -> Result<(), String> {
         // small side adopts it and drops it as the tie-break says.
         let connecting = managed_large
             .endpoint
-            .connect(small.addr(), mahbot_peers::net::SERVER_NAME)
+            .connect(small.addr(), mahbot_peers::internals::net::SERVER_NAME)
             .map_err(|error| error.to_string())?;
         let dropped = within(&sim, Duration::from_secs(60), connecting)
             .await?
@@ -1288,7 +1301,7 @@ pub(crate) fn closed_pair_is_not_trusted() -> Result<(), String> {
             return Err("the transport completed a handshake with a closed pair".to_owned());
         }
         // A person's clear on this machine reopens it, through the audited act.
-        Rights::new(left_store.clone(), left.audit()?)
+        mahbot_peers::internals::peer::rights::new(left_store.clone(), left.audit()?)
             .clear_attempt_lock(&right.peer_id(), person("egor")?, NOW)
             .map_err(|error| error.to_string())?;
         if !left_store.trusts(&right.fingerprint()) {
@@ -1532,7 +1545,10 @@ async fn measured_bound(sim: &Sim, connections: &Connections) -> Result<Duration
 pub(crate) fn quiet_pair_stays_connected() -> Result<(), String> {
     // The manager refuses a keep-alive that is not below the timeout; that the
     // default has one at all is this case's own assertion.
-    if mahbot_peers::net::Transport::default().keep_alive.is_none() {
+    if mahbot_peers::internals::net::Transport::default()
+        .keep_alive
+        .is_none()
+    {
         return Err("the default transport has no keep-alive".to_owned());
     }
     block_on(async {
@@ -1553,7 +1569,7 @@ pub(crate) fn quiet_pair_stays_connected() -> Result<(), String> {
         // Twice the idle timeout with nothing to carry: only the keep-alive keeps
         // this connection.
         sim.clock()
-            .advance(mahbot_peers::net::DEFAULT_IDLE_TIMEOUT * 2)
+            .advance(mahbot_peers::internals::net::DEFAULT_IDLE_TIMEOUT * 2)
             .await;
         tokio::task::yield_now().await;
         let live = managed_left
@@ -3526,10 +3542,10 @@ pub(crate) fn a_burst_of_stalled_handshakes_is_accepted() -> Result<(), String> 
             sim.link().silence(stranger.addr());
             let policy = TrustSet::default();
             policy.insert(left.fingerprint());
-            let tls = mahbot_peers::tls::client_config(
+            let tls = mahbot_peers::internals::tls::client_config(
                 &stranger.identity,
                 Arc::new(policy),
-                mahbot_peers::tls::ALPN,
+                mahbot_peers::internals::tls::ALPN,
             )
             .map_err(|error| error.to_string())?;
             let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))
@@ -3537,7 +3553,11 @@ pub(crate) fn a_burst_of_stalled_handshakes_is_accepted() -> Result<(), String> 
             let config = quinn::ClientConfig::new(Arc::new(crypto));
             let endpoint = stranger.endpoint().map_err(|error| error.to_string())?;
             let connecting = endpoint
-                .connect_with(config, left.addr(), mahbot_peers::net::SERVER_NAME)
+                .connect_with(
+                    config,
+                    left.addr(),
+                    mahbot_peers::internals::net::SERVER_NAME,
+                )
                 .map_err(|error| error.to_string())?;
             stalled.push(connecting);
             strangers.push(stranger);
@@ -4246,20 +4266,18 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
         // "nothing was ready".
         let messaging = crate::messages::Messaging::open(&sim, &left, Arc::new(NoFloor))
             .map_err(|error| error.to_string())?;
-        let asked = messaging
-            .actions
-            .request(
-                &connections,
-                &endpoint,
-                &right.peer_id(),
-                ActionId::from_bytes([7u8; 16]),
-                ActionKind::COMMAND,
-                b"a command",
-            )
-            .await;
+        let asked = actions::request(
+            &messaging.actions,
+            &connections,
+            &endpoint,
+            &right.peer_id(),
+            ActionId::from_bytes([7u8; 16]),
+            ActionKind::COMMAND,
+            b"a command",
+        )
+        .await;
         match asked {
-            Err(ActionError::Connect(ConnectFailure::Nowhere { peer }))
-                if peer == right.fingerprint() => {}
+            Err(ActionError::Refused(Refusal::Nowhere)) => {}
             other => {
                 return Err(format!(
                     "an action to a pair with nowhere to dial was answered `{other:?}`, not the \
@@ -5082,7 +5100,7 @@ pub(crate) fn presence_returns_after_the_beacon_restarts() -> Result<(), String>
         let sim = Sim::new().map_err(io_error)?;
         let mut beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
-        let presence = Presence::new(beacon.client(&machine)?);
+        let presence = mahbot_peers::internals::peer::presence::open(beacon.client(&machine)?);
         // The registration is made before anything is taken away.
         drive_until(&sim, Duration::from_secs(120), || {
             let held = beacon
@@ -6601,9 +6619,9 @@ fn registered_at(beacon: &TestBeacon, peer: &PeerId) -> Result<SocketAddr, Strin
 /// episode is a fresh one.
 ///
 /// A pair with a keeper running keeps its entry, and so does a pair the case is reading: asking
-/// about a pair is what keeps it. The walk that releases the pair is the keeper's own round,
-/// because a keeper is the one thing a product is told to run for every pair: nothing else the
-/// product calls is needed for the bound.
+/// about a pair is what keeps it. The walk that releases the pair is the keeper's own round:
+/// the peer runner a product runs for every pair owns that keeper, and nothing else the product
+/// calls is needed for the bound.
 pub(crate) fn a_pair_nothing_asks_about_is_released() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -6644,8 +6662,8 @@ pub(crate) fn a_pair_nothing_asks_about_is_released() -> Result<(), String> {
         sim.clock().advance(RECOVERY_FORGET).await;
         // The next ask walks the maps and releases it: the dead connection and the episode are
         // gone. The ask is about another peer, because a pair that is being asked about is one the
-        // walk keeps. It is a keeper round, because the keeper is the one thing a product is told
-        // to run for every pair: a product that runs nothing else is still bounded. The walk is
+        // walk keeps. It is a keeper round, and the peer runner a product runs for every pair
+        // owns it: a product that runs nothing else is still bounded. The walk is
         // rate-limited to one per `TRUST_POLL`, and this read happens at the instant the keeper's
         // own walk ran, so the read cannot perform one and what it answers is what the keeper left.
         let bystander = sim.machine().map_err(io_error)?;

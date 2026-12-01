@@ -9,7 +9,7 @@
 //!
 //! # What a refusal says
 //!
-//! A refusal is a [`KeyFileError`](crate::identity::keyfile::KeyFileError). An insecure
+//! A refusal is a [`crate::identity::KeyFileError`]. An insecure
 //! file's message prints the path, then `is not private:`, then the fact, then, where
 //! the rule appends one, a command with the same path, quoted for the shell that
 //! platform's tool takes. The command is therefore runnable as printed, and names the
@@ -148,7 +148,7 @@ mod windows;
 /// so in its own documentation; [`Self::Symlink`], [`Self::NotRegular`] and
 /// [`Self::AccessList`] are produced by more than one. `Display` prints the fact
 /// alone; the command that repairs it is built when the message is printed, because it
-/// needs the path, and [`crate::identity::keyfile::KeyFileError`] prints the two
+/// needs the path, and [`crate::identity::KeyFileError`] prints the two
 /// together — the table in the module documentation is the exact wording of both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Insecurity {
@@ -382,7 +382,7 @@ fn account(uid: u32) -> String {
     format!("`{uid}`")
 }
 
-/// The fact alone. [`crate::identity::keyfile::KeyFileError`] prints the path and,
+/// The fact alone. [`crate::identity::KeyFileError`] prints the path and,
 /// when the cause has one, the command: a command without the path it applies to is
 /// not a command an operator can run.
 impl fmt::Display for Insecurity {

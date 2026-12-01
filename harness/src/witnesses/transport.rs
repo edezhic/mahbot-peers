@@ -5,8 +5,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::net::{DEFAULT_IDLE_TIMEOUT, Transport, TransportError};
-use mahbot_peers::tls::{ALPN, PeerPolicy};
+use mahbot_peers::internals::net::{self, DEFAULT_IDLE_TIMEOUT, Transport, TransportError};
+use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
 use quinn::AsyncUdpSocket;
 
 use crate::clock::{DRIVE_YIELDS, block_on};
@@ -24,14 +24,14 @@ pub(crate) fn endpoint_from_injected_seams() -> Result<(), String> {
         let sim = Sim::new().map_err(io_error)?;
         let socket = sim.link().attach_next();
         let addr = socket.addr();
-        let endpoint = Transport::default()
-            .endpoint(
-                Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,
-                sim.clock().runtime(),
-                &crate::root::detached_identity().map_err(io_error)?,
-                Arc::new(TrustSet::default()),
-            )
-            .map_err(|error| error.to_string())?;
+        let endpoint = net::endpoint(
+            &Transport::default(),
+            Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,
+            sim.clock().runtime(),
+            &crate::root::detached_identity().map_err(io_error)?,
+            Arc::new(TrustSet::default()),
+        )
+        .map_err(|error| error.to_string())?;
         let local = endpoint.local_addr().map_err(|error| error.to_string())?;
         if local != addr {
             return Err(format!(
@@ -53,7 +53,8 @@ pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
             idle_timeout: Duration::MAX,
             keep_alive: None,
         };
-        match transport.endpoint(
+        match net::endpoint(
+            &transport,
             Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,
             sim.clock().runtime(),
             &crate::root::detached_identity().map_err(io_error)?,
@@ -391,13 +392,17 @@ pub(crate) fn alpn_mismatch_is_refused() -> Result<(), String> {
         // Both of the library's configurations offer the crate's protocol and
         // nothing else.
         let policy: Arc<dyn PeerPolicy> = Arc::new(TrustSet::default());
-        let client_alpn =
-            mahbot_peers::tls::client_config(&client.identity, Arc::clone(&policy), ALPN)
+        let client_alpn = mahbot_peers::internals::tls::client_config(
+            &client.identity,
+            Arc::clone(&policy),
+            ALPN,
+        )
+        .map_err(|error| error.to_string())?
+        .alpn_protocols;
+        let server_alpn =
+            mahbot_peers::internals::tls::server_config(&server.identity, policy, ALPN)
                 .map_err(|error| error.to_string())?
                 .alpn_protocols;
-        let server_alpn = mahbot_peers::tls::server_config(&server.identity, policy, ALPN)
-            .map_err(|error| error.to_string())?
-            .alpn_protocols;
         for (side, alpn) in [("client", client_alpn), ("server", server_alpn)] {
             if alpn != vec![ALPN.to_vec()] {
                 return Err(format!(
@@ -436,8 +441,8 @@ pub(crate) fn closed_custom_endpoint_is_reported() -> Result<(), String> {
 /// A peer that presents this machine's own key is refused for being a copy, and
 /// the reason is not the one an untrusted stranger gets.
 pub(crate) fn own_identity_is_refused() -> Result<(), String> {
-    use mahbot_peers::net::refusal;
-    use mahbot_peers::tls::Refusal;
+    use mahbot_peers::internals::net::refusal;
+    use mahbot_peers::internals::tls::Refusal;
 
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -611,8 +616,12 @@ pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String>
         let sim = Sim::new().map_err(io_error)?;
         let (client, server) = sim.trusting_pair().map_err(io_error)?;
         let policy: Arc<dyn PeerPolicy> = Arc::new(TrustSet::default());
-        let client = mahbot_peers::tls::client_config(&client.identity, Arc::clone(&policy), ALPN)
-            .map_err(|error| error.to_string())?;
+        let client = mahbot_peers::internals::tls::client_config(
+            &client.identity,
+            Arc::clone(&policy),
+            ALPN,
+        )
+        .map_err(|error| error.to_string())?;
         let disabled = format!("{:?}", rustls::client::Resumption::disabled());
         // The comparison must be able to tell the two apart: if a future rustls rendered
         // the setting opaquely, both sides would read alike and the check would pass
@@ -629,7 +638,7 @@ pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String>
                 client.resumption
             ));
         }
-        let server = mahbot_peers::tls::server_config(&server.identity, policy, ALPN)
+        let server = mahbot_peers::internals::tls::server_config(&server.identity, policy, ALPN)
             .map_err(|error| error.to_string())?;
         if server.send_tls13_tickets != 0 {
             return Err(format!(

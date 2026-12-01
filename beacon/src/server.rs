@@ -21,10 +21,10 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mahbot_peers::beacon::timeout;
-use mahbot_peers::beacon::wire;
-use mahbot_peers::beacon::{BeaconError, Frame, Refusal, Request, Response};
 use mahbot_peers::identity::{Fingerprint, PeerId};
+use mahbot_peers::internals::beacon::timeout;
+use mahbot_peers::internals::beacon::wire;
+use mahbot_peers::internals::beacon::{BeaconError, Frame, Refusal, Request, Response};
 use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 use rustls::pki_types::CertificateDer;
 
@@ -303,7 +303,7 @@ fn caller_of(connection: &Connection) -> Option<PeerId> {
     let identity = connection.peer_identity()?;
     let certificates = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
     let spki = certificates.first()?;
-    Fingerprint::from_spki(spki.as_ref()).map(|fingerprint| fingerprint.peer_id())
+    Fingerprint::from_spki(spki.as_ref())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

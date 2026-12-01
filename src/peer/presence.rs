@@ -10,15 +10,17 @@
 //!
 //! # The registration keeps itself alive
 //!
-//! [`Presence::new`] starts the two tasks below on the runtime the caller handed the endpoint,
-//! and they run for as long as the `Presence` exists. Dropping it ends both. A dial already in
-//! flight is the one thing a drop does not cancel — it finishes first, within
-//! [`BEACON_REQUEST_TIMEOUT`], and the endpoint handle that task carries goes with it. A product
-//! that must have the socket back before that drops the presence and then closes and drops its own
-//! endpoint handle: the connection and the dial end with it, both tasks finish, and the socket
-//! goes. The beacon forgets the registration when the connection goes. Nothing else starts, stops
-//! or refreshes it, so a product that pairs and runs no presence loop is still registered, and a
-//! person comparing six symbols cannot lose the registration they are comparing under.
+//! `Presence::build` makes one and `Presence::start` starts the two tasks below on the runtime the
+//! caller handed the endpoint, and they run until the run is stopped or until the machine runner's
+//! future ends. A later start is a new run, and the tasks of the run before it return at their next
+//! check rather than registering beside it. A dial already in flight when a run stops is not
+//! cancelled — it finishes first, within [`BEACON_REQUEST_TIMEOUT`], and the endpoint handle that
+//! task carries goes with it — and the session it produces is closed unregistered instead of being
+//! installed. Dropping the machine closes the endpoint, so the connection and the dial end with it
+//! and both tasks finish; the socket is the caller's, and it may keep its own handle to it. The
+//! beacon forgets the registration when the connection goes. Nothing else starts, stops or
+//! refreshes it, so a machine whose runner is not running is not registered, and a person
+//! comparing six symbols cannot lose the registration they are comparing under.
 //!
 //! The beacon forgets a registration when its lifetime passes, so the machine re-registers at a
 //! third of the lifetime it was answered with — comfortably before the registration expires and
@@ -34,14 +36,16 @@
 //! so a peer dials an address this machine vouched for. A renewal is the same round on a new
 //! session rather than a refresh on the old one: the beacon observes a machine's address on the
 //! connection it is asked over, so a refresh would report the old address. [`Presence::renew`]
-//! closes the session, which ends the loop's wait and makes it dial, and the cached appearance
-//! goes with it.
+//! moves the registration attempt, closes the session it held and drops the cached appearance in
+//! one step, so nothing belonging to the attempt before it — a dial still in flight, a session it
+//! opened, the address observed on it — is installed, registered on or kept: the session such a
+//! dial produces is closed unregistered, and the next round dials for the attempt that replaced it.
 //!
 //! No request dials. [`Presence::lookup`], [`Presence::observed_address`] and
 //! [`Presence::introduce`] ride the machine's registration, and a request that finds no session
 //! waits for one until its own bound — [`BEACON_REQUEST_TIMEOUT`] — runs out, and then answers
 //! [`BeaconError::Unavailable`] rather than opening a session of its own: the retry cadence is the
-//! keeper's, so a caller that asks again and again does not become it.
+//! registration loop's, so a caller that asks again and again does not become it.
 //!
 //! # One reader, and where a payload goes
 //!
@@ -91,15 +95,15 @@
 //! because its sender waits for as long as the peer's person compares the same string — the
 //! attempt's own lifetime, which the ceremony that claimed the peer bounds.
 //!
-//! A session a product opens for itself is not prevented from registering, and it would displace
-//! the machine's registration: the crate cannot hold one registration per machine without
-//! process-global state, which it does not have. The shape it offers is this type — build one
-//! per machine, and reach the beacon through it.
+//! A second presence over the same machine is not prevented from registering, and it would
+//! displace the machine's registration: the crate cannot hold one registration per machine without
+//! process-global state, which it does not have. The shape it offers is this type — one per
+//! machine, built and started by the machine runner, and reached only through it.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
@@ -116,7 +120,7 @@ use crate::peer::traverse::{self, Candidates};
 ///
 /// A list is worth what the moment it arrived is worth: the peer's mapping can move, so a list
 /// older than this is treated as absent and a caller that needs one waits for a fresh one. A
-/// minute is longer than any punch window and shorter than a registration's life, which is what
+/// minute is longer than any punch window and shorter than a registration's lifetime, which is what
 /// keeps a stale list from being dialled in place of the peer's current addresses.
 const COORDINATION_FRESH: Duration = Duration::from_secs(60);
 
@@ -150,22 +154,28 @@ pub const MAX_PENDING: usize = 4;
 /// Not durable: a restart registers again, which is the same answer a stored state would give and
 /// one fewer thing that can be wrong on disk. The moment is the injected runtime's, and
 /// [`Display`](fmt::Display) says what the state is rather than when, because an `Instant` has no
-/// rendering of its own.
+/// rendering of its own. The state is the attempt in progress's own answer, so it is true at the
+/// instant it is read, a renewal in flight included: nothing of an attempt that has been
+/// superseded can be written over it.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Registration {
-    /// No answer has come back yet: the presence has not finished its first connect-and-register.
-    /// It leaves this state for [`Self::Registered`] or [`Self::Unreachable`] when a dial answers.
+    /// Nothing is registered: the presence is not running, or it has not finished its first
+    /// connect-and-register. A runner that ended leaves it here, so a machine nothing is
+    /// accepting for is not shown as registered. It leaves this state for [`Self::Registered`]
+    /// or [`Self::Unreachable`] when a dial answers.
     Idle,
-    /// The last round registered on a session that was open then, and the keeper refreshes that
-    /// registration before the beacon forgets it — it starts the next round at a third of the
-    /// answered lifetime. A beacon that restarted, or lost the registration, is not visible here
-    /// until that round answers.
+    /// The attempt in progress registered on a session that was open then, and the registration
+    /// loop refreshes it before the beacon forgets it — it starts the next round at a third of the
+    /// answered lifetime. A beacon that restarted, or lost the registration, is not
+    /// visible here until that round answers.
     Registered,
-    /// The session was closed on purpose — [`Presence::renew`], which is the product's news that
-    /// this machine's network moved — and a fresh registration is on its way. Nothing is
-    /// registered at this instant, so [`Self::Registered`] is not the answer: the state a person
-    /// is shown is true when it is read, in flight included.
+    /// A registration is on its way, after the product reported that this machine's network moved.
+    /// The session the attempt before it held is closed if there was one — the beacon observes a
+    /// machine's address on the connection it is asked over, and the old address is the one the
+    /// change may have invalidated — and so is every session a dial of that attempt produces. A
+    /// fresh attempt that cannot reach the beacon replaces it with [`Self::Unreachable`], which
+    /// names the next try.
     Renewing,
     /// The beacon could not be reached or would not take the registration. `dials` is how many
     /// of this episode have failed and `last` is what the beacon or the transport said. Once the
@@ -175,9 +185,10 @@ pub enum Registration {
         /// When the wait after the failure ended. While the next try is in flight it is in the
         /// past, so it names the moment this machine started trying again.
         retry_at: Instant,
-        /// How many dials this episode has made, at most [`RECOVERY_DIALS`].
+        /// How many dials this episode has made, at most `RECOVERY_DIALS`.
         dials: u32,
-        /// What the last one met.
+        /// What the last one met, in the beacon's or the transport's own words — the far side's,
+        /// shown to a person and never a decision this crate makes from.
         last: String,
     },
 }
@@ -185,7 +196,7 @@ pub enum Registration {
 impl fmt::Display for Registration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Idle => f.write_str("no answer from the beacon yet"),
+            Self::Idle => f.write_str("not registered with the beacon"),
             Self::Registered => f.write_str("registered with the beacon"),
             Self::Renewing => f.write_str("registering again after this machine's network changed"),
             Self::Unreachable { dials, last, .. } => {
@@ -205,10 +216,11 @@ impl fmt::Display for Registration {
 
 /// One machine's registration at the beacon, and the one reader of what it pushes.
 ///
-/// Build one per machine and keep it: it starts its own tasks, registers at once and registers
-/// again before the beacon forgets it, for as long as the `Presence` exists. The endpoint the
-/// [`Beacon`] was built over is the machine's, so the address the beacon observes is the one peers
-/// can dial.
+/// One per machine, built by the machine's own constructor: `Presence::build` makes it and
+/// `Presence::start` starts its two tasks, which register at once and register again before the
+/// beacon forgets them, until the run is stopped. The machine runner starts it from its run
+/// future, so a machine that is not running is not findable. The endpoint the [`Beacon`] was built
+/// over is the machine's, so the address the beacon observes is the one peers can dial.
 pub struct Presence {
     inner: Arc<Inner>,
 }
@@ -223,45 +235,65 @@ impl fmt::Debug for Presence {
 }
 
 impl Presence {
-    /// Keep this machine registered from now on, on the runtime the endpoint runs on.
+    /// Build a presence that is not registering yet.
     ///
-    /// # Panics
-    ///
-    /// If the runtime cannot spawn a task — `quinn::TokioRuntime` does when it is called outside
-    /// a Tokio runtime.
+    /// The machine runner builds its own this way and starts it from its run future, so a machine
+    /// that is not running is not findable at the beacon. The rig's direct use starts it at once,
+    /// through its own `open` in `internals`.
     #[must_use]
-    pub fn new(beacon: Beacon) -> Self {
-        let inner = Arc::new(Inner {
-            beacon,
-            state: Mutex::new(Registration::Idle),
-            live: Mutex::new(None),
-            observed: Mutex::new(None),
-            mail: Mutex::new(Mail::default()),
-            changed: Gate::default(),
-            coord: Mutex::new(HashMap::new()),
-            coord_changed: Gate::default(),
-            next_coord: AtomicU64::new(1),
-            stopped: AtomicBool::new(false),
-            next_id: AtomicU64::new(0),
-        });
-        let runtime = inner.runtime();
-        runtime.spawn(Box::pin(keep(Arc::clone(&inner))));
-        runtime.spawn(Box::pin(read(Arc::clone(&inner))));
-        Self { inner }
+    pub(crate) fn build(beacon: Beacon) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                beacon,
+                attempt: Mutex::new(None),
+                next_serial: AtomicU64::new(1),
+                mail: Mutex::new(Mail::default()),
+                changed: Gate::default(),
+                coord: Mutex::new(HashMap::new()),
+                coord_changed: Gate::default(),
+                next_coord: AtomicU64::new(1),
+                next_id: AtomicU64::new(0),
+            }),
+        }
+    }
+
+    /// Start registering and reading, and answer the run's id.
+    ///
+    /// The machine runner calls this when it starts and stops the run with that id when its
+    /// future ends, so a machine that is not running is not findable at the beacon. Starting again
+    /// is a new run: the tasks of the previous run compare the id they were started with and
+    /// return at their next check, so two runs never register beside each other.
+    pub(crate) fn start(&self) -> u64 {
+        let run = self.inner.start();
+        let runtime = self.inner.runtime();
+        runtime.spawn(Box::pin(keep(Arc::clone(&self.inner), run)));
+        runtime.spawn(Box::pin(read(Arc::clone(&self.inner), run)));
+        run
     }
 
     /// How this machine's registration stands now.
     ///
-    /// This is where a product reads a beacon outage: a ceremony that waits to be called keeps
-    /// waiting for as long as its person might still start, so the state — not the ceremony's
-    /// failure — is what says this machine cannot be reached by the other side at all.
+    /// The machine runner reports it as [`crate::peer::MachineState::registration`], which is where
+    /// a product reads a beacon outage: a ceremony that waits to be called keeps waiting for as
+    /// long as its person might still start, so the state — not the ceremony's failure — is what
+    /// says this machine cannot be reached by the other side at all.
     #[must_use]
     pub fn state(&self) -> Registration {
-        self.inner
-            .state
-            .lock()
-            .expect("the registration is not poisoned")
-            .clone()
+        self.inner.state()
+    }
+
+    /// Stop the run `run` names, unless a later run has replaced it.
+    ///
+    /// The machine runner calls this when its future ends, so a machine that is no longer
+    /// accepting connections is not left looking findable at the beacon. A run that started in
+    /// between is not this one's to stop.
+    pub(crate) fn stop(&self, run: u64) {
+        self.inner.stop(run);
+    }
+
+    /// Stop whatever run is in progress: the machine handle is gone, and nothing registers for it.
+    pub(crate) fn halt(&self) {
+        self.inner.halt();
     }
 
     /// The runtime that measures every bound of this presence, so a caller can wait on it — the
@@ -304,29 +336,30 @@ impl Presence {
     /// machine has since closed may be exactly the one that stopped working.
     #[must_use]
     pub(crate) fn last_observed(&self) -> Option<SocketAddr> {
-        *self
-            .inner
-            .observed
-            .lock()
-            .expect("the observed address is not poisoned")
+        self.inner.last_observed()
     }
 
     /// Register again now, on a fresh session.
     ///
     /// The beacon observes a machine's address on the connection it is asked over, so a refresh on
-    /// the old session would report the old address: this closes the session and lets the
-    /// registration loop dial a new one. The cached appearance is dropped with it, and it is
+    /// the old session would report the old address: this closes the session, if one is open, and
+    /// lets the registration loop dial a new one. The cached appearance is dropped with it, and it is
     /// dropped rather than kept as a hint: the address the beacon observed on the closed session is
     /// the one a network change may have invalidated, so offering it to a peer would vouch for an
     /// address this machine no longer stands behind. The next registration's answer is what the
     /// candidate list then opens with.
     ///
-    /// The reported state moves to [`Registration::Renewing`] before the session goes: a product
-    /// showing [`Self::state`] at this instant must not be told the machine is registered when
-    /// nothing is, and the fresh registration may be some time coming.
+    /// The state, the session and the cached address move together in one step: the state becomes
+    /// [`Registration::Renewing`] as the session goes, so a person shown this state at this instant
+    /// is not told the machine is registered when nothing is, and the fresh registration may be
+    /// some time coming. Everything the attempt before this call is still doing is superseded with
+    /// it — a dial in flight produces a session this call's successor refuses to install and
+    /// closes, a registration round in flight writes nothing, and an address observed on the
+    /// closed session is not put back — so nothing of the old attempt survives the change. An
+    /// outage the fresh attempt then meets is reported as [`Registration::Unreachable`], with the
+    /// moment of the next try.
     pub fn renew(&self) {
-        self.inner.set(Registration::Renewing);
-        self.inner.clear_session(b"this machine's network changed");
+        self.inner.renew();
     }
 
     /// Hand `payload` to `to` on the machine's registration, signed by this machine's key.
@@ -465,7 +498,7 @@ impl Presence {
 
 impl Drop for Presence {
     fn drop(&mut self) {
-        self.inner.stop();
+        self.inner.halt();
     }
 }
 
@@ -526,12 +559,12 @@ impl Drop for Flights<'_> {
 /// What the two tasks, the handles and the requests share.
 struct Inner {
     beacon: Beacon,
-    state: Mutex<Registration>,
-    /// The live session, once a dial has answered and until it is found closed.
-    live: Mutex<Option<Session>>,
-    /// The address the beacon last observed for this machine, asked for after each registration.
-    /// `None` while there is no registration, and dropped with the session it was observed on.
-    observed: Mutex<Option<SocketAddr>>,
+    /// The registration attempt in progress, with everything it owns: the state a person is shown,
+    /// the session it registered on and the address the beacon observed on it. `None` when nothing
+    /// is running.
+    attempt: Mutex<Option<Attempt>>,
+    /// The next serial number, never reused, so a write names one attempt and no other.
+    next_serial: AtomicU64,
     mail: Mutex<Mail>,
     /// Opened whenever the registration or the session changed, so a waiter looks again.
     changed: Gate,
@@ -544,10 +577,54 @@ struct Inner {
     /// The generation the next stored payload takes; never reused, so "past what I have seen" is
     /// one question a single count can answer for every peer.
     next_coord: AtomicU64,
-    stopped: AtomicBool,
     /// The next id for a handle waiting for any opening, so a cancelled one can be found among
     /// the waiters.
     next_id: AtomicU64,
+}
+
+/// One registration attempt and what it owns.
+///
+/// A start, a renewal, a stop and a halt each move the attempt — or remove it — in one step, so
+/// the token a task holds names the attempt it was made for and nothing later. Only a start
+/// installs one: a renewal moves the token and leaves the run, while a stop and a halt end the run
+/// and a later start begins a new one with an attempt of its own, so a task can tell "my attempt
+/// was superseded" from "my run is over" — and a task of an earlier run returns instead of
+/// adopting a later run's work.
+struct Attempt {
+    /// The run that made this attempt.
+    run: u64,
+    /// This attempt's token.
+    token: u64,
+    /// What a person is shown.
+    state: Registration,
+    /// The live session, once a dial has answered and until it is found closed.
+    live: Option<Session>,
+    /// The address the beacon last observed for this machine, asked for after each registration.
+    /// `None` while there is no registration, and dropped with the session it was observed on.
+    observed: Option<SocketAddr>,
+}
+
+impl Attempt {
+    fn new(run: u64, token: u64, state: Registration) -> Self {
+        Self {
+            run,
+            token,
+            state,
+            live: None,
+            observed: None,
+        }
+    }
+
+    /// Close the session this attempt holds and drop the address observed on it.
+    ///
+    /// The close is a non-blocking enqueue on the connection, so it runs under the attempt's own
+    /// lock: the attempt is closed as it is taken, and no write can find it half gone.
+    fn close(&mut self, why: &'static [u8]) {
+        if let Some(session) = self.live.take() {
+            session.close(why);
+        }
+        self.observed = None;
+    }
 }
 
 /// The candidate list one peer last sent, when it arrived, and the generation it took.
@@ -705,8 +782,111 @@ impl Inner {
             .expect("the coordination store is not poisoned")
     }
 
-    fn stopped(&self) -> bool {
-        self.stopped.load(Ordering::SeqCst)
+    /// The attempt in progress and its token, or `None` when nothing is running.
+    fn attempt(&self) -> MutexGuard<'_, Option<Attempt>> {
+        self.attempt
+            .lock()
+            .expect("the registration attempt is not poisoned")
+    }
+
+    /// The next serial number from the one counter.
+    fn mint(&self) -> u64 {
+        self.next_serial.fetch_add(1, Ordering::SeqCst)
+    }
+
+    /// Whether `run` is the run in progress.
+    fn running(&self, run: u64) -> bool {
+        self.attempt()
+            .as_ref()
+            .is_some_and(|attempt| attempt.run == run)
+    }
+
+    /// The token of the attempt `run` is making now, or `None` when that run is over.
+    fn token(&self, run: u64) -> Option<u64> {
+        self.attempt()
+            .as_ref()
+            .filter(|attempt| attempt.run == run)
+            .map(|attempt| attempt.token)
+    }
+
+    /// Whether the attempt `token` names has been superseded.
+    fn moved(&self, token: u64) -> bool {
+        self.attempt()
+            .as_ref()
+            .is_none_or(|attempt| attempt.token != token)
+    }
+
+    /// Begin a run: install its first attempt, record [`Registration::Idle`], close the session any
+    /// previous attempt held and answer the run's id.
+    ///
+    /// The token moves before anything else and the previous attempt's session closes with it, so
+    /// every write a previous run or a previous attempt still makes is stale from this instant: a
+    /// task that outlived its presence cannot report a registration or an outage, cannot install or
+    /// close this run's session and cannot put back an address observed on the session this call
+    /// closes.
+    fn start(&self) -> u64 {
+        let mut held = self.attempt();
+        let run = self.mint();
+        let token = self.mint();
+        let previous = held.replace(Attempt::new(run, token, Registration::Idle));
+        if let Some(mut previous) = previous {
+            previous.close(b"this machine's presence was restarted");
+        }
+        drop(held);
+        self.changed.open();
+        run
+    }
+
+    /// Stop the run `run` names, unless a later run has replaced it.
+    ///
+    /// The comparison and the removal are one step under the attempt's own lock: a run that
+    /// started in between owns the presence now, and stopping it here would leave a machine
+    /// accepting connections with nothing registering it.
+    fn stop(&self, run: u64) {
+        let mut held = self.attempt();
+        if held.as_ref().is_none_or(|attempt| attempt.run != run) {
+            return;
+        }
+        if let Some(mut stopped) = held.take() {
+            stopped.close(b"this machine's presence was stopped");
+        }
+        drop(held);
+        self.changed.open();
+    }
+
+    /// Stop whatever run is in progress: the machine handle is gone.
+    fn halt(&self) {
+        let mut held = self.attempt();
+        if let Some(mut stopped) = held.take() {
+            stopped.close(b"this machine's presence was stopped");
+        }
+        drop(held);
+        self.changed.open();
+    }
+
+    /// Move the attempt of the run in progress to [`Registration::Renewing`], close the session it
+    /// held and drop the address observed on it — one step, and nothing at all when no run is in
+    /// progress.
+    ///
+    /// The move is what makes the change total: a dial or a registration that was in flight for
+    /// the attempt before this call names a token that is no longer the one, so the session it
+    /// produces is closed unregistered instead of installed, its registration and its outage are
+    /// written nowhere, and the address it observed is not put back. The whole guarantee holds
+    /// inside one poll of one task, so a case pins the dial-in-flight arm of it — a dial parked on
+    /// a silent beacon while the change lands — and no case pins the narrower window between an
+    /// answer arriving and its write, which only a second thread can open.
+    ///
+    /// A stopped machine's news claims nothing, which `a_stopped_machine_does_not_renew` proves.
+    fn renew(&self) {
+        let mut held = self.attempt();
+        let Some(attempt) = held.as_mut() else {
+            return;
+        };
+        attempt.token = self.mint();
+        attempt.state = Registration::Renewing;
+        attempt.close(b"this machine's network changed");
+        drop(held);
+        self.changed.open();
     }
 
     /// The next id for a handle waiting for any opening, so a cancelled one can be found among
@@ -715,73 +895,112 @@ impl Inner {
         self.next_id.fetch_add(1, Ordering::Relaxed)
     }
 
+    /// What a person is shown: the attempt in progress's own state, or [`Registration::Idle`] when
+    /// nothing is running.
+    fn state(&self) -> Registration {
+        self.attempt()
+            .as_ref()
+            .map_or(Registration::Idle, |attempt| attempt.state.clone())
+    }
+
+    /// The address the beacon last observed for this machine, on the session it is held for.
+    fn last_observed(&self) -> Option<SocketAddr> {
+        self.attempt().as_ref().and_then(|attempt| attempt.observed)
+    }
+
     /// The live session, unless it has been closed: a closed connection answers nothing, so
     /// reporting it as live would turn a dead beacon into a silent one.
     fn session(&self) -> Option<Session> {
-        self.live
-            .lock()
-            .expect("the session is not poisoned")
+        self.attempt()
+            .as_ref()?
+            .live
             .as_ref()
             .map(Session::handle)
             .filter(|session| !session.is_closed())
     }
 
-    fn set_session(&self, session: Session) -> bool {
-        let mut live = self.live.lock().expect("the session is not poisoned");
-        // Under the same guard `stop` takes: a presence dropped while the dial was in flight owns
-        // no session, and registering on one it opened would keep the machine findable after its
-        // presence is gone.
-        if self.stopped() {
-            session.close(b"this machine's presence was dropped");
-            return false;
+    /// Install `session` for the attempt `token` names, or close it unregistered when that attempt
+    /// has been superseded, answering whether it was installed.
+    ///
+    /// The write names the attempt current when it runs: registering on a session any other
+    /// attempt dialled would keep the machine findable on a connection the current attempt never
+    /// chose.
+    fn install(&self, token: u64, session: Session) -> bool {
+        let mut held = self.attempt();
+        let installed = match held.as_mut() {
+            Some(attempt) if attempt.token == token => {
+                attempt.live = Some(session);
+                true
+            }
+            _ => {
+                session.close(b"this machine's presence moved on");
+                false
+            }
+        };
+        drop(held);
+        if installed {
+            self.changed.open();
         }
-        *live = Some(session);
-        drop(live);
-        self.changed.open();
-        true
+        installed
     }
 
-    /// Close the session that failed to register rather than only dropping it: an open connection
-    /// the presence no longer holds is one the beacon still counts as this machine's registration,
-    /// so a peer would be told the machine is reachable on a connection nobody reads.
+    /// Close the session the attempt `token` names holds, and drop the address observed on it.
     ///
-    /// `why` travels to the beacon as the close's reason, so it says what actually happened: a
-    /// registration that failed and a session dropped because this machine's own network changed
-    /// are not the same event.
+    /// This is the session that failed to register: an open connection the presence no longer
+    /// holds is one the beacon still counts as this machine's registration, so a peer would be
+    /// told the machine is reachable on a connection nobody reads. `why` travels to the beacon as
+    /// the close's reason, so it says what actually happened: a registration that failed and a
+    /// session dropped because this machine's own network changed are not the same event.
     ///
-    /// The cached appearance goes with the session: the address the beacon observed was observed
-    /// on that connection, and a machine that has no registration has no appearance to report.
-    ///
-    /// No case pins the close itself: a failed registration either leaves the beacon's memory
-    /// unchanged or has its entry replaced by the next round's, and a close sent to a beacon that
-    /// is gone is lost with it. It is worth having because the failure path then leaves nothing
-    /// behind that pretends to be a registration.
-    fn clear_session(&self, why: &'static [u8]) {
-        if let Some(session) = self
-            .live
-            .lock()
-            .expect("the session is not poisoned")
-            .take()
+    /// A superseded attempt is not this one, and closing its session here would take the
+    /// registration the current attempt is making, so the check and the close are one step under
+    /// the attempt's own lock. No case pins the close itself: a failed registration
+    /// either leaves the beacon's memory unchanged or has its entry replaced by the next round's,
+    /// and a close sent to a beacon that is gone is lost with it. It is worth having because the
+    /// failure path then leaves nothing behind that pretends to be a registration.
+    fn close(&self, token: u64, why: &'static [u8]) {
+        let mut held = self.attempt();
+        if let Some(attempt) = held.as_mut()
+            && attempt.token == token
         {
-            session.close(why);
+            attempt.close(why);
         }
-        *self
-            .observed
-            .lock()
-            .expect("the observed address is not poisoned") = None;
     }
 
-    fn set(&self, state: Registration) {
-        *self.state.lock().expect("the registration is not poisoned") = state;
-        self.changed.open();
+    /// Keep the address the beacon observed, if `token` is still the attempt in flight.
+    ///
+    /// The address is kept only for the attempt that is current: an attempt that has been
+    /// superseded wrote its answer for a session this presence no longer holds, and the address
+    /// observed on that connection may be exactly the one the network change invalidated.
+    fn set_observed(&self, token: u64, address: SocketAddr) {
+        let mut held = self.attempt();
+        if let Some(attempt) = held.as_mut()
+            && attempt.token == token
+        {
+            attempt.observed = Some(address);
+        }
     }
 
-    /// Close the session and stop both tasks: nothing keeps a registration alive once the
-    /// presence is gone.
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::SeqCst);
-        self.clear_session(b"this machine's presence was dropped");
-        self.changed.open();
+    /// Record `state` if `token` is still the registration attempt in flight.
+    ///
+    /// The check and the write are one step under the attempt's own lock: a task whose attempt has
+    /// been superseded reports nothing, so a machine that has moved on is never shown a
+    /// registration or an outage for the attempt that lost. A registration cannot complete after
+    /// its attempt was superseded — the session its request rides is closed — so this guards the
+    /// window between an answer arriving and this write, which only a second thread can open; the
+    /// outage arm of the same guard, a stop landing while a dial is out, is
+    /// `a_stop_during_a_dial_stays_idle`.
+    fn set(&self, token: u64, state: Registration) -> bool {
+        let mut held = self.attempt();
+        match held.as_mut() {
+            Some(attempt) if attempt.token == token => {
+                attempt.state = state;
+                drop(held);
+                self.changed.open();
+                true
+            }
+            _ => false,
+        }
     }
 
     /// Wait until something changed past `seen`, or for [`READER_IDLE`], whichever comes first.
@@ -905,44 +1124,53 @@ fn listen(wakers: &mut Vec<Waker>, waker: &Waker) {
     }
 }
 
-/// Keep the registration alive for as long as the presence exists.
-async fn keep(inner: Arc<Inner>) {
+/// Keep the registration alive for as long as this run of the presence lasts.
+async fn keep(inner: Arc<Inner>, run: u64) {
     let mut dials = 0u32;
     loop {
-        if inner.stopped() {
+        // The attempt this round belongs to. A renewal that lands while a dial or a registration is
+        // in flight moves it, so the round starts again for the attempt that replaced it and
+        // nothing it learned is written.
+        let Some(token) = inner.token(run) else {
             return;
-        }
+        };
         let session = if let Some(session) = inner.session() {
             session
         } else {
             let session = match inner.beacon.connect().await {
                 Ok(session) => session,
                 Err(error) => {
-                    inner.unreachable(&mut dials, &error).await;
+                    inner.unreachable(&mut dials, &error, token).await;
                     continue;
                 }
             };
-            // A drop that happened during the dial: the session it opened is nobody's, and
-            // registering on it would keep the machine findable after its presence is gone.
-            if !inner.set_session(session.handle()) {
-                return;
+            // An attempt superseded during the dial: the session it opened is nobody's —
+            // installing it would register this machine on a connection the attempt that is
+            // current never chose. The next round dials for the attempt that is current, and when
+            // the run is over there is nothing left to register.
+            if !inner.install(token, session.handle()) {
+                if !inner.running(run) {
+                    return;
+                }
+                continue;
             }
             session
         };
         match session.register().await {
             Ok(lifetime) => {
                 dials = 0;
-                inner.set(Registration::Registered);
+                // An attempt superseded during the round-trip wins: a machine that has moved on
+                // is not shown the registration this round made.
+                if !inner.set(token, Registration::Registered) {
+                    continue;
+                }
                 // What the beacon sees of this machine, asked once per refresh: the punch offers it
                 // in the list this machine signs, so a peer dials an address this machine itself
                 // vouched for. A request that fails leaves the last answer in place — the
                 // registration itself succeeded, and the old appearance is the best this machine
                 // knows until the next refresh.
                 if let Ok(address) = session.observed_address().await {
-                    *inner
-                        .observed
-                        .lock()
-                        .expect("the observed address is not poisoned") = Some(address);
+                    inner.set_observed(token, address);
                 }
                 // A session that closes ends the wait, so the next round dials instead of
                 // refreshing a connection that answers nothing.
@@ -955,24 +1183,25 @@ async fn keep(inner: Arc<Inner>) {
             }
             Err(error) => {
                 // The session is what failed, not the beacon's memory of it: a registration is
-                // made over a connection, and the next round dials a new one.
-                inner.clear_session(b"this machine's registration failed on this session");
-                inner.unreachable(&mut dials, &error).await;
+                // made over a connection, and the next round dials a new one. The attempt that is
+                // current owns the live session, so this does not take it.
+                inner.close(token, b"this machine's registration failed on this session");
+                inner.unreachable(&mut dials, &error, token).await;
             }
         }
     }
 }
 
-/// Take everything the beacon pushes, for as long as the presence exists.
-async fn read(inner: Arc<Inner>) {
+/// Take everything the beacon pushes, for as long as this run of the presence lasts.
+async fn read(inner: Arc<Inner>, run: u64) {
     loop {
-        // The generation is read before the checks, not after: a drop that lands between the check
-        // and the wait opens the gate, so the wait below returns at once instead of parking for a
-        // whole idle period. No case pins this — the harness's runtime cannot interleave a drop
-        // inside one poll — and it is what keeps the reader from holding the endpoint handle for
-        // that period on a runtime that can.
+        // The change counter is read before the checks, not after: a stop that lands between the
+        // check and the wait opens the gate, so the wait below returns at once instead of parking
+        // for a whole idle period. No case pins this — the harness's runtime cannot interleave a
+        // stop inside one poll — and it is what keeps the reader from holding the endpoint handle
+        // for that period on a runtime that can.
         let seen = inner.changed.generation();
-        if inner.stopped() {
+        if !inner.running(run) {
             return;
         }
         let Some(session) = inner.session() else {
@@ -982,8 +1211,8 @@ async fn read(inner: Arc<Inner>) {
         match session.next_introduction_within(READER_IDLE).await {
             Ok(Some(introduction)) => inner.route(introduction),
             // The session could not answer: it closed, or a frame did not arrive in time. Waiting
-            // out an idle period ends at once when the keeper replaces the session, so neither
-            // case spins the reader nor stalls it past one period.
+            // out an idle period ends at once when the registration loop replaces the session, so
+            // neither case spins the reader nor stalls it past one period.
             Err(BeaconError::Unavailable) => inner.pause(seen).await,
             // Nothing was pushed, or a frame this build refused took its stream with it: the next
             // accept makes progress either way, so the reader does not wait.
@@ -994,23 +1223,30 @@ async fn read(inner: Arc<Inner>) {
 
 impl Inner {
     /// Wait out the gap after one failed dial of the beacon and record why it failed.
-    async fn unreachable(&self, dials: &mut u32, error: &BeaconError) {
+    ///
+    /// The failure is recorded only for the attempt that is current: a task whose attempt has been
+    /// superseded returns at its next check instead of waiting out a gap for a presence that has
+    /// moved on.
+    async fn unreachable(&self, dials: &mut u32, error: &BeaconError, token: u64) {
         *dials = dials.saturating_add(1).min(RECOVERY_DIALS);
         let wait = after(*dials, recheck(&self.beacon.me()));
-        self.set(Registration::Unreachable {
-            retry_at: self.runtime().now() + wait,
-            dials: *dials,
-            last: error.to_string(),
-        });
-        // The wait ends early for a dropped presence, which is what keeps the task — and the
-        // endpoint handle it holds — from outliving the presence for a whole recovery gap. A stop
-        // is the only thing that opens the gate while the wait is parked here today, so the loop
-        // re-waits once after any other change; collapsing it to a single check would end the gap
-        // early the moment anything else can open the gate.
+        let reported = self.set(
+            token,
+            Registration::Unreachable {
+                retry_at: self.runtime().now() + wait,
+                dials: *dials,
+                last: error.to_string(),
+            },
+        );
+        if !reported {
+            return;
+        }
+        // The wait ends early when the attempt moves, which is what keeps the task — and the
+        // endpoint handle it holds — from outliving its attempt for a whole recovery gap.
         timeout(&*self.runtime(), wait, async {
             loop {
                 let seen = self.changed.generation();
-                if self.stopped() {
+                if self.moved(token) {
                     return;
                 }
                 self.changed.wait_past(seen).await;

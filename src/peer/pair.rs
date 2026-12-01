@@ -52,16 +52,21 @@
 //! caller may dial; the record learns an address only from an authenticated
 //! connection.
 
+// The ceremony's state machine is used by the rig through `internals`; a default build has
+// the caller side only.
+#![cfg_attr(not(feature = "internals"), allow(dead_code))]
+
 use std::fmt;
 use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::beacon::{BeaconError, Introduction, sleep, timeout};
-use crate::identity::{Fingerprint, Identity, PeerId};
+use crate::identity::{Fingerprint, Identity};
 use crate::peer::address;
 use crate::peer::presence::{Flights, Presence};
-use crate::peer::record::{RecordError, RecordStore, Timestamp};
+use crate::peer::record::{RecordError, Timestamp};
+use crate::peer::rights::RightsError;
 
 /// How many symbols two people compare.
 pub const COMPARISON_SYMBOLS: usize = 6;
@@ -88,17 +93,15 @@ const COMMITMENT_LEN: usize = 32;
 /// passes.
 pub const PAIR_FLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How many times the ceremony's last record write is tried when it meets a fault of the moment.
+/// How many times a record write that met a fault of the moment is tried.
 ///
-/// The comparison is done and both people confirmed; what that write must not do is answer "run
-/// the ceremony again". The write itself tries the records' lock for a bounded time (see
-/// [`crate::peer::RecordStore`]), so what is left to retry is a records directory that is not
-/// there this instant, a lock held past that bound, or an operating system refusal that may pass:
-/// three attempts a [`PAIR_RECORD_PAUSE`] apart, and then the refusal.
-const PAIR_RECORD_TRIES: u32 = 3;
+/// The ceremony's last write and the bind that follows it must not answer "run the ceremony
+/// again": the attempts are a [`PAIR_RECORD_PAUSE`] apart, and the last one's refusal is the
+/// answer.
+pub(crate) const PAIR_RECORD_TRIES: u32 = 3;
 
-/// The wait between two tries of that write.
-const PAIR_RECORD_PAUSE: Duration = Duration::from_millis(100);
+/// The wait between two tries of a record write that met a fault of the moment.
+pub const PAIR_RECORD_PAUSE: Duration = Duration::from_millis(100);
 
 /// The domain separator of the transcript, so the six symbols cannot be confused
 /// with any other hash of the same keys.
@@ -384,24 +387,24 @@ pub enum Outcome {
     /// from its flight — a hint the caller may dial. `role` is the side this machine
     /// played, which tells a simultaneous start which attempt survived.
     Paired {
-        peer: PeerId,
+        peer: Fingerprint,
         address: Option<SocketAddr>,
         role: Role,
     },
     /// Both sides already held the pair: nothing was compared and nothing written.
-    AlreadyPaired { peer: PeerId },
+    AlreadyPaired { peer: Fingerprint },
     /// This machine's person rejected the comparison: count one failure.
-    Rejected { peer: PeerId },
+    Rejected { peer: Fingerprint },
     /// The other machine's person rejected: count nothing.
-    PeerRejected { peer: PeerId },
+    PeerRejected { peer: Fingerprint },
 }
 
 /// One side of one ceremony, as a state machine.
 ///
 /// It holds no I/O: a caller feeds it the peer's payloads and sends what it asks for.
 pub struct Ceremony {
-    me: PeerId,
-    peer: PeerId,
+    me: Fingerprint,
+    peer: Fingerprint,
     role: Role,
     own_address: Option<SocketAddr>,
     nonce: [u8; NONCE_LEN],
@@ -447,7 +450,7 @@ impl Ceremony {
     ///
     /// Returns the ceremony and the first flight's bytes.
     pub fn initiate(
-        me: PeerId,
+        me: Fingerprint,
         peer: Fingerprint,
         own_address: Option<SocketAddr>,
         already: bool,
@@ -487,7 +490,7 @@ impl Ceremony {
     /// shown; otherwise it is this machine's fresh value, bound to the initiator's
     /// commitment.
     pub fn respond(
-        me: PeerId,
+        me: Fingerprint,
         introduction: &Introduction,
         own_address: Option<SocketAddr>,
         already: bool,
@@ -503,7 +506,7 @@ impl Ceremony {
 
     /// Answer an opening flight whose bytes the caller already parsed.
     fn answer(
-        me: PeerId,
+        me: Fingerprint,
         introduction: &Introduction,
         message: &Message,
         own_address: Option<SocketAddr>,
@@ -683,13 +686,13 @@ impl Ceremony {
 
     /// This machine's id.
     #[must_use]
-    const fn me(&self) -> PeerId {
+    const fn me(&self) -> Fingerprint {
         self.me
     }
 
     /// The peer's id.
     #[must_use]
-    const fn peer(&self) -> PeerId {
+    const fn peer(&self) -> Fingerprint {
         self.peer
     }
 
@@ -809,22 +812,24 @@ where
 /// person has started is held by the presence, not dropped; any other flight for a peer no
 /// ceremony waits on is dropped, because nothing could take it.
 ///
-/// `now` supplies every moment the record needs — the attempt's start and the pairing's —
-/// because the library never reads a clock. `person` is the human comparison: it is given the
-/// six symbols and answers whether they matched the other machine's. It is awaited, so a person
-/// who takes minutes does not block the reactor; a caller with a blocking UI implements
-/// [`Person`] over an async channel.
+/// `store` is the machine runner's one record store: the ceremony reads the attempt and the
+/// pairing through it and writes its outcome back to it, so the pair it leaves is the pair the
+/// runner's layers see. `now` supplies every moment the record needs — the attempt's start and
+/// the pairing's — because the library never reads a clock. `person` is the human comparison: it
+/// is given the six symbols and answers whether they matched the other machine's. It is awaited,
+/// so a person who takes minutes does not block the reactor; a caller with a blocking UI
+/// implements [`Person`] over an async channel.
 ///
 /// A responder waits for the other machine for as long as its person might still start on their
 /// side, so this call does not end because nothing has arrived yet, and it never names a cause
 /// about the peer: the peer has done nothing the crate observed. A machine whose own registration
-/// is not held at the beacon cannot be reached by the other side at all, and says so through
-/// [`Presence::state`], which is where a product reads a beacon outage during a ceremony.
+/// is not held at the beacon cannot be reached by the other side at all; the machine runner's
+/// state says so as [`crate::peer::MachineState::registration`], which is what a product shows.
 pub async fn run<N, P>(
     presence: &Presence,
     me: &Identity,
     opening: Opening,
-    store: &RecordStore,
+    store: &crate::peer::record::RecordStore,
     now: N,
     person: P,
 ) -> Result<Outcome, PairError>
@@ -928,7 +933,7 @@ where
 /// became of the flight and nothing about the peer: it covers both a peer the beacon holds no
 /// registration for and a connection that could not take the frame, so a sentence naming either
 /// would be a cause this machine did not observe.
-async fn send(presence: &Presence, peer: PeerId, bytes: &[u8]) -> Result<(), PairError> {
+async fn send(presence: &Presence, peer: Fingerprint, bytes: &[u8]) -> Result<(), PairError> {
     presence
         .introduce(peer, bytes)
         .await
@@ -939,7 +944,7 @@ async fn send(presence: &Presence, peer: PeerId, bytes: &[u8]) -> Result<(), Pai
 /// on, the record, the caller's moment and the instant the attempt stops being one.
 struct Flight<'a, N> {
     presence: &'a Presence,
-    store: &'a RecordStore,
+    store: &'a crate::peer::record::RecordStore,
     now: &'a N,
     expires_at: Timestamp,
 }
@@ -952,7 +957,7 @@ struct Flight<'a, N> {
 async fn drive<N, P>(
     ceremony: &mut Ceremony,
     first: Turn,
-    peer: PeerId,
+    peer: Fingerprint,
     person: &mut P,
     flight: &Flight<'_, N>,
     flights: &Flights<'_>,
@@ -1027,7 +1032,7 @@ where
 async fn apply<N, P>(
     turn: Turn,
     ceremony: &mut Ceremony,
-    peer: PeerId,
+    peer: Fingerprint,
     person: &mut P,
     flight: &Flight<'_, N>,
 ) -> Result<Option<Outcome>, PairError>
@@ -1071,36 +1076,48 @@ where
 }
 
 /// Record what an outcome means and hand it back.
-///
-/// The comparison is done and both people confirmed, so the one thing this may not answer is
-/// "run the ceremony again". The write tries the records' lock for a bounded time and answers
-/// [`crate::peer::RecordError::Busy`] only if another writer holds it past that bound, so what is
-/// retried here is that answer and the other faults of the moment: a directory that is not there
-/// this instant or an operating system refusal that may pass. The write is tried
-/// [`PAIR_RECORD_TRIES`] times, a [`PAIR_RECORD_PAUSE`] apart, and a refusal that outlasts them is
-/// the record's own answer.
 async fn finish<N: Fn() -> Timestamp>(
     presence: &Presence,
-    store: &RecordStore,
+    store: &crate::peer::record::RecordStore,
     now: &N,
     outcome: Outcome,
 ) -> Result<Outcome, PairError> {
-    let mut attempt = 1;
-    loop {
-        let result = match &outcome {
+    retry_record(
+        &**presence.runtime(),
+        || match &outcome {
             Outcome::Paired { peer, .. } => store.record_pairing(peer, now()),
             Outcome::Rejected { peer } => store.record_failure(peer),
             Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => {
                 store.end_attempt(peer)
             }
-        };
-        match result {
-            Ok(()) => return Ok(outcome),
-            Err(error) if error.deferrable() && attempt < PAIR_RECORD_TRIES => {
+        },
+        crate::peer::record::RecordError::deferrable,
+    )
+    .await
+    .map_err(PairError::Record)?;
+    Ok(outcome)
+}
+
+/// Run one record write, making up to [`PAIR_RECORD_TRIES`] attempts a [`PAIR_RECORD_PAUSE`] apart.
+///
+/// The ceremony's last write and the machine runner's bind are the same shape: a write that
+/// another process holds for an instant is retried, and a refusal that outlasts the attempts is
+/// the layer's own answer. `deferrable` is the layer's rule — [`crate::peer::record::RecordError::deferrable`]
+/// or [`crate::peer::rights::RightsError::deferrable`] — so the two callers share one policy.
+pub(crate) async fn retry_record<T, E>(
+    runtime: &dyn quinn::Runtime,
+    mut write: impl FnMut() -> Result<T, E>,
+    deferrable: impl Fn(&E) -> bool,
+) -> Result<T, E> {
+    let mut attempt = 1;
+    loop {
+        match write() {
+            Ok(value) => return Ok(value),
+            Err(error) if deferrable(&error) && attempt < PAIR_RECORD_TRIES => {
                 attempt += 1;
-                sleep(&**presence.runtime(), PAIR_RECORD_PAUSE).await;
+                sleep(runtime, PAIR_RECORD_PAUSE).await;
             }
-            Err(error) => return Err(PairError::Record(error)),
+            Err(error) => return Err(error),
         }
     }
 }
@@ -1156,7 +1173,7 @@ pub enum PairError {
     OwnIdentity,
     /// Failed comparisons have closed the pair on this machine. A person must
     /// clear it here; a restart does not.
-    Closed { peer: PeerId },
+    Closed { peer: Fingerprint },
     /// A payload is not a ceremony message this version reads.
     Malformed(&'static str),
     /// A revealed value does not match the commitment the peer made.
@@ -1170,22 +1187,29 @@ pub enum PairError {
     /// A message arrived out of order or after the ceremony ended.
     OutOfOrder,
     /// No flight from the peer arrived within the wait this machine was under: a machine flight
-    /// waits [`PAIR_FLIGHT_TIMEOUT`], and a confirmation waits what is left of the attempt,
+    /// waits `PAIR_FLIGHT_TIMEOUT`, and a confirmation waits what is left of the attempt,
     /// because its sender waits as long as the other person compares. The wait ended with
     /// nothing, which is what this machine observed and no more.
-    FlightTimeout { peer: PeerId, after: Duration },
+    FlightTimeout { peer: Fingerprint, after: Duration },
     /// The attempt's lifetime passed before the ceremony reached an outcome: a person did not
     /// answer the comparison in time, or a flight did not arrive in what was left of the attempt.
-    AttemptExpired { peer: PeerId },
+    AttemptExpired { peer: Fingerprint },
     /// The introduction was addressed to, or came from, the wrong machine.
-    WrongPeer { expected: PeerId, got: PeerId },
+    WrongPeer {
+        expected: Fingerprint,
+        got: Fingerprint,
+    },
     /// The system's randomness source is unavailable, so no fresh value could be
     /// made and no ceremony could start.
     Entropy,
     /// The beacon refused, was unreachable, or the payload was too large.
     Beacon(BeaconError),
+    /// This machine has no beacon, so a ceremony cannot carry a flight.
+    NoBeacon,
     /// The record could not be written.
     Record(RecordError),
+    /// The pair could not be bound to this machine's assistant after the ceremony.
+    Rights(RightsError),
 }
 
 impl fmt::Display for PairError {
@@ -1228,7 +1252,9 @@ impl fmt::Display for PairError {
             ),
             Self::Entropy => f.write_str("the system randomness source is unavailable"),
             Self::Beacon(error) => write!(f, "{error}"),
+            Self::NoBeacon => f.write_str("this machine has no beacon to carry a ceremony"),
             Self::Record(error) => write!(f, "{error}"),
+            Self::Rights(error) => write!(f, "{error}"),
         }
     }
 }
@@ -1238,6 +1264,7 @@ impl std::error::Error for PairError {
         match self {
             Self::Beacon(error) => Some(error),
             Self::Record(error) => Some(error),
+            Self::Rights(error) => Some(error),
             _ => None,
         }
     }

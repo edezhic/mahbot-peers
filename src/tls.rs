@@ -5,6 +5,9 @@
 //! only trust decision is "is this the fingerprint I remember", which is why the
 //! policy is a trait the caller supplies rather than a certificate store.
 
+// The server half of the pinning is used by the beacon crate through `internals`.
+#![cfg_attr(not(feature = "internals"), allow(dead_code))]
+
 use std::fmt;
 use std::sync::Arc;
 

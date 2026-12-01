@@ -52,7 +52,7 @@ use std::sync::{Arc, Mutex};
 use ring::rand::{SecureRandom, SystemRandom};
 
 use crate::hex;
-use crate::identity::{PEER_ID_LEN, PeerId};
+use crate::identity::{Fingerprint, PEER_ID_LEN, PeerId};
 use crate::peer::messages::{
     Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
     MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_TAKEN, MESSAGE_RETENTION, Message, MessageError,
@@ -608,7 +608,7 @@ fn peer_of_name(name: &str) -> Option<PeerId> {
     hex::decode(name).and_then(|bytes| {
         <[u8; PEER_ID_LEN]>::try_from(bytes.as_slice())
             .ok()
-            .map(PeerId::from_bytes)
+            .map(Fingerprint::from_key_bytes)
     })
 }
 

@@ -1,0 +1,431 @@
+//! The one vocabulary for a pair that is not working.
+//!
+//! This module is the one set of reasons the seam shows, one spelling per fact, and
+//! [`Refusal::person_can_help`] says for each whether a person's act can change it. The audit
+//! log's numeric codes are a frozen on-disk format and are not this type's rendering.
+
+use std::fmt;
+use std::net::SocketAddr;
+
+use crate::identity::Fingerprint;
+use crate::peer::access::Capability;
+use crate::peer::record::Timestamp;
+
+/// Why a pair is not working, in the one vocabulary the product is shown.
+///
+/// A refusal is a fact about this machine or about what an address answered, never a claim
+/// about the peer itself. The two connection-manager shapes for "another machine's key
+/// answered" are one variant here, carrying the addresses it answered from.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The transport did not attest the peer, so nothing about a pair applies.
+    NotAuthenticated,
+    /// This machine has no record of the peer, or its record does not say a person paired it.
+    NotPaired,
+    /// The audit log's historical code 2, read back from a log this build wrote.
+    ///
+    /// The on-disk refusal codes are frozen and coarser than this vocabulary: code 2 is written
+    /// for [`Self::NotPaired`], [`Self::Closed`], [`Self::TrustWithdrawn`] and
+    /// [`Self::Unreadable`] alike, so a log this build wrote reads back as this. Nothing this
+    /// build decides live produces it; a live refusal names one of those four.
+    Untrusted,
+    /// A person withdrew this machine's trust in the peer.
+    TrustWithdrawn,
+    /// Three failed comparisons closed the pair until a person clears the lock.
+    Closed,
+    /// This machine could not read the peer's record at this instant.
+    Unreadable {
+        /// The record's own words.
+        detail: String,
+    },
+    /// A person withdrew a right the pair held, at `at`.
+    RightWithdrawn {
+        /// When the right was withdrawn.
+        at: Timestamp,
+    },
+    /// A right's term passed, at `at`.
+    RightEnded {
+        /// When the term ended.
+        at: Timestamp,
+    },
+    /// The pair holds no right for this capability.
+    NoRight {
+        /// The capability that was asked for.
+        capability: Capability,
+    },
+    /// The host's own floor refused the capability.
+    Floor {
+        /// The host's reason, in its own words.
+        reason: String,
+    },
+    /// An address answered with a key that is not the peer's.
+    ///
+    /// The recovery policy goes on dialling the rest of the list and the next episode, because a
+    /// different machine at that address can go away as quickly as it arrived; the address is
+    /// dropped from the record so the next dial does not meet it again. No person is asked to act
+    /// on this one.
+    WrongKey {
+        /// The keys that answered, one per address, in the order they answered.
+        answered: Vec<(SocketAddr, Fingerprint)>,
+    },
+    /// Every address this machine remembered answered with another machine's key, and the
+    /// beacon has no registration for the peer: this machine has nowhere left to dial.
+    Disproved {
+        /// The addresses that answered with another machine's key, newest first.
+        addresses: Vec<SocketAddr>,
+    },
+    /// No address this machine tried reached the peer.
+    NoPath {
+        /// Every address the dial failed at, in the order it tried them.
+        candidates: Vec<SocketAddr>,
+        /// What this machine has not ruled out, in the transport's own words.
+        cause: String,
+    },
+    /// The beacon could not be asked.
+    BeaconUnreachable {
+        /// The beacon's or the transport's own words.
+        cause: String,
+    },
+    /// The beacon has no registration for the peer.
+    PeerUnknown {
+        /// What the addresses tried before the beacon met.
+        cause: String,
+    },
+    /// A connection the pair held ended before the pair used it.
+    Lost {
+        /// The address the connection was at.
+        address: SocketAddr,
+        /// What ended it.
+        cause: String,
+    },
+    /// A fault of the moment: a lock another writer holds, a directory that is not there, an
+    /// operating-system refusal that may pass. It is retried inside the runner and is not a
+    /// decision about the peer.
+    Momentary {
+        /// The fault, in the layer's own words.
+        detail: String,
+    },
+    /// A layer's own decision that is not about the pair: a queue or memory this build cannot
+    /// read, a full queue, a body past its cap, a frame this build does not write. A person
+    /// repairs or clears it; it is not a statement about the peer.
+    Layer {
+        /// The layer's own words.
+        detail: String,
+    },
+    /// There is no beacon configured and the record remembers no address: configuration,
+    /// not a network state that can pass.
+    Nowhere,
+}
+
+/// One step of the plan's order.
+///
+/// A future step is added without breaking a consumer's match.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Step {
+    /// The connection proved no key, or not this pair's machine.
+    Authenticate,
+    /// The pair holds no right the question could use.
+    Right,
+    /// The host's own floor.
+    Floor,
+}
+
+impl fmt::Display for Step {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Authenticate => f.write_str("authenticate"),
+            Self::Right => f.write_str("right"),
+            Self::Floor => f.write_str("the host's floor"),
+        }
+    }
+}
+
+impl Refusal {
+    /// The step a rights decision refused at.
+    ///
+    /// Only a rights refusal is answered by [`Step`]; a connection reason reads as the
+    /// authenticate step, because no pair was reached to ask a right about.
+    #[must_use]
+    pub const fn step(&self) -> Step {
+        match self {
+            Self::NoRight { .. } | Self::RightWithdrawn { .. } | Self::RightEnded { .. } => {
+                Step::Right
+            }
+            Self::Floor { .. } => Step::Floor,
+            _ => Step::Authenticate,
+        }
+    }
+
+    /// Whether a person's act can change this answer.
+    ///
+    /// True for everything a person decides or repairs — a pairing, a trust, a right, the
+    /// host's floor, an unreadable record, a copied root — and false for everything the
+    /// network, the beacon or a moment decides.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        match self {
+            Self::NotPaired
+            | Self::Untrusted
+            | Self::TrustWithdrawn
+            | Self::Closed
+            | Self::Unreadable { .. }
+            | Self::RightWithdrawn { .. }
+            | Self::RightEnded { .. }
+            | Self::NoRight { .. }
+            | Self::Floor { .. }
+            | Self::Disproved { .. }
+            | Self::Layer { .. }
+            | Self::Nowhere => true,
+            Self::NotAuthenticated
+            | Self::NoPath { .. }
+            | Self::BeaconUnreachable { .. }
+            | Self::PeerUnknown { .. }
+            | Self::Lost { .. }
+            | Self::WrongKey { .. }
+            | Self::Momentary { .. } => false,
+        }
+    }
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAuthenticated => f.write_str("the connection did not prove which peer it is"),
+            Self::NotPaired => f.write_str("no person paired this machine with the peer"),
+            Self::Untrusted => f.write_str("this machine does not trust the peer"),
+            Self::TrustWithdrawn => f.write_str("trust in the peer was withdrawn"),
+            Self::Closed => {
+                f.write_str("the pair is closed by failed comparisons until a person clears it")
+            }
+            Self::Unreadable { detail } => write!(f, "the peer's record cannot be read: {detail}"),
+            Self::RightWithdrawn { at } => write!(
+                f,
+                "the right was withdrawn at unix second {}",
+                at.unix_seconds()
+            ),
+            Self::RightEnded { at } => {
+                write!(f, "the right ended at unix second {}", at.unix_seconds())
+            }
+            Self::NoRight { capability } => write!(f, "the pair holds no right to {capability}"),
+            Self::Floor { reason } => write!(f, "the host's own policy refused: {reason}"),
+            Self::WrongKey { answered } => {
+                let first = answered.first();
+                match (first, answered.len()) {
+                    (Some((address, presented)), 1) => {
+                        write!(
+                            f,
+                            "{address} answered with another machine's key ({presented})"
+                        )
+                    }
+                    (Some((address, presented)), count) => write!(
+                        f,
+                        "{count} addresses answered with another machine's key, {address} first \
+                         ({presented})"
+                    ),
+                    (None, _) => f.write_str("an address answered with another machine's key"),
+                }
+            }
+            Self::Disproved { addresses } => write!(
+                f,
+                "every remembered address answered with another machine's key ({} address{}), \
+                 and the beacon has no registration for the peer",
+                addresses.len(),
+                if addresses.len() == 1 { "" } else { "es" }
+            ),
+            Self::NoPath { candidates, cause } => {
+                if candidates.is_empty() {
+                    write!(f, "no direct path to the peer: {cause}")
+                } else {
+                    write!(
+                        f,
+                        "no direct path to the peer at {} address{}: {cause}",
+                        candidates.len(),
+                        if candidates.len() == 1 { "" } else { "es" }
+                    )
+                }
+            }
+            Self::BeaconUnreachable { cause } => {
+                write!(f, "the beacon could not be asked: {cause}")
+            }
+            Self::PeerUnknown { cause } => {
+                write!(f, "the beacon does not know the peer: {cause}")
+            }
+            Self::Lost { address, cause } => {
+                write!(
+                    f,
+                    "the connection at {address} ended before the pair used it: {cause}"
+                )
+            }
+            Self::Momentary { detail } => write!(f, "a fault of the moment: {detail}"),
+            Self::Layer { detail } => write!(f, "a layer of this machine refused: {detail}"),
+            Self::Nowhere => f.write_str("no beacon is configured and no address is remembered"),
+        }
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+/// The one vocabulary's reading of a dial's own failure.
+pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Refusal {
+    use crate::peer::recovery::{ConnectFailure, NotTrustedCause};
+    match failure {
+        ConnectFailure::BeaconUnreachable { cause, .. } => Refusal::BeaconUnreachable { cause },
+        ConnectFailure::PeerUnknown { cause, .. } => Refusal::PeerUnknown { cause },
+        ConnectFailure::NoDirectPath {
+            candidates, cause, ..
+        } => Refusal::NoPath { candidates, cause },
+        ConnectFailure::WrongPeer {
+            presented, address, ..
+        } => Refusal::WrongKey {
+            answered: vec![(address, presented)],
+        },
+        ConnectFailure::NotTrusted { cause, .. } => match cause {
+            NotTrustedCause::NoRecord => Refusal::NotPaired,
+            NotTrustedCause::Closed => Refusal::Closed,
+            NotTrustedCause::Withdrawn => Refusal::TrustWithdrawn,
+            NotTrustedCause::Unreadable { detail } => Refusal::Unreadable { detail },
+        },
+        ConnectFailure::Deferred { detail, .. } => Refusal::Momentary { detail },
+        ConnectFailure::Ended { address, cause, .. } => Refusal::Lost { address, cause },
+        ConnectFailure::Disproved { addresses, .. } => Refusal::Disproved { addresses },
+        ConnectFailure::Nowhere { .. } => Refusal::Nowhere,
+    }
+}
+
+/// The one vocabulary's reading of a reason a keeper stopped.
+pub(crate) fn from_stop(cause: crate::peer::recovery::StopCause) -> Refusal {
+    use crate::peer::recovery::{NotTrustedCause, StopCause};
+    match cause {
+        StopCause::NotTrusted(NotTrustedCause::NoRecord) => Refusal::NotPaired,
+        StopCause::NotTrusted(NotTrustedCause::Closed) => Refusal::Closed,
+        StopCause::NotTrusted(NotTrustedCause::Withdrawn) => Refusal::TrustWithdrawn,
+        StopCause::NotTrusted(NotTrustedCause::Unreadable { detail }) => {
+            Refusal::Unreadable { detail }
+        }
+        StopCause::Nowhere => Refusal::Nowhere,
+        StopCause::Disproved { addresses } => Refusal::Disproved { addresses },
+    }
+}
+
+/// The one vocabulary's reading of a reading service that ended.
+pub(crate) fn from_inbox(error: crate::peer::inbox::InboxError) -> Refusal {
+    use crate::peer::inbox::InboxError;
+    match error {
+        InboxError::Messages(error) => Refusal::from(*error),
+        InboxError::Actions(error) => Refusal::from(*error),
+        InboxError::Transfers(error) => Refusal::from(*error),
+        InboxError::WrongPeer {
+            presented: Some(presented),
+            address,
+            ..
+        } => Refusal::WrongKey {
+            answered: vec![(address, presented)],
+        },
+        InboxError::WrongPeer {
+            presented: None, ..
+        } => Refusal::NotAuthenticated,
+    }
+}
+
+/// The record's own classifier, read into the one vocabulary: the same record answers the same
+/// reason here and in the keeper, because both ask [`crate::peer::record::PeerRecord::untrusted`].
+impl From<crate::peer::record::Untrusted> for Refusal {
+    fn from(untrusted: crate::peer::record::Untrusted) -> Self {
+        use crate::peer::record::Untrusted;
+        match untrusted {
+            Untrusted::Withdrawn(_) => Self::TrustWithdrawn,
+            Untrusted::Closed(_) => Self::Closed,
+            Untrusted::NotPaired(_) => Self::NotPaired,
+        }
+    }
+}
+
+/// The one split every layer error takes: a refusal it already holds is answered as itself, and
+/// its own error is a fault of the moment when the layer says a retry can mend it, or a layer
+/// decision when it cannot.
+fn split(deferrable: bool, detail: &impl std::fmt::Display) -> Refusal {
+    if deferrable {
+        Refusal::Momentary {
+            detail: detail.to_string(),
+        }
+    } else {
+        Refusal::Layer {
+            detail: detail.to_string(),
+        }
+    }
+}
+
+/// The message layer's error, split by the one deferrable rule:
+/// [`crate::peer::messages::MessageError::deferrable`], which is
+/// [`crate::peer::record::RecordError::deferrable`]'s.
+impl From<crate::peer::messages::MessageError> for Refusal {
+    fn from(error: crate::peer::messages::MessageError) -> Self {
+        use crate::peer::messages::MessageError;
+        match error {
+            MessageError::Refused(refusal) => refusal,
+            MessageError::Record(error) => error.into(),
+            other => split(other.deferrable(), &other),
+        }
+    }
+}
+
+/// The action layer's error, split by the one deferrable rule:
+/// [`crate::peer::actions::ActionError::deferrable`], which is
+/// [`crate::peer::record::RecordError::deferrable`]'s.
+impl From<crate::peer::actions::ActionError> for Refusal {
+    fn from(error: crate::peer::actions::ActionError) -> Self {
+        use crate::peer::actions::ActionError;
+        match error {
+            ActionError::Refused(refusal) => refusal,
+            ActionError::Record(error) => error.into(),
+            other => split(other.deferrable(), &other),
+        }
+    }
+}
+
+/// The transfer layer's error, split by the one deferrable rule:
+/// [`crate::peer::transfer::TransferError::deferrable`], which is
+/// [`crate::peer::record::RecordError::deferrable`]'s.
+impl From<crate::peer::transfer::TransferError> for Refusal {
+    fn from(error: crate::peer::transfer::TransferError) -> Self {
+        use crate::peer::transfer::TransferError;
+        match error {
+            TransferError::Refused(refusal) => refusal,
+            TransferError::Record(error) => error.into(),
+            other => split(other.deferrable(), &other),
+        }
+    }
+}
+
+/// The rights layer's error, split by the one deferrable rule:
+/// [`crate::peer::rights::RightsError::deferrable`], which is
+/// [`crate::peer::record::RecordError::deferrable`]'s.
+impl From<crate::peer::rights::RightsError> for Refusal {
+    fn from(error: crate::peer::rights::RightsError) -> Self {
+        use crate::peer::rights::RightsError;
+        match error {
+            RightsError::Refused(refusal) => refusal,
+            RightsError::Record(error) => error.into(),
+            other => split(other.deferrable(), &other),
+        }
+    }
+}
+
+/// The record's error, split by the one deferrable rule:
+/// [`crate::peer::record::RecordError::deferrable`]. A record this machine cannot read is
+/// [`Refusal::Unreadable`], not a layer's decision.
+impl From<crate::peer::record::RecordError> for Refusal {
+    fn from(error: crate::peer::record::RecordError) -> Self {
+        if error.deferrable() {
+            Self::Momentary {
+                detail: error.to_string(),
+            }
+        } else {
+            Self::Unreadable {
+                detail: error.to_string(),
+            }
+        }
+    }
+}

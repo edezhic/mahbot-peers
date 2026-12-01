@@ -6,7 +6,7 @@
 //! already exists, because a key is never rotated and there is no migration:
 //!
 //! - **The name**: the key file is `<root>/identity.key`, the one
-//!   [`file_in`](crate::identity::keyfile::file_in) builds. Reaching the key takes
+//!   [`file_in`] builds. Reaching the key takes
 //!   that function, or the literal name in a file no crate but this one ships; both
 //!   are source-scan invariants.
 //! - **The format**: the key's PKCS#8 DER, v2, 83 bytes — the private key and its
@@ -34,21 +34,21 @@
 //!   `Administrators` — chosen so an operator is never pushed into loosening the
 //!   check — and the file owned by the account the process runs as, because an owner
 //!   may rewrite the list of what it owns. Any other reach is a
-//!   [`KeyFileError::Insecure`](crate::identity::keyfile::KeyFileError), which is
+//!   [`KeyFileError::Insecure`], which is
 //!   distinct from "missing" and from "not a key", so a caller cannot confuse it with
 //!   either and cannot continue silently. Its message names the accounts involved —
 //!   or says that no account can be named — and, where one command built from the
 //!   path (and, on Windows, `%USERNAME%`) restores exactly the state the rule requires,
 //!   that command; `identity::access` lists every refusal with its platform and its
 //!   words, and gives the dependency of each repair it does not append.
-//!   [`KeyFileError::RootNotPrivate`](crate::identity::keyfile::KeyFileError) is the
+//!   [`KeyFileError::RootNotPrivate`] is the
 //!   refusal when the storage root itself hands a new file an access its mode cannot
 //!   override: it happens before a key is minted, names the root and what has to
 //!   change, and appends a command only for two access-list causes — a macOS entry or
 //!   an inherited Windows list.
 //! - A copy of a storage root is the same identity. That is how a restored backup
 //!   keeps its machine, and it is also a clone: the transport refuses a peer that
-//!   presents this machine's own key ([`crate::tls::Refusal::OwnIdentity`]).
+//!   presents this machine's own key, which the transport refuses as `OwnIdentity`.
 //! - The file is flushed before it is published. The directory entry itself is not
 //!   fsynced, so a power loss in the instant after a first start can lose the key —
 //!   which is the documented "the key is gone, so this is a new machine" case, not
@@ -80,6 +80,9 @@ const FILE_NAME: &str = "identity.key";
 const MAX_BYTES: u64 = 1024;
 
 /// The key file's path inside `root`.
+///
+/// Crate-internal: [`crate::peer::paths::identity`] is the public spelling a person's backup or
+/// repair calls, and it calls this function rather than building the path itself.
 #[must_use]
 pub fn file_in(root: &Path) -> PathBuf {
     root.join(FILE_NAME)
@@ -92,7 +95,7 @@ pub fn file_in(root: &Path) -> PathBuf {
 /// Any [`KeyFileError`]: the file is reachable by another account, it holds
 /// something that is not a key, or it could not be read or created. A refusal
 /// never writes a key of its own.
-pub fn load_or_create(root: &Path) -> Result<Identity, KeyFileError> {
+pub(crate) fn load_or_create(root: &Path) -> Result<Identity, KeyFileError> {
     if !root.is_dir() {
         return Err(KeyFileError::RootMissing {
             path: root.to_owned(),

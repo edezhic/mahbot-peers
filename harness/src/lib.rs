@@ -23,6 +23,7 @@ pub mod pair;
 pub mod raw;
 pub mod report;
 mod root;
+pub mod runner;
 pub mod sim;
 pub mod transfers;
 pub mod witnesses;

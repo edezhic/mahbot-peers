@@ -10,7 +10,7 @@ description = "Test harness for mahbot-peers: machines, a scripted link, an inje
 
 [dependencies]
 mahbot-beacon = { path = "../beacon" }
-mahbot-peers = { path = "..", version = "0.1.0" }
+mahbot-peers = { path = "..", version = "0.1.0", features = ["internals"] }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring"] }
 # The cases build the server's TLS configuration themselves when they have to
 # change something about it, so the type is named here too.

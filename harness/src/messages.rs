@@ -11,9 +11,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mahbot_peers::internals::peer::{Connections, Inbox, InboxError};
 use mahbot_peers::peer::{
-    Actions, Connections, Deliveries, Delivery, Executor, Floor, Inbox, InboxError, Messages,
-    Moment, QueueState, Timestamp,
+    Actions, Deliveries, Delivery, Executor, Floor, Messages, Moment, QueueState, Timestamp,
 };
 
 use crate::actions::Executions;
@@ -233,11 +233,15 @@ impl Messaging {
     /// [`Self::endings`], and dropping the layer stops it.
     pub fn serve(&self, connections: &Arc<Connections>, peer: &Machine) {
         let peer_id = peer.peer_id();
-        let handle = tokio::spawn(Arc::clone(&self.inbox).serve(
-            Arc::clone(connections),
-            self.endpoint.clone(),
-            peer_id,
-        ));
+        let inbox = Arc::clone(&self.inbox);
+        let connections = Arc::clone(connections);
+        let endpoint = self.endpoint.clone();
+        let handle = tokio::spawn(async move {
+            inbox
+                .serve(connections, endpoint, peer_id)
+                .await
+                .map(|never| match never {})
+        });
         self.tasks().push(handle);
     }
 

@@ -1,55 +1,43 @@
-//! The peer layer: what a machine remembers, how two become acquainted, how they
-//! stay connected, what a connected machine may do, and what it asks of another.
+//! The peer layer: one machine runner and one runner per paired peer.
 //!
-//! Fourteen pieces, each with one job:
+//! [`runner`] is the seam. [`Machine::open`] builds the machine from the product's supplies —
+//! the root, the socket and runtime, the beacon, the clock, the delivery sink, the executor,
+//! the file source and sink, the floor, the declared addresses, the record's limits and this
+//! machine's binding — owns the identity, the endpoint and the layers, prunes an attempt whose
+//! lifetime passed and ends a right whose term passed. It builds the beacon registration without
+//! starting it, so a machine that is not running is not findable. [`Machine::run`] is that
+//! machine's one future: it owns the registration — starting it, keeping it and stopping it when
+//! the future ends — the accept loop, and the thirty-second cadence that prunes an expired
+//! attempt, ends a lapsed right, sweeps every peer's message queue and every listed peer's action
+//! memory, and reports the first fault it could not mend. [`Machine::peer`] hands back the runner
+//! of a peer a person paired, and [`Peer::run`] is the keeper and the reading service for that
+//! peer. The two states, [`MachineState`] and [`PeerState`], are what a product shows.
 //!
-//! - [`record`] is the durable memory: one file per peer under the storage root,
-//!   private to the account the product runs as, published atomically, and additive
-//!   so a newer record is still read by an older build.
-//! - [`access`] is the connection level's vocabulary: the account on the instance,
-//!   the assistant, the pair, the five capabilities, the rights, and the small
-//!   versioned fact the binding travels as.
-//! - [`binding`] is the one exchange that carries that fact over a live connection:
-//!   best effort, bounded, and measured so it is not mistaken for the pair's traffic.
-//! - [`pair`] is the acquaintance ceremony: commit-then-reveal over the beacon,
-//!   six symbols two people compare, flights bound to the attempt, and a record
-//!   written only after both people confirmed. It is the one place a peer becomes
-//!   trusted.
-//! - [`connect`] is the per-machine connection manager: the caller's hint, then every
-//!   address the record proved recently, then the beacon — and, at the beacon, the punch that lets
-//!   two machines behind network address translation meet, with the addresses an older moment
-//!   names dialled beside the beacon's answer; one connection per pair with an asymmetric
-//!   tie-break both sides compute the same way, and a fresh connection preferred over one that has
-//!   stopped answering; each failure reported as itself; and a keeper that recovers the pair in
-//!   paced episodes rather than stopping at the first failed dial.
-//! - [`recovery`] is the one retry policy for a pair: episodes with growing gaps, a
-//!   stated cap, a slow re-check once an episode is used up, the reasons that start a
-//!   new one, the two states that are never retried, and the state a product reads to
-//!   show what is happening.
-//! - [`presence`] is the machine's one registration at the beacon: it registers itself and stays
-//!   registered while it exists, takes the beacon up again after an outage, and is the one reader
-//!   of what the beacon pushes, so a peer that remembers its address can still find it after a
-//!   move.
-//! - [`messages`] is what one machine says to another: a body queued durably at the
-//!   sender, offered over the pair's live direct connection, decided by the receiver
-//!   through the rights layer, deduplicated by envelope, delivered at least once,
-//!   dropped after three days, and throttled when a peer floods.
-//! - [`actions`] is what one machine asks another to do: an identifier the caller
-//!   names, a kind, a bounded body and a bounded result, executed at most once.
-//! - [`transfer`] is a whole file moving over the pair's connection: its own stream, an
-//!   offer, the receiver's decision once, then the bytes with resume, integrity and
-//!   backpressure.
-//! - [`inbox`] is the one place a pair's connection is read: it accepts every stream
-//!   after the binding exchange, decides by the frame's magic whether it is a message,
-//!   an action or a transfer, and hands it to the layer that owns it.
-//! - [`moment`] is the clock every service reads: one [`Moment`] the caller supplies, shared
-//!   by the message, action and transfer layers, so all of them record the same moments.
-//! - [`rights`] is the decision — may this connection, as this assistant, exercise
-//!   this capability on this machine now — with the default, the host's floor and
-//!   the trust withdrawal.
-//! - [`audit`] is the record of every grant, refusal, ending, withdrawal, return,
-//!   attempt-lock clearing, refused message, dropped queue, executed action and authorised
-//!   transfer, written before the act it describes.
+//! What those runners read, and what the product supplies, is public:
+//!
+//! - [`access`] is the connection level's vocabulary: the account on the instance, the
+//!   assistant, the pair, the five capabilities, the rights, and the small versioned fact the
+//!   binding travels as.
+//! - [`refusal`] is the one vocabulary for a pair that is not working, and
+//!   [`Refusal::person_can_help`] says whether a person's act can change it.
+//! - the acquaintance ceremony's caller side — [`Opening`], [`Person`], [`Outcome`] and the
+//!   comparison, re-exported here from the internal `pair` module — which [`Machine::pair`]
+//!   runs.
+//! - [`rights`] is the decision and the handle a person's acts are called on, with the host's
+//!   floor.
+//! - [`messages`], [`actions`] and [`transfer`] are what one machine says to another, asks it to
+//!   run, and moves to it; their handles are obtained from the machine.
+//! - [`audit`] is the record of every grant, refusal, ending, withdrawal, return, attempt-lock
+//!   clearing, refused message, dropped queue, executed action and authorised transfer, written
+//!   before the act it describes.
+//! - the record's public half is [`Attempt`], [`Limits`], [`Timestamp`] and [`RecordError`]; the
+//!   store and the record itself are internal.
+//! - [`moment`] is the clock every layer records from, and [`paths`] names what a backup or a
+//!   repair must copy without opening the root.
+//!
+//! The connection manager, the presence, the inbox, the binding exchange, the retry policy and
+//! the ceremony's state machine are internal: the two runners own them, and the workspace's own
+//! rig reaches them through the non-default `internals` feature, which is not a product surface.
 //!
 //! Every type is re-exported here, so a caller names one path. A constant is too when a caller
 //! acts on it — a bound it must plan around, a size it may fill, a window it may spend — and a
@@ -62,44 +50,45 @@
 //! frame, so a frame it cannot read is the sender's "not understood" and nothing more. The
 //! message wire types ([`Message`], [`Answer`]) are public like the beacon's closed message set:
 //! a caller names what travels and does not extend it. [`ActionAnswer`] is public because
-//! [`Actions::request`] returns it; `Action` itself is crate-private, because no public entry
+//! [`Machine::request`] returns it; `Action` itself is crate-private, because no public entry
 //! point takes one. This crate writes the only answers there are.
 //!
-//! The functions that name what this crate owns on a root without opening or creating
-//! it — [`record::RecordStore::path_for`], [`record::RecordStore::lock_path`],
-//! [`record::RecordStore::dir_in`], [`audit::AuditLog::path_in`],
-//! [`messages::Messages::path_for`], [`messages::Messages::lock_path_for`],
-//! [`messages::Messages::dir_in`], [`actions::Actions::path_for`],
-//! [`actions::Actions::lock_path_for`] and [`actions::Actions::dir_in`] — are public because a
-//! person's backup or repair must be able to name it on a root where opening would fail or create
-//! it, and to tell the file a writer locks from the file itself. The record's lock is one file
-//! for the whole directory rather than one per peer: a record is removed when a ceremony with a
-//! stranger ends, and a lock file per peer would outlive it.
+//! [`paths`] names what this crate owns on a root without opening or creating it — a
+//! record, the file a writer locks, the audit log, a queue and its lock, an action memory
+//! and its lock, and the key file — because a person's backup or repair must be able to name
+//! them on a root where opening would fail or create them, and to tell the file a writer
+//! locks from the file itself. The layers' own builders are crate-internal, so [`paths`] is
+//! the one public spelling. The record's lock is one file for the whole directory rather
+//! than one per peer: a record is removed when a ceremony with a stranger ends, and a lock
+//! file per peer would outlive it.
 
 use std::time::Duration;
 
 pub mod access;
 pub mod actions;
 pub mod audit;
-pub mod binding;
-pub mod connect;
-pub mod inbox;
 pub mod messages;
 pub mod moment;
-pub mod pair;
-pub mod presence;
-pub mod record;
-pub mod recovery;
+pub(crate) mod pair;
+pub mod paths;
+pub(crate) mod record;
+pub mod refusal;
 pub mod rights;
+pub mod runner;
 pub mod transfer;
 
-mod address;
-mod store;
-mod stream;
-mod sweep;
-mod tlv;
-mod traverse;
-mod window;
+pub(crate) mod address;
+pub(crate) mod binding;
+pub(crate) mod connect;
+pub(crate) mod inbox;
+pub(crate) mod presence;
+pub(crate) mod recovery;
+pub(crate) mod store;
+pub(crate) mod stream;
+pub(crate) mod sweep;
+pub(crate) mod tlv;
+pub(crate) mod traverse;
+pub(crate) mod window;
 
 /// How often a service sweeps the durable state it serves: the message queue's retention and
 /// taken identifiers, and the action memory's compaction.
@@ -118,34 +107,22 @@ pub use actions::{
 pub use audit::{
     Act, AuditError, AuditLog, DropReason, Dropped, Entry, GrantKind, RefusedReason, WriteRefusal,
 };
-pub use binding::EXCHANGE_BUDGET;
-pub use connect::{
-    ACCEPT_IN_FLIGHT, ADDRESS_FRESH, Connections, DIAL_BUDGET, KEEPER_SETTLE, ManagerError,
-    RECOVERY_FORGET, Started, TRUST_POLL, Traffic, VANISH_BOUND, Vanish,
-};
-pub use inbox::{Inbox, InboxError};
 pub use messages::{
     Answer, Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
     MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, Message,
     MessageError, MessageMalformed, Messages, QueueState, Sweep, TAKEN_RETENTION,
 };
 pub use moment::Moment;
-pub use pair::{
-    COMPARISON_SYMBOLS, Ceremony, Comparison, Opening, Outcome, PAIR_FLIGHT_TIMEOUT, PairError,
-    Person, Role, Turn,
-};
-pub use presence::{Flights, MAX_HELD, MAX_PENDING, Presence, Registration};
+pub use pair::{COMPARISON_SYMBOLS, Comparison, Opening, Outcome, PairError, Person, Role};
+pub use presence::Registration;
 pub use record::{
-    Attempt, Limits, MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, Malformed, PeerRecord, RecordError,
-    RecordStore, Timestamp,
+    Attempt, Limits, MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, Malformed, RecordError, Timestamp,
 };
-pub use recovery::{
-    ConnectFailure, NotTrustedCause, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,
-    Recovery, StopCause,
-};
-pub use rights::{
-    Closed, Decision, Floor, NoFloor, Question, Refusal, Restored, Rights, RightsError, Speaker,
-    Step,
+pub use refusal::{Refusal, Step};
+pub use rights::{Closed, Floor, NoFloor, Restored, Rights, RightsError};
+pub use runner::{
+    BeaconConfig, Link, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer,
+    PeerState, Recovery,
 };
 pub use transfer::{
     Digest, Held, Incoming, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_NAME_BYTES, MAX_TRANSFER_STARTS,

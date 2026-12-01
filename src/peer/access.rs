@@ -3,7 +3,7 @@
 //! # Two levels
 //!
 //! A peer record has a machine level and a connection level. The machine level is
-//! [`crate::peer::record`]'s: the key, the pairing, the address, the trust. This
+//! the record's: the key, the pairing, the address, the trust. This
 //! module is the connection level's vocabulary: which account on which instance a
 //! machine is connected to, which assistant it is bound to, the claim the other
 //! side's decision left here, the five capabilities, the rights this machine holds
@@ -68,7 +68,7 @@
 
 use std::fmt;
 
-use crate::identity::PeerId;
+use crate::identity::Fingerprint;
 use crate::peer::record::Timestamp;
 use crate::peer::tlv;
 
@@ -275,14 +275,14 @@ label_role! {
 /// One machine and the assistant it is connected to: the unit a right belongs to.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Pair {
-    peer: PeerId,
+    peer: Fingerprint,
     assistant: Label,
 }
 
 impl Pair {
     /// The pair of `peer` and the assistant the product names.
     #[must_use]
-    pub fn new(peer: PeerId, assistant: &Label) -> Self {
+    pub fn new(peer: Fingerprint, assistant: &Label) -> Self {
         Self {
             peer,
             assistant: assistant.clone(),
@@ -291,7 +291,7 @@ impl Pair {
 
     /// The pair the binding names.
     #[must_use]
-    pub fn of_binding(peer: PeerId, binding: &Binding) -> Self {
+    pub fn of_binding(peer: Fingerprint, binding: &Binding) -> Self {
         Self::new(peer, binding.fact().assistant())
     }
 
@@ -309,13 +309,13 @@ impl Pair {
     }
 
     /// The pair a record's fields name, for a decoder that read them apart.
-    pub(crate) const fn from_parts(peer: PeerId, assistant: Label) -> Self {
+    pub(crate) const fn from_parts(peer: Fingerprint, assistant: Label) -> Self {
         Self { peer, assistant }
     }
 
     /// The machine.
     #[must_use]
-    pub const fn peer(&self) -> &PeerId {
+    pub const fn peer(&self) -> &Fingerprint {
         &self.peer
     }
 
@@ -425,14 +425,13 @@ impl fmt::Display for Issuer {
 /// peer trying to grant itself a right is a fact worth keeping. The default is not
 /// here: its one act per pair is the pair's coming-into-being and the return from a
 /// withdrawn trust, and neither is a write a caller asks for — see
-/// [`crate::peer::rights::Rights::on_acquaintance`] and
-/// [`crate::peer::rights::Rights::restore_trust`].
+/// `Rights::on_acquaintance` and [`crate::peer::rights::Rights::restore_trust`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Authority {
     /// A person on this machine.
     Person(PersonName),
     /// A peer on the other side of a connection. Never a source of rights.
-    Peer(PeerId),
+    Peer(Fingerprint),
 }
 
 /// How a right stands at a moment, with the moment that decided it.
@@ -736,7 +735,7 @@ impl Binding {
 /// reader of it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
-    peer: PeerId,
+    peer: Fingerprint,
     fact: Fact,
 }
 
@@ -876,7 +875,7 @@ impl Fact {
     }
 
     /// The claim this fact makes about `peer`.
-    pub(crate) fn claim(self, peer: PeerId) -> Claim {
+    pub(crate) fn claim(self, peer: Fingerprint) -> Claim {
         Claim { peer, fact: self }
     }
 }

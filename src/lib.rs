@@ -8,16 +8,20 @@
     clippy::doc_markdown,
     clippy::module_name_repetitions
 )]
-
 // The beacon: its closed message set, the client half the product speaks, and
-// the deadline combinator both halves share.
-pub mod beacon;
+// the deadline combinator both halves share. The module is the crate's own; the
+// workspace's rig reaches it through `internals`.
+mod beacon;
 // Lowercase hex, shared by the identity's rendering and the record's file name.
 mod hex;
 // The per-instance ed25519 identity, its byte-exact fingerprint and its key file.
 pub mod identity;
 // Endpoint construction over a datagram socket and a clock, both injected.
-pub mod net;
+mod net;
+
+// The transport a machine's endpoint is built from, and its refusal: a product may tune
+// the idle timeout and the keep-alive, so the type is part of the seam.
+pub use net::{Transport, TransportError};
 // The one write and read path the crate's private files share.
 mod private;
 // The peer layer: the durable peer record and its two levels, the acquaintance
@@ -27,4 +31,9 @@ mod private;
 // apart.
 pub mod peer;
 // TLS 1.3 with raw public keys, pinned to the peer's fingerprint.
-pub mod tls;
+mod tls;
+
+// The one named mechanism the workspace's own rig and the beacon use to reach what
+// the published crate closes. Never part of a default build.
+#[cfg(feature = "internals")]
+pub mod internals;

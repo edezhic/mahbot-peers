@@ -345,12 +345,12 @@ pub(crate) fn dir_in(root: &Path, name: &str) -> PathBuf {
 
 /// One peer's file path inside `dir`.
 pub(crate) fn path_in(dir: &Path, peer: &PeerId, name: &str) -> PathBuf {
-    dir.join(format!("{}.{name}", hex::encode(peer.as_bytes())))
+    dir.join(format!("{}.{name}", hex::encode(peer.key_bytes())))
 }
 
 /// One peer's lock file path inside `dir`.
 pub(crate) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
-    dir.join(format!("{}.{LOCK}", hex::encode(peer.as_bytes())))
+    dir.join(format!("{}.{LOCK}", hex::encode(peer.key_bytes())))
 }
 
 /// The directory's one lock file, for a layer whose files are removed.

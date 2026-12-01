@@ -18,13 +18,13 @@
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::peer::access::MAX_LABEL_BYTES;
-use mahbot_peers::peer::{
+use mahbot_peers::internals::peer::MAX_LABEL_BYTES;
+use mahbot_peers::internals::peer::{
     Account, Binding, Capability, ConnectFailure, Connections, Fact, FactError, Instance, Label,
     LabelError, NoFloor, NotTrustedCause, Pair, Question, RECOVERY_DIALS, RecordError, Recovery,
     Refusal, Speaker, StopCause, Timestamp,
 };
-use mahbot_peers::tls::PeerPolicy;
+use mahbot_peers::internals::tls::PeerPolicy;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
@@ -386,7 +386,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
             loop {
                 // The episode is used up when the dials that carried nothing reach the cap:
                 // that is what bounds a peer that accepts and drops, and it is what this case
-                // waits for now that the keeper no longer ends.
+                // waits for.
                 if keeper.is_finished()
                     || matches!(
                         managed_laptop.connections.recovery(&main.peer_id()),
@@ -539,8 +539,8 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         // off, so the handshake is a full one and the pin runs.
         match crate::connect::connect(&laptop, &main).await {
             Err(crate::connect::ConnectError::Connection(error)) => {
-                let refusal = mahbot_peers::net::refusal(&error);
-                if refusal != Some(mahbot_peers::tls::Refusal::Untrusted) {
+                let refusal = mahbot_peers::internals::net::refusal(&error);
+                if refusal != Some(mahbot_peers::internals::tls::Refusal::Untrusted) {
                     return Err(format!(
                         "the withdrawn machine was refused as {refusal:?}, not as untrusted"
                     ));
@@ -705,20 +705,23 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
 
         // The claim names the pair for the laptop's person and is still not authority.
         let refusal = refused(
-            laptop
-                .rights()?
-                .decide(
-                    &Question {
-                        speaker: Speaker::Authenticated(main.peer_id()),
-                        pair: Pair::of_claim(&claim),
-                        capability: Capability::WORK,
-                    },
-                    &NoFloor,
-                    at,
-                )
-                .map_err(|error| error.to_string())?,
+            mahbot_peers::internals::peer::rights::decide(
+                &laptop.rights()?,
+                &Question {
+                    speaker: Speaker::Authenticated(main.peer_id()),
+                    pair: Pair::of_claim(&claim),
+                    capability: Capability::WORK,
+                },
+                &NoFloor,
+                at,
+            )
+            .map_err(|error| error.to_string())?,
         )?;
-        if refusal != Refusal::NoRight {
+        if refusal
+            != (Refusal::NoRight {
+                capability: Capability::WORK,
+            })
+        {
             return Err(format!(
                 "the claim allowed work on the laptop: the decision refused as {refusal}"
             ));
@@ -759,7 +762,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
             .grant(
                 &pair,
                 Capability::WORK,
-                mahbot_peers::peer::Authority::Person(egor.clone()),
+                mahbot_peers::internals::peer::Authority::Person(egor.clone()),
                 None,
                 NOW,
             )
@@ -768,7 +771,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
             .grant(
                 &pair,
                 Capability::SEE_SCREEN,
-                mahbot_peers::peer::Authority::Person(egor.clone()),
+                mahbot_peers::internals::peer::Authority::Person(egor.clone()),
                 Some(Duration::from_secs(60)),
                 NOW,
             )
@@ -793,9 +796,13 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
             capability,
         };
         for capability in [Capability::WORK, Capability::SEE_SCREEN] {
-            let decision = rights
-                .decide(&ask(capability), &NoFloor, NOW)
-                .map_err(|error| error.to_string())?;
+            let decision = mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &ask(capability),
+                &NoFloor,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
             if decision.allowed().is_none() {
                 return Err(format!(
                     "`{capability}` was not allowed before it stopped: {decision:?}"
@@ -807,22 +814,30 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
             .withdraw(&pair, Capability::WORK, egor, withdrawn_at)
             .map_err(|error| error.to_string())?;
         let refusal = refused(
-            rights
-                .decide(&ask(Capability::WORK), &NoFloor, withdrawn_at)
-                .map_err(|error| error.to_string())?,
+            mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &ask(Capability::WORK),
+                &NoFloor,
+                withdrawn_at,
+            )
+            .map_err(|error| error.to_string())?,
         )?;
-        if refusal != (Refusal::Withdrawn { at: withdrawn_at }) {
+        if refusal != (Refusal::RightWithdrawn { at: withdrawn_at }) {
             return Err(format!(
                 "the withdrawn right refused as {refusal}, not at {withdrawn_at}"
             ));
         }
         let after = NOW.plus(Duration::from_secs(61));
         let refusal = refused(
-            rights
-                .decide(&ask(Capability::SEE_SCREEN), &NoFloor, after)
-                .map_err(|error| error.to_string())?,
+            mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &ask(Capability::SEE_SCREEN),
+                &NoFloor,
+                after,
+            )
+            .map_err(|error| error.to_string())?,
         )?;
-        if refusal != (Refusal::Ended { at: term }) {
+        if refusal != (Refusal::RightEnded { at: term }) {
             return Err(format!(
                 "the ended right refused as {refusal}, not at {term}"
             ));
@@ -851,19 +866,19 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         // The second store is loaded now, before the grant, so its map is the stale
         // view the decision must not answer from.
         let first = main.rights()?;
-        let second = mahbot_peers::peer::Rights::new(main.reopen_records()?, main.audit()?);
+        let second =
+            mahbot_peers::internals::peer::rights::new(main.reopen_records()?, main.audit()?);
         let egor = person("egor")?;
         first
             .grant(
                 &pair,
                 Capability::WORK,
-                mahbot_peers::peer::Authority::Person(egor.clone()),
+                mahbot_peers::internals::peer::Authority::Person(egor.clone()),
                 None,
                 NOW,
             )
             .map_err(|error| error.to_string())?;
-        let allowed = second
-            .decide(&ask, &NoFloor, NOW)
+        let allowed = mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, NOW)
             .map_err(|error| error.to_string())?;
         if allowed.allowed().is_none() {
             return Err(format!(
@@ -875,11 +890,10 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
             .withdraw(&pair, Capability::WORK, egor, at)
             .map_err(|error| error.to_string())?;
         let refusal = refused(
-            second
-                .decide(&ask, &NoFloor, at)
+            mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, at)
                 .map_err(|error| error.to_string())?,
         )?;
-        if refusal != (Refusal::Withdrawn { at }) {
+        if refusal != (Refusal::RightWithdrawn { at }) {
             return Err(format!(
                 "the second store answered {refusal}, not the withdrawal at {at}"
             ));

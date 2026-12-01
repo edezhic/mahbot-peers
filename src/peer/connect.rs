@@ -5,8 +5,8 @@
 //!
 //! One dial — [`Connections::connect`] — tries, in this order:
 //!
-//! 1. **The hint**, when the caller has one: an address the peer sent in an introduction, or
-//!    one a product was handed. One dial of it, bounded by the same budget as any other.
+//! 1. **The hint**, when the caller has one: an address the peer sent in an introduction, or one
+//!    the caller names. One dial of it, bounded by the same budget as any other.
 //! 2. **Every address the record remembers** for the peer that a handshake proved within
 //!    [`ADDRESS_FRESH`], newest first, all of them dialled at once. They are equally
 //!    authenticated — each completed a handshake once — so waiting for four ten-second dials in
@@ -45,7 +45,7 @@
 //! The set a punch dials is the beacon's observed address first, then the candidate list the peer
 //! sent — filtered, deduplicated, and capped at [`crate::peer::MAX_CANDIDATES`] — and then the
 //! addresses the record remembers but last proved longer ago than [`ADDRESS_FRESH`]. Which
-//! sources are filtered is [`Connections::declares`]'s rule, and the stale set is last because a
+//! sources are filtered is [`traverse::acceptable`]'s rule, and the stale set is last because a
 //! dead address of this machine's own must not take a slot from one the peer just named. The
 //! candidate list travels in the signed, opaque
 //! introduction payload the beacon already relays, so the beacon gains no duty and no new frame:
@@ -123,8 +123,8 @@
 //!
 //! - **Interface enumeration.** This crate is handed one socket, so it cannot enumerate the
 //!   machine's interfaces portably — and a machine's local addresses are the product's knowledge,
-//!   not the library's. The product hands them in with [`Connections::declares`], and they travel
-//!   in the candidate list.
+//!   not the library's. The product hands them in with the machine's configuration, the machine
+//!   runner passes them to [`Connections::declares`], and they travel in the candidate list.
 //! - **Port mapping.** Asking a router to forward a port is a second protocol and a third-party
 //!   device, with no portable way to do it without a dependency this crate does not take.
 //! - **NAT classification.** The check is the handshake, and the outcome table above shows the
@@ -136,13 +136,13 @@
 //! A machine whose trust was withdrawn is not one to keep: the keeper closes what is
 //! live and stops with [`NotTrustedCause::Withdrawn`], and the handshake refuses the
 //! key before the manager sees it. A binding changed while the connection is up is a
-//! reconnection — [`Connections::disconnect`] is how a caller makes it one — and the
-//! next connection carries the new fact.
+//! reconnection — the peer runner closes the pair's connection when its runner ends, and the
+//! keeper dials again — and the next connection carries the new fact.
 //!
 //! # Whose record the manager reads
 //!
 //! Every reach — a dial, an accepted connection, a keeper's round — asks the record on
-//! disk, not the copy this process loaded. The store is a handle, and a product holds
+//! disk, not the copy this process loaded. The store is a handle, and the crate holds
 //! more than one over one root: the manager one, the rights layer another, a restart a
 //! third. A withdrawal written through any of them, or by the other process the
 //! self-update window keeps on this root, is therefore seen before the next dial,
@@ -190,8 +190,8 @@
 //!
 //! So the pair is paced on two axes, and they are kept apart on purpose. A *strike* is a dial
 //! that produced a connection the pair never used and that ended not by a timeout — inside the
-//! window, or at any moment when the product closed it itself through `Connections::disconnect`
-//! (a close this manager makes for silence is a stall, not a strike): it is counted as a dial of the
+//! window, or at any moment when this machine closed it itself, as the peer runner does when its
+//! runner ends (a close this manager makes for silence is a stall, not a strike): it is counted as a dial of the
 //! episode, so a peer that accepts and drops is bounded by [`crate::peer::RECOVERY_DIALS`]. A
 //! *stall* is a connection the pair never used that ended by a timeout or after the window: it is
 //! not counted at all, and the number of stalls in a row sets the wait — 1, 2, 4 seconds and so on
@@ -241,15 +241,20 @@
 //!
 //! # Accepting
 //!
-//! [`Connections::serve`] is the accept loop, and the caller runs it: the crate has
-//! no runtime of its own to spawn on, so the caller keeps the handle and decides
-//! when the loop stops. The loop hands each incoming connection to a task of its own.
+//! [`Connections::serve`] is the accept loop, and the machine runner drives it: the crate
+//! has no runtime of its own to spawn on, so the runner keeps the future and decides when the
+//! loop stops. The loop hands each incoming connection to a task of its own.
 //! Accepting records the peer's authenticated source address — one small blocking
 //! file read, and a write only when the address changed — on that task, not on the
 //! loop: this crate has no blocking pool to hand it to, and that task is the one
 //! place a blocking read costs nothing else. A dial writes the address it completed at
 //! the same way, on the caller's own task; the rule for what may be written is one rule
 //! for both, and it is [`crate::peer::PeerRecord::last_address`]'s.
+
+// The manager's reading surface — the vanish bound, what a connection carried, the keeper's
+// watch — is what the rig reaches through `internals`. A default build runs
+// `crate::peer::Peer::run`, which owns the keeper, and reads the pair's state; it needs no more.
+#![cfg_attr(not(feature = "internals"), allow(dead_code))]
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -264,7 +269,7 @@ use rustls::pki_types::CertificateDer;
 
 use crate::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Session, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PeerId};
-use crate::net::{SERVER_NAME, Transport};
+use crate::net::{SERVER_NAME, Transport, TransportError};
 use crate::peer::Moment;
 use crate::peer::binding;
 use crate::peer::presence::Presence;
@@ -289,9 +294,9 @@ const DEFAULT_CONNECT_BUDGET: Duration = Duration::from_secs(10);
 /// below is the bound for both.
 ///
 /// [`crate::peer::actions::ACTION_BUDGET`] holds this much back for the dial its record read waits
-/// for, so a dial a slow read delayed can still run to its own end. Public as one of the stated
-/// numbers a caller plans against, and as the product-facing bound on one dial: this is how long a
-/// caller waits before an honest failure, and the punch fits inside it rather than extending it.
+/// for, so a dial a slow read delayed can still run to its own end. It is also the product-facing
+/// bound on one dial: this is how long a caller waits before an honest failure, and the punch fits
+/// inside it rather than extending it.
 pub const DIAL_BUDGET: Duration = Duration::from_secs(
     (2 * DEFAULT_CONNECT_BUDGET.as_secs())
         + (2 * BEACON_REQUEST_TIMEOUT.as_secs())
@@ -375,10 +380,9 @@ pub const ACCEPT_IN_FLIGHT: usize = 64;
 /// the wire: it is a file. So the wait is cut into rounds of this length, and each
 /// round asks the record again. Five seconds is short enough that a withdrawn machine
 /// stops being reachable promptly and long enough that a quiet pair costs one small
-/// file read per peer per round. It is public because a caller deciding how soon a
-/// withdrawal must take effect needs the bound, and this is it: a round that watches a
-/// connection is at most this long, because [`KEEPER_SETTLE`] only cuts it shorter. A
-/// round that dials is the dial's own budget instead — nothing is up to withdraw.
+/// file read per peer per round: a round that watches a connection is at most this long,
+/// because [`KEEPER_SETTLE`] only cuts it shorter. A round that dials is the dial's own
+/// budget instead — nothing is up to withdraw.
 pub const TRUST_POLL: Duration = Duration::from_secs(5);
 
 /// How often the manager's own reader samples whether each live connection's peer is still
@@ -394,13 +398,13 @@ const LIVENESS_POLL: Duration = Duration::from_secs(1);
 /// Longer than the slowest wait a keeper sits through, so a watched pair never loses its episode,
 /// and long enough that a peer that comes back is a peer that was gone: its next episode is a
 /// fresh one, which is more eager and never less. Without it the map would grow with every peer
-/// the process has ever dialled. Public as a bound a caller plans against: it is the longest a
-/// pair's state can be shown after nothing has asked about it.
+/// the process has ever dialled: it is the longest a pair's state can be shown after nothing has
+/// asked about it.
 pub const RECOVERY_FORGET: Duration = Duration::from_secs(600);
 
 /// How often the manager walks its two maps to release what [`RECOVERY_FORGET`] left behind.
 ///
-/// The walk is per peer, and it runs from calls a product makes for its own reasons —
+/// The walk is per peer, and it runs from the reads and dials the runner makes on a pair —
 /// [`Connections::recovery`], [`Connections::watched`], [`Connections::ensure`] — so it is
 /// throttled to one walk a round rather than one a call: a product showing every pair's state
 /// once a second costs one walk per five seconds, whatever the number of pairs.
@@ -850,17 +854,18 @@ impl fmt::Display for Vanish {
 
 /// The connection manager of one machine.
 ///
-/// The accept loop and one keeper per paired peer are futures the caller spawns and
-/// decides when to drop; the machine's presence, when the caller keeps one, runs its own.
+/// The machine runner drives the accept loop and one keeper per paired peer, each a future it
+/// decides when to drop; the machine's presence, when one is attached, runs its own.
 pub struct Connections {
     me: PeerId,
     store: RecordStore,
-    /// The clock this manager stamps a remembered address with: the caller's moment, the same
-    /// one the product hands its other layers.
+    /// The clock this manager stamps a remembered address with: the machine's one moment, the
+    /// same one every layer is opened with.
     moment: Arc<dyn Moment>,
     beacon: Option<Beacon>,
-    /// The machine's one presence, when the caller keeps one: the punch carries candidates both
-    /// ways through it, and its registration is the session the beacon stage speaks on.
+    /// The machine's one presence, when the machine runner attached one: the punch carries
+    /// candidates both ways through it, and its registration is the session the beacon stage
+    /// speaks on.
     presence: Option<Arc<Presence>>,
     /// Addresses the product declares this machine has; never read from anywhere else.
     declared: Arc<Mutex<Vec<SocketAddr>>>,
@@ -883,6 +888,9 @@ pub struct Connections {
     swept: Mutex<Option<Instant>>,
     /// How many incoming connections are in a handshake now; see [`ACCEPT_IN_FLIGHT`].
     in_flight: AtomicUsize,
+    /// The seam's rights, so the binding exchange can issue the default for the pair a claim
+    /// names. A manager built without it keeps the claim and nothing else.
+    rights: Mutex<Option<Arc<crate::peer::rights::Rights>>>,
 }
 
 impl fmt::Debug for Connections {
@@ -908,7 +916,7 @@ impl Connections {
     /// record on disk; see the module docs.
     ///
     /// `moment` is the clock this manager stamps a remembered address with, and it must be the
-    /// same [`Moment`] the product hands its layers.
+    /// same [`Moment`] every layer is opened with.
     ///
     /// The endpoint's [`crate::tls::PeerPolicy`] should be this store, or one over the
     /// same root: the handshake asks the record file, so a withdrawal refuses the next
@@ -919,9 +927,9 @@ impl Connections {
     ///
     /// # Errors
     ///
-    /// [`ManagerError::IdleTimeoutTooShort`] when `transport`'s idle timeout is not
+    /// [`TransportError::IdleTimeoutTooShort`] when `transport`'s idle timeout is not
     /// longer than [`KEEPER_SETTLE`] — the module's *A quiet pair* note says why — and
-    /// [`ManagerError::KeepAliveNotBelowIdle`] when its keep-alive is not shorter than
+    /// [`TransportError::KeepAliveNotBelowIdle`] when its keep-alive is not shorter than
     /// its idle timeout, so it could never fire. Each check reads this machine's transport
     /// only; each variant says what that leaves out. A keep-alive slower than half of
     /// [`VANISH_BOUND`] is accepted and raises this machine's own liveness bound with it,
@@ -933,16 +941,16 @@ impl Connections {
         beacon: Option<Beacon>,
         runtime: Arc<dyn Runtime>,
         transport: &Transport,
-    ) -> Result<Self, ManagerError> {
+    ) -> Result<Self, TransportError> {
         if transport.idle_timeout <= KEEPER_SETTLE {
-            return Err(ManagerError::IdleTimeoutTooShort {
+            return Err(TransportError::IdleTimeoutTooShort {
                 idle_timeout: transport.idle_timeout,
             });
         }
         if let Some(keep_alive) = transport.keep_alive
             && keep_alive >= transport.idle_timeout
         {
-            return Err(ManagerError::KeepAliveNotBelowIdle {
+            return Err(TransportError::KeepAliveNotBelowIdle {
                 keep_alive,
                 idle_timeout: transport.idle_timeout,
             });
@@ -966,6 +974,7 @@ impl Connections {
             })),
             swept: Mutex::new(None),
             in_flight: AtomicUsize::new(0),
+            rights: Mutex::new(None),
         })
     }
 
@@ -978,40 +987,38 @@ impl Connections {
     /// be over the same endpoint and identity — one registration, one socket — because the
     /// address the beacon observes on the registration is the one the peer is told to dial.
     ///
-    /// An [`Arc`] because a machine has one presence and more than one reader of it: a product
-    /// that runs a ceremony and a manager over the same machine hands both the same
-    /// registration, and the manager's `busy_with` is what keeps a candidate list away from a
-    /// ceremony that is still comparing.
+    /// An [`Arc`] because a machine has one presence and more than one reader of it: the machine
+    /// runner's ceremony and its manager share the same registration, and the manager's
+    /// `busy_with` is what keeps a candidate list away from a ceremony that is still comparing.
     #[must_use]
     pub fn with_presence(mut self, presence: Arc<Presence>) -> Self {
         self.presence = Some(presence);
         self
     }
 
+    /// Hand the manager the rights a claim's default is issued through.
+    ///
+    /// Both the machine runner and the workspace's rig attach one; a manager built directly by
+    /// a low-level case keeps the claim and nothing else.
+    pub(crate) fn attach_rights(&self, rights: Arc<crate::peer::rights::Rights>) {
+        *self.rights.lock().expect("the rights slot is not poisoned") = Some(rights);
+    }
+
+    /// The last refusal this pair met, kept after a connection comes up.
+    pub(crate) fn last_failure(&self, peer: &PeerId) -> Option<ConnectFailure> {
+        self.retry()
+            .get(peer)
+            .and_then(|watched| watched.last.clone())
+    }
+
     /// Declare addresses this machine has, beyond the socket's own: the product's knowledge of
     /// its own machine.
     ///
-    /// They travel in the coordination payload, and they are the only way a private address a peer
-    /// names may be dialled — the filter admits a private candidate only when this machine holds
-    /// an address in the same block: the /8 of 10/8, the /12 of 172.16/12, the /16 of 192.168/16,
-    /// the /10 of the carrier-shared 100.64/10, or the /7 of fc00::/7. This is the product's set
-    /// and nothing else: the punch puts the address the beacon observed for this machine ahead of
-    /// it and the endpoint's own local address after it, each only while the list has room, so a
-    /// declared set that fills [`crate::peer::MAX_CANDIDATES`] leaves the socket's own address out
-    /// but never displaces the observed one. A declared or local address that is unspecified is
-    /// dropped; the address the beacon observed is not filtered, because it is the beacon's
-    /// observation of where this machine appears rather than a claim this machine makes.
-    ///
-    /// Candidates that arrive from the network are filtered; the caller's hint and the beacon's
-    /// own observed address are not. The hint is the product's knowledge of its own machine, and a
-    /// product may legitimately redial a private or local address; the beacon's answer is the
-    /// beacon's observation of where the peer appears, not a claim the peer made about itself. A
-    /// global address a paired peer names is still dialled, which is an accepted cost bounded by
-    /// the ceiling and the re-arm interval.
-    ///
     /// Each call states the whole set: a later call replaces what an earlier one declared,
-    /// repeats are dropped, and the list is cut at [`crate::peer::MAX_CANDIDATES`]. Nothing here
-    /// reads the machine's interfaces: which addresses it has is the product's fact.
+    /// repeats are dropped, an unspecified address is dropped, and the list is cut at
+    /// [`crate::peer::MAX_CANDIDATES`]. Call it before the first dial, and again whenever the set
+    /// changes. Nothing here reads the machine's interfaces: which addresses it has is the
+    /// product's fact.
     pub fn declares(&self, addresses: impl IntoIterator<Item = SocketAddr>) {
         // The ceiling and the deduplication are [`Candidates`]'s, so a declared set is bounded by
         // the same rule as the set a punch dials.
@@ -1114,7 +1121,7 @@ impl Connections {
     /// [`Recovery::Connected`] when the pair has a live connection, [`Recovery::Unwatched`]
     /// when nothing has happened for it, and otherwise what the retry policy is doing:
     /// dialling, waiting until a stated moment, or stopped with the reason. It is not durable
-    /// and not an audit entry; see [`crate::peer::recovery`].
+    /// and not an audit entry; see `crate::peer::recovery`.
     ///
     /// Reading it also folds in a dial whose caller went away before anybody judged it — a
     /// service that stopped, a cancelled keeper — so the answer is never a stale "dialling"
@@ -1185,12 +1192,13 @@ impl Connections {
         state.due(now) || (matches!(state, Recovery::Stopped { .. }) && watched.stop_due(now))
     }
 
-    /// A reason to start over arrived for `peer`: a fresh address for it, or a person asking
+    /// A reason to start over arrived for `peer`: a fresh address for it, or a caller asking
     /// again. A fresh episode starts now.
     ///
-    /// Public because a person asking again is news the product has and the crate cannot
-    /// observe: this is how a product hands in a "try now", and it is the same reason a hint
-    /// carrying a fresh address is news.
+    /// [`crate::peer::Actions`] calls this when its request finds nothing live — a "try now" the
+    /// crate cannot observe for itself — and [`Self::connect_with`] calls it when a caller hands
+    /// in a hint, which is an address this machine has just been shown. The shipped dial passes no
+    /// hint, so the rig is the only caller of that path.
     ///
     /// A stopped pair is not woken; [`Self::ensure`] re-opens a stop whose cause has gone, and
     /// this call makes it ask at once rather than after the round it would otherwise have
@@ -1360,7 +1368,7 @@ impl Connections {
     /// The handle is a connection, not a promise: the pair's live one is [`Self::live`]. The
     /// address this call dialled is written to the record only when the handshake at it completed,
     /// because that is what makes it authenticated data; a hint that did not complete is never
-    /// written. See [`crate::peer::PeerRecord::last_address`].
+    /// written. See `PeerRecord::last_address`.
     pub async fn connect_with(
         &self,
         endpoint: &Endpoint,
@@ -1947,14 +1955,13 @@ impl Connections {
 
     /// Serve incoming connections on `endpoint` until it closes.
     ///
-    /// This is the accept loop, and the caller runs it once: the crate has no runtime of
-    /// its own to spawn on, so the caller keeps the handle and decides when the loop
-    /// stops — closing the endpoint is what ends it, because quinn's `accept` answers
-    /// nothing else.
+    /// This is the accept loop, and the machine runner drives it once: the crate has no runtime
+    /// of its own to spawn on, so the runner keeps the future and decides when the loop stops —
+    /// closing the endpoint is what ends it, because quinn's `accept` answers nothing else.
     ///
     /// The loop does not wait for a handshake. Each incoming connection is handed to a
     /// task of its own, so a burst of peers that open a connection and stall costs at most
-    /// [`ACCEPT_IN_FLIGHT`] handshakes at once rather than one after another; at the cap the
+    /// `ACCEPT_IN_FLIGHT` handshakes at once rather than one after another; at the cap the
     /// loop stops pulling from the endpoint and looks again after one round of [`TRUST_POLL`],
     /// so a full machine's next accept waits up to that round and never the length of a
     /// handshake.
@@ -1985,14 +1992,13 @@ impl Connections {
 
     /// Keep the pair with `peer` connected until nothing can dial it again by itself.
     ///
-    /// The manager owns recovery: the caller runs this once per paired peer and does not
-    /// dial. A pair that stays up is never re-dialled: the keeper watches the connection
-    /// in rounds of [`TRUST_POLL`], asking the record each round whether this machine
-    /// still trusts the peer, and dials again in [`Self::connect`]'s order once the
-    /// connection is gone. A pair that is down is dialled in episodes — the gaps grow,
-    /// the episode is capped, and once it is used up the pair is dialled once a
-    /// [`crate::peer::RECOVERY_RECHECK`] — so a peer that keeps refusing is dialled at a
-    /// decreasing rate rather than at handshake rate, and the state is readable through
+    /// The manager owns recovery: a peer's runner runs this once and does not dial. A pair that
+    /// stays up is never re-dialled: the keeper watches the connection in rounds of
+    /// [`TRUST_POLL`], asking the record each round whether this machine still trusts the peer,
+    /// and dials again in [`Self::connect`]'s order once the connection is gone. A pair that is
+    /// down is dialled in episodes — the gaps grow, the episode is capped, and once it is used up
+    /// the pair is dialled once a `RECOVERY_RECHECK` — so a peer that keeps refusing is dialled at
+    /// a decreasing rate rather than at handshake rate, and the state is readable through
     /// [`Self::recovery`] the whole time.
     ///
     /// It returns when it reaches a stop, and says which: [`StopCause::NotTrusted`] when this
@@ -2003,7 +2009,8 @@ impl Connections {
     /// keeps reporting the same reason after the keeper has returned, and a stop is not
     /// permanent while its cause is: [`Self::ensure`] re-opens it and dials once, and running
     /// the keeper again restores self-recovery — nothing inside the crate does that by itself,
-    /// and [`Self::watched`] is how a product knows it is the one that has to. Dropping the
+    /// and a product restarts a peer's runner when its state says the person has since acted.
+    /// Dropping the
     /// future ends the watching too, and nothing then dials the pair by itself: a pair waiting
     /// out a gap keeps its state and its count and reads [`Self::watched`] false. A keeper
     /// dropped mid-dial is settled by the next reader — the dial's connection is judged as the
@@ -2018,7 +2025,7 @@ impl Connections {
     /// nothing, because the exchange is the manager's handshake and not the pair's use:
     /// the frames it wrote are measured and subtracted, and a connection that dies
     /// before that measurement lands is judged as carrying nothing too. That window is
-    /// the whole [`crate::peer::EXCHANGE_BUDGET`], so a pair's own traffic inside it is
+    /// the whole [`crate::peer::binding::EXCHANGE_BUDGET`], so a pair's own traffic inside it is
     /// discounted with the exchange's — the price of a bound the keeper can keep
     /// without a second handshake. A connection that outlives [`KEEPER_SETTLE`] without carrying
     /// anything is not a strike — the pair held it for longer than the window — but it is not a
@@ -2026,14 +2033,15 @@ impl Connections {
     /// unless this machine closed it itself, which is counted whatever the window says.
     ///
     /// Only a dial whose connection ends before the pair carried anything, inside
-    /// [`KEEPER_SETTLE`] and for a reason other than a timeout — or one the product closed itself
-    /// through [`Self::disconnect`], whatever the window says — is a strike. A timeout is the peer going quiet — a NAT
+    /// [`KEEPER_SETTLE`] and for a reason other than a timeout — or one this machine closed
+    /// itself, as the peer runner does when its runner ends, whatever the window says — is a
+    /// strike. A timeout is the peer going quiet — a NAT
     /// mapping expiring, a laptop closing — so it is never a strike, which is what keeps a peer
     /// built with a shorter idle timeout than this machine's from turning an ordinary quiet drop
     /// into a refusal. It is paced rather than re-dialled at once: it is one of a run of
     /// connections the pair did not use, and the wait after each grows from one second to the slow
     /// re-check, so such a peer is not dialled at handshake rate either. A run of strikes is
-    /// bounded by [`crate::peer::RECOVERY_DIALS`] like any other failed dial, so a peer that takes
+    /// bounded by `RECOVERY_DIALS` like any other failed dial, so a peer that takes
     /// a connection and drops it is not re-dialled in a loop; a strike is counted even when another
     /// dialer has connected by then, because a dial that produced a connection which died at once
     /// is exactly the signature the bound is for. A dial that fails outright while the pair is
@@ -2041,7 +2049,7 @@ impl Connections {
     /// recover from.
     ///
     /// So the keeper paces the pair on two axes. The episode's own curve — a growing gap, then
-    /// [`crate::peer::RECOVERY_RECHECK`] — bounds a peer that keeps producing connections the pair
+    /// `RECOVERY_RECHECK` — bounds a peer that keeps producing connections the pair
     /// never uses; the stall curve bounds a peer that keeps going quiet. A connection the pair used
     /// ends the episode and the run of stalls with it, so ordinary churn adds up to neither.
     pub async fn keep_connected(&self, endpoint: &Endpoint, peer: &Fingerprint) -> StopCause {
@@ -2054,8 +2062,8 @@ impl Connections {
         // and must not hand a peer that keeps dropping a connection a second episode.
         let _kept = Kept::new(self, peer_id, self.runtime.now());
         loop {
-            // The keeper is the one thing the README tells a product to run for every pair, so
-            // the bound on the bookkeeping is swept here and not left to a caller of
+            // The keeper is what a peer's runner runs for every pair, so the bound on the
+            // bookkeeping is swept here and not left to a caller of
             // [`Self::recovery`] or [`Self::ensure`]. The sweep is gated to one per
             // [`RECOVERY_SWEEP`], and this pair has a keeper, so its own entry is never released.
             self.release(self.runtime.now());
@@ -2100,6 +2108,17 @@ impl Connections {
                 return StopCause::Nowhere;
             }
             let (state, _) = self.ensure(endpoint, peer).await;
+            if let Recovery::Exhausted {
+                last: ConnectFailure::Disproved { addresses, .. },
+                ..
+            } = &state
+            {
+                let stop = StopCause::Disproved {
+                    addresses: addresses.clone(),
+                };
+                self.transition(peer_id, |state| state.stop(stop.clone()));
+                return stop;
+            }
             match state {
                 // A dial is running — this call's, or one another caller took — and the round
                 // that notices an inbound connection, a withdrawal or a wake is what comes
@@ -2514,11 +2533,11 @@ impl Connections {
             // that fails outright is the other way round — see [`Self::ensure`] — because a
             // pair that is connected has nothing to recover from.
             //
-            // A connection the product closed is here for the same reason: closing one is a
+            // A connection this machine closed is here for the same reason: closing one is a
             // reconnection, and [`Self::disconnect`] promises that a connection closed before it
-            // carried anything is one dial of the pair's recovery. The product's own act is never
-            // read as the peer's silence, so it is counted whatever the window says — unlike the
-            // close this manager makes for silence, which never reaches this arm.
+            // carried anything is one dial of the pair's recovery. The peer runner's own act is
+            // never read as the peer's silence, so it is counted whatever the window says —
+            // unlike the close this manager makes for silence, which never reaches this arm.
             self.adjust(*peer, now, |watched| {
                 watched.failed(now, failure(), self.recheck);
             });
@@ -2653,11 +2672,10 @@ impl Connections {
     /// by the pairs asked about in the last ten minutes, and not by every peer the process has ever
     /// dialled.
     ///
-    /// The walk is one per [`RECOVERY_SWEEP`] however often this is called, because a product
-    /// showing every pair's state calls it for each of them. It runs from every call that asks
-    /// about a pair — [`Self::recovery`], [`Self::watched`], [`Self::ensure`] and the keeper's own
-    /// round — so a product that runs only the keeper, which is what the README tells it to run
-    /// for every pair, still has a bound.
+    /// The walk is one per [`RECOVERY_SWEEP`] however often this is called, because showing every
+    /// pair's state asks about each of them. It runs from every call that asks about a pair —
+    /// [`Self::recovery`], [`Self::watched`], [`Self::ensure`] and the keeper's own round — so a
+    /// machine that runs only the seam's peer runners still has a bound.
     ///
     /// The connection map is taken first and released before the recovery map is taken, which is
     /// [`Self::adopt`]'s order: nothing holds the recovery map while it takes the connection one,
@@ -2687,7 +2705,7 @@ impl Connections {
         });
     }
 
-    /// Count `peer` as asked about, so a pair a product keeps reading keeps its episode.
+    /// Count `peer` as asked about, so a pair with a live runner keeps its episode.
     fn touch(&self, peer: &PeerId, now: Instant) {
         if let Some(watched) = self.retry().get_mut(peer) {
             watched.touched = now;
@@ -2982,7 +3000,8 @@ impl Connections {
     /// judged as one that carried nothing. The local fact is read from the store this manager
     /// holds, which the reach that adopted the connection has just re-read from disk: a binding
     /// written before the connection is what travels. A binding changed while the connection is up
-    /// is a reconnection, and [`Self::disconnect`] is how the caller makes it one.
+    /// is a reconnection, and the peer runner's ending closes the connection so the keeper makes
+    /// one.
     fn start_exchange(
         &self,
         peer: PeerId,
@@ -2997,6 +3016,12 @@ impl Connections {
         let connection = connection.clone();
         let from = watch.carried_from;
         let store = self.store.clone();
+        let rights = self
+            .rights
+            .lock()
+            .expect("the rights slot is not poisoned")
+            .clone();
+        let moment = Arc::clone(&self.moment);
         let runtime = Arc::clone(&self.runtime);
         let watch = Arc::clone(watch);
         let spawned = Arc::clone(&runtime);
@@ -3004,6 +3029,20 @@ impl Connections {
             let fact = binding::exchange(&connection, local, started, &*spawned).await;
             if let Some(fact) = fact {
                 let _ = store.record_claim(&peer, &fact);
+                // A pair a person already made works as soon as the other side's fact arrives:
+                // the default is issued for the pair the claim names, so the product has no
+                // second call to forget.
+                if let Some(rights) = rights
+                    && let Ok(Some(record)) = store.reread(&peer)
+                    && record.is_paired()
+                    && !record.is_withdrawn()
+                    && let Some(claim) = record.claim()
+                {
+                    let _ = rights.on_acquaintance(
+                        &crate::peer::access::Pair::of_claim(&claim),
+                        moment.now(),
+                    );
+                }
             }
             // Marked after the claim is kept: the layers above speak once this is set, and
             // a request offered before the claim landed would find no pair to name.
@@ -3017,10 +3056,11 @@ impl Connections {
 
     /// Close the pair's live connection so the keeper dials again.
     ///
-    /// A binding changed while a connection is up takes effect at the next one — the
-    /// plan's reconnection, not a new acquaintance — and a withdrawn trust closes what
-    /// is live as well as refusing what comes next. Answers whether there was a live
-    /// connection to close.
+    /// The peer's runner calls this when it ends — a decision, the machine going away, or the
+    /// product dropping the runner's future — so the far side sees the connection go and dials
+    /// again instead of talking into a service that is gone. A binding changed while a
+    /// connection is up takes effect at the next one — the plan's reconnection, not a new
+    /// acquaintance. Answers whether there was a live connection to close.
     ///
     /// The connection stays in the manager's map as the last one it adopted, closed, so
     /// the keeper judges its loss like any other: a connection closed this way before it
@@ -3066,8 +3106,8 @@ impl Connections {
     ///
     /// Re-registering needs a presence: a manager built without [`Self::with_presence`] wakes and
     /// restarts its pairs exactly as this says, and registers nothing, because there is no
-    /// registration of its own to renew — the presence the product keeps is what registers, and
-    /// [`Presence::renew`] is the call for a product that keeps one.
+    /// registration of its own to renew: the machine runner's presence is what registers, and
+    /// the runner renews it when the product reports that this machine's network changed.
     pub fn network_changed(&self) {
         if let Some(presence) = &self.presence {
             presence.renew();
@@ -3242,6 +3282,9 @@ struct Watched {
     /// [`Recovery::stalled`]. It paces a peer that goes quiet, on its own axis: the episode's
     /// count is not moved by such a loss, so the two cannot stand in for each other.
     stalls: u32,
+    /// The last refusal this pair met, kept while the pair happens to be connected: a state a
+    /// person is shown must say what the last refusal was, even after a connection came up.
+    last: Option<ConnectFailure>,
     /// When anything last asked about this pair. A pair nobody has asked about for
     /// [`RECOVERY_FORGET`] is released; see [`Connections::release`].
     touched: Instant,
@@ -3259,6 +3302,7 @@ impl Watched {
             checked: None,
             rearmed: None,
             stalls: 0,
+            last: None,
             touched: now,
         }
     }
@@ -3280,6 +3324,7 @@ impl Watched {
     fn failed(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
         self.touched = now;
         self.stalls = 0;
+        self.last = Some(failure.clone());
         self.state.failed(now, failure, recheck);
     }
 
@@ -3291,6 +3336,7 @@ impl Watched {
     fn stall(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
         self.touched = now;
         self.stalls = self.stalls.saturating_add(1);
+        self.last = Some(failure.clone());
         self.state.stalled(now, self.stalls, failure, recheck);
     }
 
@@ -3453,7 +3499,7 @@ pub(crate) fn presented(connection: &Connection) -> Option<Fingerprint> {
 /// that only exchanged its binding and then died carried nothing. The exchange is
 /// measured as it runs; a connection that died before the measurement landed is
 /// judged as one that carried nothing, which bounds the keeper instead of letting it
-/// re-dial. That window is the exchange's whole budget, [`crate::peer::EXCHANGE_BUDGET`],
+/// re-dial. That window is the exchange's whole budget, [`crate::peer::binding::EXCHANGE_BUDGET`],
 /// and not only the handshake: traffic the pair sends inside it is discounted too,
 /// which is the price of the bound.
 ///
@@ -3706,8 +3752,7 @@ fn nothing_to_dial(
 /// The set a punch dials: the beacon's observed address first and unfiltered, then the peer's
 /// candidates, filtered by [`traverse::acceptable`] and deduplicated, then the addresses the
 /// record remembers but last proved longer ago than [`ADDRESS_FRESH`]; the whole set is cut at
-/// [`crate::peer::MAX_CANDIDATES`]. Which sources are filtered, and why, is
-/// [`Connections::declares`]'s rule; `declared` and `local` are this machine's own addresses and
+/// [`crate::peer::MAX_CANDIDATES`]. `declared` and `local` are this machine's own addresses and
 /// are read only to decide which private candidate is admissible.
 ///
 /// The stale remembered addresses are dialled beside the beacon's answer and never before it: a
@@ -3839,63 +3884,6 @@ fn note(tried: &mut Vec<(SocketAddr, AddressError)>, address: SocketAddr, error:
         *known = error;
     }
 }
-
-/// Why a connection manager could not be built.
-///
-/// Non-exhaustive: a new refusal is a new answer, and a product compiled against an earlier
-/// version must still build.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ManagerError {
-    /// The transport's idle timeout is not longer than [`KEEPER_SETTLE`]; the
-    /// module's *A quiet pair* note says why that is refused. Raise the timeout above
-    /// the window.
-    ///
-    /// The check reads this machine's transport only: QUIC's effective idle timeout
-    /// is the smaller of the two machines', so a peer built with a shorter one can
-    /// still close a quiet connection inside this machine's window.
-    IdleTimeoutTooShort { idle_timeout: Duration },
-    /// The transport's keep-alive is not shorter than its idle timeout, so it could
-    /// never fire: a quiet connection would time out before a ping kept it alive.
-    ///
-    /// The check reads this machine's transport only: the keep-alive must also be
-    /// shorter than the peer's idle timeout, so one that is short enough here can
-    /// still be too long for the pair.
-    KeepAliveNotBelowIdle {
-        keep_alive: Duration,
-        idle_timeout: Duration,
-    },
-}
-
-/// What both refusals say about their reach: they read this machine's transport, while over
-/// the wire the effective timeout is the smaller of the two machines'.
-const LOCAL_TRANSPORT_ONLY: &str = concat!(
-    "; the check reads this machine's transport only, while over the wire the ",
-    "effective timeout is the smaller of the two machines'",
-);
-
-impl fmt::Display for ManagerError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::IdleTimeoutTooShort { idle_timeout } => write!(
-                f,
-                "the transport's idle timeout {idle_timeout:?} is not longer than the \
-                 {KEEPER_SETTLE:?} window the keeper judges a fresh connection by\
-                 {LOCAL_TRANSPORT_ONLY}"
-            ),
-            Self::KeepAliveNotBelowIdle {
-                keep_alive,
-                idle_timeout,
-            } => write!(
-                f,
-                "the transport's keep-alive {keep_alive:?} is not shorter than its idle \
-                 timeout {idle_timeout:?}, so it could never fire{LOCAL_TRANSPORT_ONLY}"
-            ),
-        }
-    }
-}
-
-impl std::error::Error for ManagerError {}
 
 /// Why one address did not become the pair's connection. Never reported outward as-is:
 /// [`Connections::connect`] folds it into one of the failures a dial can decide — a

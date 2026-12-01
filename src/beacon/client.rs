@@ -8,7 +8,7 @@
 //! A session carries no state of its own: there is no mailbox to poll and no
 //! pending introduction to recover. If the connection is gone, the next need is
 //! a new [`Beacon::connect`] and a new `register`. A machine's one registration
-//! lives in [`crate::peer::presence`]; a session that registers outside it
+//! lives in the peer layer's presence; a session that registers outside it
 //! displaces the machine's registration.
 //!
 //! A request waits until the transport answers, and never longer than
@@ -149,11 +149,11 @@ impl Session {
     /// long the registration lasts.
     ///
     /// The beacon keeps one registration per machine and the latest wins, so a session a caller
-    /// registers itself displaces the one [`Presence`](crate::peer::Presence) keeps: the machine
+    /// registers itself displaces the one `Presence` keeps: the machine
     /// is then findable through this session until the presence's next refresh takes the
     /// registration back (the presence refreshes at a third of the answered lifetime), or until
-    /// this session closes, which removes it at once. A product reaches the beacon through its
-    /// presence, and keeps a raw session only where nothing else registers for the same machine.
+    /// this session closes, which removes it at once. A machine reaches the beacon through its
+    /// presence; a raw session is kept only where nothing else registers for the same machine.
     ///
     /// # Errors
     ///

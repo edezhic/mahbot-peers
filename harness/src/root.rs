@@ -9,11 +9,13 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-use mahbot_peers::identity::keyfile;
 use mahbot_peers::identity::{Identity, PeerId};
+use mahbot_peers::internals::keyfile;
+use mahbot_peers::internals::peer::RecordStore;
+use mahbot_peers::peer::paths;
 use mahbot_peers::peer::{
     Actions, AuditError, AuditLog, Deliveries, Executor, Floor, Limits, Messages, Moment,
-    RecordError, RecordStore,
+    RecordError,
 };
 use tempfile::TempDir;
 
@@ -41,15 +43,15 @@ struct Store {
 }
 
 const MESSAGES_STORE: Store = Store {
-    dir_in: Messages::dir_in,
-    path_for: Messages::path_for,
-    lock_path_for: Messages::lock_path_for,
+    dir_in: paths::messages,
+    path_for: paths::message_queue,
+    lock_path_for: paths::message_lock,
 };
 
 const ACTIONS_STORE: Store = Store {
-    dir_in: Actions::dir_in,
-    path_for: Actions::path_for,
-    lock_path_for: Actions::lock_path_for,
+    dir_in: paths::actions,
+    path_for: paths::action_memory,
+    lock_path_for: paths::action_lock,
 };
 
 /// Where the records directory is moved while a case hides it or links to it.
@@ -57,6 +59,11 @@ const ACTIONS_STORE: Store = Store {
 const RECORDS_ELSEWHERE: &str = "peers-elsewhere";
 
 impl Root {
+    /// The directory this root occupies.
+    pub(crate) fn path(&self) -> &Path {
+        self.dir.path()
+    }
+
     pub(crate) fn create(id: RootId, parent: &Path) -> io::Result<Self> {
         let dir = tempfile::Builder::new()
             .prefix("root-")
@@ -120,7 +127,7 @@ impl Root {
         self.ensure_alive().map_err(|_| AuditError::RootMissing {
             path: self.dir.path().to_owned(),
         })?;
-        AuditLog::open(self.dir.path())
+        mahbot_peers::internals::peer::audit::open(self.dir.path())
     }
 
     /// Give `peer`'s record a mode, as an installation whose root was never hardened
@@ -161,11 +168,11 @@ impl Root {
     /// behind in its name. A ceremony with a stranger must leave nothing.
     pub(crate) fn names_record_file(&self, peer: &PeerId) -> io::Result<bool> {
         self.ensure_alive()?;
-        let record = RecordStore::path_for(self.dir.path(), peer);
+        let record = paths::record(self.dir.path(), peer);
         let Some(named) = record.file_stem() else {
             return Ok(false);
         };
-        for entry in fs::read_dir(RecordStore::dir_in(self.dir.path()))? {
+        for entry in fs::read_dir(paths::records(self.dir.path()))? {
             if entry?.path().file_stem() == Some(named) {
                 return Ok(true);
             }
@@ -177,7 +184,7 @@ impl Root {
     #[cfg(unix)]
     fn records_dir(&self) -> io::Result<PathBuf> {
         self.ensure_alive()?;
-        Ok(RecordStore::dir_in(self.dir.path()))
+        Ok(paths::records(self.dir.path()))
     }
 
     /// The mode of the records directory.
@@ -257,7 +264,7 @@ impl Root {
     /// a case never writes a record's name itself.
     pub(crate) fn record_name(&self, peer: &PeerId) -> io::Result<String> {
         self.ensure_alive()?;
-        self.relative(&RecordStore::path_for(self.dir.path(), peer))
+        self.relative(&paths::record(self.dir.path(), peer))
     }
 
     /// This root's message layer, opened over the real directory.
@@ -274,7 +281,7 @@ impl Root {
         runtime: Arc<dyn quinn::Runtime>,
     ) -> Result<Messages, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
-        Messages::open(
+        mahbot_peers::internals::peer::messages::open(
             self.dir.path(),
             records,
             audit,
@@ -411,7 +418,7 @@ impl Root {
     /// one read-modify-publish. The record's lock is one file for the directory, not one per peer.
     pub(crate) fn lock_record(&self) -> io::Result<File> {
         self.ensure_alive()?;
-        self.lock_named(&self.relative(&RecordStore::lock_path(self.dir.path()))?)
+        self.lock_named(&self.relative(&paths::record_lock(self.dir.path()))?)
     }
 
     /// The directory holding this root's queues, removed whole, as a cleaner or a botched
@@ -460,7 +467,7 @@ impl Root {
         runtime: Arc<dyn quinn::Runtime>,
     ) -> Result<Actions, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
-        Actions::open(
+        mahbot_peers::internals::peer::actions::open(
             self.dir.path(),
             records,
             audit,
@@ -550,7 +557,7 @@ impl Root {
     /// The name the audit log has under this root, as the audit module spells it.
     fn audit_name(&self) -> io::Result<String> {
         self.ensure_alive()?;
-        self.relative(&AuditLog::path_in(self.dir.path()))
+        self.relative(&paths::audit(self.dir.path()))
     }
 
     /// A path the crate named under this root, as the storage name `resolve` takes.
@@ -706,7 +713,7 @@ pub(crate) fn detached_identity() -> io::Result<Identity> {
 /// access*, and whether a copy API carries a Windows DACL is not something this rig
 /// should be betting a suite on. The destination is private before the bytes land.
 pub(crate) fn copy_key(from: &Path, to: &Path) -> io::Result<()> {
-    let key = fs::read(keyfile::file_in(from))?;
+    let key = fs::read(paths::identity(from))?;
     keyfile::load_or_create(to).map_err(io::Error::other)?;
-    fs::write(keyfile::file_in(to), key)
+    fs::write(paths::identity(to), key)
 }

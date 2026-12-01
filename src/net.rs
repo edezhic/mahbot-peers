@@ -2,6 +2,9 @@
 //!
 //! Neither seam is optional and neither has a default: the caller supplies both.
 
+// The server half of the transport is used by the beacon crate through `internals`.
+#![cfg_attr(not(feature = "internals"), allow(dead_code))]
+
 use std::fmt;
 use std::io;
 use std::sync::Arc;
@@ -87,8 +90,8 @@ pub const MAX_STREAMS: u32 = 16;
 /// Everything about an endpoint that is not a seam: the idle timeout, and how
 /// often a quiet connection pings so it does not reach it.
 ///
-/// The flow-control credit is not a field here: [`Self::endpoint`] sets it to
-/// [`MAX_BUFFERED_BYTES`], [`MAX_STREAM_BYTES`] and [`MAX_STREAMS`] for every endpoint it
+/// The flow-control credit is not a field here: `Self::endpoint` sets it to
+/// `MAX_BUFFERED_BYTES`, `MAX_STREAM_BYTES` and `MAX_STREAMS` for every endpoint it
 /// builds, so a product that constructs this struct as it always has gets the correct
 /// numbers without asking. A product that builds its own [`quinn::TransportConfig`] gets
 /// whatever it sets, and these bounds do not apply to it.
@@ -132,7 +135,11 @@ impl Transport {
     /// small for a gigabit at a hundred milliseconds — so a product that wants the throughput
     /// sizes them where it makes the socket (`SO_SNDBUF`/`SO_RCVBUF`), which this crate cannot
     /// do for it because it never makes one.
-    pub fn endpoint(
+    ///
+    /// Crate-internal, because it takes this machine's identity and the pinning policy, neither
+    /// of which a consumer can name: a product gets its endpoint from the machine runner, and
+    /// the workspace's own rig reaches this one through `internals`.
+    pub(crate) fn endpoint(
         &self,
         socket: Arc<dyn AsyncUdpSocket>,
         runtime: Arc<dyn Runtime>,
@@ -191,12 +198,25 @@ impl Transport {
     }
 }
 
-/// Why an endpoint could not be built.
+/// Why an endpoint could not be built, or why a transport the manager cannot use was refused.
 #[derive(Debug)]
 pub enum TransportError {
     Io(io::Error),
     Tls(rustls::Error),
     IdleTimeout,
+    /// The idle timeout is not longer than the manager's settle window: a connection could
+    /// time out before the keeper had a chance to judge it.
+    IdleTimeoutTooShort {
+        /// The timeout the caller asked for.
+        idle_timeout: Duration,
+    },
+    /// The keep-alive is not shorter than the idle timeout, so it could never fire.
+    KeepAliveNotBelowIdle {
+        /// The keep-alive the caller asked for.
+        keep_alive: Duration,
+        /// The idle timeout it was compared with.
+        idle_timeout: Duration,
+    },
 }
 
 impl fmt::Display for TransportError {
@@ -205,6 +225,17 @@ impl fmt::Display for TransportError {
             Self::Io(error) => write!(f, "socket: {error}"),
             Self::Tls(error) => write!(f, "tls: {error}"),
             Self::IdleTimeout => f.write_str("idle timeout does not fit a QUIC variable integer"),
+            Self::IdleTimeoutTooShort { idle_timeout } => write!(
+                f,
+                "idle timeout {idle_timeout:?} is not longer than the keeper's settle window"
+            ),
+            Self::KeepAliveNotBelowIdle {
+                keep_alive,
+                idle_timeout,
+            } => write!(
+                f,
+                "keep-alive {keep_alive:?} is not shorter than the idle timeout {idle_timeout:?}"
+            ),
         }
     }
 }

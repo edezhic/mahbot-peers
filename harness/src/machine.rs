@@ -17,10 +17,10 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mahbot_peers::identity::{Fingerprint, Identity, PeerId};
-use mahbot_peers::peer::{
-    Actions, AuditError, AuditLog, Executor, Floor, Moment, RecordError, RecordStore,
-};
+use mahbot_peers::identity::Fingerprint;
+use mahbot_peers::internals::identity::{Identity, PeerId};
+use mahbot_peers::internals::peer::RecordStore;
+use mahbot_peers::peer::{Actions, AuditError, AuditLog, Executor, Floor, Moment, RecordError};
 
 use crate::connect::Unclaimed;
 use crate::link::{Link, LinkedSocket};
@@ -98,7 +98,7 @@ pub struct Machine {
     pub(crate) socket: Arc<LinkedSocket>,
     pub(crate) link: Link,
     pub(crate) clock: crate::clock::MockClock,
-    pub(crate) transport: mahbot_peers::net::Transport,
+    pub(crate) transport: mahbot_peers::internals::net::Transport,
     pub(crate) trust: Arc<crate::connect::TrustSet>,
     pub(crate) records: RecordStore,
     pub(crate) unclaimed: Arc<Unclaimed>,
@@ -123,7 +123,7 @@ impl Machine {
             socket,
             link,
             clock,
-            transport: mahbot_peers::net::Transport::default(),
+            transport: mahbot_peers::internals::net::Transport::default(),
             trust: Arc::new(crate::connect::TrustSet::default()),
             unclaimed: Arc::new(Unclaimed::default()),
             accepting: Mutex::new(None),
@@ -232,7 +232,7 @@ impl Machine {
     ///
     /// The log's refusal, as text.
     pub fn rights(&self) -> Result<mahbot_peers::peer::Rights, String> {
-        Ok(mahbot_peers::peer::Rights::new(
+        Ok(mahbot_peers::internals::peer::rights::new(
             self.records.clone(),
             self.audit()?,
         ))
@@ -308,7 +308,7 @@ impl Machine {
         moment: Arc<dyn mahbot_peers::peer::Moment + Send + Sync>,
         sink: Option<Arc<dyn mahbot_peers::peer::Sink + Send + Sync>>,
     ) -> Result<mahbot_peers::peer::Transfers, String> {
-        Ok(mahbot_peers::peer::Transfers::open(
+        Ok(mahbot_peers::internals::peer::transfer::open(
             self.records.clone(),
             self.audit()?,
             floor,

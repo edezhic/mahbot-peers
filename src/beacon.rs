@@ -16,8 +16,13 @@
 //! recipient; the beacon cannot make a payload arrive under another id.
 //!
 //! The server is a separate crate the product never runs and never ships: the
-//! product pins the beacon's address and key and speaks [`client`] to it. The
-//! server's TLS configuration therefore lives with the server, not here.
+//! product pins the beacon's address and key, and the machine's presence speaks
+//! [`client`] to it. The server's TLS configuration therefore lives with the server,
+//! not here.
+
+// The server half of the wire set is used by the beacon crate through `internals`; a
+// default build has the client half only.
+#![cfg_attr(not(feature = "internals"), allow(dead_code))]
 
 use std::fmt;
 use std::sync::Arc;
@@ -32,6 +37,7 @@ pub mod wire;
 
 pub use client::{Beacon, Session};
 pub use time::{sleep, timeout};
+#[cfg_attr(not(feature = "internals"), allow(unused_imports))]
 pub use wire::{Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response};
 
 /// The beacon's own protocol, distinct from the peer layer's: a connection
@@ -181,13 +187,15 @@ pub struct Introduction {
 impl Introduction {
     /// Build an introduction from its wire parts, refusing an oversized payload.
     ///
+    /// `signature` is the sender's ed25519 signature: 64 bytes.
+    ///
     /// # Errors
     ///
     /// [`BeaconError::PayloadTooLarge`] with the payload's length.
     pub fn new(
         from: PeerId,
         to: PeerId,
-        signature: [u8; SIGNATURE_LEN],
+        signature: [u8; 64],
         payload: Vec<u8>,
     ) -> Result<Self, BeaconError> {
         check_payload_len(payload.len())?;
@@ -222,9 +230,9 @@ impl Introduction {
         self.to
     }
 
-    /// The sender's signature over `from`, `to` and the payload.
+    /// The sender's signature over `from`, `to` and the payload: 64 bytes.
     #[must_use]
-    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
+    pub const fn signature(&self) -> &[u8; 64] {
         &self.signature
     }
 
@@ -261,8 +269,8 @@ fn transcript(from: &PeerId, to: &PeerId, payload: &[u8]) -> Vec<u8> {
     let mut message =
         Vec::with_capacity(INTRODUCTION_DOMAIN.len() + 2 * PEER_ID_LEN + 4 + payload.len());
     message.extend_from_slice(INTRODUCTION_DOMAIN);
-    message.extend_from_slice(from.as_bytes());
-    message.extend_from_slice(to.as_bytes());
+    message.extend_from_slice(from.key_bytes());
+    message.extend_from_slice(to.key_bytes());
     message.extend_from_slice(
         &u32::try_from(payload.len())
             .unwrap_or(u32::MAX)

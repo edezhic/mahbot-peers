@@ -1,4 +1,6 @@
 /target
+# macOS metadata, never part of the tree.
+.DS_Store
 # The beacon's identity is never checked in: the example in the README writes it
 # outside the checkout, and this keeps an accidental copy from being committed.
 *.key
