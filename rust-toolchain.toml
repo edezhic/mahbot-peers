@@ -1,5 +1,4 @@
-# The compiler every build in this checkout uses, and the version the manifests
-# declare as their minimum.
+# The compiler every build in this checkout uses.
 [toolchain]
 channel = "1.99.1"
 components = ["clippy", "rustfmt"]

@@ -388,8 +388,8 @@ that still holds.
 
 ## Building and testing
 
-The toolchain is pinned in `rust-toolchain.toml` at 1.99.1, and the manifests declare that same
-version as their minimum (`rust-version`).
+The crate declares 1.99.1 as its minimum Rust version (`rust-version` in its manifest). This
+repository pins the same compiler in `rust-toolchain.toml` for every build in this checkout.
 The workspace is the published library, the harness, the beacon library, the beacon server's binary
 and a Windows type-check crate. The workspace gates are:
 
