@@ -15,8 +15,10 @@
 //!
 //! An answer is `mahbot-peer-screen-answer`: `0x01` the status (one byte), and the fields that
 //! status needs — `0x02` and `0x03` the clamped size and interval with `allowed`, `0x04` the
-//! delay in milliseconds with `too many starts`, `0x05` the step with `refused`. A refusal
-//! carries no text: the class travels, and the watched machine's own words stay on it.
+//! delay in milliseconds with `too many starts`, read as clamped between
+//! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and
+//! [`SCREEN_START_WINDOW`](crate::peer::SCREEN_START_WINDOW), and `0x05` the step with `refused`.
+//! A refusal carries no text: the class travels, and the watched machine's own words stay on it.
 //!
 //! One frame of picture is `mahbot-peer-frame`: the body is the product's bytes, exactly as its
 //! capture produced them, and nothing here reads them.
@@ -56,12 +58,12 @@
 use std::time::Duration;
 
 use crate::peer::record::Timestamp;
-use crate::peer::{Step, tlv};
+use crate::peer::{MIN_THROTTLE_WAIT, Step, tlv};
 
-use super::Want;
+use super::{SCREEN_START_WINDOW, Want};
 
-/// The bytes a request opens with: what the inbox tells a view from a message, an action or a
-/// transfer.
+/// The bytes a request opens with: what the inbox tells a view from a message, an action, a
+/// listing of this machine's tools or a transfer.
 pub(crate) const REQUEST_MAGIC: &[u8] = b"mahbot-peer-screen";
 
 /// The bytes an answer opens with.
@@ -250,7 +252,7 @@ pub(super) fn answer(answer: &Answer) -> Vec<u8> {
             status::ALLOWED
         }
         Answer::Refused { step } => {
-            tlv::put(&mut body, answer_tag::STEP, &[step_byte(*step)]).expect("a step is one byte");
+            tlv::put_short(&mut body, answer_tag::STEP, &[step.as_byte()]);
             status::REFUSED
         }
         Answer::NotServed => status::NOT_SERVED,
@@ -266,7 +268,7 @@ pub(super) fn answer(answer: &Answer) -> Vec<u8> {
         Answer::Unreadable => status::UNREADABLE,
         Answer::Failed => status::FAILED,
     };
-    tlv::put(&mut body, answer_tag::STATUS, &[status]).expect("a status is one byte");
+    tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
     frame(ANSWER_MAGIC, &body)
 }
 
@@ -284,7 +286,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
             answer_tag::BYTES => bytes_allowed = u32_of(value),
             answer_tag::EVERY => every = u32_of(value),
             answer_tag::RETRY => retry = u32_of(value),
-            answer_tag::STEP => step = step_of(one_byte(value)?),
+            answer_tag::STEP => step = Step::from_byte(one_byte(value)?),
             _ => {}
         }
     }
@@ -302,7 +304,8 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
         status::NOT_PERMITTED => Answer::NotPermitted,
         status::ALREADY_RUNNING => Answer::AlreadyRunning,
         status::TOO_MANY_STARTS => Answer::TooManyStarts {
-            retry_after: Duration::from_millis(u64::from(retry?)),
+            retry_after: Duration::from_millis(u64::from(retry?))
+                .clamp(MIN_THROTTLE_WAIT, SCREEN_START_WINDOW),
         },
         status::UNAUTHORISED => Answer::Unauthorised,
         status::UNREADABLE => Answer::Unreadable,
@@ -327,10 +330,9 @@ pub(super) fn end(end: &End) -> Vec<u8> {
         End::NotPermitted => (reason::NOT_PERMITTED, None),
         End::Unauthorised => (reason::UNAUTHORISED, None),
     };
-    tlv::put(&mut body, end_tag::REASON, &[code]).expect("a reason is one byte");
+    tlv::put_short(&mut body, end_tag::REASON, &[code]);
     if let Some(at) = at {
-        tlv::put(&mut body, end_tag::AT, &at.unix_seconds().to_be_bytes())
-            .expect("a moment is eight bytes");
+        tlv::put_short(&mut body, end_tag::AT, &at.unix_seconds().to_be_bytes());
     }
     frame(END_MAGIC, &body)
 }
@@ -408,7 +410,7 @@ fn header(magic: &[u8], length: usize) -> Vec<u8> {
 
 /// One `u32` field.
 fn put_u32(body: &mut Vec<u8>, tag: u8, value: u32) {
-    tlv::put(body, tag, &value.to_be_bytes()).expect("a number is four bytes");
+    tlv::put_short(body, tag, &value.to_be_bytes());
 }
 
 /// One `u32` field's value, or `None` when it is not four bytes.
@@ -432,23 +434,4 @@ fn size(bytes: usize) -> u32 {
 /// A clamped interval as the wire states it.
 fn millis(every: Duration) -> u32 {
     u32::try_from(every.as_millis()).expect("a view's interval is bounded by the longest one")
-}
-
-/// The byte a step travels as.
-fn step_byte(step: Step) -> u8 {
-    match step {
-        Step::Authenticate => 1,
-        Step::Right => 2,
-        Step::Floor => 3,
-    }
-}
-
-/// The step a byte names, or `None` when this build does not know it.
-fn step_of(byte: u8) -> Option<Step> {
-    Some(match byte {
-        1 => Step::Authenticate,
-        2 => Step::Right,
-        3 => Step::Floor,
-        _ => return None,
-    })
 }

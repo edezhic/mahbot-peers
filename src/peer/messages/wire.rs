@@ -13,8 +13,10 @@
 //!
 //! An answer is `mahbot-peer-answer`: `0x01` the status (one byte: 1 taken, 2 refused,
 //! 3 throttled, 4 unreadable, 5 already taken) and `0x02` the delay in whole seconds (4,
-//! big-endian, only with a throttle). A refusal carries no text: the class is the answer,
-//! and the receiver's words stay on the receiver. The set grows by appending, and no
+//! big-endian, only with a throttle, read as clamped between
+//! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and
+//! [`MESSAGE_WINDOW`](crate::peer::MESSAGE_WINDOW)). A refusal carries no text: the class is
+//! the answer, and the receiver's words stay on the receiver. The set grows by appending, and no
 //! meaning moves once a build has shipped: a peer's answer must read as this build wrote it.
 //! A reader takes an answer whole or not at all, and reads up to a cap well above this
 //! frame, so a field appended to the answer must still fit that cap.
@@ -35,8 +37,10 @@
 
 use std::time::Duration;
 
+use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::messages::{
-    Answer, Envelope, EnvelopeId, FramingFault, MAX_BODY_BYTES, Message, MessageError,
+    Answer, Envelope, EnvelopeId, FramingFault, MAX_BODY_BYTES, MESSAGE_WINDOW, Message,
+    MessageError,
 };
 use crate::peer::record::Timestamp;
 use crate::peer::tlv;
@@ -163,9 +167,9 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         Answer::Unreadable => (4, None),
         Answer::AlreadyTaken => (5, None),
     };
-    short(&mut bytes, answer_tag::STATUS, &[status]);
+    tlv::put_short(&mut bytes, answer_tag::STATUS, &[status]);
     if let Some(delay) = delay {
-        short(&mut bytes, answer_tag::RETRY_AFTER, &delay);
+        tlv::put_short(&mut bytes, answer_tag::RETRY_AFTER, &delay);
     }
     bytes
 }
@@ -206,7 +210,8 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
         2 => Ok(Answer::Refused),
         3 => Ok(Answer::Throttled {
             retry_after: retry_after
-                .ok_or_else(|| field_fault(answer_tag::RETRY_AFTER, "is missing"))?,
+                .ok_or_else(|| field_fault(answer_tag::RETRY_AFTER, "is missing"))?
+                .clamp(MIN_THROTTLE_WAIT, MESSAGE_WINDOW),
         }),
         4 => Ok(Answer::Unreadable),
         5 => Ok(Answer::AlreadyTaken),
@@ -225,14 +230,6 @@ fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), MessageError> {
             detail: "is longer than 65535 bytes".to_owned(),
         })
     })
-}
-
-/// Append one field whose body is known to be short.
-///
-/// Both bodies this is used for are bounded — a status is one byte and a delay is four —
-/// so the framing cannot refuse, and an answer is never lost to a length.
-fn short(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
-    let _ = tlv::put(bytes, tag, body);
 }
 
 /// A wire fault: a frame has no path, so it is the frame's spelling and not a file's.

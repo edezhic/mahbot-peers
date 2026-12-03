@@ -32,35 +32,35 @@
 //! appears is a retry wearing another name. If the pair is not connected when a person asks,
 //! [`Machine::request`](crate::peer::Machine::request) dials — the plan allows exactly that — and
 //! if the dial fails the caller is told the failure it already knows, with the action held
-//! nowhere. A request this machine could not get onto the wire — no stream could be opened, or
-//! the write did not finish — is [`ActionError::NotSent`], unless the receiver had already
-//! answered: that answer is read under a short courtesy bound and handed back, so a request the
-//! receiver answered is never reported as unsent. This layer keeps no mark for a request it did
-//! not get out, and a frame that may have been whole is stopped from running twice by the
-//! receiver's journal. Once the request is on the wire and no answer comes back, the action is
-//! marked unknown: the mark is durable, kept per peer, bounded like the rest of what this machine
-//! remembers, survives a restart, and is read back by [`Actions::unknown`]. A trace that cannot be
-//! kept is not claimed: the caller is answered [`ActionError::Untraced`], which names both the
-//! outcome and the storage refusal, and the receiver's journal still stops a repeat. While the
-//! mark is kept, the same identifier is never offered again by this crate. The memory keeps the
-//! newest marks and drops the oldest to make room; a repeat whose mark was dropped reaches the
-//! receiver, whose journal answers "already executed" for as long as it remembers, so
-//! at-most-once still holds and only this machine's trace is lost.
+//! nowhere. A request this machine could not get onto the wire whole — no stream could be opened,
+//! or the write did not finish — never runs: a frame cut short is a prefix, and no receiver runs
+//! one. It is [`ActionError::NotSent`] unless the receiver answered the opening it saw before the
+//! stream broke — a slow-down, or an over-cap frame's unreadable answer — in which case that
+//! answer is returned. This layer keeps no mark for the request either way. Once the whole frame
+//! is on the wire and no answer comes back, the action is marked unknown: the mark is durable,
+//! kept per peer, bounded like the rest of what this machine remembers, survives a restart, and
+//! is read back by [`Actions::unknown`]. A trace that cannot be kept is not claimed: the caller is
+//! answered [`ActionError::Untraced`], which names both the outcome and the storage refusal, and
+//! the receiver's journal still stops a repeat. While the mark is kept, the same identifier is
+//! never offered again by this crate. The memory keeps the newest marks and drops the oldest to
+//! make room; a repeat whose mark was dropped reaches the receiver, whose journal answers
+//! "already executed" for as long as it remembers, so at-most-once still holds and only this
+//! machine's trace is lost.
 //!
 //! # What the receiving machine decides, and in what order
 //!
 //! The connection's attested peer is the author; nothing in the body can change that or choose
-//! which right is asked. The order is authenticate, the right, the host's own floor, the kind,
-//! the journal, the record of the execution, then the run. A request is refused unless the peer
-//! is trusted, the pair is known to this machine and the sender holds "work on me" for that
-//! pair's assistant; the pair is the one the message layer uses — this machine's own binding
-//! where it decided, and otherwise the claim it was sent. A pair whose binding has not arrived
-//! is answered [`ActionAnswer::NotReady`], which is neither a refusal nor an execution. A
-//! refusal names the step that refused it and is recorded; it is a refusal of that action and
-//! never of the pair. The kind is checked after the right and the floor, so a peer without
-//! "work on me" is refused at that step whatever kind it names; a kind this build does not know
-//! is then answered [`ActionAnswer::Unsupported`] rather than run as a command, and is not
-//! remembered because nothing ran.
+//! which right is asked. The order is authenticate, the right, the host's own floor, the kind, a
+//! tool name the catalogue does not hold, the journal, the record of the execution, then the run.
+//! A request is refused unless the peer is trusted, the pair is known to this machine and the
+//! sender holds "work on me" for that pair's assistant; the pair is the one the message layer
+//! uses — this machine's own binding where it decided, and otherwise the claim it was sent. A
+//! pair whose binding has not arrived is answered [`ActionAnswer::NotReady`], which is neither a
+//! refusal nor an execution. A refusal names the step that refused it and is recorded; it is a
+//! refusal of that action and never of the pair. The kind is checked after the right and the
+//! floor, so a peer without "work on me" is refused at that step whatever kind it names; a kind
+//! this build does not know is then answered [`ActionAnswer::Unsupported`] rather than run as a
+//! command, and is not remembered because nothing ran.
 //!
 //! # The answer never guesses
 //!
@@ -73,6 +73,13 @@
 //! service after the answer rather than before it. A refusal is never remembered, so a person
 //! who grants the right and repeats the operation gets it executed rather than "already
 //! executed".
+//!
+//! [`ActionAnswer::NoSuchTool`] is its own answer: this machine declares no tool by that name, so
+//! nothing ran and the identifier is not spent, and asking again answers the same. It is not
+//! [`ActionAnswer::Unsupported`], which is a kind this build does not know, and not
+//! [`ActionAnswer::NotRun`], which is a declared tool the executor declined. A declared tool is
+//! covered by the one "work on me" right and no other: the library hands the body over and never
+//! looks inside it.
 //!
 //! # The audit comes before the run
 //!
@@ -111,24 +118,26 @@
 //! sender the outcome is unknown and then ends the service with a visible fault, as a panicking
 //! delivery sink already does.
 //!
-//! # One connection carries both
+//! # One connection carries them all
 //!
-//! Messages and actions share the pair's connection. An action in flight does not count as the
-//! pair having carried traffic for the connection manager, while an answer that means the
-//! receiving side accepted the operation does — it ran, ran with a result too large to carry, or
-//! the identifier was already spent there. A message counts only the take; an action also counts
-//! a repeat, because its journal proves the receiver accepted the operation before. Every other
-//! answer means nothing was taken, so a slow-down followed by a dropped connection is not a link
-//! failure to be re-dialled.
+//! Messages, actions, listings and every other service share the pair's connection. An action in
+//! flight does not count as the pair having carried traffic for the connection manager, while an
+//! answer that means the receiving side accepted the operation does — it ran, ran with a result
+//! too large to carry, or the identifier was already spent there. A message counts only the take;
+//! an action also counts a repeat, because its journal proves the receiver accepted the operation
+//! before. A listing counts only an answered catalogue, and [`crate::peer::tools`] states its
+//! rule. Every other answer means nothing was taken, so a slow-down followed by a dropped
+//! connection is not a link failure to be re-dialled.
 //!
 //! # Nothing acts on a body by itself
 //!
 //! This module hands the body to the [`Executor`] the product supplied and takes back whether
-//! it ran and what came back. It names no capability and asks no question of its own: its one
-//! decision is `Rights::may_run_action`, whose inputs are the
-//! transport's peer, the host's floor and the moment. The invariant
-//! `actions.no_capability_from_a_body` scans these sources to keep it that way, so no path
-//! leads from a body to a right, a grant or a capability.
+//! it ran and what came back. It names no capability and asks no question of its own: its
+//! decisions are `Rights::may_run_action`, for an action and for a named tool call alike, whose
+//! inputs are the transport's peer, the host's floor and the moment, plus a lookup of the tool's
+//! name in this machine's own catalogue, which decides only whether this machine has that tool
+//! and never what is allowed. The invariant `actions.no_capability_from_a_body` scans these
+//! sources to keep it that way, so no path leads from a body to a right, a grant or a capability.
 
 mod store;
 mod wire;
@@ -145,20 +154,19 @@ use std::time::{Duration, Instant};
 
 use quinn::{Endpoint, RecvStream, Runtime, SendStream};
 
-use crate::beacon::{sleep, timeout};
+use crate::beacon::timeout;
 use crate::hex;
 use crate::identity::Fingerprint;
 use crate::peer::FramingFault;
 use crate::peer::access::Pair;
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
-use crate::peer::binding::EXCHANGE_BUDGET;
-use crate::peer::connect::{Connections, DIAL_BUDGET, RecordRead, Traffic};
+use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Traffic, Unvouched};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
-use crate::peer::recovery::{ConnectFailure, NotTrustedCause, Recovery};
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step};
-use crate::peer::stream::{self, ReadFault};
+use crate::peer::stream;
+use crate::peer::tools::{Catalogue, ToolNameError, check_name};
 use crate::peer::window::Windows;
 
 /// The most bytes one action's body may have.
@@ -210,14 +218,6 @@ pub const ACTION_WINDOW: Duration = Duration::from_secs(60);
 /// How many actions one peer may send per [`ACTION_WINDOW`].
 pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
 
-/// How long the record may take to answer whether the pair is trusted, before a request starts.
-///
-/// The read is the part of [`ACTION_BUDGET`] that waits out a fault of the moment — a record
-/// another writer holds, a directory that is not there — so it is the window in which a transient
-/// fault is waited for rather than reported. It is a promise of its own: a longer dial is paid for
-/// by the total and never by the read.
-const ACTION_RECORD_READ: Duration = Duration::from_secs(30);
-
 /// The one bound on one request, measured by the injected runtime.
 ///
 /// One request has one bound, and everything the crate waits for on the person's behalf is
@@ -242,7 +242,7 @@ pub const ACTION_BUDGET: Duration = Duration::from_secs(110);
 // fails the build here rather than quietly making a caller wait longer than the number it was
 // given.
 const _: () = assert!(
-    ACTION_BUDGET.as_secs() == ACTION_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs(),
+    ACTION_BUDGET.as_secs() == REQUEST_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs(),
     "the action budget is not the read's window plus one dial"
 );
 // The record read reserves one dial of the budget, so a budget that is not longer than a dial
@@ -255,24 +255,6 @@ const _: () = assert!(
 
 /// How long the machine's own code has to say whether it ran and what came back.
 pub const EXECUTION_BUDGET: Duration = Duration::from_secs(60);
-
-/// How long one side waits to read a request or write its answer.
-///
-/// The sender also uses it as the courtesy read after a write that did not finish. A request and
-/// an answer are at most a few datagrams, so a peer that stalls either half is given the message
-/// layer's bound rather than the sender's whole [`ACTION_BUDGET`]: a stalled stream must not pin
-/// its task for the time an execution is allowed to take.
-pub(crate) const ACTION_STREAM_BUDGET: Duration = Duration::from_secs(10);
-
-/// How long the receiver drains a request it refused to look at, so the sender's write finishes.
-///
-/// The rest of a refused request is at most [`MAX_ACTION_FRAME_BYTES`], so a sender that cannot
-/// deliver it within this bound is stalled: the stream is dropped rather than pinning the task
-/// for the time a request it *would* read is allowed.
-const ACTION_DRAIN_BUDGET: Duration = Duration::from_secs(2);
-
-/// How long the sender waits between rounds while a dial or a binding exchange is in progress.
-pub(crate) const ACTION_POLL: Duration = Duration::from_secs(1);
 
 /// The most bytes one request may occupy on the wire.
 pub(crate) const MAX_ACTION_FRAME_BYTES: usize = MAX_ACTION_BODY_BYTES + 256;
@@ -330,17 +312,21 @@ impl fmt::Debug for ActionId {
 
 /// What an action asks for, as a closed list.
 ///
-/// `Command` is the only kind this build knows. A value outside the list exists only in an
-/// action a newer build wrote: the receiver answers it as [`ActionAnswer::Unsupported`] rather
-/// than run it as a command, and the kind travels with the action to the machine's own code so
-/// the seam can carry a second kind later. Screen input is not built here: a picture of a screen
-/// is [`crate::peer::screen`]'s, and a click or a key is separate work.
+/// [`Self::COMMAND`] and [`Self::TOOL`] are the kinds this build knows. A value outside the list
+/// exists only in an action a newer build wrote: the receiver answers it as
+/// [`ActionAnswer::Unsupported`] rather than run it as a command, and the kind travels with the
+/// action to the machine's own code so the seam can carry a further kind later. Screen input is
+/// not built here: a picture of a screen is [`crate::peer::screen`]'s, and a click or a key is
+/// separate work.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ActionKind(u8);
 
 impl ActionKind {
     /// Run a command: the plan's "work on me".
     pub const COMMAND: Self = Self(1);
+
+    /// Run one of this machine's declared tools: a tool call names its tool beside its body.
+    pub const TOOL: Self = Self(2);
 
     /// The byte a frame carries.
     #[must_use]
@@ -361,6 +347,7 @@ impl fmt::Display for ActionKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
             Self::COMMAND => f.write_str("run a command"),
+            Self::TOOL => f.write_str("run a tool"),
             Self(byte) => write!(f, "action kind {byte}"),
         }
     }
@@ -372,35 +359,60 @@ impl fmt::Debug for ActionKind {
     }
 }
 
-/// One action as it travels: its identifier, its kind and its body.
+/// One action as it travels: its identifier, its kind, the tool it names and its body.
 ///
-/// Crate-private: no public entry point takes one — [`Actions::request`] takes the pieces.
+/// Crate-private: no public entry point takes one — [`Actions::request`] and [`Actions::invoke`]
+/// take the pieces.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct Action {
     id: ActionId,
     kind: ActionKind,
     body: Vec<u8>,
+    tool: Option<String>,
 }
 
 impl Action {
-    /// Compose an action from its identifier, kind and body.
+    /// Compose a command from its identifier, kind and body.
     ///
     /// # Errors
     ///
-    /// [`ActionError::Body`] when the body is longer than [`MAX_ACTION_BODY_BYTES`].
+    /// [`ActionError::UseInvoke`] when `kind` is [`ActionKind::TOOL`] — a tool call names its
+    /// tool, and [`Self::tool`] is how one is composed — and [`ActionError::Body`] when the body
+    /// is longer than [`MAX_ACTION_BODY_BYTES`].
     pub(crate) fn new(
         id: ActionId,
         kind: ActionKind,
         body: impl Into<Vec<u8>>,
     ) -> Result<Self, ActionError> {
-        let body = body.into();
-        if body.len() > MAX_ACTION_BODY_BYTES {
-            return Err(ActionError::Body {
-                bytes: body.len(),
-                limit: MAX_ACTION_BODY_BYTES,
-            });
+        if kind == ActionKind::TOOL {
+            return Err(ActionError::UseInvoke);
         }
-        Ok(Self { id, kind, body })
+        Ok(Self {
+            id,
+            kind,
+            body: checked_body(body)?,
+            tool: None,
+        })
+    }
+
+    /// Compose a tool call from its identifier, the tool's name and its body.
+    ///
+    /// # Errors
+    ///
+    /// [`ActionError::ToolName`] when `name` cannot name a tool, and [`ActionError::Body`] when
+    /// the body is longer than [`MAX_ACTION_BODY_BYTES`].
+    pub(crate) fn tool(
+        id: ActionId,
+        name: &str,
+        body: impl Into<Vec<u8>>,
+    ) -> Result<Self, ActionError> {
+        check_name(name).map_err(ActionError::ToolName)?;
+        Ok(Self {
+            id,
+            kind: ActionKind::TOOL,
+            body: checked_body(body)?,
+            tool: Some(name.to_owned()),
+        })
     }
 
     /// The operation's identifier, as the caller named it.
@@ -413,6 +425,13 @@ impl Action {
     #[must_use]
     pub(crate) const fn kind(&self) -> ActionKind {
         self.kind
+    }
+
+    /// The tool this call names, as the caller gave it, or `None` for a command. The receiver
+    /// resolves the name against its own catalogue; on this side it is the caller's.
+    #[must_use]
+    pub(crate) fn tool_name(&self) -> Option<&str> {
+        self.tool.as_deref()
     }
 
     /// The body, exactly as the caller composed it.
@@ -440,14 +459,31 @@ impl Action {
 }
 
 impl fmt::Debug for Action {
-    /// The identifier, the kind and the body's length, never the body.
+    /// The identifier, the kind, the tool's name and the body's length, never the body.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Action")
             .field("id", &self.id)
             .field("kind", &self.kind)
             .field("body_len", &self.body.len())
+            .field("tool", &self.tool)
             .finish()
     }
+}
+
+/// Check one body against the frame's cap, answering it unchanged.
+///
+/// # Errors
+///
+/// [`ActionError::Body`] when `body` is longer than [`MAX_ACTION_BODY_BYTES`].
+fn checked_body(body: impl Into<Vec<u8>>) -> Result<Vec<u8>, ActionError> {
+    let body = body.into();
+    if body.len() > MAX_ACTION_BODY_BYTES {
+        return Err(ActionError::Body {
+            bytes: body.len(),
+            limit: MAX_ACTION_BODY_BYTES,
+        });
+    }
+    Ok(body)
 }
 
 /// The answer to one action: what the receiving machine tells the sender, and what
@@ -456,9 +492,9 @@ impl fmt::Debug for Action {
 /// One vocabulary serves both, because the two are one fact: the receiver composes the answer,
 /// the sender reads it whole or not at all, and a caller is told exactly what the receiver
 /// answered. Every variant is itself — a run, a run whose result was not carried, a repeat, a
-/// decline, a refusal, a not-ready, an unsupported kind, an unknown, a slow-down, a full
-/// memory, an unrecorded execution, a busy memory and an unreadable frame are never merged
-/// into one "no".
+/// decline, a refusal, a not-ready, an unsupported kind, a name this machine does not declare,
+/// an unknown, a slow-down, a full memory, an unrecorded execution, a busy memory and an
+/// unreadable frame are never merged into one "no".
 #[derive(Clone, PartialEq, Eq)]
 pub enum ActionAnswer {
     /// The action ran and its result is here.
@@ -487,6 +523,11 @@ pub enum ActionAnswer {
     NotReady,
     /// This build does not know the action's kind; it was not run and is not remembered.
     Unsupported,
+    /// This machine declares no tool by that name. Nothing ran, nothing was remembered, and the
+    /// identifier is not spent: asking again answers the same. It is not [`Self::Unsupported`],
+    /// which is a kind this build does not know, and not [`Self::NotRun`], which is a declared
+    /// tool the executor declined.
+    NoSuchTool,
     /// The action may have run, and its result did not come back within the bound. A receiver
     /// that took the request keeps the identifier in its journal, so a repeat there is answered
     /// "already executed"; this machine also records the unknown trace, and a restart still
@@ -497,11 +538,10 @@ pub enum ActionAnswer {
     Unknown,
     /// Too many actions in the window; wait this long before asking again.
     SlowDown {
-        /// How long until the receiver's window turns, never more than [`ACTION_WINDOW`]:
-        /// the wire clamps a peer's number to one window when it is read, so a peer cannot hand
-        /// this machine an unbounded wait. Only `Windows::admit` composes one here, and it
-        /// never returns more than the window, so a delay this machine writes is already
-        /// bounded.
+        /// How long until the receiver's window turns: at least
+        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most [`ACTION_WINDOW`]. A
+        /// wait this machine writes is inside both, and a peer's answer is read into the same
+        /// range.
         retry_after: Duration,
     },
     /// The journal is full: a new identifier is refused rather than an old one forgotten.
@@ -521,16 +561,6 @@ pub enum ActionAnswer {
 }
 
 impl ActionAnswer {
-    /// Whether this answer means the receiving side accepted the operation: it ran, it ran
-    /// with a result too large to carry, or the identifier was already spent there.
-    #[must_use]
-    pub(crate) const fn accepted(&self) -> bool {
-        matches!(
-            self,
-            Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted
-        )
-    }
-
     /// The answer's bytes.
     pub(crate) fn encode(&self) -> Vec<u8> {
         wire::encode_answer(self)
@@ -564,6 +594,7 @@ impl fmt::Debug for ActionAnswer {
             Self::Refused { step } => f.debug_struct("Refused").field("step", step).finish(),
             Self::NotReady => f.write_str("NotReady"),
             Self::Unsupported => f.write_str("Unsupported"),
+            Self::NoSuchTool => f.write_str("NoSuchTool"),
             Self::Unknown => f.write_str("Unknown"),
             Self::SlowDown { retry_after } => f
                 .debug_struct("SlowDown")
@@ -590,10 +621,13 @@ pub struct Execution {
     pub kind: ActionKind,
     /// The body, exactly as the sender composed it.
     pub body: Vec<u8>,
+    /// The tool this call names, exactly as this machine declared it, or `None` when the action is
+    /// a command. The name travels beside the body and never inside it.
+    pub tool: Option<String>,
 }
 
 impl fmt::Debug for Execution {
-    /// The identifiers, the pair and the body's length, never the body.
+    /// The identifiers, the pair, the tool's name and the body's length, never the body.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Execution")
             .field("peer", &self.peer)
@@ -601,6 +635,7 @@ impl fmt::Debug for Execution {
             .field("id", &self.id)
             .field("kind", &self.kind)
             .field("body_len", &self.body.len())
+            .field("tool", &self.tool)
             .finish()
     }
 }
@@ -623,11 +658,12 @@ pub type ExecutionFuture<'a> = Pin<Box<dyn Future<Output = Executed> + Send + 'a
 
 /// Where an action goes to be executed.
 ///
-/// The crate never runs anything itself: it hands the body to this and takes back whether it
-/// ran and what came back. The future is polled under [`EXECUTION_BUDGET`]; when the budget
-/// passes it is dropped and the sender is answered [`ActionAnswer::Unknown`], because the
-/// action may already have run. A product that must let the work finish should hand it to its
-/// own task and await the outcome here, so a dropped future does not stop the work. A panic —
+/// The crate never runs anything itself: it hands a command's body, or a tool's name and its
+/// body, to this and takes back whether it ran and what came back. The future is polled under
+/// [`EXECUTION_BUDGET`]; when the budget passes it is dropped and the sender is answered
+/// [`ActionAnswer::Unknown`], because the action may already have run. A product that must let
+/// the work finish should hand it to its own task and await the outcome here, so a dropped future
+/// does not stop the work. A panic —
 /// in `execute` itself or in the future it returns — tells the sender the outcome is unknown and
 /// ends the service with a visible fault, as a panicking delivery sink does.
 pub trait Executor: Send + Sync {
@@ -659,6 +695,7 @@ pub struct Actions {
     floor: Arc<dyn Floor + Send + Sync>,
     moment: Arc<dyn Moment + Send + Sync>,
     executor: Arc<dyn Executor + Send + Sync>,
+    catalogue: Arc<Catalogue>,
     runtime: Arc<dyn Runtime>,
     store: store::ActionStore,
     /// The receiver's token buckets, one per peer, in memory only.
@@ -683,12 +720,17 @@ impl Actions {
     /// The records and the log are the caller's handles — build them over the same root — and
     /// the decision is built from them here. The floor, the clock, the executor and the runtime
     /// are injected: this crate has no runtime of its own, and the layer needs one to measure
-    /// its waits and to answer a peer.
+    /// its waits and to answer a peer. The catalogue is the tools this machine declares, which
+    /// decides whether a named tool call reaches the executor at all.
     ///
     /// # Errors
     ///
     /// [`ActionError::RootMissing`] when the root is not a directory, and
     /// [`ActionError::Insecure`] when `actions/` is reachable by another account.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per product surface, named at the one call site that wires them"
+    )]
     pub(crate) fn open(
         root: &Path,
         records: RecordStore,
@@ -696,6 +738,7 @@ impl Actions {
         floor: Arc<dyn Floor + Send + Sync>,
         moment: Arc<dyn Moment + Send + Sync>,
         executor: Arc<dyn Executor + Send + Sync>,
+        catalogue: Arc<Catalogue>,
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self, ActionError> {
         let store = store::ActionStore::open(root)?;
@@ -704,13 +747,14 @@ impl Actions {
             floor,
             moment,
             executor,
+            catalogue,
             runtime,
             store,
             windows: Windows::new(),
         })
     }
 
-    /// Ask `peer` to run one action, and answer what became of it.
+    /// Ask `peer` to run one command, and answer what became of it.
     ///
     /// This is the machine runner's path — it takes the manager and the endpoint no product can
     /// name — and the product's verb is [`Machine::request`](crate::peer::Machine::request).
@@ -719,6 +763,8 @@ impl Actions {
     /// withdrew, or a pair closed by three failed comparisons is refused before anything is
     /// sent. A body over [`MAX_ACTION_BODY_BYTES`] is refused, and an identifier already marked
     /// unknown for this peer is answered [`ActionAnswer::Unknown`] without being offered again.
+    /// An [`ActionKind::TOOL`] is refused here with [`ActionError::UseInvoke`]: a tool call names
+    /// its tool, and [`Machine::invoke`](crate::peer::Machine::invoke) is that verb.
     ///
     /// # Errors
     ///
@@ -738,6 +784,46 @@ impl Actions {
         body: &[u8],
     ) -> Result<ActionAnswer, ActionError> {
         let action = Action::new(id, kind, body)?;
+        self.ask(connections, endpoint, peer, action).await
+    }
+
+    /// Ask `peer` to run one of its declared tools, by name, and answer what became of it.
+    ///
+    /// The action layer's guarantees hold: the identifier is the caller's and must be remembered
+    /// before asking, a repeat of one that ran answers [`ActionAnswer::AlreadyExecuted`], and an
+    /// unknown outcome is marked durably and never retried by this crate. A name that cannot name
+    /// a tool is refused here with [`ActionError::ToolName`], before anything is sent; a name the
+    /// receiving machine does not declare is its answer, [`ActionAnswer::NoSuchTool`], and is not
+    /// remembered there.
+    ///
+    /// # Errors
+    ///
+    /// The action layer's refusals, in the same vocabulary [`Self::request`] uses.
+    pub(crate) async fn invoke(
+        &self,
+        connections: &Connections,
+        endpoint: &Endpoint,
+        peer: &Fingerprint,
+        id: ActionId,
+        name: &str,
+        body: &[u8],
+    ) -> Result<ActionAnswer, ActionError> {
+        let action = Action::tool(id, name, body)?;
+        self.ask(connections, endpoint, peer, action).await
+    }
+
+    /// Offer one composed action and answer what became of it.
+    ///
+    /// The deadline, the record read, the dial and the answer are the same for a command and a
+    /// tool call: the only difference between them is the frame [`Action`] composes.
+    async fn ask(
+        &self,
+        connections: &Connections,
+        endpoint: &Endpoint,
+        peer: &Fingerprint,
+        action: Action,
+    ) -> Result<ActionAnswer, ActionError> {
+        let id = action.id();
         // One budget for the whole request: the deadline is taken once and every wait below
         // shares it, so a call that reaches a dead connection cannot spend a second one.
         let now = self.runtime.now();
@@ -745,39 +831,20 @@ impl Actions {
         // The read has its own window, and the dial its own: the budget is their sum, checked at
         // compile time, so the read cannot be why the dial did not happen and a longer dial is
         // never paid for by the read.
-        let reading = now + ACTION_RECORD_READ;
+        let reading = now + REQUEST_RECORD_READ;
         // The record is read through the manager, which is the one place a read is classified: a
         // fault that may pass is deferred there and folded into the pair's state.
-        let record = loop {
-            match connections.standing(peer) {
-                RecordRead::Trusted(record) => break record,
-                RecordRead::Unreadable(error) => return Err(error.into()),
-                RecordRead::Refused(cause) => return Err(unpaired(cause)),
-                RecordRead::Deferred { detail } => {
-                    let failure = ConnectFailure::Deferred {
-                        peer: peer.fingerprint(),
-                        detail,
-                    };
-                    if self.runtime.now() >= reading {
-                        // The state is the truth, and the answer is derived from it, so a pair
-                        // whose last dial met something else keeps that reason.
-                        let (_, named) = connections.state_and_reason(peer);
-                        return Err(ActionError::Refused(crate::peer::refusal::from_connect(
-                            named.unwrap_or(failure),
-                        )));
-                    }
-                    connections.deferral_pause(Some(reading)).await;
-                }
-            }
+        let record = match connections.vouched(peer, reading).await {
+            Ok(record) => record,
+            Err(Unvouched::Unreadable(error)) => return Err(error.into()),
+            Err(Unvouched::Refused(refusal)) => return Err(ActionError::Refused(refusal)),
         };
         let now = self.moment.now();
         let since = record.last_withdrawn_at();
         if self.store.is_unknown(peer, id, now, since)? {
             return Ok(ActionAnswer::Unknown);
         }
-        let traffic = self
-            .reachable(connections, endpoint, peer, deadline)
-            .await?;
+        let traffic = Self::reachable(connections, endpoint, peer, deadline).await?;
         let offered = {
             let _round = traffic.round();
             offer(&*self.runtime, traffic.connection(), &action, deadline).await
@@ -798,11 +865,15 @@ impl Actions {
                 if matches!(answer, ActionAnswer::Unknown) {
                     self.trace(*peer, id, since)?;
                 }
-                // Only an answer that means the receiving side accepted the operation — it
-                // ran, ran with a result too large to carry, or the identifier was already
-                // spent there — is the pair's traffic; every other answer means nothing was
-                // taken. An in-flight action is not the pair's traffic either.
-                if answer.accepted() {
+                // Only an answer that means the receiving side accepted the operation is the
+                // pair's traffic; every other answer means nothing was taken. An in-flight
+                // action is not the pair's traffic either.
+                if matches!(
+                    answer,
+                    ActionAnswer::Ran { .. }
+                        | ActionAnswer::RanNotCarried
+                        | ActionAnswer::AlreadyExecuted
+                ) {
                     traffic.took();
                 }
                 Ok(answer)
@@ -902,45 +973,34 @@ impl Actions {
         prefix: Vec<u8>,
     ) -> Result<(), ActionError> {
         let now = self.moment.now();
-        if let Some(retry_after) =
-            self.windows
-                .admit(&peer, now, ACTION_WINDOW, MAX_ACTIONS_PER_WINDOW)
-        {
-            reply(
-                &*self.runtime,
-                send,
-                &ActionAnswer::SlowDown { retry_after },
-            )
-            .await;
-            // Drain the request so the sender's write completes: a reset here would turn a
-            // refusal the receiver made into an unknown mark on the sender's side, which is
-            // the one answer this path must not produce. The wait is the short drain bound;
-            // the frame's size bounds how much is read, not how long it may take.
-            let _ = stream::read_rest(
-                &*self.runtime,
-                &mut recv,
-                prefix,
-                MAX_ACTION_FRAME_BYTES,
-                ACTION_DRAIN_BUDGET,
-            )
-            .await;
-            return Ok(());
-        }
-        let bytes = match stream::read_rest(
+        let bytes = match stream::read_request(
             &*self.runtime,
+            &self.windows,
+            &peer,
+            now,
+            ACTION_WINDOW,
+            MAX_ACTIONS_PER_WINDOW,
             &mut recv,
             prefix,
             MAX_ACTION_FRAME_BYTES,
-            ACTION_STREAM_BUDGET,
         )
         .await
         {
-            Ok(bytes) => bytes,
-            Err(ReadFault::TooLong) => {
+            stream::Request::Frame(bytes) => bytes,
+            stream::Request::SlowDown(retry_after) => {
+                reply(
+                    &*self.runtime,
+                    send,
+                    &ActionAnswer::SlowDown { retry_after },
+                )
+                .await;
+                return Ok(());
+            }
+            stream::Request::TooLong => {
                 reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
                 return Ok(());
             }
-            Err(ReadFault::Stalled) => return Ok(()),
+            stream::Request::Stopped => return Ok(()),
         };
         let Ok(action) = Action::decode(&bytes) else {
             reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
@@ -976,12 +1036,29 @@ impl Actions {
             }
         };
         // The right and the floor are settled first, so a peer without "work on me" is refused
-        // at that step whatever kind it names. A kind this build does not know is then refused
-        // rather than run as a command; it is not remembered, because nothing ran.
-        if action.kind() != ActionKind::COMMAND {
-            reply(&*self.runtime, send, &ActionAnswer::Unsupported).await;
-            return Ok(());
-        }
+        // at that step whatever kind or tool it names. A name this machine does not declare is
+        // then its own answer, before anything runs and before the identifier is remembered:
+        // no act is authorised, so no row is written and asking again answers the same. A kind
+        // this build does not know is refused rather than run as a command.
+        let tool = match action.kind() {
+            ActionKind::COMMAND => None,
+            ActionKind::TOOL => {
+                let name = action
+                    .tool_name()
+                    .expect("a decoded tool call carries a name");
+                let Some(tool) = self.catalogue.get(name) else {
+                    reply(&*self.runtime, send, &ActionAnswer::NoSuchTool).await;
+                    return Ok(());
+                };
+                // The name the audit records is the catalogue's own, not the frame's: the two
+                // match by the exact lookup above, and the row says what this machine declared.
+                Some(tool)
+            }
+            _ => {
+                reply(&*self.runtime, send, &ActionAnswer::Unsupported).await;
+                return Ok(());
+            }
+        };
         let id = action.id();
         match self.store.remember(&peer, id, now, since) {
             Ok(store::Remembered::Inserted) => {}
@@ -1004,12 +1081,22 @@ impl Actions {
         // with no room stops the peer from acting rather than letting it act unrecorded.
         let entry = Entry {
             at: now,
-            act: Act::ActionExecuted {
-                pair: pair.clone(),
-                capability: right.capability(),
-                id: *id.as_bytes(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
+            act: match tool {
+                None => Act::ActionExecuted {
+                    pair: pair.clone(),
+                    capability: right.capability(),
+                    id: *id.as_bytes(),
+                    issuer: right.issuer().clone(),
+                    expires_at: right.expires_at(),
+                },
+                Some(tool) => Act::ToolExecuted {
+                    pair: pair.clone(),
+                    capability: right.capability(),
+                    name: tool.name().as_bytes().to_vec(),
+                    id: *id.as_bytes(),
+                    issuer: right.issuer().clone(),
+                    expires_at: right.expires_at(),
+                },
             },
         };
         match self.rights.audit().append(&entry) {
@@ -1033,7 +1120,15 @@ impl Actions {
                 return Err(ActionError::Audit(error));
             }
         }
-        self.run(peer, pair, action, id, since, send).await
+        let execution = Execution {
+            peer,
+            pair,
+            id,
+            kind: action.kind(),
+            body: action.body().to_vec(),
+            tool: tool.map(|tool| tool.name().to_owned()),
+        };
+        self.run(execution, since, send).await
     }
 
     /// Run one recorded action and answer what became of it on `send`.
@@ -1042,20 +1137,12 @@ impl Actions {
     /// answers exactly once before returning.
     async fn run(
         &self,
-        peer: Fingerprint,
-        pair: Pair,
-        action: Action,
-        id: ActionId,
+        execution: Execution,
         since: Option<Timestamp>,
         send: SendStream,
     ) -> Result<(), ActionError> {
-        let execution = Execution {
-            peer,
-            pair,
-            id,
-            kind: action.kind(),
-            body: action.body().to_vec(),
-        };
+        let peer = execution.peer;
+        let id = execution.id;
         let ran = timeout(&*self.runtime, EXECUTION_BUDGET, async {
             // The product's `execute` may panic before it returns a future as well as while
             // the future is polled; both are caught here, so neither escapes as a silent
@@ -1157,114 +1244,34 @@ impl Actions {
 
     /// The pair's live connection, dialling first when there is none.
     ///
-    /// Every kept connection has a binding exchange started with it, so a connection whose
-    /// exchange has not finished after a whole [`EXCHANGE_BUDGET`] and one poll is one nothing
-    /// will speak on. The search shares the call's [`ACTION_BUDGET`] through `deadline`; a
-    /// connection that never becomes ready within it is reported as [`ActionError::Unprepared`]
-    /// rather than offered, and nothing is held.
+    /// [`Connections::reach`] is the wait a request makes for a pair; this maps its two failures
+    /// into this layer's answers: a reason the manager names is the pair's own refusal, and a
+    /// connection that never became ready is [`ActionError::Unprepared`].
     async fn reachable(
-        &self,
         connections: &Connections,
         endpoint: &Endpoint,
         peer: &Fingerprint,
         deadline: Instant,
     ) -> Result<Traffic, ActionError> {
-        let left = deadline.saturating_duration_since(self.runtime.now());
-        let mut asked = false;
-        let traffic = timeout(&*self.runtime, left, async {
-            loop {
-                let Some(traffic) = connections.traffic(peer) else {
-                    if !asked {
-                        connections.wake(peer);
-                        asked = true;
-                    }
-                    // The dial this call made is reported in the manager's own words, and a
-                    // pair that will not be dialled again is answered with its reason now:
-                    // waiting out the budget for a dial nothing will make is not a better
-                    // answer than the one the manager already has. A deferral is not that
-                    // reason: the policy has moved the next dial to its own moment, which the
-                    // wait below reads, and answering it would end a wait the policy is about
-                    // to turn into a dial.
-                    let (state, failed) = connections.ensure(endpoint, &peer.fingerprint()).await;
-                    // The deferral guard below is the one branch no case can stage: it needs the
-                    // record to fail between this layer's own read and the manager's, inside one
-                    // poll — which the rig cannot arrange, and no operator procedure can reproduce
-                    // either. It is here for the second writer on the root that can do it; the
-                    // reason a wait that ends without a dial then reports is the state's own, read
-                    // by `Connections::state_and_reason`.
-                    if let Some(failure) = failed
-                        && !matches!(failure, ConnectFailure::Deferred { .. })
-                    {
-                        return Err(ActionError::Refused(crate::peer::refusal::from_connect(
-                            failure,
-                        )));
-                    }
-                    match state {
-                        // The policy is waiting out a gap: wait its own moment rather than
-                        // polling, so a pair that is down costs the policy's pace and not a
-                        // request a second.
-                        Recovery::Waiting { until, .. } | Recovery::Exhausted { until, .. } => {
-                            sleep(
-                                &*self.runtime,
-                                until.saturating_duration_since(self.runtime.now()),
-                            )
-                            .await;
-                        }
-                        // A dial that returns without a live pair must not spin: wait one
-                        // poll, so the loop is bounded by the budget rather than by a hot
-                        // handshake.
-                        _ => sleep(&*self.runtime, ACTION_POLL).await,
-                    }
-                    continue;
-                };
-                if !connections.is_live(peer, &traffic) {
-                    sleep(&*self.runtime, ACTION_POLL).await;
-                    continue;
-                }
-                if traffic.exchange_done() {
-                    return Ok(traffic);
-                }
-                let ready = timeout(&*self.runtime, EXCHANGE_BUDGET + ACTION_POLL, async {
-                    while !traffic.exchange_done() {
-                        sleep(&*self.runtime, ACTION_POLL).await;
-                    }
-                })
-                .await;
-                if ready.is_some() {
-                    return Ok(traffic);
-                }
-                // The manager starts an exchange with every connection it keeps, so one that
-                // has not finished after a whole exchange budget is one nothing will speak on.
-                // The request was never offered, so nothing is held.
-                return Err(ActionError::Unprepared { peer: *peer });
-            }
-        })
-        .await;
-        let Some(result) = traffic else {
-            // The budget is spent. When the policy knows why the pair is down, that is the honest
-            // answer: a person asked for an action, and "no direct path" or "the peer is not
-            // registered" is what they need to see rather than "nothing was ready".
-            let (_, named) = connections.state_and_reason(peer);
-            return match named {
-                Some(failure) => Err(ActionError::Refused(crate::peer::refusal::from_connect(
-                    failure,
-                ))),
-                None => Err(ActionError::Unprepared { peer: *peer }),
-            };
-        };
-        result
+        connections
+            .reach(endpoint, peer, deadline)
+            .await
+            .map_err(|unreached| match unreached.refusal() {
+                Some(refusal) => ActionError::Refused(refusal),
+                None => ActionError::Unprepared { peer: *peer },
+            })
     }
 }
 
 /// What became of one offer on the wire.
 enum Offered {
-    /// The request may not have left this machine: no stream was opened, or the write did not
-    /// finish. A stream that never opened wrote nothing; a write that did not finish may have
-    /// been whole on the wire, so the receiver's journal is what stops a repeat from running
-    /// twice.
+    /// The request may not have left this machine whole: no stream was opened, or the write did
+    /// not finish and nothing was answered behind it. A stream that never opened wrote nothing; a
+    /// receiver that saw a prefix can answer only a slow-down or an unreadable frame from it, and
+    /// any answer it wrote is [`Offered::Answer`], so nothing ran.
     NotSent,
-    /// The whole frame went out, and no answer came back, or the answer is not one this build
-    /// can read. The action may have run.
+    /// The whole frame went out and no answer came back, or an answer came back and is not one
+    /// this build can read. The action may have run.
     NoAnswer,
     /// The peer answered.
     Answer(ActionAnswer),
@@ -1277,50 +1284,34 @@ async fn offer(
     action: &Action,
     deadline: Instant,
 ) -> Offered {
-    let left = || deadline.saturating_duration_since(runtime.now());
-    let bytes = action.encode();
-    // Opening the stream writes nothing: a budget that passes here, or an open that fails,
-    // means no stream was opened and nothing was written.
-    let Some(Ok((mut send, mut recv))) = timeout(runtime, left(), connection.open_bi()).await
-    else {
-        return Offered::NotSent;
-    };
-    // A write that does not finish is a partial frame, which no receiver decodes as an action.
-    match timeout(runtime, left(), send.write_all(&bytes)).await {
-        Some(Ok(())) => {}
-        // The write did not finish — it failed, or it timed out — so the frame may or may not
-        // have been whole. The receiver may also have answered before resetting the stream, so
-        // read what it wrote before calling the request unsent. This is a courtesy, not a second
-        // try: an answer that had not already arrived never will, so the read gets only what
-        // the budget has left — one poll, when the write itself timed out.
-        Some(Err(_)) | None => {
-            return read_answer(runtime, &mut recv, ACTION_STREAM_BUDGET.min(left()))
-                .await
-                .map_or(Offered::NotSent, Offered::Answer);
+    match stream::exchange(
+        runtime,
+        connection,
+        &action.encode(),
+        ACTION_ANSWER_BYTES,
+        deadline,
+    )
+    .await
+    {
+        stream::Exchange::NotSent => Offered::NotSent,
+        stream::Exchange::Sent { answer: None } => Offered::NoAnswer,
+        // The whole frame went out; an answer this build cannot read is no answer, because the
+        // action may have run.
+        stream::Exchange::Sent {
+            answer: Some(bytes),
+        } => ActionAnswer::decode(&bytes).map_or(Offered::NoAnswer, Offered::Answer),
+        // The write did not finish, so the frame may not have been whole. An answer the receiver
+        // wrote before the stream broke is read as one; an answer this build cannot read leaves
+        // the request unsent rather than marked unknown.
+        stream::Exchange::Answered(bytes) => {
+            ActionAnswer::decode(&bytes).map_or(Offered::NotSent, Offered::Answer)
         }
     }
-    if send.finish().is_err() {
-        return Offered::NoAnswer;
-    }
-    read_answer(runtime, &mut recv, left())
-        .await
-        .map_or(Offered::NoAnswer, Offered::Answer)
-}
-
-/// Read one answer, or `None` when none came within `budget` or it is not one this build can
-/// read.
-async fn read_answer(
-    runtime: &dyn Runtime,
-    recv: &mut RecvStream,
-    budget: Duration,
-) -> Option<ActionAnswer> {
-    let reply = timeout(runtime, budget, recv.read_to_end(ACTION_ANSWER_BYTES)).await?;
-    ActionAnswer::decode(&reply.ok()?).ok()
 }
 
 /// Write one answer back, bounded like every other wait this crate makes.
 async fn reply(runtime: &dyn Runtime, send: SendStream, answer: &ActionAnswer) {
-    stream::write_reply(runtime, send, &answer.encode(), ACTION_STREAM_BUDGET).await;
+    stream::write_reply(runtime, send, &answer.encode(), stream::REQUEST_BUDGET).await;
 }
 
 /// Catch a panic raised while the machine's own code is running, as an answer rather than as an
@@ -1342,23 +1333,6 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
         match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(inner).poll(context))) {
             Ok(poll) => poll.map(Ok),
             Err(_) => Poll::Ready(Err(())),
-        }
-    }
-}
-
-/// The refusal a record that does not vouch for the pair is answered with.
-///
-/// [`RecordRead::Refused`] is only ever "no record", "closed" or "withdrawn": the manager's one
-/// read puts a record it could not read in [`RecordRead::Unreadable`], which carries the typed
-/// fault and is answered with it. The unreadable cause is mapped here too, so this stays one
-/// total mapping of [`NotTrustedCause`] and a new cause cannot be answered by accident.
-fn unpaired(cause: NotTrustedCause) -> ActionError {
-    match cause {
-        NotTrustedCause::NoRecord => ActionError::Refused(Refusal::NotPaired),
-        NotTrustedCause::Closed => ActionError::Refused(Refusal::Closed),
-        NotTrustedCause::Withdrawn => ActionError::Refused(Refusal::TrustWithdrawn),
-        NotTrustedCause::Unreadable { detail } => {
-            ActionError::Refused(Refusal::Unreadable { detail })
         }
     }
 }
@@ -1416,12 +1390,18 @@ pub enum ActionError {
     Refused(Refusal),
     /// The body is longer than [`MAX_ACTION_BODY_BYTES`].
     Body { bytes: usize, limit: usize },
-    /// The request may not have left this machine: the pair's connection could not open a
-    /// stream, or the write did not finish. A stream that never opened certainly wrote nothing;
-    /// a write that did not finish may have been whole on the wire, so a repeat is answered by
-    /// the receiver's journal rather than run twice. A write that did not finish after the
-    /// receiver had already answered is not this: that answer is read under a short courtesy
-    /// bound and handed back. Either way this layer keeps no mark, and the same call is worth
+    /// A tool call was asked for through the command verb. A tool call names its tool, so it is
+    /// asked for with [`Machine::invoke`](crate::peer::Machine::invoke), which carries the name.
+    UseInvoke,
+    /// The name cannot name a tool: it is empty, longer than
+    /// [`MAX_TOOL_NAME_BYTES`](crate::peer::MAX_TOOL_NAME_BYTES), or holds a character that is not
+    /// an ASCII letter, digit, `-` or `_`. It is refused before anything is sent.
+    ToolName(ToolNameError),
+    /// The request may not have left this machine whole: the pair's connection could not open a
+    /// stream, or the write did not finish. A stream that never opened wrote nothing; a write
+    /// that did not finish left a prefix of the frame, which no receiver runs as a request, so
+    /// nothing ran. A receiver that answered the opening it saw is not this variant: its answer
+    /// is returned instead. This layer keeps no mark for the request, and the same call is worth
     /// making again.
     NotSent { peer: Fingerprint },
     /// No connection to the pair was ready to carry the action within [`ACTION_BUDGET`]: a kept
@@ -1495,6 +1475,8 @@ impl ActionError {
             | Self::TooLarge { .. }
             | Self::RootMissing { .. }
             | Self::Body { .. }
+            | Self::UseInvoke
+            | Self::ToolName(..)
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
             | Self::Untraced { .. }
@@ -1532,11 +1514,13 @@ impl fmt::Display for ActionError {
             Self::Body { bytes, limit } => {
                 write!(f, "the body is {bytes} bytes, more than {limit}")
             }
+            Self::UseInvoke => f.write_str("a tool call is asked for by name: use Machine::invoke"),
+            Self::ToolName(error) => error.fmt(f),
             Self::NotSent { peer } => write!(
                 f,
                 "the action for {} may not have left this machine: no stream could be opened, or \
-                 the write did not finish and no answer had arrived; this layer keeps no mark for \
-                 it",
+                 the write did not finish, so the frame never went out whole; this layer keeps no \
+                 mark for it",
                 peer.fingerprint()
             ),
             Self::Unprepared { peer } => write!(
@@ -1578,12 +1562,14 @@ impl std::error::Error for ActionError {
             Self::Audit(error) => Some(error),
             Self::Rights(error) => Some(error),
             Self::Untraced { source, .. } => Some(source.as_ref()),
+            Self::ToolName(error) => Some(error),
             Self::RootMissing { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::Refused(_)
             | Self::Body { .. }
+            | Self::UseInvoke
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
             | Self::Busy { .. }

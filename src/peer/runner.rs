@@ -43,6 +43,7 @@ use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError};
 use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
+use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
 use crate::peer::transfer::{
     Digest, Offering, Sink, Source, Transfer, TransferError, TransferName, Transfers,
 };
@@ -78,6 +79,13 @@ pub struct MachineConfig {
     pub deliveries: Arc<dyn Deliveries + Send + Sync>,
     /// What runs an inbound action.
     pub executor: Arc<dyn Executor + Send + Sync>,
+    /// The tools this machine offers, in the order a peer's listing returns them.
+    ///
+    /// Declared here and nowhere else: machine-wide, fixed for the process's life, and in memory
+    /// only, so two processes on one root may serve different catalogues. A catalogue that breaks
+    /// a declaration rule fails [`Machine::open`] with a reason naming what is wrong, before
+    /// anything is written or bound.
+    pub tools: Catalogue,
     /// Where an offered file's bytes come from, when this machine offers files.
     pub source: Option<Arc<dyn Source + Send + Sync>>,
     /// Where an inbound file's bytes land, when this machine takes files.
@@ -126,6 +134,10 @@ pub enum MachineError {
     Messages(Box<MessageError>),
     /// The action layer could not be opened.
     Actions(Box<ActionError>),
+    /// The declared catalogue breaks a declaration rule: a name that cannot name a tool, two
+    /// entries with the same name in the same case or another, a description that breaks a line,
+    /// or a catalogue past its bound.
+    Catalogue(ToolError),
     /// The start-up expiry of a right whose term passed could not be written.
     Rights(RightsError),
     /// The endpoint could not be built, or the transport is one the manager cannot use.
@@ -140,6 +152,7 @@ impl fmt::Display for MachineError {
             Self::Audit(error) => error.fmt(f),
             Self::Messages(error) => error.fmt(f),
             Self::Actions(error) => error.fmt(f),
+            Self::Catalogue(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
             Self::Transport(error) => error.fmt(f),
         }
@@ -175,6 +188,12 @@ impl From<MessageError> for MachineError {
 impl From<ActionError> for MachineError {
     fn from(error: ActionError) -> Self {
         Self::Actions(Box::new(error))
+    }
+}
+
+impl From<ToolError> for MachineError {
+    fn from(error: ToolError) -> Self {
+        Self::Catalogue(error)
     }
 }
 
@@ -319,6 +338,7 @@ struct Inner {
     rights: Arc<Rights>,
     messages: Arc<Messages>,
     actions: Arc<Actions>,
+    tools: Arc<Tools>,
     transfers: Arc<Transfers>,
     views: Arc<Views>,
     source: Option<Arc<dyn Source + Send + Sync>>,
@@ -392,6 +412,7 @@ fn note_startup_fault(trouble: &Mutex<Option<Refusal>>, error: Refusal) {
 struct Layers {
     messages: Arc<Messages>,
     actions: Arc<Actions>,
+    tools: Arc<Tools>,
     transfers: Arc<Transfers>,
     views: Arc<Views>,
     inbox: Arc<Inbox>,
@@ -402,6 +423,7 @@ fn open_layers(
     config: &MachineConfig,
     store: &RecordStore,
     audit: &AuditLog,
+    catalogue: Arc<Catalogue>,
 ) -> Result<Layers, MachineError> {
     let messages = Arc::new(Messages::open(
         &config.root,
@@ -419,6 +441,15 @@ fn open_layers(
         Arc::clone(&config.floor),
         Arc::clone(&config.moment) as Arc<dyn Moment>,
         Arc::clone(&config.executor),
+        Arc::clone(&catalogue),
+        Arc::clone(&config.runtime),
+    )?);
+    let tools = Arc::new(Tools::open(
+        store.clone(),
+        audit.clone(),
+        Arc::clone(&config.floor),
+        Arc::clone(&config.moment) as Arc<dyn Moment>,
+        catalogue,
         Arc::clone(&config.runtime),
     )?);
     let transfers = Arc::new(Transfers::open(
@@ -432,6 +463,7 @@ fn open_layers(
     let mut inbox = Inbox::new(
         Arc::clone(&messages),
         Arc::clone(&actions),
+        Arc::clone(&tools),
         Arc::clone(&config.runtime),
     );
     if config.sink.is_some() {
@@ -453,6 +485,7 @@ fn open_layers(
     Ok(Layers {
         messages,
         actions,
+        tools,
         transfers,
         views,
         inbox: Arc::new(inbox),
@@ -475,8 +508,11 @@ impl Machine {
     ///
     /// The first refusal from the key file, the records, the log, a layer, the start-up prune or
     /// rights expiry that was not a fault of the moment, the transport or the connection manager.
-    /// A missing root is refused rather than created.
+    /// A catalogue that breaks a declaration rule is refused first of all, before anything is
+    /// written. A missing root is refused rather than created.
     pub fn open(config: MachineConfig) -> Result<Arc<Self>, MachineError> {
+        // Before anything is written or bound: a bad catalogue leaves nothing behind.
+        config.tools.validate()?;
         let identity = crate::identity::keyfile::load_or_create(&config.root)?;
         let store = RecordStore::open(&config.root, config.limits)?;
         let trouble = Arc::new(Mutex::new(None));
@@ -500,13 +536,15 @@ impl Machine {
             }
             note_startup_fault(&trouble, Refusal::from(error));
         }
+        let catalogue = Arc::new(config.tools.clone());
         let Layers {
             messages,
             actions,
+            tools,
             transfers,
             views,
             inbox,
-        } = open_layers(&config, &store, &audit)?;
+        } = open_layers(&config, &store, &audit, catalogue)?;
         let endpoint = config.transport.endpoint(
             Arc::clone(&config.socket),
             Arc::clone(&config.runtime),
@@ -548,6 +586,7 @@ impl Machine {
                 rights,
                 messages,
                 actions,
+                tools,
                 transfers,
                 views,
                 source: config.source,
@@ -850,7 +889,10 @@ impl Machine {
         self.inner.messages.send(&peer.peer_id(), composed_at, body)
     }
 
-    /// Ask `peer` to run one action.
+    /// Ask `peer` to run one action — one opaque command.
+    ///
+    /// [`ActionKind::TOOL`] is refused with [`ActionError::UseInvoke`]: a tool call names its tool,
+    /// and [`Self::invoke`] is that verb.
     ///
     /// # Errors
     ///
@@ -870,6 +912,69 @@ impl Machine {
                 &peer.peer_id(),
                 id,
                 kind,
+                body,
+            )
+            .await
+    }
+
+    /// Ask `peer` for the catalogue of tools it offers, and answer what became of it.
+    ///
+    /// A listing is a read: it spends no action, writes no journal entry and leaves no audit row
+    /// of its own — a refused listing is recorded as a refusal, except a request with no record
+    /// for the pair, which has no pair to record against. It reaches the peer the way an action
+    /// does — it dials when the pair is down — and answers
+    /// [`Listing::NotReached`] when the request or its answer did not come through whole. A peer
+    /// this machine has no pair with fails locally with [`Refusal::NotPaired`], before any request
+    /// leaves this machine, and a dial that names its own failure is that refusal rather than "not
+    /// reached". [`peer::tools`](crate::peer::tools) states the closed answer set, the right the
+    /// request runs under and the bounds a product plans around.
+    ///
+    /// # Errors
+    ///
+    /// The record's own refusals — [`Refusal::NotPaired`], [`Refusal::TrustWithdrawn`],
+    /// [`Refusal::Closed`] and [`Refusal::Unreadable`] — a record whose read is still failing when
+    /// its window ends ([`Refusal::Momentary`]), and the dial's own named failures, in the same
+    /// vocabulary an action's request answers. The answer is a bare [`Refusal`] rather than a
+    /// layer error of its own because that vocabulary is the whole of what a listing can fail
+    /// with locally: there is nothing else for a wrapper to name.
+    pub async fn list_tools(&self, peer: &Fingerprint) -> Result<Listing, Refusal> {
+        self.inner
+            .tools
+            .list(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                &peer.peer_id(),
+            )
+            .await
+    }
+
+    /// Ask `peer` to run one of the tools it declared, by name.
+    ///
+    /// The action layer's guarantees hold: the identifier is the caller's and must be remembered
+    /// before asking, a repeat of one that ran answers "already executed", and an unknown outcome
+    /// is marked durably and never retried by this crate. The executor on the far machine is
+    /// handed the tool's name and the body. A name the peer does not declare is answered
+    /// [`ActionAnswer::NoSuchTool`] before anything runs and is not remembered; a name that
+    /// cannot name a tool at all is refused here with [`ActionError::ToolName`].
+    ///
+    /// # Errors
+    ///
+    /// The action layer's refusal.
+    pub async fn invoke(
+        &self,
+        peer: &Fingerprint,
+        id: ActionId,
+        name: &str,
+        body: &[u8],
+    ) -> Result<ActionAnswer, ActionError> {
+        self.inner
+            .actions
+            .invoke(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                &peer.peer_id(),
+                id,
+                name,
                 body,
             )
             .await

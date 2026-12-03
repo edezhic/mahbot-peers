@@ -1,9 +1,9 @@
 //! The per-peer token window every peer service throttles with.
 //!
-//! A service that answers a peer's requests — a message, an action, a transfer or a view of this
-//! machine's screen — keeps one window per peer. A request beyond the limit is answered with the
-//! delay until the window turns, and each service holds its own windows, so a flood of one
-//! service's requests cannot throttle the others.
+//! A service that answers a peer's requests — a message, an action, a listing of this machine's
+//! tools, a transfer or a view of this machine's screen — keeps one window per peer. A request
+//! beyond the limit is answered with the delay until the window turns, and each service holds its
+//! own windows, so a flood of one service's requests cannot throttle the others.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -31,8 +31,11 @@ impl Windows {
     /// Count one request against `peer`'s window, answering the delay when it is over `limit`.
     ///
     /// The window turns `span` after it started. A request over the limit is not counted, so the
-    /// delay it is given does not grow. Each service counts a request at the point its own frame
-    /// is read: for a message, an action and a view of this machine's screen the first bytes, which
+    /// delay it is given does not grow. The delay is a whole-second remainder of the window, so it
+    /// is never past `span` and never below
+    /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) while the window has not turned. Each
+    /// service counts a request at the point its own frame is read: for a message, an action, a
+    /// listing of this machine's tools and a view of this machine's screen the first bytes, which
     /// is the earliest a stream is visible, so a peer that opens a stream and stalls spends one;
     /// for a transfer the whole offer, because a transfer's name and length are what the limits are
     /// about.

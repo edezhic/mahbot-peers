@@ -126,6 +126,11 @@ pub mod peer {
         use crate::peer::moment::Moment;
         use crate::peer::record::RecordStore;
         use crate::peer::rights::Floor;
+        use crate::peer::tools::Catalogue;
+
+        /// The most an action's answer may carry, as the crate bounds it: what a case reads at
+        /// most.
+        pub const ANSWER_BYTES: usize = crate::peer::actions::ACTION_ANSWER_BYTES;
 
         /// Open the action layer over `root`.
         ///
@@ -133,6 +138,10 @@ pub mod peer {
         ///
         /// Any [`ActionError`]: a gone root, or a memory that cannot be read or is not
         /// private.
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the rig wires one supply per product surface, as the machine runner does"
+        )]
         pub fn open(
             root: &Path,
             records: RecordStore,
@@ -140,9 +149,12 @@ pub mod peer {
             floor: Arc<dyn Floor + Send + Sync>,
             moment: Arc<dyn Moment + Send + Sync>,
             executor: Arc<dyn Executor + Send + Sync>,
+            catalogue: Arc<Catalogue>,
             runtime: Arc<dyn Runtime>,
         ) -> Result<Actions, ActionError> {
-            Actions::open(root, records, audit, floor, moment, executor, runtime)
+            Actions::open(
+                root, records, audit, floor, moment, executor, catalogue, runtime,
+            )
         }
 
         /// Ask `peer` to run one action, exactly as the machine runner's verb does.
@@ -166,6 +178,109 @@ pub mod peer {
             actions
                 .request(connections, endpoint, peer, id, kind, body)
                 .await
+        }
+
+        /// Ask `peer` to run one of its declared tools, exactly as the machine runner's verb
+        /// does.
+        ///
+        /// The product's spelling is `Machine::invoke`; this is the rig's.
+        ///
+        /// # Errors
+        ///
+        /// Any [`ActionError`]: the record's or the log's refusal, the dial's failure, a request
+        /// that may not have left, or a name that cannot name a tool.
+        pub async fn invoke(
+            actions: &Actions,
+            connections: &crate::peer::connect::Connections,
+            endpoint: &quinn::Endpoint,
+            peer: &crate::identity::Fingerprint,
+            id: crate::peer::actions::ActionId,
+            name: &str,
+            body: &[u8],
+        ) -> Result<crate::peer::actions::ActionAnswer, crate::peer::actions::ActionError> {
+            actions
+                .invoke(connections, endpoint, peer, id, name, body)
+                .await
+        }
+    }
+
+    /// The tools layer, as the rig holds it: a layer no product holds, built over a machine's
+    /// records and log, handed to the inbox that answers its listings and asked through the
+    /// handle it builds.
+    pub mod tools {
+        use std::sync::Arc;
+
+        use quinn::{Endpoint, Runtime};
+
+        use crate::peer::Refusal;
+        use crate::peer::actions::Actions;
+        use crate::peer::audit::AuditLog;
+        use crate::peer::connect::Connections;
+        use crate::peer::inbox::Inbox;
+        use crate::peer::messages::Messages;
+        use crate::peer::moment::Moment;
+        use crate::peer::record::RecordStore;
+        use crate::peer::rights::Floor;
+        use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
+
+        /// The most a listing answer may carry, as the crate bounds it: what a case reads at most.
+        pub const ANSWER_BYTES: usize = crate::peer::tools::LISTING_ANSWER_BYTES;
+
+        /// A machine's tools layer, as the rig holds it.
+        ///
+        /// The layer itself is the crate's own: a product declares a catalogue in
+        /// [`MachineConfig::tools`](crate::peer::MachineConfig::tools) and reaches it through
+        /// [`Machine::list_tools`](crate::peer::Machine::list_tools) and
+        /// [`Machine::invoke`](crate::peer::Machine::invoke), and never holds the layer. The rig
+        /// builds one, hands it to the inbox that answers its listings, and asks the other
+        /// machine through it.
+        #[derive(Clone)]
+        pub struct Layer(Arc<Tools>);
+
+        impl Layer {
+            /// Build the layer over a catalogue, the records and the log it decides from, and the
+            /// runtime it answers on.
+            ///
+            /// # Errors
+            ///
+            /// [`ToolError`] naming what is wrong with the catalogue.
+            pub fn open(
+                records: RecordStore,
+                audit: AuditLog,
+                floor: Arc<dyn Floor + Send + Sync>,
+                moment: Arc<dyn Moment + Send + Sync>,
+                catalogue: Arc<Catalogue>,
+                runtime: Arc<dyn Runtime>,
+            ) -> Result<Self, ToolError> {
+                Tools::open(records, audit, floor, moment, catalogue, runtime)
+                    .map(|tools| Self(Arc::new(tools)))
+            }
+
+            /// The one reader that answers this layer's listings beside `messages` and `actions`.
+            #[must_use]
+            pub fn inbox(
+                &self,
+                messages: Arc<Messages>,
+                actions: Arc<Actions>,
+                runtime: Arc<dyn Runtime>,
+            ) -> Inbox {
+                Inbox::new(messages, actions, Arc::clone(&self.0), runtime)
+            }
+
+            /// Ask `peer` for its catalogue, exactly as the machine runner's verb does.
+            ///
+            /// # Errors
+            ///
+            /// The record's refusals and the dial's named failures, as
+            /// [`Machine::list_tools`](crate::peer::Machine::list_tools) answers them.
+            pub async fn list(
+                &self,
+                connections: &Connections,
+                endpoint: &Endpoint,
+                peer: &crate::identity::Fingerprint,
+            ) -> Result<Listing, Refusal> {
+                self.0.list(connections, endpoint, &peer.peer_id()).await
+            }
         }
     }
 
@@ -255,6 +370,44 @@ pub mod peer {
         #[must_use]
         pub fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Refusal {
             crate::peer::refusal::from_connect(failure)
+        }
+    }
+
+    /// The per-peer token window every service throttles with, so the rig can observe the delay a
+    /// service names without a peer reading it back.
+    pub mod window {
+        use std::time::Duration;
+
+        use crate::identity::PeerId;
+        use crate::peer::Timestamp;
+
+        /// One service's windows, in memory only.
+        pub struct Windows(crate::peer::window::Windows);
+
+        impl Windows {
+            /// An empty set of windows.
+            #[must_use]
+            pub const fn new() -> Self {
+                Self(crate::peer::window::Windows::new())
+            }
+
+            /// Count one request against `peer`'s window, answering the delay when it is over
+            /// `limit`.
+            pub fn admit(
+                &self,
+                peer: &PeerId,
+                now: Timestamp,
+                span: Duration,
+                limit: u32,
+            ) -> Option<Duration> {
+                self.0.admit(peer, now, span, limit)
+            }
+        }
+
+        impl Default for Windows {
+            fn default() -> Self {
+                Self::new()
+            }
         }
     }
 

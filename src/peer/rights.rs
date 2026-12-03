@@ -160,14 +160,29 @@ pub(crate) enum Writing {
     Refused(Refusal),
 }
 
+/// Which of the rights layer's questions a refusal is answering: a listing, or anything else.
+///
+/// Every question the layer asks is an act — taking a message, letting a file land, showing a
+/// screen, running a command or a tool call — except a listing of this machine's catalogue, which
+/// gets its own row so a person can tell a peer that tried to enumerate this machine's tools from
+/// one that tried to use it. The capability and the order are the same either way; only the row a
+/// refusal writes differs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Asked {
+    /// Anything but a listing: a message, a file, a view, a command or a tool call.
+    Act,
+    /// A listing of this machine's catalogue.
+    Listing,
+}
+
 /// Whether this machine may take a peer's message, run a peer's action, let a peer's file land or
 /// show a peer its screen now, and as which pair.
 ///
 /// The receiver's side of the decision: `Rights::may_take_message`, `Rights::may_run_action`,
-/// `Rights::may_take_file` and `Rights::may_show_screen` answer it with the same fixed order and
-/// the same record as [`Rights::decide`], and the layer above turns it into whatever its own wire
-/// carries. The capability is the layer's, never the body's: the layer's question fixes which one
-/// it is, and nothing a peer sends names it.
+/// `Rights::may_take_file`, `Rights::may_show_screen` and `Rights::may_list_tools` answer it with
+/// the same fixed order and the same record as [`Rights::decide`], and the layer above turns it
+/// into whatever its own wire carries. The capability is the layer's, never the body's: the
+/// layer's question fixes which one it is, and nothing a peer sends names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     /// The request may be taken, as this pair and under this right.
@@ -178,7 +193,7 @@ pub(crate) enum Admission {
         right: Right,
         /// This machine's most recent withdrawal of trust in the peer, from the same record
         /// read that named the pair. The action memory treats everything recorded before it as
-        /// gone; the message, transfer and screen layers ignore it.
+        /// gone; the message, transfer, screen and tools layers ignore it.
         since: Option<Timestamp>,
     },
     /// Neither a binding this machine decided nor a claim has arrived: there is no pair to name
@@ -362,65 +377,15 @@ impl Rights {
     /// A question naming a pair the binding does not is refused at the right step.
     /// On the other side there is no binding, and the pair is the one the claim names
     /// for its own person — [`Pair::of_claim`] — which is that person's act.
+    // The rig reaches this one through `internals`; a build without the feature has no caller.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn decide(
         &self,
         question: &Question,
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Decision, RightsError> {
-        let _acts = self.acts();
-        let pair = &question.pair;
-        let authenticated = match question.speaker {
-            Speaker::Authenticated(peer) => peer == *pair.peer(),
-            Speaker::Unauthenticated => false,
-        };
-        if !authenticated {
-            return self.refuse(question, Refusal::NotAuthenticated, now);
-        }
-        let record = self.records.reread(pair.peer())?;
-        let Some(record) = record else {
-            return self.refuse(question, Refusal::NotPaired, now);
-        };
-        if let Some(untrusted) = record.untrusted(&self.records.limits()) {
-            return self.refuse(question, untrusted.into(), now);
-        }
-        if record
-            .binding()
-            .is_some_and(|binding| binding.fact().assistant() != pair.assistant())
-        {
-            return self.refuse(
-                question,
-                Refusal::NoRight {
-                    capability: question.capability,
-                },
-                now,
-            );
-        }
-        let Some(right) = record.right(pair, question.capability).cloned() else {
-            return self.refuse(
-                question,
-                Refusal::NoRight {
-                    capability: question.capability,
-                },
-                now,
-            );
-        };
-        match right.standing(now) {
-            Standing::Live => {}
-            Standing::Withdrawn(at) => {
-                return self.refuse(question, Refusal::RightWithdrawn { at }, now);
-            }
-            Standing::Ended(at) => {
-                if right.ended_at().is_none() {
-                    self.note_ending(pair, question.capability, now).map(drop)?;
-                }
-                return self.refuse(question, Refusal::RightEnded { at }, now);
-            }
-        }
-        if let Some(reason) = floor.refuses(pair, question.capability) {
-            return self.refuse(question, Refusal::Floor { reason }, now);
-        }
-        Ok(Decision::Allowed { right })
+        self.decide_asked(question, floor, now, Asked::Act)
     }
 
     /// Whether this machine may speak to `peer` now, and as which pair.
@@ -486,7 +451,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WRITE, floor, now)
+        self.admission(peer, Capability::WRITE, floor, now, Asked::Act)
     }
 
     /// The receiver's question: may an action from `peer` be run now?
@@ -507,7 +472,29 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WORK, floor, now)
+        self.admission(peer, Capability::WORK, floor, now, Asked::Act)
+    }
+
+    /// The receiver's question: may `peer` see the tools this machine offers now?
+    ///
+    /// The same order and the same record as [`Self::may_run_action`], with the same "work on
+    /// me" right: listing and invoking are both covered by that one right, so merely being
+    /// paired is not enough to see the catalogue. The floor is asked with the pair and the
+    /// capability only, so it cannot say "may run tools but may not see the catalogue". A
+    /// refusal is recorded as [`Act::ListingRefused`], except a request with no record for the
+    /// pair, which has no pair to record against, so a person reading the log can tell a peer that
+    /// tried to enumerate this machine's tools from one that tried to run something.
+    ///
+    /// # Errors
+    ///
+    /// The record's and the log's own refusals.
+    pub(crate) fn may_list_tools(
+        &self,
+        peer: &Fingerprint,
+        floor: &dyn Floor,
+        now: Timestamp,
+    ) -> Result<Admission, RightsError> {
+        self.admission(peer, Capability::WORK, floor, now, Asked::Listing)
     }
 
     /// The receiver's question: may a file from `peer` land on this machine now?
@@ -534,7 +521,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::PUT_FILES, floor, now)
+        self.admission(peer, Capability::PUT_FILES, floor, now, Asked::Act)
     }
 
     /// The receiver's question: may this machine show `peer` its screen now?
@@ -553,7 +540,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::SEE_SCREEN, floor, now)
+        self.admission(peer, Capability::SEE_SCREEN, floor, now, Asked::Act)
     }
 
     /// Whether the right a running view was allowed under still stands.
@@ -606,6 +593,7 @@ impl Rights {
         capability: Capability,
         floor: &dyn Floor,
         now: Timestamp,
+        asked: Asked,
     ) -> Result<Admission, RightsError> {
         let Some(record) = self.records.reread(peer)? else {
             // No record is no acquaintance: the handshake would already have refused this
@@ -617,7 +605,7 @@ impl Rights {
         let Some(pair) = pair else {
             return Ok(Admission::Unbound);
         };
-        match self.decide(
+        match self.decide_asked(
             &Question {
                 speaker: Speaker::Authenticated(*peer),
                 pair: pair.clone(),
@@ -625,10 +613,76 @@ impl Rights {
             },
             floor,
             now,
+            asked,
         )? {
             Decision::Allowed { right } => Ok(Admission::Allowed { pair, right, since }),
             Decision::Refused { refusal } => Ok(Admission::Refused(refusal)),
         }
+    }
+
+    /// The one decision, with the kind of request it answers: an act, or a listing.
+    fn decide_asked(
+        &self,
+        question: &Question,
+        floor: &dyn Floor,
+        now: Timestamp,
+        asked: Asked,
+    ) -> Result<Decision, RightsError> {
+        let _acts = self.acts();
+        let pair = &question.pair;
+        let authenticated = match question.speaker {
+            Speaker::Authenticated(peer) => peer == *pair.peer(),
+            Speaker::Unauthenticated => false,
+        };
+        if !authenticated {
+            return self.refuse(question, Refusal::NotAuthenticated, now, asked);
+        }
+        let record = self.records.reread(pair.peer())?;
+        let Some(record) = record else {
+            return self.refuse(question, Refusal::NotPaired, now, asked);
+        };
+        if let Some(untrusted) = record.untrusted(&self.records.limits()) {
+            return self.refuse(question, untrusted.into(), now, asked);
+        }
+        if record
+            .binding()
+            .is_some_and(|binding| binding.fact().assistant() != pair.assistant())
+        {
+            return self.refuse(
+                question,
+                Refusal::NoRight {
+                    capability: question.capability,
+                },
+                now,
+                asked,
+            );
+        }
+        let Some(right) = record.right(pair, question.capability).cloned() else {
+            return self.refuse(
+                question,
+                Refusal::NoRight {
+                    capability: question.capability,
+                },
+                now,
+                asked,
+            );
+        };
+        match right.standing(now) {
+            Standing::Live => {}
+            Standing::Withdrawn(at) => {
+                return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked);
+            }
+            Standing::Ended(at) => {
+                if right.ended_at().is_none() {
+                    self.note_ending(pair, question.capability, now).map(drop)?;
+                }
+                return self.refuse(question, Refusal::RightEnded { at }, now, asked);
+            }
+        }
+        if let Some(reason) = floor.refuses(pair, question.capability) {
+            return self.refuse(question, Refusal::Floor { reason }, now, asked);
+        }
+        Ok(Decision::Allowed { right })
     }
 
     /// Write the refusal down and answer it.
@@ -637,20 +691,29 @@ impl Rights {
     /// without an entry: a refusal changes nothing, so the answer does not depend on
     /// the record of it, and a peer that keeps asking must not be able to take the
     /// room a person's own acts need.
+    ///
+    /// A request that arrives with no record for the pair never reaches here: there is no pair
+    /// to record against, so no row is written and the refusal is answered as it stands.
     fn refuse(
         &self,
         question: &Question,
         refusal: Refusal,
         now: Timestamp,
+        asked: Asked,
     ) -> Result<Decision, RightsError> {
-        self.record_softly(&Entry {
-            at: now,
-            act: Act::Refused {
+        let act = match asked {
+            Asked::Act => Act::Refused {
                 pair: question.pair.clone(),
                 capability: question.capability,
                 refusal: refusal.clone(),
             },
-        })?;
+            Asked::Listing => Act::ListingRefused {
+                pair: question.pair.clone(),
+                capability: question.capability,
+                refusal: refusal.clone(),
+            },
+        };
+        self.record_softly(&Entry { at: now, act })?;
         Ok(Decision::Refused { refusal })
     }
 

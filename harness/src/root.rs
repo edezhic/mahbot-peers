@@ -15,8 +15,8 @@ use mahbot_peers::internals::keyfile;
 use mahbot_peers::internals::peer::RecordStore;
 use mahbot_peers::peer::paths;
 use mahbot_peers::peer::{
-    Actions, AuditError, AuditLog, Deliveries, Executor, Floor, Limits, Messages, Moment,
-    RecordError,
+    Actions, AuditError, AuditLog, Catalogue, Deliveries, Executor, Floor, Limits, Messages,
+    Moment, RecordError,
 };
 use tempfile::TempDir;
 
@@ -56,7 +56,6 @@ const ACTIONS_STORE: Store = Store {
 };
 
 /// Where the records directory is moved while a case hides it or links to it.
-#[cfg(unix)]
 const RECORDS_ELSEWHERE: &str = "peers-elsewhere";
 
 impl Root {
@@ -182,7 +181,6 @@ impl Root {
     }
 
     /// The directory holding this root's records, as the record module spells it.
-    #[cfg(unix)]
     fn records_dir(&self) -> io::Result<PathBuf> {
         self.ensure_alive()?;
         Ok(paths::records(self.dir.path()))
@@ -236,7 +234,6 @@ impl Root {
     /// Move the records directory away and leave nothing in its place, as a mount that went
     /// away leaves it: the path is not a directory at this instant, and nothing recreates it.
     /// [`Hidden`]'s guard puts the records back on drop.
-    #[cfg(unix)]
     pub(crate) fn remove_records_dir(&self) -> io::Result<Hidden<'_>> {
         let dir = self.records_dir()?;
         fs::rename(&dir, dir.with_file_name(RECORDS_ELSEWHERE))?;
@@ -247,7 +244,6 @@ impl Root {
     }
 
     /// Put the records directory back, with the records it held. [`Hidden`]'s operation.
-    #[cfg(unix)]
     fn restore_records_dir(&self) -> io::Result<()> {
         let dir = self.records_dir()?;
         // A write that failed left no placeholder to remove, and a removed directory left none
@@ -458,6 +454,10 @@ impl Root {
     ///
     /// The records and the log are the machine's own handles, so the memory, the decision and
     /// the record of it come from one root.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the rig wires one supply per product surface, as the machine runner does"
+    )]
     pub(crate) fn actions(
         &self,
         records: RecordStore,
@@ -465,6 +465,7 @@ impl Root {
         floor: Arc<dyn Floor + Send + Sync>,
         moment: Arc<dyn Moment + Send + Sync>,
         executor: Arc<dyn Executor + Send + Sync>,
+        catalogue: Arc<Catalogue>,
         runtime: Arc<dyn quinn::Runtime>,
     ) -> Result<Actions, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
@@ -475,6 +476,7 @@ impl Root {
             floor,
             moment,
             executor,
+            catalogue,
             runtime,
         )
         .map_err(|error| error.to_string())
@@ -631,14 +633,12 @@ impl Root {
 
 /// The records directory put back when this value is dropped, so a case that ends on an error
 /// return does not leave it hidden.
-#[cfg(unix)]
 #[must_use = "dropping the guard puts the directory back at once"]
 pub struct Hidden<'a> {
     root: &'a Root,
     restored: bool,
 }
 
-#[cfg(unix)]
 impl Hidden<'_> {
     /// Put the records directory back now.
     pub fn restore(mut self) -> io::Result<()> {
@@ -647,7 +647,6 @@ impl Hidden<'_> {
     }
 }
 
-#[cfg(unix)]
 impl Drop for Hidden<'_> {
     fn drop(&mut self) {
         if !self.restored {

@@ -67,13 +67,14 @@
 //!
 //! A receiver throttles: it takes at most [`MAX_OFFERS_PER_WINDOW`] offers from one peer
 //! per [`MESSAGE_WINDOW`], and answers the rest with [`Answer::Throttled`] and the delay
-//! until the window turns. The sender remembers the delay, clamped to one
-//! [`MESSAGE_WINDOW`] when it is applied — a peer that names a century is not believed —
-//! and waits it out, so a flooding peer is slowed without its connection being closed and
-//! without the receiver doing work it can avoid. The window is in memory only: a restart
-//! forgets it, which costs at most one window's worth of offers. A refusal a peer does
-//! cause is written in the log's part for peer-driven acts, which stops at its reserve, so
-//! a flood cannot take the room a person's own acts need.
+//! until the window turns. The sender remembers the delay, read as between
+//! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and [`MESSAGE_WINDOW`] — a peer that
+//! names nothing still waits, and one that names a century is not believed — and waits it out,
+//! so a flooding peer is slowed without its connection being closed and without the receiver
+//! doing work it can avoid. The window is in memory only: a restart forgets it, which costs at
+//! most one window's worth of offers. A refusal a peer does cause is written in the log's part
+//! for peer-driven acts, which stops at its reserve, so a flood cannot take the room a person's
+//! own acts need.
 //!
 //! # What it is not
 //!
@@ -81,9 +82,9 @@
 //! of a screen shows — this crate carries the frames and never decodes them,
 //! [`crate::peer::screen`]. A message is not a file: a whole file is its own thing on the same
 //! connection, [`crate::peer::transfer`], with its own stream, its own decision and its own
-//! answer set, and the one reader that tells a message from an action, a transfer or a screen
-//! request on the pair's connection is the inbox. The at-most-once command is
-//! [`crate::peer::actions`].
+//! answer set, and the one reader that tells a message from an action, a listing of this
+//! machine's tools, a transfer or a screen request on the pair's connection is the inbox. The
+//! at-most-once command is [`crate::peer::actions`].
 //!
 //! # The files
 //!
@@ -325,7 +326,8 @@ pub enum Answer {
     Refused,
     /// Too many offers in the window; wait this long before offering again.
     Throttled {
-        /// How long until the receiver's window turns.
+        /// How long until the receiver's window turns: at least
+        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most [`MESSAGE_WINDOW`].
         retry_after: Duration,
     },
     /// The receiver could not read the frame.
@@ -879,7 +881,7 @@ impl Messages {
             // Nothing left the queue: the peer asked this machine to wait, or the offer went
             // unanswered.
             Some(Answer::Throttled { retry_after }) => {
-                let until = now.plus(retry_after.min(MESSAGE_WINDOW));
+                let until = now.plus(retry_after);
                 self.throttled().insert(*peer, until);
                 return Ok(false);
             }

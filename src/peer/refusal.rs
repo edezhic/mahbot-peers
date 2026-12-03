@@ -108,7 +108,8 @@ pub enum Refusal {
     },
     /// A layer's own decision that is not about the pair: a queue or memory this build cannot
     /// read, a full queue, a body past its cap, a frame this build does not write. A person
-    /// repairs or clears it; it is not a statement about the peer.
+    /// repairs or clears it; it is not a statement about the peer. A fault a retry can mend is
+    /// [`Refusal::Momentary`], and this is not one.
     Layer {
         /// The layer's own words.
         detail: String,
@@ -130,6 +131,27 @@ pub enum Step {
     Right,
     /// The host's own floor.
     Floor,
+}
+
+impl Step {
+    /// The byte a frame writes for this step, and the log's frozen on-disk step byte.
+    pub(crate) const fn as_byte(self) -> u8 {
+        match self {
+            Self::Authenticate => 1,
+            Self::Right => 2,
+            Self::Floor => 3,
+        }
+    }
+
+    /// The step a byte names, when it is one this build knows.
+    pub(crate) const fn from_byte(byte: u8) -> Option<Self> {
+        match byte {
+            1 => Some(Self::Authenticate),
+            2 => Some(Self::Right),
+            3 => Some(Self::Floor),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Step {
@@ -267,9 +289,20 @@ impl fmt::Display for Refusal {
 
 impl std::error::Error for Refusal {}
 
+/// The one vocabulary's reading of a record that does not vouch for a pair.
+pub(crate) fn from_not_trusted(cause: crate::peer::recovery::NotTrustedCause) -> Refusal {
+    use crate::peer::recovery::NotTrustedCause;
+    match cause {
+        NotTrustedCause::NoRecord => Refusal::NotPaired,
+        NotTrustedCause::Closed => Refusal::Closed,
+        NotTrustedCause::Withdrawn => Refusal::TrustWithdrawn,
+        NotTrustedCause::Unreadable { detail } => Refusal::Unreadable { detail },
+    }
+}
+
 /// The one vocabulary's reading of a dial's own failure.
 pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Refusal {
-    use crate::peer::recovery::{ConnectFailure, NotTrustedCause};
+    use crate::peer::recovery::ConnectFailure;
     match failure {
         ConnectFailure::BeaconUnreachable { cause, .. } => Refusal::BeaconUnreachable { cause },
         ConnectFailure::PeerUnknown { cause, .. } => Refusal::PeerUnknown { cause },
@@ -281,12 +314,7 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
         } => Refusal::WrongKey {
             answered: vec![(address, presented)],
         },
-        ConnectFailure::NotTrusted { cause, .. } => match cause {
-            NotTrustedCause::NoRecord => Refusal::NotPaired,
-            NotTrustedCause::Closed => Refusal::Closed,
-            NotTrustedCause::Withdrawn => Refusal::TrustWithdrawn,
-            NotTrustedCause::Unreadable { detail } => Refusal::Unreadable { detail },
-        },
+        ConnectFailure::NotTrusted { cause, .. } => from_not_trusted(cause),
         ConnectFailure::Deferred { detail, .. } => Refusal::Momentary { detail },
         ConnectFailure::Ended { address, cause, .. } => Refusal::Lost { address, cause },
         ConnectFailure::Disproved { addresses, .. } => Refusal::Disproved { addresses },
@@ -296,14 +324,9 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
 
 /// The one vocabulary's reading of a reason a keeper stopped.
 pub(crate) fn from_stop(cause: crate::peer::recovery::StopCause) -> Refusal {
-    use crate::peer::recovery::{NotTrustedCause, StopCause};
+    use crate::peer::recovery::StopCause;
     match cause {
-        StopCause::NotTrusted(NotTrustedCause::NoRecord) => Refusal::NotPaired,
-        StopCause::NotTrusted(NotTrustedCause::Closed) => Refusal::Closed,
-        StopCause::NotTrusted(NotTrustedCause::Withdrawn) => Refusal::TrustWithdrawn,
-        StopCause::NotTrusted(NotTrustedCause::Unreadable { detail }) => {
-            Refusal::Unreadable { detail }
-        }
+        StopCause::NotTrusted(cause) => from_not_trusted(cause),
         StopCause::Nowhere => Refusal::Nowhere,
         StopCause::Disproved { addresses } => Refusal::Disproved { addresses },
     }
@@ -316,9 +339,12 @@ pub(crate) fn from_inbox(error: crate::peer::inbox::InboxError) -> Refusal {
         InboxError::Messages(error) => Refusal::from(*error),
         InboxError::Actions(error) => Refusal::from(*error),
         InboxError::Transfers(error) => Refusal::from(*error),
-        // A screen fault is always a fault of the moment, which the service retries: it reaches
-        // here only if the retry is never made.
-        InboxError::Screens(error) => Refusal::from(*error),
+        // A fault from a layer whose only decision is the rights question is split by the one
+        // deferrable rule like every other layer's: a deferrable fault becomes a moment's, a
+        // non-deferrable one a layer's, and a record this machine cannot read becomes
+        // `Refusal::Unreadable`. A view's or a listing's own answers are answers on its stream,
+        // not errors.
+        InboxError::Rights(error) => Refusal::from(*error),
         InboxError::WrongPeer {
             presented: Some(presented),
             address,

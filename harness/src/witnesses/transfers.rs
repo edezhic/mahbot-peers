@@ -23,9 +23,9 @@ use mahbot_peers::internals::net::{
 use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
 use mahbot_peers::internals::peer::{
     ACTION_ID_BYTES, Act, ActionAnswer, ActionId, ActionKind, Actions, Answer, Authority,
-    Capability, Deliveries, Digest, Executor, Floor, Inbox, InboxError, Issuer,
-    MAX_OFFERS_PER_WINDOW, MAX_TRANSFER_STARTS, Messages, Moment, NoFloor, Pair, RECOVERY_DIALS,
-    Recovery, Sink, Step, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
+    Capability, Catalogue, Deliveries, Digest, Executor, Floor, InboxError, Issuer,
+    MAX_OFFERS_PER_WINDOW, MAX_TRANSFER_STARTS, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Pair,
+    RECOVERY_DIALS, Recovery, Sink, Step, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
     TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, Transfer, TransferError, TransferFailure, TransferLimit,
     TransferName, TransferState, Transfers,
 };
@@ -229,8 +229,18 @@ fn wired(
     let executor: Arc<dyn Executor + Send + Sync> = executions.clone();
     let messages =
         Arc::new(machine.messages(Arc::clone(&floor), Arc::clone(&moment), deliveries)?);
-    let actions = Arc::new(machine.actions(Arc::clone(&floor), Arc::clone(&moment), executor)?);
-    let mut inbox = Inbox::new(
+    let actions = Arc::new(machine.actions(
+        Arc::clone(&floor),
+        Arc::clone(&moment),
+        executor,
+        Arc::new(Catalogue::new(Vec::new())),
+    )?);
+    let tools = machine.tools(
+        Arc::clone(&floor),
+        Arc::clone(&moment),
+        Arc::new(Catalogue::new(Vec::new())),
+    )?;
+    let mut inbox = tools.inbox(
         Arc::clone(&messages),
         Arc::clone(&actions),
         Arc::clone(&runtime),
@@ -2407,18 +2417,18 @@ pub(crate) fn a_resume_past_the_end_is_not_understood() -> Result<(), String> {
 ///
 /// A raw receiving side answers an offer with a start limit naming `u32::MAX` seconds, and the
 /// product sees a wait no longer than `TRANSFER_THROTTLE_CAP`; one that names a wait of zero is
-/// one second, so the retry is a look and not a spin; and one that names no wait at all is also
-/// one second, because the class is what the answer means and a start limit is never an end. The
-/// number is the peer's, and the bound is this machine's: a peer cannot park a transfer for
-/// years, make it retry without pausing, or end it by leaving the delay out.
+/// [`MIN_THROTTLE_WAIT`], so the retry is a look and not a spin; and one that names no wait at all
+/// is the same floor, because the class is what the answer means and a start limit is never an
+/// end. The number is the peer's, and the bound is this machine's: a peer cannot park a transfer
+/// for years, make it retry without pausing, or end it by leaving the delay out.
 pub(crate) fn a_throttle_from_the_wire_is_bounded() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         for (name, asked, want) in [
             ("a-year.bin", Some(u32::MAX), TRANSFER_THROTTLE_CAP),
-            ("no-wait.bin", Some(0), Duration::from_secs(1)),
-            ("unnamed-wait.bin", None, Duration::from_secs(1)),
+            ("no-wait.bin", Some(0), MIN_THROTTLE_WAIT),
+            ("unnamed-wait.bin", None, MIN_THROTTLE_WAIT),
         ] {
             // Status 5 is `limit`, which 2 is the start limit, and 0x03 is the wait it names.
             let mut body = Vec::new();

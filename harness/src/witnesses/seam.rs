@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, ActionKind, Authority, Capability, Label, Link, MessageError, NoFloor,
-    Opening, Outcome, Pair, PersonName, Recovery, Refusal, Registration, TransferName,
-    TransferState,
+    ActionAnswer, ActionId, ActionKind, Authority, Capability, Catalogue, Label, Link, Listing,
+    MessageError, NoFloor, Opening, Outcome, Pair, PersonName, Recovery, Refusal, Registration,
+    Tool, TransferName, TransferState,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Comparison, Person};
@@ -50,14 +50,28 @@ struct SeamPair {
 
 impl SeamPair {
     async fn start() -> Result<Self, String> {
-        Self::start_with(None, None).await
+        Self::start_catalogued(
+            None,
+            None,
+            Catalogue::new(Vec::new()),
+            Catalogue::new(Vec::new()),
+        )
+        .await
     }
 
-    async fn start_with(
+    /// The same, with the catalogues the two machines declare.
+    async fn start_with_tools(left: Catalogue, right: Catalogue) -> Result<Self, String> {
+        Self::start_catalogued(None, None, left, right).await
+    }
+
+    /// Two machines registered, paired and running, each serving the catalogue it declares.
+    async fn start_catalogued(
         source: Option<Arc<dyn mahbot_peers::peer::Source + Send + Sync>>,
         sink: Option<Arc<dyn mahbot_peers::peer::Sink + Send + Sync>>,
+        left: Catalogue,
+        right: Catalogue,
     ) -> Result<Self, String> {
-        let this = Self::registered_with(source, sink).await?;
+        let this = Self::registered_with_tools(source, sink, left, right).await?;
         this.ceremony().await?;
         this.left_runner.run_peer(&this.right)?;
         this.right_runner.run_peer(&this.left)?;
@@ -89,23 +103,33 @@ impl SeamPair {
     /// Two machines with their runners, registered with the beacon, and no ceremony run: the
     /// state a person's comparison has not happened in yet.
     async fn registered() -> Result<Self, String> {
-        Self::registered_with(None, None).await
+        Self::registered_with_tools(
+            None,
+            None,
+            Catalogue::new(Vec::new()),
+            Catalogue::new(Vec::new()),
+        )
+        .await
     }
 
-    async fn registered_with(
+    async fn registered_with_tools(
         source: Option<Arc<dyn mahbot_peers::peer::Source + Send + Sync>>,
         sink: Option<Arc<dyn mahbot_peers::peer::Sink + Send + Sync>>,
+        left_tools: Catalogue,
+        right_tools: Catalogue,
     ) -> Result<Self, String> {
         let scaffold = pairing::scaffold()?;
         let right_deliveries = Collected::new();
         let left = crate::runner::Supplies {
             source,
+            tools: left_tools,
             ..Default::default()
         };
         let right = crate::runner::Supplies {
             deliveries: Arc::clone(&right_deliveries)
                 as Arc<dyn mahbot_peers::peer::Deliveries + Send + Sync>,
             sink,
+            tools: right_tools,
             ..Default::default()
         };
         let (left_runner, right_runner) = pairing::runners(&scaffold, left, right)?;
@@ -1190,12 +1214,280 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
     })
 }
 
+/// A product declares tools in its machine's configuration, and a peer holding "work on me"
+/// lists them by name and description in declaration order.
+pub(crate) fn a_product_declares_tools_and_a_peer_lists_them() -> Result<(), String> {
+    block_on(async {
+        let catalogue = Catalogue::new(vec![
+            Tool::new("read-file", "read a file the person names"),
+            Tool::new("list-dir", "list the entries of one directory"),
+        ]);
+        let pair =
+            SeamPair::start_with_tools(Catalogue::new(Vec::new()), catalogue.clone()).await?;
+        pair.connected().await?;
+        pair.right_runner
+            .machine
+            .rights()
+            .grant(
+                &pair.receiving_pair()?,
+                Capability::WORK,
+                Authority::Person(person_name("egor")?),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let listing = within(
+            &pair.sim,
+            SEAM_BUDGET,
+            pair.left_runner
+                .machine
+                .list_tools(&pair.right.fingerprint()),
+        )
+        .await?
+        .map_err(|error| error.to_string())?;
+        let Listing::Catalogue(returned) = listing else {
+            return Err(format!("the listing answered {listing:?}"));
+        };
+        let listed: Vec<(&str, &str)> = returned
+            .iter()
+            .map(|tool| (tool.name(), tool.description()))
+            .collect();
+        let declared: Vec<(&str, &str)> = catalogue
+            .iter()
+            .map(|tool| (tool.name(), tool.description()))
+            .collect();
+        if listed != declared {
+            return Err(format!(
+                "the listing carried {listed:?}, not the declared {declared:?}"
+            ));
+        }
+        // The other direction, asked as a product would ask it: the left declared nothing, and the
+        // right's own listing of it says so.
+        pair.left_runner
+            .machine
+            .rights()
+            .grant(
+                &pair.sending_pair()?,
+                Capability::WORK,
+                Authority::Person(person_name("egor")?),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let empty = within(
+            &pair.sim,
+            SEAM_BUDGET,
+            pair.right_runner
+                .machine
+                .list_tools(&pair.left.fingerprint()),
+        )
+        .await?
+        .map_err(|error| error.to_string())?;
+        match empty {
+            Listing::Catalogue(tools) if tools.iter().next().is_none() => {}
+            other => {
+                return Err(format!(
+                    "the left machine answered {other:?}, not the empty catalogue it declared"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A product invokes a declared tool through the seam, and a repeat of the identifier is
+/// answered already executed.
+pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() -> Result<(), String>
+{
+    block_on(async {
+        let catalogue =
+            Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]);
+        let pair = SeamPair::start_with_tools(Catalogue::new(Vec::new()), catalogue).await?;
+        pair.connected().await?;
+        pair.executions.run("ran through the seam");
+        pair.right_runner
+            .machine
+            .rights()
+            .grant(
+                &pair.receiving_pair()?,
+                Capability::WORK,
+                Authority::Person(person_name("egor")?),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let id = ActionId::from_bytes([0x21; 16]);
+        let answer = within(&pair.sim, SEAM_BUDGET, async {
+            pair.left_runner
+                .machine
+                .invoke(&pair.right.fingerprint(), id, "read-file", b"body")
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        match answer {
+            ActionAnswer::Ran { result } if result == b"ran through the seam" => {}
+            other => return Err(format!("the tool call answered {other:?}")),
+        }
+        let handed = pair.executions.handed();
+        let [execution] = &handed[..] else {
+            return Err(format!(
+                "the right machine's own code was handed {} actions, not one",
+                handed.len()
+            ));
+        };
+        if execution.tool != Some("read-file".to_owned()) {
+            return Err(format!(
+                "the executor was handed the tool {:?}, not `read-file`",
+                execution.tool
+            ));
+        }
+        let repeat = within(&pair.sim, SEAM_BUDGET, async {
+            pair.left_runner
+                .machine
+                .invoke(&pair.right.fingerprint(), id, "read-file", b"body")
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if repeat != ActionAnswer::AlreadyExecuted {
+            return Err(format!("the repeat answered {repeat:?}"));
+        }
+        if pair.executions.count() != 1 {
+            return Err(format!(
+                "the right machine's own code was handed {} actions, not one",
+                pair.executions.count()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A catalogue that breaks a declaration rule fails the start before anything is written: the
+/// refusal names the entries at fault, and the root gains no key file of its own.
+pub(crate) fn a_bad_catalogue_fails_the_start_and_leaves_nothing() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let cases: [(Catalogue, [&str; 2]); 5] = [
+            (
+                Catalogue::new(vec![
+                    Tool::new("Read", "the first tool"),
+                    Tool::new("read", "the second tool"),
+                ]),
+                ["tool 2", "tool 1"],
+            ),
+            (
+                Catalogue::new(vec![
+                    Tool::new("read", "the first tool"),
+                    Tool::new("read", "the second tool"),
+                ]),
+                ["tool 2", "tool 1"],
+            ),
+            (
+                Catalogue::new(vec![Tool::new("read file", "one tool")]),
+                ["tool 1", "cannot hold"],
+            ),
+            (
+                Catalogue::new(vec![Tool::new("read", "\u{202e}hidden")]),
+                ["tool 1", "description"],
+            ),
+            (
+                Catalogue::new(vec![Tool::new(
+                    "read",
+                    "a".repeat(mahbot_peers::peer::MAX_CATALOGUE_BYTES),
+                )]),
+                ["encoded size", "more than"],
+            ),
+        ];
+        for (catalogue, expected) in cases {
+            let machine = sim.machine().map_err(io_error)?;
+            let root = machine.root.path();
+            // The machine handle mints its key when it is built, so the case removes it: a start
+            // that got past the catalogue would put one back, and a refused one must not.
+            std::fs::remove_file(mahbot_peers::peer::paths::identity(root)).map_err(io_error)?;
+            let supplies = crate::runner::Supplies {
+                tools: catalogue,
+                ..Default::default()
+            };
+            let started = Runner::start_with(
+                &sim,
+                None,
+                &machine,
+                supplies,
+                Executions::new(sim.clock().runtime()),
+                binding(LEFT_ASSISTANT)?,
+            );
+            let Err(text) = started else {
+                return Err("a bad catalogue started a machine".to_owned());
+            };
+            for needle in expected {
+                if !text.contains(needle) {
+                    return Err(format!(
+                        "the refusal is `{text}`, which does not name `{needle}`"
+                    ));
+                }
+            }
+            if mahbot_peers::peer::paths::identity(root).exists() {
+                return Err("a refused start minted the root's key file".to_owned());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A listing for a peer this machine never paired fails locally, in the one refusal vocabulary,
+/// before anything is dialled.
+pub(crate) fn a_listing_for_a_peer_with_no_pair_fails_locally() -> Result<(), String> {
+    block_on(async {
+        let pair = SeamPair::start().await?;
+        pair.connected().await?;
+        let stranger = pair.sim.machine().map_err(io_error)?;
+        let refused = within(
+            &pair.sim,
+            SEAM_BUDGET,
+            pair.left_runner.machine.list_tools(&stranger.fingerprint()),
+        )
+        .await?;
+        match refused {
+            Err(Refusal::NotPaired) => {}
+            other => return Err(format!("the listing answered {other:?}")),
+        }
+        // Nothing was dialled: no datagram reached the stranger's address, and the machine keeps
+        // no runner for a peer it holds no record of.
+        if let Some(event) = pair
+            .sim
+            .link()
+            .trace()
+            .iter()
+            .find(|event| event.to == stranger.addr())
+        {
+            return Err(format!(
+                "the listing dialled a peer this machine never paired: {:?}",
+                event.faults
+            ));
+        }
+        if !matches!(
+            pair.left_runner.machine.peer(&stranger.fingerprint()),
+            Err(Refusal::NotPaired)
+        ) {
+            return Err("the machine keeps a runner for a peer it never paired".to_owned());
+        }
+        Ok(())
+    })
+}
+
 /// A whole file moves through the seam.
 pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
     block_on(async {
         let source = Generated::new("seam-file", 4096);
         let sink = Store::holding();
-        let pair = SeamPair::start_with(Some(source.clone()), Some(sink.clone())).await?;
+        let pair = SeamPair::start_catalogued(
+            Some(source.clone()),
+            Some(sink.clone()),
+            Catalogue::new(Vec::new()),
+            Catalogue::new(Vec::new()),
+        )
+        .await?;
         pair.connected().await?;
         pair.right_runner
             .machine
@@ -1566,7 +1858,6 @@ async fn wait_registered(sim: &Sim, runner: &Runner) -> Result<(), String> {
 /// A deferrable record fault reads as `Momentary`, not `Unreadable`, from the machine's state
 /// and its peer lookup: a product that retries outlasts it. A records directory that cannot be
 /// listed is that read's own answer, so the peer list is empty and says why.
-#[cfg(unix)]
 pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered().await?;

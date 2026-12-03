@@ -130,9 +130,9 @@ pub(super) struct Offer {
 /// An offer's bytes.
 pub(super) fn encode_offer(name: &TransferName, length: u64, digest: &Digest) -> Vec<u8> {
     let mut body = Vec::with_capacity(64);
-    put(&mut body, offer_tag::NAME, name.as_bytes());
-    put(&mut body, offer_tag::LENGTH, &length.to_be_bytes());
-    put(&mut body, offer_tag::DIGEST, digest.as_bytes());
+    tlv::put_short(&mut body, offer_tag::NAME, name.as_bytes());
+    tlv::put_short(&mut body, offer_tag::LENGTH, &length.to_be_bytes());
+    tlv::put_short(&mut body, offer_tag::DIGEST, digest.as_bytes());
     frame(OFFER_MAGIC, &body)
 }
 
@@ -166,7 +166,7 @@ pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
     let (status, offset, retry_after, which) = match answer {
         TransferAnswer::AlreadyComplete => (status::ALREADY_COMPLETE, None, None, None),
         TransferAnswer::Running { have } => (status::RUNNING, Some(*have), None, None),
-        TransferAnswer::Refused { step } => (status::REFUSED, None, None, Some(step_byte(*step))),
+        TransferAnswer::Refused { step } => (status::REFUSED, None, None, Some(step.as_byte())),
         TransferAnswer::NotRecorded => (status::NOT_RECORDED, None, None, None),
         TransferAnswer::Limit { which, retry_after } => (
             status::LIMIT,
@@ -182,16 +182,16 @@ pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
         TransferAnswer::Complete => (status::COMPLETE, None, None, None),
         TransferAnswer::Malformed => (status::MALFORMED, None, None, None),
     };
-    put(&mut body, answer_tag::STATUS, &[status]);
+    tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
     if let Some(offset) = offset {
-        put(&mut body, answer_tag::OFFSET, &offset.to_be_bytes());
+        tlv::put_short(&mut body, answer_tag::OFFSET, &offset.to_be_bytes());
     }
     if let Some(which) = which {
-        put(&mut body, answer_tag::WHICH, &[which]);
+        tlv::put_short(&mut body, answer_tag::WHICH, &[which]);
     }
     if let Some(after) = retry_after {
         let seconds = u32::try_from(after).unwrap_or(u32::MAX);
-        put(&mut body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
+        tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
     }
     frame(ANSWER_MAGIC, &body)
 }
@@ -220,7 +220,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
         status::ALREADY_COMPLETE => TransferAnswer::AlreadyComplete,
         status::RUNNING => TransferAnswer::Running { have: offset? },
         status::REFUSED => TransferAnswer::Refused {
-            step: step_of(which?)?,
+            step: Step::from_byte(which?)?,
         },
         status::NOT_RECORDED => TransferAnswer::NotRecorded,
         status::LIMIT => {
@@ -286,32 +286,11 @@ pub(super) fn body_length(bytes: &[u8], header: usize) -> Option<usize> {
     usize::try_from(u32::from_be_bytes(<[u8; 4]>::try_from(rest).ok()?)).ok()
 }
 
-fn put(body: &mut Vec<u8>, tag: u8, bytes: &[u8]) {
-    tlv::put(body, tag, bytes).expect("a transfer field is far below 64 KiB");
-}
-
 fn one_byte(body: &[u8]) -> Option<u8> {
     let [byte] = body else {
         return None;
     };
     Some(*byte)
-}
-
-const fn step_byte(step: Step) -> u8 {
-    match step {
-        Step::Authenticate => 1,
-        Step::Right => 2,
-        Step::Floor => 3,
-    }
-}
-
-fn step_of(byte: u8) -> Option<Step> {
-    match byte {
-        1 => Some(Step::Authenticate),
-        2 => Some(Step::Right),
-        3 => Some(Step::Floor),
-        _ => None,
-    }
 }
 
 const fn limit_byte(which: TransferLimit) -> u8 {

@@ -24,8 +24,10 @@
 //!   runs.
 //! - [`rights`] is the decision and the handle a person's acts are called on, with the host's
 //!   floor.
-//! - [`messages`], [`actions`], [`transfer`] and [`screen`] are what one machine says to another,
-//!   asks it to run, moves to it and shows it; their handles are obtained from the machine.
+//! - [`messages`], [`actions`], [`tools`], [`transfer`] and [`screen`] are what one machine says
+//!   to another, asks it to run, offers it, moves to it and shows it. The message, action,
+//!   transfer and screen handles are obtained from the machine; the tools layer is not a handle a
+//!   product holds, and its verbs are [`Machine::list_tools`] and [`Machine::invoke`].
 //! - [`audit`] is the record of the acts [`Act`] names, and states when each is written.
 //! - the record's public half is [`Attempt`], [`Limits`], [`Timestamp`] and [`RecordError`]; the
 //!   store and the record itself are internal.
@@ -43,13 +45,15 @@
 //! fields, an action memory's or a transfer's frame by hand, and a queue or memory file's byte
 //! cap is its own business. The layers' malformed reasons are [`MessageMalformed`],
 //! [`ActionMalformed`] and [`Malformed`] for the record, with [`FramingFault`] for the faults the
-//! framing shares — except the transfer and screen layers, which have none: no public entry point
-//! takes a frame, so a frame the crate cannot read is the sender's "not understood" and nothing
-//! more.
+//! framing shares — except the tools, transfer and screen layers, which have none: no public
+//! entry point takes a frame. A frame the crate cannot read earns the answer its layer gives:
+//! "not understood" from the message, action, transfer and screen layers, and nothing at all from
+//! the tools layer, which [`tools`] states.
 //! The message wire types ([`Message`], [`Answer`]) are public like the beacon's closed message set:
 //! a caller names what travels and does not extend it. [`ActionAnswer`] is public because
-//! [`Machine::request`] returns it; `Action` itself is crate-private, because no public entry
-//! point takes one. This crate writes the only answers there are.
+//! [`Machine::request`] and [`Machine::invoke`] return it, and [`Listing`] because
+//! [`Machine::list_tools`] does; `Action` itself is crate-private, because no public entry point
+//! takes one. This crate writes the only answers there are.
 //!
 //! [`paths`] names what this crate owns on a root without opening or creating it — a
 //! record, the file a writer locks, the audit log, a queue and its lock, an action memory
@@ -74,6 +78,7 @@ pub mod refusal;
 pub mod rights;
 pub mod runner;
 pub mod screen;
+pub mod tools;
 pub mod transfer;
 
 pub(crate) mod address;
@@ -88,6 +93,37 @@ pub(crate) mod sweep;
 pub(crate) mod tlv;
 pub(crate) mod traverse;
 pub(crate) mod window;
+
+/// The shortest wait a throttling answer may name, and the floor every peer's number is read to.
+///
+/// A wait of nothing would read as "ask now" and turn a caller's retry into a spin, so every
+/// service that names one names at least this, and a peer's number is read into the same range.
+/// The service's own window is the ceiling.
+pub const MIN_THROTTLE_WAIT: Duration = Duration::from_secs(1);
+
+// Every window a wait is clamped to must be at least the floor, or the clamp panics.
+const _: () = {
+    assert!(
+        MIN_THROTTLE_WAIT.as_secs() <= actions::ACTION_WINDOW.as_secs(),
+        "the shortest wait an action can name is longer than its window"
+    );
+    assert!(
+        MIN_THROTTLE_WAIT.as_secs() <= messages::MESSAGE_WINDOW.as_secs(),
+        "the shortest wait a message offer can name is longer than its window"
+    );
+    assert!(
+        MIN_THROTTLE_WAIT.as_secs() <= screen::SCREEN_START_WINDOW.as_secs(),
+        "the shortest wait a view start can name is longer than its window"
+    );
+    assert!(
+        MIN_THROTTLE_WAIT.as_secs() <= tools::LISTING_WINDOW.as_secs(),
+        "the shortest wait a listing can name is longer than its window"
+    );
+    assert!(
+        MIN_THROTTLE_WAIT.as_secs() <= transfer::TRANSFER_THROTTLE_CAP.as_secs(),
+        "the shortest wait a transfer can name is longer than its start window"
+    );
+};
 
 /// How often a service sweeps the durable state it serves: the message queue's retention and
 /// taken identifiers, and the action memory's compaction.
@@ -127,6 +163,10 @@ pub use screen::{
     Available, Capture, Captured, Direction, Frames, MAX_FRAME_BYTES, MAX_INTERVAL,
     MAX_SCREEN_STARTS, MIN_INTERVAL, Running, SCREEN_SILENCE, SCREEN_STALL, SCREEN_START_BUDGET,
     SCREEN_START_WINDOW, Taken, View, ViewOutcome, ViewRefusal, ViewState, Views, Want, Watcher,
+};
+pub use tools::{
+    Catalogue, LISTING_BUDGET, LISTING_WINDOW, Listing, MAX_CATALOGUE_BYTES,
+    MAX_LISTINGS_PER_WINDOW, MAX_TOOL_NAME_BYTES, Tool, ToolError, ToolNameError,
 };
 pub use transfer::{
     Digest, Held, Incoming, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_NAME_BYTES, MAX_TRANSFER_STARTS,

@@ -39,7 +39,7 @@
 //! Removing the inbox's dispatch fails `a_message_and_an_action_share_one_connection` and
 //! `a_malformed_action_is_answered_unreadable`, the throttle fails
 //! `a_flood_of_actions_is_throttled_and_messages_are_unaffected`, its clamp fails
-//! `a_retry_after_is_clamped_to_one_window`, the busy answer fails
+//! `a_retry_after_is_bounded`, the busy answer fails
 //! `a_second_process_on_the_root_is_busy`, the traffic rule fails
 //! `an_answered_action_is_the_pairs_traffic`,
 //! `a_repeat_while_the_first_runs_is_already_executed`,
@@ -57,11 +57,9 @@
 //! both go through `Actions::release_then_answer`, which releases, then answers, and only then
 //! hands back a hard fault.
 //!
-//! A write that does not finish has no case either: no transport this crate builds advertises a
-//! stream window smaller than one frame, and the rig cannot put a small-window peer on the
-//! receiving side of an action. The courtesy read is therefore reviewed, not exercised — the
-//! normal path already proves `read_answer` hands an answer back, and the arm only decides to
-//! call it.
+//! A write that does not finish is [`link::a_request_whose_write_does_not_finish_is_not_spent`]'s:
+//! one frame is smaller than the connection's window, so the case fills the window with streams
+//! the far side never reads and the request's write cannot finish.
 
 pub(crate) mod link;
 pub(crate) mod memory;
@@ -70,10 +68,10 @@ pub(crate) mod rights;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::internals::peer::actions;
+use mahbot_peers::internals::peer::actions::{self, ANSWER_BYTES};
 use mahbot_peers::internals::peer::{
     ACTION_ID_BYTES, ActionAnswer, ActionId, ActionKind, Authority, Capability, Execution, Floor,
-    MAX_RESULT_BYTES, Pair, Timestamp,
+    Pair, Timestamp,
 };
 use quinn::Connection;
 
@@ -83,10 +81,6 @@ use crate::sim::{Sim, within};
 
 use super::rights::{label, person};
 use super::support::{Ready, main_binding, offer_frame, pair};
-
-/// How many bytes of an answer a case reads: the result cap plus a magic, a version and a few
-/// fields.
-pub(super) const ANSWER_BYTES: usize = MAX_RESULT_BYTES + 256;
 
 /// How long a case waits for something the crate does promptly.
 pub(super) const PROMPT: Duration = Duration::from_secs(10);

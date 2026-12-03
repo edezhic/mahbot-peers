@@ -14,7 +14,7 @@ pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;
 use mahbot_peers::internals::peer::{ConnectFailure, Connections, Presence, Recovery, StopCause};
 use mahbot_peers::internals::tls::PeerPolicy;
-use mahbot_peers::peer::{Account, Binding, Floor, Instance, Label, Pair, Registration};
+use mahbot_peers::peer::{Account, Binding, Catalogue, Floor, Instance, Label, Pair, Registration};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::udp::RecvMeta;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, EndpointConfig};
@@ -209,7 +209,7 @@ pub(super) async fn connected(
     floor: Arc<dyn Floor + Send + Sync>,
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
-    connect(sim, beacon, main, laptop, floor).await
+    connect(sim, beacon, main, laptop, floor, Catalogue::new(Vec::new())).await
 }
 
 /// Two paired machines, connected, with a message layer on each and the main bound to the
@@ -222,6 +222,29 @@ pub(super) async fn ready(
     beacon: &TestBeacon,
     bind_laptop: bool,
     floor: Arc<dyn Floor + Send + Sync>,
+) -> Result<Ready, String> {
+    ready_bound(sim, beacon, bind_laptop, floor, Catalogue::new(Vec::new())).await
+}
+
+/// The same as [`ready`], with `catalogue` served by the main machine and an empty one by the
+/// laptop: the fixture a case asks the main for its tools through.
+pub(super) async fn ready_with_catalogue(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    floor: Arc<dyn Floor + Send + Sync>,
+    catalogue: Catalogue,
+) -> Result<Ready, String> {
+    ready_bound(sim, beacon, false, floor, catalogue).await
+}
+
+/// Two paired machines, connected, with a message layer on each, the main bound to the laptop,
+/// and `catalogue` served by the main.
+async fn ready_bound(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    bind_laptop: bool,
+    floor: Arc<dyn Floor + Send + Sync>,
+    catalogue: Catalogue,
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
@@ -241,7 +264,7 @@ pub(super) async fn ready(
             )
             .map_err(|error| error.to_string())?;
     }
-    let ready = connect(sim, beacon, main, laptop, floor).await?;
+    let ready = connect(sim, beacon, main, laptop, floor, catalogue).await?;
     if !bind_laptop {
         wait_claim(
             sim,
@@ -255,16 +278,20 @@ pub(super) async fn ready(
 }
 
 /// The connection itself: managers, layers, keeper, and both sides' exchange.
+///
+/// `main_catalogue` is what the main machine's tools layer serves; the laptop serves nothing.
 async fn connect(
     sim: &Sim,
     beacon: &TestBeacon,
     main: Machine,
     laptop: Machine,
     floor: Arc<dyn Floor + Send + Sync>,
+    main_catalogue: Catalogue,
 ) -> Result<Ready, String> {
     let main_managed = Managed::start(sim, beacon, &main, &main.records())?;
     let laptop_managed = Managed::start(sim, beacon, &laptop, &laptop.records())?;
-    let main_messages = Messaging::open(sim, &main, Arc::clone(&floor))?;
+    let main_messages =
+        Messaging::open_with_catalogue(sim, &main, Arc::clone(&floor), main_catalogue)?;
     let laptop_messages = Messaging::open(sim, &laptop, floor)?;
     let keeper = spawn_keeper(&laptop_managed, &main);
     // Both sides must hold the connection and have finished the exchange before the

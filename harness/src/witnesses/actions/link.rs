@@ -17,12 +17,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use mahbot_peers::internals::net::{MAX_STREAM_BYTES, MAX_STREAMS};
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
     ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, ActionKind, Authority,
     Capability, ConnectFailure, EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW,
-    NoFloor, Recovery, Refusal,
+    MIN_THROTTLE_WAIT, NoFloor, Recovery, Refusal, TRANSFER_CHUNK,
 };
 #[cfg(unix)]
 use mahbot_peers::internals::peer::{ActionId, DIAL_BUDGET, TRUST_POLL};
@@ -51,6 +52,9 @@ use super::{
 
 /// The bytes every answer frame opens with.
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-action-answer";
+
+/// How long one fill write waits for credit before a case calls the stream blocked.
+const FILLED: Duration = Duration::from_millis(200);
 
 /// A request frame: the magic, this build's version and the fields a case writes.
 fn frame(fields: &[Vec<u8>]) -> Vec<u8> {
@@ -240,24 +244,26 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
     })
 }
 
-/// A peer's slow-down delay never reaches this machine uncapped: a frame naming the largest
-/// delay a `u32` can hold is read as one window, as the message layer clamps the same value.
-pub(crate) fn a_retry_after_is_clamped_to_one_window() -> Result<(), String> {
-    let mut bytes = ANSWER_MAGIC.to_vec();
-    bytes.push(ACTION_VERSION);
-    bytes.extend_from_slice(&field(0x01, &[9]));
-    bytes.extend_from_slice(&field(0x04, &u32::MAX.to_be_bytes()));
-    let answer = ActionAnswer::decode(&bytes).map_err(|error| error.to_string())?;
-    let ActionAnswer::SlowDown { retry_after } = answer else {
-        return Err(format!(
-            "a slow-down frame was decoded as `{answer:?}`, not a slow-down"
-        ));
-    };
-    if retry_after > ACTION_WINDOW {
-        return Err(format!(
-            "a peer's delay of {} seconds was handed over as {retry_after:?}, past one {ACTION_WINDOW:?} window",
-            u32::MAX
-        ));
+/// A peer's slow-down delay is read as between [`MIN_THROTTLE_WAIT`] and one [`ACTION_WINDOW`]:
+/// a frame naming the largest delay a `u32` can hold is read as one window, and one naming
+/// nothing is read as the floor.
+pub(crate) fn a_retry_after_is_bounded() -> Result<(), String> {
+    for (named, want) in [(u32::MAX, ACTION_WINDOW), (0, MIN_THROTTLE_WAIT)] {
+        let mut bytes = ANSWER_MAGIC.to_vec();
+        bytes.push(ACTION_VERSION);
+        bytes.extend_from_slice(&field(0x01, &[9]));
+        bytes.extend_from_slice(&field(0x04, &named.to_be_bytes()));
+        let answer = ActionAnswer::decode(&bytes).map_err(|error| error.to_string())?;
+        let ActionAnswer::SlowDown { retry_after } = answer else {
+            return Err(format!(
+                "a slow-down frame was decoded as `{answer:?}`, not a slow-down"
+            ));
+        };
+        if retry_after != want {
+            return Err(format!(
+                "a peer's delay of {named} seconds was handed over as {retry_after:?}, not {want:?}"
+            ));
+        }
     }
     Ok(())
 }
@@ -289,16 +295,11 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
             request(&ready, id(allowed as u64 + 1), b"an action"),
         )
         .await??;
-        let ActionAnswer::SlowDown { retry_after } = throttled else {
+        let ActionAnswer::SlowDown { .. } = throttled else {
             return Err(format!(
                 "the action past the window was answered `{throttled:?}`, not a slow-down"
             ));
         };
-        if retry_after > ACTION_WINDOW {
-            return Err(format!(
-                "the sender was told to wait {retry_after:?}, past one {ACTION_WINDOW:?} window"
-            ));
-        }
         // Only an answer that means the receiver accepted the operation is the pair's traffic.
         // The slow-down took nothing, so the take count stays at the actions that ran.
         let traffic = ready
@@ -1126,6 +1127,177 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+/// A request whose write does not finish never leaves this machine whole: the frame on the wire
+/// is a strict prefix, which no receiver reads as a request. The answer is `not sent`, the
+/// identifier is not marked unknown, and the same operation runs once the connection can carry a
+/// frame again.
+pub(crate) fn a_request_whose_write_does_not_finish_is_not_spent() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        let connection = ready
+            .laptop_managed
+            .connections
+            .traffic(&ready.main.peer_id())
+            .ok_or("the pair has no live connection")?
+            .connection()
+            .clone();
+        // The main never serves, so nothing it receives is read: each stream fills its own
+        // window and, with it, the connection's. One stream slot is left free, so the request's
+        // own stream is granted and it is the write that cannot finish. The case pins the answer
+        // — `not sent`, no mark, the same identifier running afterwards — not how much of the
+        // frame, if any, reached the far side before the budget ended.
+        let chunk = vec![0x5a; TRANSFER_CHUNK];
+        let mut stalled = Vec::new();
+        for _ in 0..MAX_STREAMS - 1 {
+            let (mut send, recv) = within(&sim, LONG, connection.open_bi())
+                .await?
+                .map_err(|error| error.to_string())?;
+            fill(&sim, &mut send, &chunk).await;
+            stalled.push((send, recv));
+        }
+        let refused = within(&sim, LONG, request(&ready, id(1), b"a command")).await?;
+        match refused {
+            Err(error) if error.contains("may not have left") => {}
+            other => {
+                return Err(format!(
+                    "a request whose write did not finish was answered `{other:?}`, not \
+                     `not sent`"
+                ));
+            }
+        }
+        let marks = ready
+            .laptop_messages
+            .actions
+            .unknown(&ready.main.peer_id())
+            .map_err(|error| error.to_string())?;
+        if marks.iter().any(|mark| mark.id == id(1)) {
+            return Err("a request whose write did not finish was marked unknown".to_owned());
+        }
+        // Dropping the stalled streams resets them, which gives the connection its window back;
+        // the receiver drains what it held, and the same operation then runs.
+        drop(stalled);
+        ready
+            .main_messages
+            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.main_messages.executions.run(b"done");
+        let ran = within(&sim, LONG, request(&ready, id(1), b"a command")).await?;
+        if !matches!(ran, Ok(ActionAnswer::Ran { .. })) {
+            return Err(format!(
+                "the same operation after a write that did not finish was answered `{ran:?}`, \
+                 not a run"
+            ));
+        }
+        if ready.main_messages.executions.count() != 1 {
+            return Err(format!(
+                "the receiver's own code was handed {} actions, not one",
+                ready.main_messages.executions.count()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// An answer the receiver wrote before the request's write broke is the request's answer: a
+/// slow-down that arrived behind a cut-short write is reported as the slow-down, not as "may not
+/// have left this machine".
+pub(crate) fn an_answer_behind_a_write_that_did_not_finish_is_read() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        let connection = ready
+            .laptop_managed
+            .connections
+            .traffic(&ready.main.peer_id())
+            .ok_or("the pair has no live connection")?
+            .connection()
+            .clone();
+        // The main never serves, so the stalled streams keep the laptop's send window full: the
+        // request's own write cannot finish. Three streams fill their own windows; the fourth
+        // stops short of the connection's, so the request's opening reaches the receiver before
+        // its write stalls. The rig answers that stream anyway, as a receiver that decided the
+        // slow-down from the opening and wrote before the stream broke.
+        let chunk = vec![0x5a; TRANSFER_CHUNK];
+        let mut stalled = Vec::new();
+        for _ in 0..3 {
+            let (mut send, recv) = within(&sim, LONG, connection.open_bi())
+                .await?
+                .map_err(|error| error.to_string())?;
+            fill(&sim, &mut send, &chunk).await;
+            stalled.push((send, recv));
+        }
+        let (mut send, recv) = within(&sim, LONG, connection.open_bi())
+            .await?
+            .map_err(|error| error.to_string())?;
+        within(
+            &sim,
+            LONG,
+            send.write_all(&vec![0x5a; MAX_STREAM_BYTES - 2048]),
+        )
+        .await?
+        .map_err(|error| error.to_string())?;
+        stalled.push((send, recv));
+        let mut answer = ANSWER_MAGIC.to_vec();
+        answer.push(ACTION_VERSION);
+        answer.extend_from_slice(&field(0x01, &[9]));
+        answer.extend_from_slice(&field(0x04, &5u32.to_be_bytes()));
+        let main = ready
+            .main_managed
+            .connections
+            .traffic(&ready.laptop.peer_id())
+            .ok_or("the main has no live connection")?
+            .connection()
+            .clone();
+        let answerer = tokio::spawn(async move {
+            let mut held = Vec::new();
+            for _ in 0..4 {
+                let Ok((send, recv)) = main.accept_bi().await else {
+                    return;
+                };
+                held.push((send, recv));
+            }
+            let Ok((mut send, mut recv)) = main.accept_bi().await else {
+                return;
+            };
+            let _ = send.write_all(&answer).await;
+            let _ = send.finish();
+            let _ = recv.stop(quinn::VarInt::from_u32(0));
+            drop(held);
+        });
+        // Longer than the credit the fourth stream left, so the write announces the stream and
+        // then stalls.
+        let body = vec![b'x'; MAX_ACTION_BODY_BYTES];
+        let answered = within(&sim, LONG, request(&ready, id(1), &body))
+            .await?
+            .map_err(|error| error.to_string())?;
+        answerer.abort();
+        let ActionAnswer::SlowDown { retry_after } = answered else {
+            return Err(format!(
+                "a slow-down written behind a write that did not finish was answered \
+                 `{answered:?}`, not the slow-down"
+            ));
+        };
+        if retry_after != Duration::from_secs(5) {
+            return Err(format!(
+                "the slow-down written behind the write was read as {retry_after:?}, not five \
+                 seconds"
+            ));
+        }
+        drop(stalled);
+        Ok(())
+    })
+}
+
+/// Write `chunk` into `send` until the far side's credit stops it.
+async fn fill(sim: &Sim, send: &mut quinn::SendStream, chunk: &[u8]) {
+    let _ = within(sim, FILLED, async {
+        while send.write_all(chunk).await.is_ok() {}
+    })
+    .await;
 }
 
 /// One request has one total bound: a dial that spends its connect bound on a dead address

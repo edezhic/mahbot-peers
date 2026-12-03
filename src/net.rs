@@ -64,13 +64,13 @@ pub fn refusal(error: &quinn::ConnectionError) -> Option<Refusal> {
 ///
 /// This is a receive window, not a promise about heap: quinn's own bookkeeping sits on top
 /// of it, and it says what a peer can make this machine hold, not what this machine sends.
-/// It is shared by everything the connection carries — messages, actions, file transfers and
-/// screen frames — so a stalled sink cannot take the credit a message needs.
+/// It is shared by everything the connection carries — messages, actions, a listing's answer,
+/// file transfers and screen frames — so a stalled sink cannot take the credit a message needs.
 ///
 /// Two transfers at [`MAX_STREAM_BYTES`] each account for half of it, and a view in each direction
-/// of a pair at [`crate::peer::MAX_FRAME_BYTES`] for a quarter; the rest is left to messages and
-/// actions, whose frames are a few kilobytes. A view holds one frame of credit and no more,
-/// because a frame is in flight until the viewer's sink takes it.
+/// of a pair at [`crate::peer::MAX_FRAME_BYTES`] for a quarter; the rest is left to messages,
+/// actions and listing answers, whose frames are small beside it. A view holds one frame of
+/// credit and no more, because a frame is in flight until the viewer's sink takes it.
 pub const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 
 /// How many bytes a peer may make this machine buffer on one stream: the per-stream
@@ -85,10 +85,10 @@ pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many streams one connection may carry at once.
 ///
-/// Two file transfers, one message offer or action request per round each way, one view in each
-/// direction of a pair that watches and is watched, and room for the binding exchange's stream. A
-/// peer that opens more is not refused: it is blocked for want of credit, because this machine
-/// advertises room for this many and no more.
+/// Two file transfers, one message offer, action request or listing per round each way, one view in
+/// each direction of a pair that watches and is watched, and room for the binding exchange's
+/// stream. A peer that opens more is not refused: it is blocked for want of credit, because this
+/// machine advertises room for this many and no more.
 pub const MAX_STREAMS: u32 = 16;
 
 /// Everything about an endpoint that is not a seam: the idle timeout, and how

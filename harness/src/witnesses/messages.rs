@@ -24,9 +24,9 @@ use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
     Act, Answer, Authority, Capability, Decision, DropReason, Dropped, EXCHANGE_BUDGET, Envelope,
     Floor, Gap, InboxError, KEEPER_SETTLE, MAX_BODY_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE,
-    MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, Message, MessageError, NoFloor, Pair,
-    Question, QueueState, RECOVERY_DIALS, Recovery, Refusal, RefusedReason, Speaker, Started, Step,
-    TAKEN_RETENTION, Timestamp,
+    MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, MIN_THROTTLE_WAIT, Message, MessageError,
+    NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Recovery, Refusal, RefusedReason, Speaker,
+    Started, Step, TAKEN_RETENTION, Timestamp,
 };
 use quinn::Connection;
 
@@ -2590,10 +2590,8 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
 /// next round reads the record, offers the message, and the receiver's caller is handed it —
 /// without anything restarting the service.
 ///
-/// The directory is put back by the same guard the record cases use, and a unix host is where
-/// that guard can make a directory unreadable — whether a Windows host answers the same read as an
-/// I/O fault is unverified, so the case runs where it is measured.
-#[cfg(unix)]
+/// The directory is put back by the same guard the record cases use; the fault is a `peers/`
+/// directory that is not there, which any host can build.
 pub(crate) fn a_fault_of_the_moment_is_retried_inside_the_service() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -3351,6 +3349,31 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
         }
         Ok(())
     })
+}
+
+/// A throttle a peer names is read as between [`MIN_THROTTLE_WAIT`] and one [`MESSAGE_WINDOW`]:
+/// a peer that names nothing still waits a second, and one that names a century waits the
+/// window.
+pub(crate) fn a_message_throttle_from_the_wire_is_bounded() -> Result<(), String> {
+    for (named, want) in [(0u32, MIN_THROTTLE_WAIT), (u32::MAX, MESSAGE_WINDOW)] {
+        let mut bytes = b"mahbot-peer-answer".to_vec();
+        bytes.push(1);
+        bytes.extend_from_slice(&field(0x01, &[3]));
+        bytes.extend_from_slice(&field(0x02, &named.to_be_bytes()));
+        let answer = Answer::decode(&bytes).map_err(|error| error.to_string())?;
+        let Answer::Throttled { retry_after } = answer else {
+            return Err(format!(
+                "a throttle frame naming {named} seconds was decoded as `{answer:?}`, not a \
+                 throttle"
+            ));
+        };
+        if retry_after != want {
+            return Err(format!(
+                "a peer's delay of {named} seconds was handed over as {retry_after:?}, not {want:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// An offer nobody answers costs one round a second, not a spin.

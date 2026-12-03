@@ -428,8 +428,8 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             let mut frame = ACTION_MAGIC.to_vec();
             frame.push(ACTION_VERSION);
             frame.extend_from_slice(&field(0x01, action.as_bytes()));
-            // Kind 2 is not a kind this build knows; a command is 1.
-            frame.extend_from_slice(&field(0x02, &[2]));
+            // Kind 3 is not a kind this build knows; a command is 1 and a tool call is 2.
+            frame.extend_from_slice(&field(0x02, &[3]));
             frame.extend_from_slice(&field(0x03, b"cmd"));
             frame
         };
@@ -462,6 +462,16 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
         if answer != ActionAnswer::Unsupported {
             return Err(format!(
                 "an action of an unknown kind was answered `{answer:?}`, not unsupported"
+            ));
+        }
+        // A tool's name beside a kind this build does not know is read past: the kind is still
+        // answered unsupported rather than the frame becoming unreadable.
+        let mut with_tool = unknown_kind(id(2));
+        with_tool.extend_from_slice(&field(0x04, b"some-tool"));
+        let named = offer_bytes(&connection, &with_tool).await?;
+        if named != ActionAnswer::Unsupported {
+            return Err(format!(
+                "an unknown kind carrying a tool name was answered `{named:?}`, not unsupported"
             ));
         }
         let ran = ready.main_messages.executions.count();

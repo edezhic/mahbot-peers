@@ -2,10 +2,11 @@
 
 The peer layer between mahbot instances: machines connect directly, with no relay in the path,
 and remember each other by key. This crate is the network half — keys, addresses, byte counts, the
-messages one machine queues for another, the actions one asks another to run, the bytes of a whole
-file in flight, and the frames of a screen one machine shows another; the product knows people,
-accounts, rights, what a message means, what an action runs, where a file lands and what happens to
-a partial one, how to capture a screen and how to show one.
+messages one machine queues for another, the actions one asks another to run, the tools one offers
+and lists, the bytes of a whole file in flight, and the frames of a screen one machine shows
+another; the product knows people, accounts, rights, what a message means, what an action or a tool
+runs, where a file lands and what happens to a partial one, how to capture a screen and how to show
+one.
 
 The seam is `mahbot_peers::peer`: one `Machine` built from the product's supplies and run, and
 one `Peer` runner per peer a person paired. The public modules are `identity` and `peer`;
@@ -16,12 +17,13 @@ one `Peer` runner per peer a person paired. The public modules are `identity` an
 The library reads no ambient state. `Machine::open` takes a `MachineConfig`: the storage root,
 the `quinn::AsyncUdpSocket` and `quinn::Runtime` the endpoint runs over, an optional
 `BeaconConfig { address, pinned }`, the `Moment` every layer records from, the `Deliveries` and
-`Executor` for inbound messages and actions, an optional `Source` and `Sink` for files, an optional
-`Capture` for this machine's screen and `Frames` for a watched peer's, an optional `Watcher` told
-when a view of this machine's screen starts and ends, the host's `Floor`, the addresses the product
-knows this machine has, the record's `Limits`, the `Transport`, and `MachineConfig::binding` — the
-account, the instance and the assistant every new pair is bound to until a person chooses another.
-It opens no socket, builds no runtime and resolves no path or configuration.
+`Executor` for inbound messages and actions, the `Catalogue` of tools this machine offers, an
+optional `Source` and `Sink` for files, an optional `Capture` for this machine's screen and
+`Frames` for a watched peer's, an optional `Watcher` told when a view of this machine's screen
+starts and ends, the host's `Floor`, the addresses the product knows this machine has, the
+record's `Limits`, the `Transport`, and `MachineConfig::binding` — the account, the instance and
+the assistant every new pair is bound to until a person chooses another. It opens no socket,
+builds no runtime and resolves no path or configuration.
 
 It mints the machine's key only when the root has none, and never a second one. It never hashes a
 transferred file or turns its name into a path, never invents an account name or label, and never
@@ -47,9 +49,10 @@ One root is one machine. Everything the crate keeps durably is under it:
 - `actions/` — the executed identifiers and unknown marks (`peer::actions`).
 
 All five are private to the account the product runs as, and the five formats are permanent. A
-transfer and a view of a screen are not a sixth and a seventh: neither adds a format of its own, and
-each leaves an audit entry as its authorisation. A view keeps nothing at all — no frame reaches the
-disk.
+transfer, a view of a screen and a catalogue of tools are not a sixth, a seventh and an eighth:
+none adds a format of its own. A transfer and a view each leave an audit entry as their
+authorisation, a view keeps nothing at all — no frame reaches the disk — and the catalogue lives in
+memory for the process's life, so it is not written anywhere.
 
 ## The identity
 
@@ -69,14 +72,16 @@ key is refused as a clone; deleting the key is the only deliberate way to become
 The endpoint is TLS 1.3 with raw public keys, the peer's fingerprint in place of a certificate
 chain; `Transport` builds it over the socket and runtime in `MachineConfig`.
 
-`Machine::open` mints or loads the identity, opens the record store, the log, the rights, the
-message, action, transfer and screen layers and the inbox over them, builds the endpoint and the
-connection manager, and prunes expired pairing attempts and ends lapsed rights at start-up. A missing
-root is refused, not created. It builds the beacon registration stopped: the registration belongs to
-`Machine::run`, so a machine that is not running is not findable. `Machine::peer` is what hands out
-one runner per paired peer. The machine runner's own cadence prunes expired attempts, expires
-lapsed rights, and sweeps every peer's message queue and every listed peer's action memory,
-including a peer whose runner has ended; a product has no call for any of them.
+`Machine::open` checks the declared catalogue of tools first — a catalogue that breaks a rule fails
+the start before anything is written — then mints or loads the identity, opens the record store, the
+log, the rights, the message, action, tools, transfer and screen layers and the inbox over them,
+builds the endpoint and the connection manager, and prunes expired pairing attempts and ends lapsed
+rights at start-up. A missing root is refused, not created. It builds the beacon registration
+stopped: the registration belongs to `Machine::run`, so a machine that is not running is not
+findable. `Machine::peer` is what hands out one runner per paired peer. The machine runner's own
+cadence prunes expired attempts, expires lapsed rights, and sweeps every peer's message queue and
+every listed peer's action memory, including a peer whose runner has ended; a product has no call
+for any of them.
 
 `Machine::run` takes `self: &Arc<Self>` and returns a `'static`, `Send` future that is the accept
 loop and the cadence that prunes expired attempts, expires lapsed rights, and sweeps every peer's
@@ -119,8 +124,9 @@ with no second call from the product.
   default, so the pair can speak with no second call. The machine runner must be running: a
   ceremony rides the machine's beacon registration, and the registration belongs to the run.
 - `machine.send(peer, composed_at, body)`, `machine.request(peer, id, kind, body)`,
+  `machine.invoke(peer, id, name, body)`, `machine.list_tools(peer)`,
   `machine.offer(peer, name, length, digest)` and `machine.view(peer, want)` are the message,
-  action, file and screen entries.
+  action, tool, tool-listing, file and screen entries.
 - `machine.audit().entries()` reads the log.
 - `peer::paths::{records, record, record_lock, audit, messages, message_queue, message_lock,
   actions, action_memory, action_lock, identity}` names what the crate owns on a root without
@@ -152,9 +158,9 @@ a record or a queue it could not read, or `NotPaired` when the record has gone �
 vocabulary. Both are true at the instant they are read: the registration while a re-registration
 is in flight, and the last refusal while the pair happens to be connected.
 
-The layer handles `Messages`, `Actions`, `Transfers`, `Views`, `Rights` and `AuditLog` are public
-and obtained from the machine. Their constructors are crate-internal, so the seam is the only way
-in.
+The layer handles (`Messages`, `Actions`, `Transfers`, `Views`, `Rights` and `AuditLog`)
+are public and obtained from the machine. Their constructors are crate-internal, so the seam is
+the only way in.
 
 ## The peer record and the pair
 
@@ -212,10 +218,10 @@ ceremony's `pair::Ceremony`, `pair::Turn` and `pair::run` are no longer re-expor
 seam.
 
 The layer handles no longer carry the product's verbs: `Actions::request`, `Messages::send`,
-`Transfers::send`, `Views::start` and `Rights::audit` are gone, and the verbs are `Machine::{send,
-request, offer, view, audit}`. `Machine::declare` and `Machine::peer_state` are gone too: declared
-addresses arrive in `MachineConfig.declared`, and a peer's state is `Peer::state() ->
-Option<PeerState>`.
+`Transfers::send`, `Views::start` and `Rights::audit` are gone, and the verbs are
+`Machine::{send, request, invoke, list_tools, offer, view, audit}`. `Machine::declare` and
+`Machine::peer_state` are gone too: declared addresses arrive in `MachineConfig.declared`, and a
+peer's state is `Peer::state() -> Option<PeerState>`.
 
 `PeerId` is the key inside a fingerprint: internal now, left only in durable file names and on the
 wire, while the product names a peer with `Fingerprint` and only with it, 88 lowercase hex
@@ -302,6 +308,26 @@ At most once is the caller's: remember an operation's identifier before asking, 
 for a different operation. `machine.request` is the ask, `machine.actions()` the handle, and
 `peer::actions` the contract; `ACTION_BUDGET` is the record read plus one dial.
 
+## Tools
+
+A machine declares the tools it offers in `MachineConfig.tools`, a `Catalogue` in declaration
+order; a catalogue that breaks a rule fails `Machine::open` before anything is written.
+`machine.list_tools` is the read that asks a peer for its catalogue and `machine.invoke` the action
+that asks it to run one by name, and `peer::tools` states the declaration rules, the closed
+answers, the bounds and the right.
+
+Both verbs are covered by `Capability::WORK`: pairing alone is not enough, and the host's floor is
+asked with the pair and the capability only. A listing is a read — no action, journal entry or
+audit row of its own, though a refused listing is recorded as a refusal (except when the pair's
+record is gone, so there is no pair to record against) — and it dials like an action, spends a
+recovery dial when the pair is down, and a catalogue answer counts as the pair
+using its connection where a refusal, a not-ready, a slow-down or an answer that never came does
+not. `peer::tools` states that rule for a listing, and how a connection is measured is the
+connection manager's own. A tool call keeps every action guarantee; an undeclared name is answered
+`ActionAnswer::NoSuchTool` before anything runs, and an authorised call leaves `Act::ToolExecuted`
+naming the tool, the pair and the right, never the body. What a tool does is the product's
+responsibility: the library authorises acting, hands the body over and never looks inside it.
+
 ## Files
 
 A whole file moves over the pair's own connection, and the direction is one: a machine offers a
@@ -382,19 +408,20 @@ breaking change: the pieces a product used to wire by hand are no longer the sur
 
 New on the seam: `peer::Machine`/`MachineConfig`, `MachineError`, `MachineState`, `PairedPeer`,
 `peer::Peer`, `PeerState`, `Link`, `Recovery`, `BeaconConfig`, `peer::runner`, `peer::refusal`,
-`peer::paths`, and `identity::{KeyFileError, Malformed}`. `Machine::open` owns the identity, the
-endpoint and the layers, and prunes expired attempts and ends lapsed rights at start-up;
-`Machine::peer` hands each paired peer its runner. `Machine::run` owns the beacon registration and
-is the accept loop and the cadence that prunes expired attempts, expires lapsed rights, and sweeps
-every peer's message queue and every listed peer's action memory; `Machine::pair` binds and issues
-the default; `Machine::network_changed` tells the machine runner, which re-registers and restarts
-affected pairs; a withdrawal makes the peer runner's keeper close the live connection and end
-within one keeper round after `withdraw_trust`.
+`peer::paths`, `peer::tools`, and `identity::{KeyFileError, Malformed}`. `Machine::open` owns the
+identity, the endpoint and the layers, and prunes expired attempts and ends lapsed rights at
+start-up; `Machine::peer` hands each paired peer its runner. `Machine::run` owns the beacon
+registration and is the accept loop and the cadence that prunes expired attempts, expires lapsed
+rights, and sweeps every peer's message queue and every listed peer's action memory;
+`Machine::pair` binds and issues the default; `Machine::network_changed` tells the machine runner,
+which re-registers and restarts affected pairs; a withdrawal makes the peer runner's keeper close
+the live connection and end within one keeper round after `withdraw_trust`.
 
-The product's verbs are `Machine::{send, request, offer, view, audit}`, and a peer's state is
-`Peer::state() -> Option<PeerState>`. The layer handles (`Messages`, `Actions`, `Transfers`, `Views`,
-`Rights`, `AuditLog`) are public, but `Actions::request`, `Messages::send`, `Transfers::send`,
-`Views::start` and `Rights::audit` are not: the machine's verbs are the way in. `Machine::declare`,
+The product's verbs are `Machine::{send, request, invoke, list_tools, offer, view, audit}`, and a
+peer's state is `Peer::state() -> Option<PeerState>`. The layer handles (`Messages`, `Actions`,
+`Transfers`, `Views`, `Rights`, `AuditLog`) are public, but `Actions::request`,
+`Messages::send`, `Transfers::send`, `Views::start` and `Rights::audit` are not:
+the machine's verbs are the way in. `Machine::declare`,
 `Machine::identity` and `Machine::peer_state` are gone; declared addresses arrive in
 `MachineConfig.declared`, the identity is `MachineState.identity`, and `peer::paths::identity(root)`
 is the one public spelling for the key file's path.
@@ -406,6 +433,14 @@ product plans around (`MAX_FRAME_BYTES`, `MIN_INTERVAL`, `MAX_INTERVAL`, `SCREEN
 `SCREEN_SILENCE`, `SCREEN_START_BUDGET`, `MAX_SCREEN_STARTS`, `SCREEN_START_WINDOW`). It
 serves `Capability::SEE_SCREEN`, which was inert before, and it adds `Act::ScreenAllowed` and
 `Act::ScreenStopped` to the log's closed act set. Nothing of a picture is written to the root.
+
+A catalogue of tools is new in this release: `peer::tools` with `Machine::list_tools` and
+`Machine::invoke`, `Catalogue`, `Tool`, `Listing`, `ToolError`,
+`ToolNameError`, and the bounds a product plans around (`MAX_TOOL_NAME_BYTES`,
+`MAX_CATALOGUE_BYTES`, `LISTING_BUDGET`, `LISTING_WINDOW`, `MAX_LISTINGS_PER_WINDOW`). It serves
+`Capability::WORK`, which now covers acting and enumerating, and it adds `ActionKind::TOOL`,
+`ActionAnswer::NoSuchTool`, `Execution.tool`, `Act::ToolExecuted` and `Act::ListingRefused`. The
+catalogue is declared in `MachineConfig.tools` and is not written to the root.
 
 `Refusal` replaces the layer-specific `NotPaired`, `Withdrawn` and `Closed` spellings and the two
 wrong-key shapes; `Refusal::person_can_help` is the one answer to whether a person can change it.

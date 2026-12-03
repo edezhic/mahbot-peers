@@ -13,6 +13,9 @@ pub(crate) struct TooLong {
     pub len: usize,
 }
 
+/// The bytes one field adds to its body: a tag and a `u16` length.
+pub(crate) const HEADER_BYTES: usize = 3;
+
 /// Append one field.
 pub(crate) fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), TooLong> {
     let length = u16::try_from(body.len()).map_err(|_| TooLong { len: body.len() })?;
@@ -20,6 +23,16 @@ pub(crate) fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), TooLo
     bytes.extend_from_slice(&length.to_be_bytes());
     bytes.extend_from_slice(body);
     Ok(())
+}
+
+/// Append one field whose body its caller has already bounded, so the framing cannot refuse.
+///
+/// Every caller caps what it passes: a frame's variable fields by the layer's own caps, and every
+/// fixed field is small — one byte for a status, a step, a kind, a limit or an end's reason, four
+/// for a delay, eight for a moment or a length, sixteen for an action's identifier, thirty-two for
+/// a digest.
+pub(crate) fn put_short(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    put(bytes, tag, body).expect("a short field fits its frame");
 }
 
 /// One field's body as a `u64`, or the field's frame fault.

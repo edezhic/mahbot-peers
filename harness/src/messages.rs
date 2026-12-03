@@ -11,9 +11,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mahbot_peers::internals::peer::tools::Layer;
 use mahbot_peers::internals::peer::{Connections, Inbox, InboxError};
 use mahbot_peers::peer::{
-    Actions, Deliveries, Delivery, Executor, Floor, Messages, Moment, QueueState, Timestamp,
+    Actions, Catalogue, Deliveries, Delivery, Executor, Floor, Messages, Moment, QueueState,
+    Timestamp,
 };
 
 use crate::actions::Executions;
@@ -170,6 +172,8 @@ pub struct Messaging {
     pub messages: Arc<Messages>,
     /// The action layer itself, as the product holds it.
     pub actions: Arc<Actions>,
+    /// The tools layer, as the rig holds it: a product never does.
+    pub tools: Layer,
     /// The moment both layers read, which a case can push forward.
     pub moment: Arc<SimMoment>,
     /// What the message layer's caller was handed.
@@ -196,28 +200,46 @@ impl Messaging {
         machine: &Machine,
         floor: Arc<dyn Floor + Send + Sync>,
     ) -> Result<Self, String> {
+        Self::open_with_catalogue(sim, machine, floor, Catalogue::new(Vec::new()))
+    }
+
+    /// The same, with `catalogue` served by this machine's tools layer.
+    ///
+    /// # Errors
+    ///
+    /// The layer's refusal, as text.
+    pub fn open_with_catalogue(
+        sim: &Sim,
+        machine: &Machine,
+        floor: Arc<dyn Floor + Send + Sync>,
+        catalogue: Catalogue,
+    ) -> Result<Self, String> {
         let collected = Collected::new();
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
         let runtime = sim.clock().runtime();
         let executions = Executions::new(Arc::clone(&runtime));
+        let catalogue = Arc::new(catalogue);
         let messages = Arc::new(machine.messages(
             Arc::clone(&floor),
             Arc::clone(&moment) as Arc<dyn Moment + Send + Sync>,
             collected.clone(),
         )?);
         let actions = Arc::new(machine.actions(
-            floor,
+            Arc::clone(&floor),
             Arc::clone(&moment) as Arc<dyn Moment + Send + Sync>,
             Arc::clone(&executions) as Arc<dyn Executor + Send + Sync>,
+            Arc::clone(&catalogue),
         )?);
-        let inbox = Arc::new(Inbox::new(
-            Arc::clone(&messages),
-            Arc::clone(&actions),
-            runtime,
-        ));
+        let tools = machine.tools(
+            Arc::clone(&floor),
+            Arc::clone(&moment) as Arc<dyn Moment + Send + Sync>,
+            Arc::clone(&catalogue),
+        )?;
+        let inbox = Arc::new(tools.inbox(Arc::clone(&messages), Arc::clone(&actions), runtime));
         Ok(Self {
             messages,
             actions,
+            tools,
             moment,
             collected,
             executions,

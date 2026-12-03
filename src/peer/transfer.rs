@@ -116,6 +116,7 @@ use quinn::{Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt};
 use crate::beacon::{sleep, timeout};
 use crate::hex;
 use crate::identity::Fingerprint;
+use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Label, LabelError, Pair, Right};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::connect::{Connections, Traffic};
@@ -188,9 +189,8 @@ pub const TRANSFER_WAIT: Duration = Duration::from_secs(600);
 /// How often a transfer that can make no progress looks again.
 ///
 /// It paces every wait a transfer has that is measured in looks rather than in a bound, it is the
-/// longest a progress word may take to be written, the first and shortest wait between two
-/// unanswered offers (see [`TRANSFER_RETRY_CAP`]), and the shortest wait a throttle is clamped to,
-/// so a peer that names no delay cannot turn the retry into a spin.
+/// longest a progress word may take to be written, and the first and shortest wait between two
+/// unanswered offers (see [`TRANSFER_RETRY_CAP`]).
 pub(crate) const TRANSFER_POLL: Duration = Duration::from_secs(1);
 
 /// The longest a transfer waits between two offers the pair left unanswered.
@@ -210,15 +210,16 @@ pub(crate) const TRANSFER_RETRY_CAP: Duration = Duration::from_secs(8);
 /// The delay in a throttling answer comes from the peer, and a number that comes from the peer
 /// is bounded once, where a start limit is taken as the throttle it means: no single throttle
 /// waits longer than a start window, which is the point at which the receiving machine's own
-/// window has room again, and no throttle waits for nothing at all — a delay of zero, and a start
-/// limit that names no delay at all, are one look rather than a spin. The streak of them is
-/// bounded too, at [`TRANSFER_WAIT`] rather than here: a peer that keeps throttling that long
-/// ends the transfer rather than parking it — with the limit it kept meeting if the pair was
-/// answering, and as [`TransferFailure::NoPair`] if this machine's own unanswered offers were
-/// what filled the window — so neither the transfer nor one of this machine's places for the peer
-/// is parked for ever. A throttle that arrives with the receiving machine's stated offset
-/// grown ends the streak rather than feeding it: that peer is pacing a transfer that is moving,
-/// and only one that throttles while moving nothing is ended by the bound.
+/// window has room again, and no throttle waits for nothing at all — the floor is
+/// [`MIN_THROTTLE_WAIT`], and a start limit that names no delay at all is that floor rather than
+/// a spin. The streak of them is bounded too, at [`TRANSFER_WAIT`] rather than here: a peer that
+/// keeps throttling that long ends the transfer rather than parking it — with the limit it kept
+/// meeting if the pair was answering, and as [`TransferFailure::NoPair`] if this machine's own
+/// unanswered offers were what filled the window — so neither the transfer nor one of this
+/// machine's places for the peer is parked for ever. A throttle that arrives with the receiving
+/// machine's stated offset grown ends the streak rather than feeding it: that peer is pacing a
+/// transfer that is moving, and only one that throttles while moving nothing is ended by the
+/// bound.
 pub const TRANSFER_THROTTLE_CAP: Duration = TRANSFER_START_WINDOW;
 
 /// How long the sender waits for the whole of the receiver's answer to an offer.
@@ -2672,8 +2673,8 @@ fn throttle_of(answer: &TransferAnswer) -> Option<Duration> {
             retry_after,
         } => Some(
             retry_after
-                .unwrap_or(TRANSFER_POLL)
-                .clamp(TRANSFER_POLL, TRANSFER_THROTTLE_CAP),
+                .unwrap_or_default()
+                .clamp(MIN_THROTTLE_WAIT, TRANSFER_THROTTLE_CAP),
         ),
         _ => None,
     }

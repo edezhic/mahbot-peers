@@ -156,6 +156,8 @@ mod code {
     pub const TRANSFER_ALLOWED: u8 = 12;
     pub const SCREEN_ALLOWED: u8 = 13;
     pub const SCREEN_STOPPED: u8 = 14;
+    pub const TOOL_EXECUTED: u8 = 15;
+    pub const LISTING_REFUSED: u8 = 16;
 }
 
 /// The act body's field tags.
@@ -184,6 +186,7 @@ mod field_tag {
     pub const TRANSFER_DIGEST: u8 = 0x16;
     pub const SCREEN_BYTES: u8 = 0x17;
     pub const SCREEN_EVERY: u8 = 0x18;
+    pub const TOOL_NAME: u8 = 0x19;
 }
 
 /// The entry body's field tags.
@@ -214,6 +217,19 @@ pub enum Act {
     },
     /// A question was refused, naming the step and the reason.
     Refused {
+        pair: Pair,
+        capability: Capability,
+        refusal: Refusal,
+    },
+    /// A listing of this machine's catalogue was refused, at this step.
+    ///
+    /// Its own row rather than a [`Self::Refused`] one, because the same "work on me" right
+    /// answers both a request to act and a request to see what this machine offers, and a
+    /// person reading the log must be able to tell a peer that tried to enumerate this
+    /// machine's tools from one that tried to run something. It names the pair, the
+    /// capability and the step, and it is written before it is answered — except when the
+    /// pair's record is gone: there is no pair to record against, so no row is written.
+    ListingRefused {
         pair: Pair,
         capability: Capability,
         refusal: Refusal,
@@ -274,6 +290,25 @@ pub enum Act {
     ActionExecuted {
         pair: Pair,
         capability: Capability,
+        /// The operation's identifier, 16 bytes.
+        id: [u8; 16],
+        /// Who issued the right it ran under.
+        issuer: Issuer,
+        /// The right's term, when it had one.
+        expires_at: Option<Timestamp>,
+    },
+    /// A named tool was authorised before it ran, naming the tool exactly as this machine
+    /// declared it, the pair it was authorised for and the operation's identifier.
+    ///
+    /// It never carries the body: what the tool does with it is the product's. The row is
+    /// written before the run, like [`Self::ActionExecuted`], so it says which tool was
+    /// authorised and not what the executor then did with it, and it is peer-driven, so a
+    /// peer's tool calls can never eat the room kept for a person's own acts.
+    ToolExecuted {
+        pair: Pair,
+        capability: Capability,
+        /// The tool's name, exactly as this machine declared it.
+        name: Vec<u8>,
         /// The operation's identifier, 16 bytes.
         id: [u8; 16],
         /// Who issued the right it ran under.
@@ -391,15 +426,15 @@ pub struct Dropped {
 impl Act {
     /// Whether a question or a peer's write can cause this act.
     ///
-    /// A refused question, a refused write, an ending a question notices, a message a receiver
-    /// refuses, an action a receiver executes, a transfer a receiver authorises and a view of this
-    /// machine's screen allowed are the acts a peer causes by asking: none of them changes a
-    /// right, and a peer that keeps asking can cause another one each time — an ending that cannot
-    /// be marked on the row is noticed again by the next question, a peer that keeps sending
-    /// actions causes an execution entry for each one it is allowed, one that keeps offering files
-    /// causes an authorisation entry for each transfer it is allowed to start, and one that keeps
-    /// asking for a view causes an allowed-view entry for each start its right and the screen's own
-    /// start limit allow.
+    /// A refused question, a refused listing, a refused write, an ending a question notices, a
+    /// message a receiver refuses, an action a receiver executes, an authorised tool call, a
+    /// transfer a receiver authorises and a view of this machine's screen allowed are the acts a
+    /// peer causes by asking: none of them changes a right, and a peer that keeps asking can cause
+    /// another one each time — an ending that cannot be marked on the row is noticed again by the
+    /// next question, a peer that keeps sending actions causes an execution entry for each one it
+    /// is allowed, one that keeps offering files causes an authorisation entry for each transfer
+    /// it is allowed to start, and one that keeps asking for a view causes an allowed-view entry
+    /// for each start its right and the screen's own start limit allow.
     /// Every other act is a person's, or the default's at a pair's coming-into-being, and is
     /// bounded by what the record holds. Only these stop at [`RESERVED_FOR_PERSON_BYTES`]. A
     /// drop is not among them: every drop is this machine's own — a sweep, or a withdrawal a
@@ -409,10 +444,12 @@ impl Act {
         matches!(
             self,
             Self::Refused { .. }
+                | Self::ListingRefused { .. }
                 | Self::WriteRefused { .. }
                 | Self::Ended { .. }
                 | Self::MessageRefused { .. }
                 | Self::ActionExecuted { .. }
+                | Self::ToolExecuted { .. }
                 | Self::TransferAllowed { .. }
                 | Self::ScreenAllowed { .. }
         )
@@ -935,6 +972,7 @@ struct Fields {
     transfer_digest: Option<[u8; 32]>,
     screen_bytes: Option<u32>,
     screen_every: Option<u32>,
+    tool_name: Option<Vec<u8>>,
 }
 
 impl Fields {
@@ -966,12 +1004,11 @@ impl Fields {
                 }
                 field_tag::AT => fields.at = Some(read_moment(tag, body)?),
                 field_tag::STEP => {
-                    fields.step = match one_byte(tag, body)? {
-                        1 => Some(Step::Authenticate),
-                        2 => Some(Step::Right),
-                        3 => Some(Step::Floor),
-                        other => return Err(field_detail(tag, &format!("is {other}"))),
-                    };
+                    let byte = one_byte(tag, body)?;
+                    fields.step = Some(
+                        Step::from_byte(byte)
+                            .ok_or_else(|| field_detail(tag, &format!("is {byte}")))?,
+                    );
                 }
                 field_tag::REASON => {
                     fields.reason = Some(one_byte(tag, body)?);
@@ -1026,6 +1063,7 @@ impl Fields {
                 }
                 field_tag::SCREEN_BYTES => fields.screen_bytes = Some(read_u32(tag, body)?),
                 field_tag::SCREEN_EVERY => fields.screen_every = Some(read_u32(tag, body)?),
+                field_tag::TOOL_NAME => fields.tool_name = Some(body.to_vec()),
                 // An act field a newer build wrote: read past it, keep the rest.
                 _ => {}
             }
@@ -1167,6 +1205,14 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             bytes.push(code::REFUSED);
             put_refusal(&mut bytes, pair, *capability, refusal)?;
         }
+        Act::ListingRefused {
+            pair,
+            capability,
+            refusal,
+        } => {
+            bytes.push(code::LISTING_REFUSED);
+            put_refusal(&mut bytes, pair, *capability, refusal)?;
+        }
         Act::Ended { pair, capability } => {
             bytes.push(code::ENDED);
             put_capability(&mut bytes, pair, *capability)?;
@@ -1237,7 +1283,26 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             expires_at,
         } => {
             bytes.push(code::ACTION_EXECUTED);
-            put_action_executed(&mut bytes, pair, *capability, id, issuer, *expires_at)?;
+            put_action_executed(&mut bytes, pair, *capability, None, id, issuer, *expires_at)?;
+        }
+        Act::ToolExecuted {
+            pair,
+            capability,
+            name,
+            id,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::TOOL_EXECUTED);
+            put_action_executed(
+                &mut bytes,
+                pair,
+                *capability,
+                Some(name),
+                id,
+                issuer,
+                *expires_at,
+            )?;
         }
         Act::TransferAllowed {
             pair,
@@ -1333,17 +1398,22 @@ fn put_granted(
     put_field(act, field_tag::KIND, &[grant_kind_byte(kind)])
 }
 
-/// Append an executed action: the pair and capability, the identifier, the issuer and the term.
+/// Append an executed action, naming its tool when it was one: the pair and capability, the
+/// identifier, the tool's name if any, the issuer and the term.
 fn put_action_executed(
     act: &mut Vec<u8>,
     pair: &Pair,
     capability: Capability,
+    tool: Option<&[u8]>,
     id: &[u8; 16],
     issuer: &Issuer,
     expires_at: Option<Timestamp>,
 ) -> Result<(), String> {
     put_capability(act, pair, capability)?;
     put_field(act, field_tag::ACTION_ID, id)?;
+    if let Some(name) = tool {
+        put_field(act, field_tag::TOOL_NAME, name)?;
+    }
     put_issuer(act, issuer)?;
     if let Some(expires_at) = expires_at {
         put_field(
@@ -1425,7 +1495,7 @@ fn put_refusal(
     refusal: &Refusal,
 ) -> Result<(), String> {
     put_capability(act, pair, capability)?;
-    put_field(act, field_tag::STEP, &[step_byte(refusal.step())])?;
+    put_field(act, field_tag::STEP, &[refusal.step().as_byte()])?;
     let reason = match refusal {
         Refusal::NotAuthenticated => 1,
         // The log's code 2 is one coarse "not trusted" fact: the precise live vocabulary
@@ -1509,14 +1579,6 @@ const fn grant_kind_byte(kind: GrantKind) -> u8 {
     }
 }
 
-const fn step_byte(step: Step) -> u8 {
-    match step {
-        Step::Authenticate => 1,
-        Step::Right => 2,
-        Step::Floor => 3,
-    }
-}
-
 const fn drop_reason_byte(reason: DropReason) -> u8 {
     match reason {
         DropReason::Expired => 1,
@@ -1555,7 +1617,7 @@ fn decode_act(body: &[u8]) -> Result<Act, String> {
     if code == 0 {
         return Err("the act code is zero".to_owned());
     }
-    if !(code::GRANTED..=code::SCREEN_STOPPED).contains(&code) {
+    if !(code::GRANTED..=code::LISTING_REFUSED).contains(&code) {
         return Ok(Act::Unrecognised { code });
     }
     // A code this build knows but whose fields it cannot read is a newer build's
@@ -1578,32 +1640,16 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             expires_at: fields.expiry,
             kind: fields.kind.ok_or("the grant names no kind")?,
         }),
-        code::REFUSED => {
-            let step = fields.step.ok_or("the refusal names no step")?;
-            let reason = fields.reason.ok_or("the refusal names no reason")?;
-            let refusal = match (step, reason) {
-                (Step::Authenticate, 1) => Refusal::NotAuthenticated,
-                (Step::Authenticate, 2) => Refusal::Untrusted,
-                (Step::Right, 3) => Refusal::NoRight {
-                    capability: fields.capability()?,
-                },
-                (Step::Right, 4) => Refusal::RightWithdrawn { at: fields.at()? },
-                (Step::Right, 5) => Refusal::RightEnded { at: fields.at()? },
-                (Step::Floor, 6) => Refusal::Floor {
-                    reason: fields.detail.clone().unwrap_or_default(),
-                },
-                (step, reason) => {
-                    return Err(format!(
-                        "the refusal's step {step:?} and reason {reason} do not go together"
-                    ));
-                }
-            };
-            Ok(Act::Refused {
-                pair: fields.pair()?,
-                capability: fields.capability()?,
-                refusal,
-            })
-        }
+        code::REFUSED => Ok(Act::Refused {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            refusal: refusal_of(&fields)?,
+        }),
+        code::LISTING_REFUSED => Ok(Act::ListingRefused {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            refusal: refusal_of(&fields)?,
+        }),
         code::ENDED => Ok(Act::Ended {
             pair: fields.pair()?,
             capability: fields.capability()?,
@@ -1664,6 +1710,20 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
                 .ok_or("the execution names no issuer")?,
             expires_at: fields.expiry,
         }),
+        code::TOOL_EXECUTED => Ok(Act::ToolExecuted {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            name: fields
+                .tool_name
+                .clone()
+                .ok_or("the tool row names no tool")?,
+            id: fields.action_id.ok_or("the act names no action")?,
+            issuer: fields
+                .issuer
+                .clone()
+                .ok_or("the execution names no issuer")?,
+            expires_at: fields.expiry,
+        }),
         code::TRANSFER_ALLOWED => Ok(Act::TransferAllowed {
             pair: fields.pair()?,
             capability: fields.capability()?,
@@ -1698,6 +1758,27 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             by: fields.person()?,
         }),
         _ => Ok(Act::Unrecognised { code }),
+    }
+}
+
+/// The refusal a refusal row names, from its step, its reason and the moment or the floor's words.
+fn refusal_of(fields: &Fields) -> Result<Refusal, String> {
+    let step = fields.step.ok_or("the refusal names no step")?;
+    let reason = fields.reason.ok_or("the refusal names no reason")?;
+    match (step, reason) {
+        (Step::Authenticate, 1) => Ok(Refusal::NotAuthenticated),
+        (Step::Authenticate, 2) => Ok(Refusal::Untrusted),
+        (Step::Right, 3) => Ok(Refusal::NoRight {
+            capability: fields.capability()?,
+        }),
+        (Step::Right, 4) => Ok(Refusal::RightWithdrawn { at: fields.at()? }),
+        (Step::Right, 5) => Ok(Refusal::RightEnded { at: fields.at()? }),
+        (Step::Floor, 6) => Ok(Refusal::Floor {
+            reason: fields.detail.clone().unwrap_or_default(),
+        }),
+        (step, reason) => Err(format!(
+            "the refusal's step {step:?} and reason {reason} do not go together"
+        )),
     }
 }
 

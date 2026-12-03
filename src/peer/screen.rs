@@ -560,7 +560,9 @@ pub enum ViewRefusal {
     AlreadyRunning,
     /// The pair asked to start too many views in one window.
     TooManyStarts {
-        /// How long to wait before asking again, clamped to [`SCREEN_START_WINDOW`].
+        /// How long to wait before asking again: at least
+        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most
+        /// [`SCREEN_START_WINDOW`].
         retry_after: Duration,
     },
     /// The watched machine could not authorise the view: the entry it must write first could not be
@@ -1209,9 +1211,7 @@ impl Views {
             Answer::NotPermitted => return Err(ViewRefusal::NotPermitted),
             Answer::AlreadyRunning => return Err(ViewRefusal::AlreadyRunning),
             Answer::TooManyStarts { retry_after } => {
-                return Err(ViewRefusal::TooManyStarts {
-                    retry_after: retry_after.min(SCREEN_START_WINDOW),
-                });
+                return Err(ViewRefusal::TooManyStarts { retry_after });
             }
             Answer::Unauthorised => return Err(ViewRefusal::Unauthorised),
             Answer::Unreadable => return Err(ViewRefusal::Unreadable),
@@ -1242,9 +1242,7 @@ impl Views {
             SCREEN_START_WINDOW,
             MAX_SCREEN_STARTS,
         ) {
-            let answer = Answer::TooManyStarts {
-                retry_after: retry_after.min(SCREEN_START_WINDOW),
-            };
+            let answer = Answer::TooManyStarts { retry_after };
             self.reply(send, &answer).await;
             return Ok(());
         }

@@ -110,7 +110,7 @@ pub enum LabelError {
 /// control character, a line or paragraph separator, or a direction mark — including
 /// the Arabic letter mark, which reorders a line exactly as the right-to-left mark
 /// does.
-fn breaks_a_line(character: char) -> bool {
+pub(crate) fn breaks_a_line(character: char) -> bool {
     character.is_control()
         || matches!(
             character,
@@ -340,7 +340,13 @@ impl Capability {
     /// Take files from me. Inert: nothing serves it, and granting it changes nothing
     /// until a peer may ask this machine for a file of its own.
     pub const TAKE_FILES: Self = Self(2);
-    /// Work on me: run a tool, act on this machine.
+    /// Work on me: run an action or one of this machine's named tools, act on this machine, and
+    /// list the tools it offers.
+    ///
+    /// One right covers acting and enumerating, so a peer that may run a tool may also see the
+    /// catalogue, and a peer bound to a restricted assistant sees every tool name the machine
+    /// declares. The host's floor is asked with the pair and this capability only, so it cannot
+    /// say "may run tools but may not see the catalogue".
     pub const WORK: Self = Self(3);
     /// See the screen: one capability covering watching and acting, served by
     /// [`crate::peer::screen`]. Never granted by the default.

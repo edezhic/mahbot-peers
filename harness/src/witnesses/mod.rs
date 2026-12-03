@@ -60,6 +60,7 @@ mod seam;
 mod seam_rig;
 mod server;
 mod support;
+mod tools;
 mod transfers;
 mod transport;
 mod traverse;
@@ -74,8 +75,8 @@ pub fn witnesses() -> Vec<Witness> {
 }
 
 /// The cases that need unix modes, links and ownership — including the ones that hide a records
-/// directory, which need unix's rename of a directory; a host without it records those
-/// capabilities as unproducible, with the procedure.
+/// directory behind an unreadable placeholder; a host without those records the capabilities as
+/// unproducible, with the procedure.
 #[cfg(unix)]
 pub const UNIX_WITNESSES: &[Witness] = &[
     witness!(
@@ -119,16 +120,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         peer::peer_record_refuses_a_symlinked_directory
     ),
     witness!(
-        "a_missing_records_directory_is_a_fault_not_a_decision",
-        ["library.peer.record.missing_directory"],
-        peer::a_missing_records_directory_is_a_fault_not_a_decision
-    ),
-    witness!(
-        "a_fault_of_the_moment_is_retried_inside_the_service",
-        ["library.peer.inbox.deferrable_fault_retried"],
-        messages::a_fault_of_the_moment_is_retried_inside_the_service
-    ),
-    witness!(
         "a_decision_outlives_its_round",
         ["library.peer.inbox.decision_outlives_its_round"],
         transfers::a_decision_outlives_its_round
@@ -155,10 +146,7 @@ pub const UNIX_WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends",
-        [
-            "library.peer.inbox.deferrable_fault_retried",
-            "library.peer.messages.service_reports_a_broken_queue"
-        ],
+        ["library.peer.messages.service_reports_a_broken_queue"],
         messages::a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends
     ),
     witness!(
@@ -170,11 +158,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         "an_untraceable_unknown_names_both_outcomes",
         ["library.peer.actions.untraced"],
         actions::memory::an_untraceable_unknown_names_both_outcomes
-    ),
-    witness!(
-        "a_momentary_record_fault_reads_as_momentary",
-        ["library.peer.seam.trouble_momentary"],
-        seam::a_momentary_record_fault_reads_as_momentary
     ),
     witness!(
         "a_momentary_fault_does_not_end_the_runner",
@@ -200,8 +183,8 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         ["library.peer.actions.deferred_record"],
         actions::link::a_transient_record_fault_defers_an_action
     ),
-    // The ceremony's stronger half hides a records directory while the ceremony's own record
-    // write is still ahead, which needs unix's rename of a directory.
+    // The ceremony's stronger half hides a records directory behind a placeholder no account may
+    // enter while the ceremony's own record write is still ahead; the placeholder's mode is unix's.
     witness!(
         "the_ceremony_leaves_a_working_pair",
         ["library.peer.seam.ceremony_default"],
@@ -236,6 +219,28 @@ pub const MACOS_WITNESSES: &[Witness] = &[];
 
 /// Every recorded case every host runs, and the capability it speaks for.
 const WITNESSES: &[Witness] = &[
+    // The record-fault cases that only move a records directory aside: `fs::rename` is not a
+    // unix call, so every host can build the fault they need.
+    witness!(
+        "a_missing_records_directory_is_a_fault_not_a_decision",
+        ["library.peer.record.missing_directory"],
+        peer::a_missing_records_directory_is_a_fault_not_a_decision
+    ),
+    witness!(
+        "a_fault_of_the_moment_is_retried_inside_the_service",
+        ["library.peer.inbox.deferrable_fault_retried"],
+        messages::a_fault_of_the_moment_is_retried_inside_the_service
+    ),
+    witness!(
+        "a_momentary_record_fault_reads_as_momentary",
+        ["library.peer.seam.trouble_momentary"],
+        seam::a_momentary_record_fault_reads_as_momentary
+    ),
+    witness!(
+        "a_services_own_throttle_names_at_least_a_second",
+        ["library.peer.window.floor"],
+        peer::a_services_own_throttle_names_at_least_a_second
+    ),
     witness!(
         "a_machine_runner_pairs_and_speaks",
         ["library.peer.seam.machine_runner"],
@@ -1550,6 +1555,11 @@ const WITNESSES: &[Witness] = &[
         messages::a_flood_is_throttled_and_the_sender_is_told
     ),
     witness!(
+        "a_message_throttle_from_the_wire_is_bounded",
+        ["library.peer.messages.retry_after_bounded"],
+        messages::a_message_throttle_from_the_wire_is_bounded
+    ),
+    witness!(
         "the_beacon_never_carries_a_message",
         ["library.peer.messages.not_on_the_beacon"],
         messages::the_beacon_never_carries_a_message
@@ -1811,9 +1821,9 @@ const WITNESSES: &[Witness] = &[
         actions::link::a_flood_of_actions_is_throttled_and_messages_are_unaffected
     ),
     witness!(
-        "a_retry_after_is_clamped_to_one_window",
+        "a_retry_after_is_bounded",
         ["library.peer.actions.retry_after_bounded"],
-        actions::link::a_retry_after_is_clamped_to_one_window
+        actions::link::a_retry_after_is_bounded
     ),
     witness!(
         "the_beacon_never_carries_an_action",
@@ -1874,6 +1884,16 @@ const WITNESSES: &[Witness] = &[
         actions::link::a_request_that_never_left_is_not_spent
     ),
     witness!(
+        "a_request_whose_write_does_not_finish_is_not_spent",
+        ["library.peer.actions.not_sent_not_spent"],
+        actions::link::a_request_whose_write_does_not_finish_is_not_spent
+    ),
+    witness!(
+        "an_answer_behind_a_write_that_did_not_finish_is_read",
+        ["library.peer.actions.answer_behind_failed_write"],
+        actions::link::an_answer_behind_a_write_that_did_not_finish_is_read
+    ),
+    witness!(
         "one_request_has_one_total_budget",
         ["library.peer.actions.one_budget"],
         actions::link::one_request_has_one_total_budget
@@ -1882,6 +1902,176 @@ const WITNESSES: &[Witness] = &[
         "an_action_to_a_peer_that_is_not_there_names_the_failure",
         ["library.peer.actions.connect_failure"],
         actions::link::an_action_to_a_peer_that_is_not_there_names_the_failure
+    ),
+    // The tools: the catalogue a machine declares, the listing a peer asks for, and the named
+    // call that runs as an action.
+    witness!(
+        "a_peer_lists_the_catalogue_in_declaration_order",
+        [
+            "library.peer.tools.declared",
+            "library.peer.tools.listing_is_a_read"
+        ],
+        tools::a_peer_lists_the_catalogue_in_declaration_order
+    ),
+    witness!(
+        "an_empty_catalogue_is_listed_empty",
+        ["library.peer.tools.empty"],
+        tools::an_empty_catalogue_is_listed_empty
+    ),
+    witness!(
+        "a_catalogue_at_the_bound_is_returned_whole",
+        ["library.peer.tools.bound"],
+        tools::a_catalogue_at_the_bound_is_returned_whole
+    ),
+    witness!(
+        "a_listing_of_an_unbound_pair_is_not_ready",
+        ["library.peer.tools.not_ready"],
+        tools::a_listing_of_an_unbound_pair_is_not_ready
+    ),
+    witness!(
+        "a_listing_dials_a_pair_that_is_not_connected",
+        ["library.peer.tools.dials"],
+        tools::a_listing_dials_a_pair_that_is_not_connected
+    ),
+    witness!(
+        "a_listing_to_a_peer_that_is_not_there_names_the_failure",
+        ["library.peer.tools.dial_failure"],
+        tools::a_listing_to_a_peer_that_is_not_there_names_the_failure
+    ),
+    witness!(
+        "a_listing_whose_answer_never_comes_answers_not_reached",
+        ["library.peer.tools.not_reached"],
+        tools::a_listing_whose_answer_never_comes_answers_not_reached
+    ),
+    witness!(
+        "a_listing_whose_answer_is_not_one_this_build_reads_answers_not_reached",
+        ["library.peer.tools.answer_unreadable"],
+        tools::a_listing_whose_answer_is_not_one_this_build_reads_answers_not_reached
+    ),
+    witness!(
+        "a_listing_the_receiver_cannot_read_its_record_answers_not_reached",
+        ["library.peer.tools.receiver_record"],
+        tools::a_listing_the_receiver_cannot_read_its_record_answers_not_reached
+    ),
+    witness!(
+        "a_listing_for_a_pair_whose_record_is_gone_is_refused_without_a_row",
+        ["library.peer.tools.record_gone"],
+        tools::a_listing_for_a_pair_whose_record_is_gone_is_refused_without_a_row
+    ),
+    witness!(
+        "a_listing_the_record_refuses_fails_locally",
+        ["library.peer.tools.record_refusals"],
+        tools::a_listing_the_record_refuses_fails_locally
+    ),
+    witness!(
+        "a_peer_without_the_right_is_refused_a_listing",
+        ["library.peer.tools.right"],
+        tools::a_peer_without_the_right_is_refused_a_listing
+    ),
+    witness!(
+        "the_hosts_floor_refuses_a_listing",
+        ["library.peer.tools.floor"],
+        tools::the_hosts_floor_refuses_a_listing
+    ),
+    witness!(
+        "a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffected",
+        ["library.peer.tools.throttle"],
+        tools::a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffected
+    ),
+    witness!(
+        "a_listing_delay_from_the_wire_is_bounded",
+        ["library.peer.tools.delay_bounded"],
+        tools::a_listing_delay_from_the_wire_is_bounded
+    ),
+    witness!(
+        "a_catalogue_answer_is_the_pairs_traffic",
+        ["library.peer.tools.traffic"],
+        tools::a_catalogue_answer_is_the_pairs_traffic
+    ),
+    witness!(
+        "a_malformed_listing_request_is_answered_nothing",
+        ["library.peer.tools.malformed_request"],
+        tools::a_malformed_listing_request_is_answered_nothing
+    ),
+    witness!(
+        "a_named_tool_runs_and_the_executor_is_handed_its_name",
+        ["library.peer.tools.invoke"],
+        tools::a_named_tool_runs_and_the_executor_is_handed_its_name
+    ),
+    witness!(
+        "a_repeated_tool_call_is_already_executed",
+        ["library.peer.tools.repeat"],
+        tools::a_repeated_tool_call_is_already_executed
+    ),
+    witness!(
+        "a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_not_retried",
+        ["library.peer.tools.outcome_unknown"],
+        tools::a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_not_retried
+    ),
+    witness!(
+        "an_undeclared_tool_is_answered_no_such_tool_and_is_not_remembered",
+        ["library.peer.tools.undeclared"],
+        tools::an_undeclared_tool_is_answered_no_such_tool_and_is_not_remembered
+    ),
+    witness!(
+        "a_declined_tool_is_not_run_and_is_not_remembered",
+        ["library.peer.tools.declined"],
+        tools::a_declined_tool_is_not_run_and_is_not_remembered
+    ),
+    witness!(
+        "a_tool_name_is_matched_exactly",
+        ["library.peer.tools.name_exact"],
+        tools::a_tool_name_is_matched_exactly
+    ),
+    witness!(
+        "a_tool_call_without_a_name_is_unreadable",
+        ["library.peer.tools.frame_shape"],
+        tools::a_tool_call_without_a_name_is_unreadable
+    ),
+    witness!(
+        "a_name_that_cannot_name_a_tool_is_refused_locally",
+        ["library.peer.tools.name_local"],
+        tools::a_name_that_cannot_name_a_tool_is_refused_locally
+    ),
+    witness!(
+        "the_audit_names_the_tool_and_carries_no_body",
+        ["library.peer.tools.audit_tool"],
+        tools::the_audit_names_the_tool_and_carries_no_body
+    ),
+    witness!(
+        "a_refused_listing_is_recorded_as_a_listing",
+        ["library.peer.tools.refusal_recorded"],
+        tools::a_refused_listing_is_recorded_as_a_listing
+    ),
+    witness!(
+        "a_tool_call_without_the_right_is_refused_and_does_not_run",
+        ["library.peer.tools.invoke_right"],
+        tools::a_tool_call_without_the_right_is_refused_and_does_not_run
+    ),
+    witness!(
+        "the_tool_rows_stop_at_the_person_reserved_room",
+        ["library.peer.tools.peer_driven"],
+        tools::the_tool_rows_stop_at_the_person_reserved_room
+    ),
+    witness!(
+        "a_product_declares_tools_and_a_peer_lists_them",
+        ["library.peer.tools.seam_declared"],
+        seam::a_product_declares_tools_and_a_peer_lists_them
+    ),
+    witness!(
+        "a_product_invokes_a_named_tool_and_a_repeat_is_already_executed",
+        ["library.peer.tools.seam_invoke"],
+        seam::a_product_invokes_a_named_tool_and_a_repeat_is_already_executed
+    ),
+    witness!(
+        "a_bad_catalogue_fails_the_start_and_leaves_nothing",
+        ["library.peer.tools.bad_catalogue"],
+        seam::a_bad_catalogue_fails_the_start_and_leaves_nothing
+    ),
+    witness!(
+        "a_listing_for_a_peer_with_no_pair_fails_locally",
+        ["library.peer.tools.seam_not_paired"],
+        seam::a_listing_for_a_peer_with_no_pair_fails_locally
     ),
     // One registration per machine, one reader, and where a ceremony's flights go.
     witness!(
@@ -2686,6 +2876,11 @@ const WITNESSES: &[Witness] = &[
         "view_starts_are_bounded_per_peer",
         ["library.peer.screen.starts"],
         screen::view_starts_are_bounded_per_peer
+    ),
+    witness!(
+        "a_too_many_starts_delay_from_the_wire_is_bounded",
+        ["library.peer.screen.retry_after_bounded"],
+        screen::a_too_many_starts_delay_from_the_wire_is_bounded
     ),
     witness!(
         "a_failing_capture_ends_the_view",

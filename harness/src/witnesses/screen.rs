@@ -21,9 +21,10 @@ use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_B
 use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, ActionKind, Authority, Available, Binding, Capability,
     Capture, Captured, Deliveries, Direction, Frames, Instance, Label, MAX_FRAME_BYTES,
-    MAX_INTERVAL, MAX_SCREEN_STARTS, MIN_INTERVAL, NoFloor, Pair, Refusal, SCREEN_SILENCE,
-    SCREEN_STALL, SCREEN_START_BUDGET, SCREEN_START_WINDOW, Sink, Source, Standing, Step, Taken,
-    TransferName, TransferState, View, ViewOutcome, ViewRefusal, ViewState, Views, Want, Watcher,
+    MAX_INTERVAL, MAX_SCREEN_STARTS, MIN_INTERVAL, MIN_THROTTLE_WAIT, NoFloor, Pair, Refusal,
+    SCREEN_SILENCE, SCREEN_STALL, SCREEN_START_BUDGET, SCREEN_START_WINDOW, Sink, Source, Standing,
+    Step, Taken, TransferName, TransferState, View, ViewOutcome, ViewRefusal, ViewState, Views,
+    Want, Watcher,
 };
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 
@@ -946,15 +947,50 @@ pub(crate) fn view_starts_are_bounded_per_peer() -> Result<(), String> {
             .await?;
         }
         let refusal = start_view(&duo, ASK).await?.err();
-        let Some(ViewRefusal::TooManyStarts { retry_after }) = refusal else {
+        let Some(ViewRefusal::TooManyStarts { .. }) = refusal else {
             return Err(format!(
                 "a start past the limit of {MAX_SCREEN_STARTS} was answered {refusal:?}"
             ));
         };
-        if retry_after.is_zero() || retry_after > SCREEN_START_WINDOW {
-            return Err(format!(
-                "the throttle named {retry_after:?}, which is not a delay inside the window it counts"
-            ));
+        Ok(())
+    })
+}
+
+/// A too-many-starts answer a peer names is read as between [`MIN_THROTTLE_WAIT`] and one
+/// [`SCREEN_START_WINDOW`]: a peer that names nothing still waits a second, and one that names a
+/// month waits the window.
+pub(crate) fn a_too_many_starts_delay_from_the_wire_is_bounded() -> Result<(), String> {
+    block_on(async {
+        for (named, want) in [(0u32, MIN_THROTTLE_WAIT), (u32::MAX, SCREEN_START_WINDOW)] {
+            let bare = Bare::start(Viewer::taking(), move |connection| {
+                tokio::spawn(async move {
+                    answer_exchange(&connection).await;
+                    let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+                        return;
+                    };
+                    read_request(&mut recv).await;
+                    let answer = screen_frame(
+                        b"mahbot-peer-screen-answer",
+                        &[field(0x01, &[8]), field(0x04, &named.to_be_bytes())].concat(),
+                    );
+                    let _ = send.write_all(&answer).await;
+                    std::future::pending::<()>().await;
+                })
+            })
+            .await?;
+            let refusal = bare.view(ASK).await?.err();
+            let Some(ViewRefusal::TooManyStarts { retry_after }) = refusal else {
+                return Err(format!(
+                    "a too-many-starts answer naming {named} milliseconds was answered \
+                     `{refusal:?}`, not that class"
+                ));
+            };
+            if retry_after != want {
+                return Err(format!(
+                    "a peer's delay of {named} milliseconds was handed over as {retry_after:?}, \
+                     not {want:?}"
+                ));
+            }
         }
         Ok(())
     })

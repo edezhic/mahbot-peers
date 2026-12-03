@@ -1069,17 +1069,13 @@ fn platform_capabilities() -> Vec<Capability> {
             RECORD_FAULT_WHY,
             DEFERRED_RECORD_HOW,
         ),
-        host_dependent(
+        Capability::witnessed(
             "library.peer.record.missing_directory",
             MISSING_DIRECTORY_CLAIM,
-            UNIX_STATE_WHY,
-            MISSING_DIRECTORY_HOW,
         ),
-        host_dependent(
+        Capability::witnessed(
             "library.peer.inbox.deferrable_fault_retried",
             DEFERRABLE_FAULT_CLAIM,
-            UNIX_STATE_WHY,
-            DEFERRABLE_FAULT_HOW,
         ),
         host_dependent(
             "library.peer.inbox.decision_outlives_its_round",
@@ -1093,12 +1089,7 @@ fn platform_capabilities() -> Vec<Capability> {
             UNIX_STATE_WHY,
             BROKEN_QUEUE_HOW,
         ),
-        host_dependent(
-            "library.peer.seam.trouble_momentary",
-            MOMENTARY_STATE_CLAIM,
-            UNIX_STATE_WHY,
-            MOMENTARY_STATE_HOW,
-        ),
+        Capability::witnessed("library.peer.seam.trouble_momentary", MOMENTARY_STATE_CLAIM),
         host_dependent(
             "library.peer.seam.momentary_fault",
             MOMENTARY_RUNNER_CLAIM,
@@ -1134,19 +1125,13 @@ fn host_dependent(
 }
 
 /// Why a case built on a unix file state cannot be claimed on another host.
-const UNIX_STATE_WHY: &str = "each case puts a directory into a state the operating system refuses — hidden, unreadable, or closed to writes — and the harness builds that state with unix calls: a rename beside the original, a mode, or a directory replaced by a link. Whether another host reports those states as the same refusal is unverified: this workspace has no Windows host, and the Windows reader and writer are only type-checked, by `windows-check`, for both Windows targets. The crate's own rule is the same on every host; what is unproduced here is the fault the case makes";
+const UNIX_STATE_WHY: &str = "each case puts a directory into a state the operating system refuses — hidden, unreadable, or closed to writes — and the harness builds that state with a unix mode or a directory replaced by a link. Whether another host reports those states as the same refusal is unverified: this workspace has no Windows host, and the Windows reader and writer are only type-checked, by `windows-check`, for both Windows targets. The crate's own rule is the same on every host; what is unproduced here is the fault the case makes";
 
 /// The claim about a records directory that is not there this instant.
 const MISSING_DIRECTORY_CLAIM: &str = "a `peers/` directory that is not there this instant answers `RecordError::Gone` rather than an absent record, so a dial defers instead of refusing, the pair is not stopped, and once the directory is back the same dial reaches the peer and the record still says the pair is paired";
 
-/// What a host that can remove a records directory does.
-const MISSING_DIRECTORY_HOW: &str = "In a scratch root, run the case `a_missing_records_directory_is_a_fault_not_a_decision` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, moves one machine's `peers/` directory aside, dials — the answer is `Refusal::Momentary` naming the record and the pair is not stopped — and puts the directory back, after which the same dial connects. Nothing in the scratch root is kept";
-
 /// The claim about a state read over a records directory that is not there this instant.
 const MOMENTARY_STATE_CLAIM: &str = "a machine's state and its peer lookup answer a deferrable record fault — a `peers/` directory that is momentarily gone — as `Refusal::Momentary`, not `Unreadable`, so the product knows a retry can outlast it; the peer list is that read's own answer, so an unlistable directory answers no peers and says why in `MachineState::unread`, never in `MachineState::trouble`";
-
-/// What a host that can remove a records directory does.
-const MOMENTARY_STATE_HOW: &str = "In a scratch root, run the case `a_momentary_record_fault_reads_as_momentary` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines without starting a peer runner, moves one machine's `peers/` directory aside, and reads the machine's state — no peers, `MachineState::unread` answers `Refusal::Momentary` naming the record, `MachineState::trouble` stays empty — and asks for the peer, which answers `Refusal::Momentary` too; then puts the directory back, after which the read answers the paired peer with both fields empty and the peer lookup answers the runner. Nothing in the scratch root is kept";
 
 /// The claim about a fault of the moment inside a running peer runner.
 const MOMENTARY_RUNNER_CLAIM: &str = "a fault of the moment — a records directory that is gone — is retried inside the peer runner and never ends it: the runner is still running while the fault lasts, and the pair is live again once it passes";
@@ -1161,10 +1146,7 @@ const CEREMONY_DEFAULT_CLAIM: &str = "a finished ceremony leaves a pair that can
 const CEREMONY_DEFAULT_HOW: &str = "In a scratch root, run the case `the_ceremony_leaves_a_working_pair` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines through their machine runners, requires both to hold a right, and sends a message that the far side's delivery sink receives; then, in a fresh pair, it hides the initiating machine's `peers/` directory after both people have answered the comparison and restores it while the ceremony's record write is still ahead, and requires the same `Paired` outcome and the same delivery. Nothing in the scratch root is kept";
 
 /// The claim about a fault of the moment inside a running service.
-const DEFERRABLE_FAULT_CLAIM: &str = "a fault of the moment met by a running service — a records directory that is not there, a queue directory the operating system will not write — does not end the peer runner's reading service: the same future waits a round and reads again, and once the fault passes it offers the message that was waiting and lets a taken message leave the queue";
-
-/// What a host that can make a directory unreadable does.
-const DEFERRABLE_FAULT_HOW: &str = "In a scratch root, run the case `a_fault_of_the_moment_is_retried_inside_the_service` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, makes one machine's `peers/` directory unreadable, starts the peer runner's reading service, queues a message for the pair, and puts the directory back — the service is still running, the message is offered, and it leaves the queue. Nothing in the scratch root is kept";
+const DEFERRABLE_FAULT_CLAIM: &str = "a fault of the moment met by a running service — a records directory that is not there — does not end the peer runner's reading service: the same future waits a round and reads again, and once the fault passes it offers the message that was waiting and lets a taken message leave the queue";
 
 /// The claim about a service that meets a refusal rather than a fault.
 const BROKEN_QUEUE_CLAIM: &str = "a queue or record this machine cannot use — bytes this build cannot read, a record whose bytes are not a record — ends the service and reaches whoever started it, whether the service's own round or a receiving task it started met the refusal; a fault of the moment is retried inside the service instead";
@@ -1537,6 +1519,10 @@ const CAPABILITIES: &[Capability] = &[
         "an introduction is built only through a checked constructor: exactly the documented size is accepted and one byte more is refused as `PayloadTooLarge`, by the client before it sends and by the server if it arrives anyway",
     ),
     // The peer layer: the durable record, the ceremony and the manager.
+    Capability::witnessed(
+        "library.peer.window.floor",
+        "every service's own throttle names at least `MIN_THROTTLE_WAIT`: the delay is a whole-second remainder of the window, so a window one second from turning still names a second rather than \"ask now\"",
+    ),
     Capability::witnessed(
         "library.peer.record.root_required",
         "opening the store refuses a missing storage root with a typed error naming it, and creates neither the root nor its parents: a mistyped or deleted root cannot pass for a machine that knows nobody",
@@ -2374,6 +2360,10 @@ const CAPABILITIES: &[Capability] = &[
         "a flood is throttled, the sender is told, and a throttle is not a refusal",
     ),
     Capability::witnessed(
+        "library.peer.messages.retry_after_bounded",
+        "a throttle a peer names is read as between `MIN_THROTTLE_WAIT` and one `MESSAGE_WINDOW`: a delay of nothing is a second, and one past the window is the window",
+    ),
+    Capability::witnessed(
         "library.peer.messages.not_on_the_beacon",
         "the beacon carries no message",
     ),
@@ -2505,7 +2495,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.kind_closed",
-        "an action of a kind this build does not know is answered unsupported rather than run as a command, and the right is settled before the kind, so a peer without it is refused at the right whatever kind it names",
+        "an action of a kind this build does not know is answered unsupported rather than run as a command, even when it carries a tool's name field; the kinds it does know are a command and a named tool call; the right is settled before the kind, so a peer without it is refused at the right whatever kind it names",
     ),
     Capability::witnessed(
         "library.peer.actions.one_budget",
@@ -2553,7 +2543,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.inbox.dispatch",
-        "one reader decides by the frame's magic which layer owns a stream, so a message is never taken for an action nor an action for a message, in either direction",
+        "one reader decides by the frame's magic which layer owns a stream, so a message is never taken for an action, an action for a message, or a listing of the catalogue for either, in either direction",
     ),
     Capability::witnessed(
         "library.peer.inbox.one_reader",
@@ -2581,7 +2571,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.retry_after_bounded",
-        "a peer's slow-down delay never reaches the caller above one ACTION_WINDOW: the wire clamps it when it is read, and a delay this machine writes is already bounded by its own window",
+        "a peer's slow-down delay is read as between `MIN_THROTTLE_WAIT` and one `ACTION_WINDOW`: a delay of zero is the floor rather than a spin, and the largest a u32 can hold is one window",
     ),
     Capability::witnessed(
         "library.peer.actions.not_on_the_beacon",
@@ -2633,7 +2623,149 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.not_sent_not_spent",
-        "a request that never left the machine — the stream could not be opened before the budget passed — is answered `not sent`, the identifier is not marked unknown, and the same operation runs once the peer has stream credit again",
+        "a request that never left the machine whole — the stream could not be opened before the budget passed, or the write did not finish — is answered `not sent`, the identifier is not marked unknown, and the same operation runs once the connection can carry a frame again",
+    ),
+    Capability::witnessed(
+        "library.peer.actions.answer_behind_failed_write",
+        "a slow-down the receiver wrote before a request's write broke is the request's answer, so a cut-short write reports the receiver's decision rather than `not sent`",
+    ),
+    // The tools: the catalogue a product declares, the listing a peer holding the right asks
+    // for, and the named call that runs as an action.
+    Capability::witnessed(
+        "library.peer.tools.declared",
+        "a product declares tools in the machine's configuration, and a peer holding the right that covers acting lists them by name and description in declaration order — a name exactly at the cap, an empty description and a description declared with spaces around it, which it lists without them — spending no action, no journal entry and no audit row",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.listing_is_a_read",
+        "a listing is a read: it runs nothing, leaves no audit row of its own and writes no action memory for the asking pair, so a peer can see what this machine offers without acting on it",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.empty",
+        "a machine that declares no tools answers an empty catalogue, not an error, so a peer holding the right sees the emptiness the product declared",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.bound",
+        "a catalogue exactly at MAX_CATALOGUE_BYTES is accepted at declaration and returned whole by one listing, with its encoded length still the bound",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.not_ready",
+        "a listing of a pair the receiving machine has neither bound nor received a claim for is answered not ready, which is neither a refusal nor a catalogue, and the same listing answers the catalogue once a person binds the pair and grants the right",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.dials",
+        "a listing asked while the pair is away waits for the dial and then answers the catalogue, exactly as an action's request dials",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.not_reached",
+        "a listing whose request or answer never completes answers not reached within LISTING_BUDGET, and nothing is held, so the catalogue comes back once the far side serves its requests",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.answer_unreadable",
+        "a listing answer that arrives and is not a frame this build reads answers not reached rather than a fault, and nothing is held, so the catalogue comes back once the machine's own service answers instead",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.receiver_record",
+        "a listing whose receiver cannot read its own record answers not reached rather than a refusal: a fault that may pass leaves that service retrying while the caller's budget runs out and keeps serving once the record is back, and a record whose bytes are not one this build reads ends the service with the record's own refusal — either way without an answer",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.dial_failure",
+        "a listing whose dial comes back with a reason names that failure in the one Refusal vocabulary, exactly as an action's request does, and the ask costs one dial rather than a dial a second",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.record_gone",
+        "a listing for a pair whose record went away under the live connection is refused at the authenticate step and writes no audit row — there is no pair to record against — and the record back answers the catalogue again",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.record_refusals",
+        "a listing for a pair this machine's record refuses fails locally with the record's own refusal — a withdrawal, a closed pair or a record it cannot read — before any request leaves the machine",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.right",
+        "listing and invoking are covered by the one work-on-me right, so a pair without it is refused a listing at the right step and the same listing answers the catalogue once a person grants it",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.floor",
+        "the host's floor is asked freshly on every listing, with the pair and the work-on-me capability only, and its refusal is answered at the floor step",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.throttle",
+        "a peer that asks for too many listings in one LISTING_WINDOW is slowed with a delay no longer than that window, and the same peer's messages are unaffected and every token of its action window is still there because the listing window is the tools layer's own",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.delay_bounded",
+        "a peer's slow-down delay is read as between `MIN_THROTTLE_WAIT` and one `LISTING_WINDOW`, so a peer that names no wait cannot turn the caller's retry into a spin and one that names more than the window cannot park it past the window",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.traffic",
+        "a catalogue answer counts as the pair using its connection, measured as one take, so a pair that lists is not mistaken for an idle one",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.malformed_request",
+        "a listing request this build cannot read is answered nothing rather than served: the stream ends with no answer, nothing runs and nothing is recorded",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.invoke",
+        "a named tool call is an action: it runs under the work-on-me right and the pair's journal, the executor is handed the tool's name beside the body under the pair the call ran for, and a body exactly at MAX_ACTION_BODY_BYTES arrives whole",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.repeat",
+        "a repeated tool call under the same identifier is answered already executed and is not run again, exactly as a repeated command is",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.undeclared",
+        "a name this machine does not declare is answered no-such-tool before anything runs and without spending the identifier, so the same identifier runs a declared tool afterwards",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.outcome_unknown",
+        "a tool call the receiver cannot say it finished — its own code outlives EXECUTION_BUDGET — is answered unknown and marked unknown on the caller's machine, and a repeat of the identifier is answered unknown without being offered to the executor again",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.declined",
+        "a declared tool the executor declines is answered not run and is not remembered, so the same identifier is offered to the executor again",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.name_exact",
+        "a tool's name is matched exactly: the same letters in another case name no tool, and only the declared spelling runs",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.frame_shape",
+        "a tool call of the tool kind with no name field is a frame this build cannot read and is answered unreadable rather than run",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.name_local",
+        "a name that cannot name a tool — empty, past MAX_TOOL_NAME_BYTES, or holding a character a name may not — is refused on the caller's own machine before anything is sent, with a typed reason, and a tool call asked for through the command verb is refused with its own use-invoke reason",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.audit_tool",
+        "the audit row for a tool call names the pair, the right, the tool and the identifier and never the body, which stays on the wire and in the executor's hands",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.refusal_recorded",
+        "a refused listing is recorded as a listing refusal, naming the pair, the capability and the step, so a person can tell a peer that tried to enumerate this machine's tools from one that tried to run something",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.invoke_right",
+        "a tool call under a withdrawn work-on-me right is refused at the right step and does not run, and the same identifier runs once a person grants the right",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.peer_driven",
+        "the tool execution and refused-listing rows are peer-driven: with the part of the log a peer may fill full, an authorised tool call is answered not-recorded and does not run, a person's withdrawal still lands in the reserved room, and a refused listing is answered without writing a row there",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.seam_declared",
+        "a product declares tools through the published seam, a peer lists them by name and description in declaration order, and a listing of the other machine returns the empty catalogue it declared",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.seam_invoke",
+        "a product invokes a declared tool through the published seam, the receiving machine's executor is handed the tool's name, and a repeat under the same identifier is answered already executed",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.bad_catalogue",
+        "a catalogue that breaks a declaration rule fails Machine::open with a reason naming the entries at fault, before the root's key is minted or anything else is written or bound",
+    ),
+    Capability::witnessed(
+        "library.peer.tools.seam_not_paired",
+        "a listing for a peer this machine never paired fails locally with the one Refusal vocabulary before any request leaves the machine, so nothing is dialled and no runner appears for it",
     ),
     Capability::unproducible(
         "library.peer.connect.real_network",
@@ -3458,6 +3590,10 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.screen.starts",
         "the six starts one peer may make in one `SCREEN_START_WINDOW` are each answered with a running view, and the seventh is refused with a delay inside the window it is measured in",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.retry_after_bounded",
+        "a too-many-starts delay a peer names is read as between `MIN_THROTTLE_WAIT` and one `SCREEN_START_WINDOW`: a delay of nothing is a second, and one past the window is the window",
     ),
     Capability::witnessed(
         "library.peer.screen.capture_failed",

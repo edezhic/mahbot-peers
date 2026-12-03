@@ -11,14 +11,11 @@ use std::time::Duration;
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::beacon::Introduction;
 use mahbot_peers::internals::identity::key_bytes;
-use mahbot_peers::internals::peer::MAX_LABEL_BYTES;
-#[cfg(unix)]
-use mahbot_peers::internals::peer::Recovery;
 use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, Outcome};
 use mahbot_peers::internals::peer::{
     Authority, COMPARISON_SYMBOLS, Capability, Comparison, ConnectFailure, Connections, Limits,
-    MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, Malformed, NotTrustedCause, Pair, Person, Presence,
-    RecordError, RecordStore, Timestamp,
+    MAX_HELD_PEERS, MAX_LABEL_BYTES, MAX_REMEMBERED_ADDRESSES, Malformed, NotTrustedCause, Pair,
+    Person, Presence, RecordError, RecordStore, Recovery, Timestamp,
 };
 
 use crate::beacon::TestBeacon;
@@ -35,6 +32,41 @@ pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
 
 pub(super) fn now() -> Timestamp {
     NOW
+}
+
+/// Every service's own throttle names at least [`MIN_THROTTLE_WAIT`]: the delay is a whole-second
+/// remainder of the window, so a window one second from turning still names a second rather than
+/// "ask now".
+pub(crate) fn a_services_own_throttle_names_at_least_a_second() -> Result<(), String> {
+    use mahbot_peers::peer::{LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW, MIN_THROTTLE_WAIT};
+
+    if MIN_THROTTLE_WAIT < Duration::from_secs(1) {
+        return Err(format!(
+            "the throttle floor is {MIN_THROTTLE_WAIT:?}, below the one second the layer promises"
+        ));
+    }
+    let sim = Sim::new().map_err(io_error)?;
+    let machine = sim.machine().map_err(io_error)?;
+    let peer = machine.peer_id();
+    let windows = mahbot_peers::internals::peer::window::Windows::new();
+    for _ in 0..MAX_LISTINGS_PER_WINDOW {
+        if windows
+            .admit(&peer, NOW, LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW)
+            .is_some()
+        {
+            return Err("the window throttled before its limit".to_owned());
+        }
+    }
+    let almost = NOW.plus(LISTING_WINDOW - MIN_THROTTLE_WAIT);
+    let delay = windows
+        .admit(&peer, almost, LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW)
+        .ok_or("the window did not throttle past its limit")?;
+    if delay != MIN_THROTTLE_WAIT {
+        return Err(format!(
+            "a window one second from turning named {delay:?}, not {MIN_THROTTLE_WAIT:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Sign `payload` as `from` for `to`: the one way a case hands a ceremony flight to
@@ -513,7 +545,6 @@ fn address_bytes(address: SocketAddr) -> Vec<u8> {
 /// A `peers/` directory that is not there is a fault of the moment, not a decision about the
 /// peer: the dial defers rather than refusing, the pair is not stopped, and once the directory
 /// is back the same dial reaches the peer and the record still says the pair is paired.
-#[cfg(unix)]
 pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;

@@ -20,11 +20,13 @@ use std::time::Duration;
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::identity::{Identity, PeerId};
 use mahbot_peers::internals::peer::RecordStore;
-use mahbot_peers::peer::{Actions, AuditError, AuditLog, Executor, Floor, Moment, RecordError};
+use mahbot_peers::internals::peer::tools::Layer;
+use mahbot_peers::peer::{
+    Actions, AuditError, AuditLog, Catalogue, Executor, Floor, Moment, RecordError,
+};
 
 use crate::connect::Unclaimed;
 use crate::link::{Link, LinkedSocket};
-#[cfg(unix)]
 use crate::root::Hidden;
 use crate::root::Root;
 
@@ -269,9 +271,9 @@ impl Machine {
     ///
     /// The records and the log are this machine's, so the memory, the decision about a peer
     /// and the record of it come from one root. The floor, the clock the layer reads moments
-    /// from and the executor an action goes to are the case's; the runtime is this machine's
-    /// own, because the layer's waits and its receiving tasks belong to the runtime the
-    /// endpoint runs on.
+    /// from, the executor an action goes to and the catalogue a tool call is matched against
+    /// are the case's; the runtime is this machine's own, because the layer's waits and its
+    /// receiving tasks belong to the runtime the endpoint runs on.
     ///
     /// # Errors
     ///
@@ -281,6 +283,7 @@ impl Machine {
         floor: Arc<dyn Floor + Send + Sync>,
         moment: Arc<dyn Moment + Send + Sync>,
         executor: Arc<dyn Executor + Send + Sync>,
+        catalogue: Arc<Catalogue>,
     ) -> Result<Actions, String> {
         self.root.actions(
             self.records.clone(),
@@ -288,8 +291,37 @@ impl Machine {
             floor,
             moment,
             executor,
+            catalogue,
             self.clock.runtime(),
         )
+    }
+
+    /// This machine's tools layer, as the rig holds it: a product never does.
+    ///
+    /// The records and the log are this machine's, so the decision about a peer and the record
+    /// of it come from one root. The floor, the clock the layer reads moments from and the
+    /// catalogue it serves are the case's; the runtime is this machine's own, because the
+    /// layer's waits and its receiving tasks belong to the runtime the endpoint runs on.
+    ///
+    /// # Errors
+    ///
+    /// The layer's refusal, as text: the log's own refusal, or a catalogue that breaks a
+    /// declaration rule.
+    pub fn tools(
+        &self,
+        floor: Arc<dyn Floor + Send + Sync>,
+        moment: Arc<dyn Moment + Send + Sync>,
+        catalogue: Arc<Catalogue>,
+    ) -> Result<Layer, String> {
+        Layer::open(
+            self.records.clone(),
+            self.audit()?,
+            floor,
+            moment,
+            catalogue,
+            self.clock.runtime(),
+        )
+        .map_err(|error| error.to_string())
     }
 
     /// This machine's transfer layer, over its own root.
@@ -760,7 +792,6 @@ impl<'a> Storage<'a> {
     /// # Errors
     ///
     /// The filesystem's refusal.
-    #[cfg(unix)]
     pub fn remove_records_dir(&self) -> io::Result<Hidden<'a>> {
         self.root.remove_records_dir()
     }
