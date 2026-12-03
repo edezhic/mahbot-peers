@@ -2,9 +2,10 @@
 
 The peer layer between mahbot instances: machines connect directly, with no relay in the path,
 and remember each other by key. This crate is the network half — keys, addresses, byte counts, the
-messages one machine queues for another, the actions one asks another to run, and the bytes of a
-whole file in flight; the product knows people, accounts, rights, what a message means, what an
-action runs, where a file lands and what happens to a partial one. The screen is not here.
+messages one machine queues for another, the actions one asks another to run, the bytes of a whole
+file in flight, and the frames of a screen one machine shows another; the product knows people,
+accounts, rights, what a message means, what an action runs, where a file lands and what happens to
+a partial one, how to capture a screen and how to show one.
 
 The seam is `mahbot_peers::peer`: one `Machine` built from the product's supplies and run, and
 one `Peer` runner per peer a person paired. The public modules are `identity` and `peer`;
@@ -15,11 +16,12 @@ one `Peer` runner per peer a person paired. The public modules are `identity` an
 The library reads no ambient state. `Machine::open` takes a `MachineConfig`: the storage root,
 the `quinn::AsyncUdpSocket` and `quinn::Runtime` the endpoint runs over, an optional
 `BeaconConfig { address, pinned }`, the `Moment` every layer records from, the `Deliveries` and
-`Executor` for inbound messages and actions, an optional `Source` and `Sink` for files, the
-host's `Floor`, the addresses the product knows this machine has, the record's `Limits`, the
-`Transport`, and `MachineConfig::binding` — the account, the instance and the assistant every new
-pair is bound to until a person chooses another. It opens no socket, builds no runtime and
-resolves no path or configuration.
+`Executor` for inbound messages and actions, an optional `Source` and `Sink` for files, an optional
+`Capture` for this machine's screen and `Frames` for a watched peer's, an optional `Watcher` told
+when a view of this machine's screen starts and ends, the host's `Floor`, the addresses the product
+knows this machine has, the record's `Limits`, the `Transport`, and `MachineConfig::binding` — the
+account, the instance and the assistant every new pair is bound to until a person chooses another.
+It opens no socket, builds no runtime and resolves no path or configuration.
 
 It mints the machine's key only when the root has none, and never a second one. It never hashes a
 transferred file or turns its name into a path, never invents an account name or label, and never
@@ -45,7 +47,9 @@ One root is one machine. Everything the crate keeps durably is under it:
 - `actions/` — the executed identifiers and unknown marks (`peer::actions`).
 
 All five are private to the account the product runs as, and the five formats are permanent. A
-transfer is not a sixth: it adds no format of its own, and its authorisation is an audit entry.
+transfer and a view of a screen are not a sixth and a seventh: neither adds a format of its own, and
+each leaves an audit entry as its authorisation. A view keeps nothing at all — no frame reaches the
+disk.
 
 ## The identity
 
@@ -66,9 +70,9 @@ The endpoint is TLS 1.3 with raw public keys, the peer's fingerprint in place of
 chain; `Transport` builds it over the socket and runtime in `MachineConfig`.
 
 `Machine::open` mints or loads the identity, opens the record store, the log, the rights, the
-message, action and transfer layers and the inbox over them, builds the endpoint and the connection
-manager, and prunes expired pairing attempts and ends lapsed rights at start-up. A missing root is
-refused, not created. It builds the beacon registration stopped: the registration belongs to
+message, action, transfer and screen layers and the inbox over them, builds the endpoint and the
+connection manager, and prunes expired pairing attempts and ends lapsed rights at start-up. A missing
+root is refused, not created. It builds the beacon registration stopped: the registration belongs to
 `Machine::run`, so a machine that is not running is not findable. `Machine::peer` is what hands out
 one runner per paired peer. The machine runner's own cadence prunes expired attempts, expires
 lapsed rights, and sweeps every peer's message queue and every listed peer's action memory,
@@ -114,8 +118,9 @@ with no second call from the product.
 - `machine.pair(opening, person)` runs a ceremony and, on success, binds the peer and issues the
   default, so the pair can speak with no second call. The machine runner must be running: a
   ceremony rides the machine's beacon registration, and the registration belongs to the run.
-- `machine.send(peer, composed_at, body)`, `machine.request(peer, id, kind, body)` and
-  `machine.offer(peer, name, length, digest)` are the message, action and file entries.
+- `machine.send(peer, composed_at, body)`, `machine.request(peer, id, kind, body)`,
+  `machine.offer(peer, name, length, digest)` and `machine.view(peer, want)` are the message,
+  action, file and screen entries.
 - `machine.audit().entries()` reads the log.
 - `peer::paths::{records, record, record_lock, audit, messages, message_queue, message_lock,
   actions, action_memory, action_lock, identity}` names what the crate owns on a root without
@@ -147,8 +152,9 @@ a record or a queue it could not read, or `NotPaired` when the record has gone �
 vocabulary. Both are true at the instant they are read: the registration while a re-registration
 is in flight, and the last refusal while the pair happens to be connected.
 
-The layer handles `Messages`, `Actions`, `Transfers`, `Rights` and `AuditLog` are public and
-obtained from the machine. Their constructors are crate-internal, so the seam is the only way in.
+The layer handles `Messages`, `Actions`, `Transfers`, `Views`, `Rights` and `AuditLog` are public
+and obtained from the machine. Their constructors are crate-internal, so the seam is the only way
+in.
 
 ## The peer record and the pair
 
@@ -181,8 +187,8 @@ rest; commit-then-reveal, `Limits` and the beacon flights are unchanged.
 ## Rights
 
 A right is `(peer, assistant, capability, term, issuer, withdrawn)`. The five capabilities and
-the closed list are `peer::access`'s; three are served today — write to me, work on me and put
-files on me.
+the closed list are `peer::access`'s, including what "see the screen" covers; four are served today
+— write to me, work on me, put files on me and see the screen.
 
 `machine.rights()` is the handle and `peer::rights` the contract: the order of its questions, who
 may write a right, the default a pair comes into being with, what withdrawal and return do, and
@@ -206,9 +212,10 @@ ceremony's `pair::Ceremony`, `pair::Turn` and `pair::run` are no longer re-expor
 seam.
 
 The layer handles no longer carry the product's verbs: `Actions::request`, `Messages::send`,
-`Transfers::send` and `Rights::audit` are gone, and the verbs are `Machine::{send, request, offer,
-audit}`. `Machine::declare` and `Machine::peer_state` are gone too: declared addresses arrive in
-`MachineConfig.declared`, and a peer's state is `Peer::state() -> Option<PeerState>`.
+`Transfers::send`, `Views::start` and `Rights::audit` are gone, and the verbs are `Machine::{send,
+request, offer, view, audit}`. `Machine::declare` and `Machine::peer_state` are gone too: declared
+addresses arrive in `MachineConfig.declared`, and a peer's state is `Peer::state() ->
+Option<PeerState>`.
 
 `PeerId` is the key inside a fingerprint: internal now, left only in durable file names and on the
 wire, while the product names a peer with `Fingerprint` and only with it, 88 lowercase hex
@@ -223,8 +230,8 @@ projection of the internal pacing, and it carries the dial's own failure — a `
 layers that show it. `Rights::decide`, `Question`, `Decision`, `Speaker`, `on_acquaintance` and
 `end_expired` are closed: the seam's layers and the machine runner own them, and a product that
 asked would be deciding for the pair. The layer handles (`Messages`, `Actions`, `Transfers`,
-`Rights`, `AuditLog`) are public but their constructors are crate-internal, so the machine runner
-is the only way in. `Messages::sweep` and `Actions::sweep` stay public as a repair tool's manual
+`Views`, `Rights`, `AuditLog`) are public but their constructors are crate-internal, so the machine
+runner is the only way in. `Messages::sweep` and `Actions::sweep` stay public as a repair tool's manual
 sweep — the machine runner's cadence already performs both, so a product that never calls them
 loses nothing. `Refusal::Step` and `Refusal::step` are the audit log's frozen step numbering, not
 a product decision: a refusal read back from the log carries it. The one two-phase attach is
@@ -305,6 +312,40 @@ layer opened with no sink refuses `PUT_FILES` at its own floor, and a machine bu
 leaves that layer out of its inbox, so an offer it receives is answered as a message this build
 cannot read. A product with no sink must not grant `Capability::PUT_FILES`.
 
+## The screen
+
+A view is a live picture of one machine's screen, shown on another, and nothing of it is stored.
+The crate cannot capture, so the watched machine's product supplies a `Capture` and the viewer's a
+`Frames` sink, and a frame is opaque bytes in the product's own format: decode them as untrusted
+input, exactly as a message body. `machine.view(peer, Want { bytes, every })` is the viewer's ask,
+`View::applied()` the size and pace the watched machine applied, and `View::stop()` its end;
+`machine.views()` is the screen layer as the product holds it. `running()` lists every view this
+machine runs, in either direction — one it started, and one a peer runs on its screen.
+`stop(peer, person)` ends the view of this machine's screen that a peer runs, and the `Watcher`
+supplied in `MachineConfig` is told when a view of this machine's screen starts and ends.
+
+The two notices are not a matched pair, and a product must not treat them as one. Three things can
+make the two notices hard to line up:
+
+- A view is listed in `running()` before `started` is called for it, so a stop taken in that window
+  ends the view first: the `ended` arrives before you have been told that view had started, and the
+  `started` that follows is the start of a view that is already over.
+- A view's state changes before its notice goes out, so a stop followed at once by a fresh start
+  can deliver the new view's `started` before the old view's `ended`.
+- `ended` names the peer rather than the view, so nothing in it says which view ended.
+
+Treat an `ended` you are given for a view you have not been told started as the end of that view,
+and when the notices disagree, believe `machine.views().running()`. `peer::screen` is the contract:
+the clamp, the one-frame gate that keeps a view from starving the pair, every refusal and outcome
+class, the audit entry, and the five-second round within which a withdrawal, an expiry or a rebind
+ends a view — a frame already in flight may still arrive after it, and the product discards it.
+
+The right is the watched machine's and the library decides it there, in the plan's order; the
+viewer asks no local rights question and cannot answer one for the far side. The right is
+`Capability::SEE_SCREEN`, and because that one capability covers watching and acting — a grant made
+now also covers input that ships later — a machine with no capture supply must not grant it, in the
+same way a machine with no file sink must not grant "put files on me".
+
 ## Two processes on one root
 
 A self-update can leave two processes on one root, so the promise is about what is written, not
@@ -350,13 +391,21 @@ the default; `Machine::network_changed` tells the machine runner, which re-regis
 affected pairs; a withdrawal makes the peer runner's keeper close the live connection and end
 within one keeper round after `withdraw_trust`.
 
-The product's verbs are `Machine::{send, request, offer, audit}`, and a peer's state is
-`Peer::state() -> Option<PeerState>`. The layer handles (`Messages`, `Actions`, `Transfers`,
-`Rights`, `AuditLog`) are public, but `Actions::request`, `Messages::send`, `Transfers::send` and
-`Rights::audit` are not: the machine's verbs are the way in. `Machine::declare`, `Machine::identity`
-and `Machine::peer_state` are gone; declared addresses arrive in `MachineConfig.declared`, the
-identity is `MachineState.identity`, and `peer::paths::identity(root)` is the one public spelling
-for the key file's path.
+The product's verbs are `Machine::{send, request, offer, view, audit}`, and a peer's state is
+`Peer::state() -> Option<PeerState>`. The layer handles (`Messages`, `Actions`, `Transfers`, `Views`,
+`Rights`, `AuditLog`) are public, but `Actions::request`, `Messages::send`, `Transfers::send`,
+`Views::start` and `Rights::audit` are not: the machine's verbs are the way in. `Machine::declare`,
+`Machine::identity` and `Machine::peer_state` are gone; declared addresses arrive in
+`MachineConfig.declared`, the identity is `MachineState.identity`, and `peer::paths::identity(root)`
+is the one public spelling for the key file's path.
+
+A view of a screen is new in this release: `peer::screen` with `Machine::view`,
+`Machine::views`, `Want`, `View`, `Views`, `ViewState`, `ViewOutcome`, `ViewRefusal`, `Capture`,
+`Available`, `Captured`, `Frames`, `Taken`, `Direction`, `Running`, `Watcher` and the bounds a
+product plans around (`MAX_FRAME_BYTES`, `MIN_INTERVAL`, `MAX_INTERVAL`, `SCREEN_STALL`,
+`SCREEN_SILENCE`, `SCREEN_START_BUDGET`, `MAX_SCREEN_STARTS`, `SCREEN_START_WINDOW`). It
+serves `Capability::SEE_SCREEN`, which was inert before, and it adds `Act::ScreenAllowed` and
+`Act::ScreenStopped` to the log's closed act set. Nothing of a picture is written to the root.
 
 `Refusal` replaces the layer-specific `NotPaired`, `Withdrawn` and `Closed` spellings and the two
 wrong-key shapes; `Refusal::person_can_help` is the one answer to whether a person can change it.

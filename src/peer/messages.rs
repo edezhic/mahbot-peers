@@ -77,11 +77,13 @@
 //!
 //! # What it is not
 //!
-//! There is no product layer here: what a message means is the product's, and the screen is
-//! nowhere in this crate. A message is not a file: a whole file is its own thing on the same
+//! There is no product layer here: what a message means is the product's, and so is what a picture
+//! of a screen shows — this crate carries the frames and never decodes them,
+//! [`crate::peer::screen`]. A message is not a file: a whole file is its own thing on the same
 //! connection, [`crate::peer::transfer`], with its own stream, its own decision and its own
-//! answer set, and the one reader that tells a message from an action from a transfer on the
-//! pair's connection is the inbox. The at-most-once command is [`crate::peer::actions`].
+//! answer set, and the one reader that tells a message from an action, a transfer or a screen
+//! request on the pair's connection is the inbox. The at-most-once command is
+//! [`crate::peer::actions`].
 //!
 //! # The files
 //!

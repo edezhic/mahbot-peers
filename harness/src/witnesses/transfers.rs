@@ -37,14 +37,14 @@ use crate::clock::{MockClock, block_on};
 use crate::link::FaultPlan;
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW, SimMoment, wait_for};
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 use crate::transfers::{Generated, Store, drive_transfer, drive_transfer_in};
 
 use super::connection::{self, Managed};
 use super::rights::{fill_log, label, paired_machines, person};
 use super::support::{
     binding, counted_dial, field, io_error, keep_findable, offer_frame, pair, round_trip,
-    spawn_keeper, wait_live, within,
+    spawn_keeper, wait_live,
 };
 
 /// How long the connection, the layers and the transfer may take, in virtual time.

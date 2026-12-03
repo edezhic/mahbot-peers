@@ -316,6 +316,9 @@ pub(crate) fn from_inbox(error: crate::peer::inbox::InboxError) -> Refusal {
         InboxError::Messages(error) => Refusal::from(*error),
         InboxError::Actions(error) => Refusal::from(*error),
         InboxError::Transfers(error) => Refusal::from(*error),
+        // A screen fault is always a fault of the moment, which the service retries: it reaches
+        // here only if the retry is never made.
+        InboxError::Screens(error) => Refusal::from(*error),
         InboxError::WrongPeer {
             presented: Some(presented),
             address,

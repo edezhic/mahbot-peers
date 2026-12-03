@@ -12,8 +12,8 @@ use std::time::Duration;
 
 use mahbot_peers::Transport;
 use mahbot_peers::peer::{
-    BeaconConfig, Binding, Deliveries, Executor, Floor, Limits, Machine as Seam, MachineConfig,
-    MachineState, Moment, Peer, PeerState, Refusal, Sink, Source,
+    BeaconConfig, Binding, Capture, Deliveries, Executor, Floor, Frames, Limits, Machine as Seam,
+    MachineConfig, MachineState, Moment, Peer, PeerState, Refusal, Sink, Source, Watcher,
 };
 use quinn::AsyncUdpSocket;
 
@@ -50,12 +50,10 @@ impl Runner {
             machine,
             Supplies {
                 floor,
-                deliveries: Collected::new(),
-                executor,
-                source: None,
-                sink: None,
-                binding,
+                ..Default::default()
             },
+            executor,
+            binding,
         )
     }
 
@@ -69,14 +67,17 @@ impl Runner {
         beacon: Option<&TestBeacon>,
         machine: &Machine,
         supplies: Supplies,
+        executor: Arc<dyn Executor + Send + Sync>,
+        binding: Binding,
     ) -> Result<Arc<Self>, String> {
         let Supplies {
             floor,
             deliveries,
-            executor,
             source,
             sink,
-            binding,
+            capture,
+            frames,
+            watcher,
         } = supplies;
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
         let config = MachineConfig {
@@ -92,6 +93,9 @@ impl Runner {
             executor,
             source,
             sink,
+            capture,
+            frames,
+            watcher,
             floor,
             declared: vec![machine.addr()],
             limits: Limits::default(),
@@ -234,14 +238,36 @@ impl Drop for Runner {
     }
 }
 
-/// What a case supplies to a machine runner.
+/// What a case supplies to a machine runner: the harness's own floor and deliveries, and the
+/// product surfaces the case varies.
+///
+/// The executor and the binding are not here: they are machine facts the rig fills in when it
+/// builds a runner, so a `Supplies` can never name a machine that runs nothing or is bound to a
+/// placeholder.
 pub struct Supplies {
     pub floor: Arc<dyn Floor + Send + Sync>,
     pub deliveries: Arc<dyn Deliveries + Send + Sync>,
-    pub executor: Arc<dyn Executor + Send + Sync>,
     pub source: Option<Arc<dyn Source + Send + Sync>>,
     pub sink: Option<Arc<dyn Sink + Send + Sync>>,
-    pub binding: Binding,
+    pub capture: Option<Arc<dyn Capture + Send + Sync>>,
+    pub frames: Option<Arc<dyn Frames + Send + Sync>>,
+    pub watcher: Option<Arc<dyn Watcher + Send + Sync>>,
+}
+
+impl Default for Supplies {
+    /// The harness's floor and deliveries with no product surface at all: the base a case adds the
+    /// surfaces it needs to.
+    fn default() -> Self {
+        Self {
+            floor: Arc::new(mahbot_peers::peer::NoFloor),
+            deliveries: Collected::new(),
+            source: None,
+            sink: None,
+            capture: None,
+            frames: None,
+            watcher: None,
+        }
+    }
 }
 
 /// The bound a case waits for a runner's answer.

@@ -23,10 +23,10 @@ use crate::clock::block_on;
 use crate::link::{Filtering, Mapping, Nat, Pooling, Traversal};
 use crate::machine::Machine;
 use crate::raw::{Rogue, RogueBeacon};
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::peer::NOW;
-use super::support::{Woken, io_error, keep_findable, poll_once, within};
+use super::support::{Woken, io_error, keep_findable, poll_once};
 
 /// What one punch produced, kept alive for the case to read.
 struct Punched {

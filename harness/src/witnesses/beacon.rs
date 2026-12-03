@@ -29,9 +29,9 @@ use crate::clock::block_on;
 use crate::connect::{TrustSet, connect};
 use crate::machine::Machine;
 use crate::raw::{RawClient, Rogue, RogueBeacon};
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
-use super::support::{BUDGET, io_error, within};
+use super::support::{BUDGET, io_error};
 
 pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
     block_on(async {

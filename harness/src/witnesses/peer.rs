@@ -25,10 +25,10 @@ use crate::beacon::TestBeacon;
 use crate::clock::{MockClock, block_on};
 use crate::machine::Machine;
 use crate::pair::Mediator;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::rights::{label, person};
-use super::support::{BUDGET, binding, io_error, keep_findable, within};
+use super::support::{BUDGET, binding, io_error, keep_findable};
 
 /// A moment a case uses; the library never reads one.
 pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);

@@ -19,10 +19,10 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
 use crate::raw::RawClient;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::peer::{NOW, Pairing, Shown, now, pair_together, pair_with_delay, paired};
-use super::support::{Woken, io_error, keep_findable, poll_once, within};
+use super::support::{Woken, io_error, keep_findable, poll_once};
 
 /// Push one opaque introduction from `sender` to `target` over `beacon`.
 async fn push(

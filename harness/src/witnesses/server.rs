@@ -15,9 +15,9 @@ use mahbot_peers::internals::beacon::{Request, Response};
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::raw::RawClient;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
-use super::support::{BUDGET, io_error, within};
+use super::support::{BUDGET, io_error};
 
 pub(crate) fn config_parse() -> Result<(), String> {
     let invocation = Invocation::parse(

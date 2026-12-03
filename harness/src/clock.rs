@@ -112,6 +112,18 @@ impl MockClock {
         })
     }
 
+    /// The same clock and the same timers, and a runtime that drops every task it is handed
+    /// after one poll.
+    ///
+    /// A layer built over it is a machine that came down while its task was running: the task
+    /// never finishes, and whatever it held is released where it stands.
+    #[must_use]
+    pub(crate) fn dropping_runtime(&self) -> Arc<dyn Runtime> {
+        Arc::new(DroppingRuntime {
+            clock: Arc::clone(&self.inner),
+        })
+    }
+
     /// Move time forward by `by`, firing everything due on the way in deadline
     /// order, and let the transport react. Each instant in between is processed
     /// once, so a delayed datagram lands at the moment it was scheduled for.
@@ -478,6 +490,44 @@ impl Runtime for QuietRuntime {
     /// The task is dropped where it was handed in: the reader never makes a pass, so nothing
     /// is measured and the manager must not conclude anything from the silence.
     fn spawn(&self, _future: Pin<Box<dyn Future<Output = ()> + Send>>) {}
+
+    fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
+        no_udp_socket(socket)
+    }
+
+    fn now(&self) -> Instant {
+        self.clock.state().now
+    }
+}
+
+/// The same clock and the same timers, and a runtime that drops every task it is handed after one
+/// poll.
+///
+/// One poll is enough to reach the task's first wait, so what it does before that wait happens and
+/// what it holds is released by the drop: the state a machine that came down mid-task leaves, where
+/// a task ends without a cause of its own.
+pub(crate) struct DroppingRuntime {
+    clock: Arc<ClockInner>,
+}
+
+impl fmt::Debug for DroppingRuntime {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("DroppingRuntime")
+    }
+}
+
+impl Runtime for DroppingRuntime {
+    fn new_timer(&self, instant: Instant) -> Pin<Box<dyn AsyncTimer>> {
+        timer(&self.clock, instant)
+    }
+
+    /// The task is polled once and dropped: nothing it wakes for ever arrives, and everything it
+    /// holds is released where it stood.
+    fn spawn(&self, mut future: Pin<Box<dyn Future<Output = ()> + Send>>) {
+        let mut context = Context::from_waker(Waker::noop());
+        let _ = future.as_mut().poll(&mut context);
+        drop(future);
+    }
 
     fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
         no_udp_socket(socket)

@@ -2,9 +2,10 @@
 //! hand it to the layer that owns it.
 //!
 //! A pair's connection carries one bidirectional stream per message offer, one per action
-//! request, one per file transfer, and the binding exchange's first stream. A message is
-//! therefore never taken for an action, nor an action for a message, nor either for a
-//! transfer, in either direction, and no service can starve or misread another.
+//! request, one per file transfer, one per view of either machine's screen, and the binding
+//! exchange's first stream. A message is therefore never taken for an action, nor an action for a
+//! message, nor either for a transfer or a view, in either direction, and no service can starve or
+//! misread another.
 //!
 //! The same task also runs the message layer's offer loop, so one service per peer answers for
 //! every layer it was opened with, and a decision that ends it reaches whoever started it. A
@@ -33,18 +34,19 @@
 //! # What a stream's first bytes decide
 //!
 //! Every request magic starts with `mahbot-peer-`, so the reader reads a short prefix before
-//! it knows the frame. A prefix that starts with the action magic is an action, one that
-//! starts with the transfer's offer magic is a transfer when this machine has a transfer
-//! layer, and everything else is a message — which is also what a frame this build cannot read
-//! is answered as, and what a transfer offer meets on a peer that has no transfer layer. The
-//! prefix read is bounded as a whole, and the layer that owns the frame reads the rest under
-//! its own budget. A stream that never completes its prefix spends that one bound and a task,
-//! bounded again by the transport's concurrent-stream limit; the bytes it did carry classify
-//! it — a message unless they are the action magic, or the transfer's — and it is counted
-//! against that service's window at the point that service reads its own frame: `peer::window`
-//! says which point that is, and why a transfer's is later than a message's. A window is a
-//! service's own, so a flood of actions cannot throttle the same peer's messages, and a flood
-//! of transfers cannot throttle either.
+//! it knows the frame. A prefix that starts with the action magic is an action, one that starts
+//! with the screen's request magic is a view when this machine has a screen layer, one that
+//! starts with the transfer's offer magic is a transfer when this machine has a transfer layer,
+//! and everything else is a message — which is also what a frame this build cannot read is
+//! answered as, and what a screen request or a transfer offer meets on a peer that has no such
+//! layer. The prefix read is bounded as a whole, and the layer that owns the frame reads the
+//! rest under its own budget. A stream that never completes its prefix spends that one bound and
+//! a task, bounded again by the transport's concurrent-stream limit; the bytes it did carry
+//! classify it — a message unless they are the action magic, the screen's request or the
+//! transfer's — and it is counted against that service's window at the point that service reads
+//! its own frame: `peer::window` says which point that is, and why a transfer's is later than a
+//! message's. A window is a service's own, so a flood of actions cannot throttle the same peer's
+//! messages, and a flood of transfers or of view starts cannot throttle either.
 
 use std::convert::Infallible;
 use std::fmt;
@@ -59,6 +61,8 @@ use crate::identity::{Fingerprint, PeerId};
 use crate::peer::actions::{ACTION_MAGIC, ActionError, Actions};
 use crate::peer::connect::{Connections, Traffic, presented};
 use crate::peer::messages::{MessageError, Messages, Offering};
+use crate::peer::rights::RightsError;
+use crate::peer::screen::{self, Views};
 use crate::peer::stream;
 use crate::peer::sweep::Due;
 use crate::peer::transfer::{self, TransferError, Transfers};
@@ -82,6 +86,9 @@ pub struct Inbox {
     /// an offer the way an older peer does: a frame nobody recognises is a message the layer
     /// cannot read.
     transfers: Option<Arc<Transfers>>,
+    /// The screen layer, when the machine runner built one. It is built even on a machine with no
+    /// capture supply, which is a state the layer answers rather than a reason to leave it out.
+    screens: Option<Arc<Views>>,
     runtime: Arc<dyn Runtime>,
 }
 
@@ -97,44 +104,55 @@ impl fmt::Debug for Inbox {
 impl Inbox {
     /// Build the inbox over the message and action layers and the runtime they answer on.
     ///
-    /// The two layers must be opened with the **same** [`Floor`](crate::peer::Floor) and the
-    /// same [`Moment`](crate::peer::Moment): a machine that wires a different floor into each gets
-    /// messages and actions judged by different host policies, and one that wires two clocks
-    /// measures a single peer's acts against two different presents. A transfer layer added through
-    /// [`Self::with_transfers`] must be opened with that same floor and moment too, so a file and a
-    /// message meet one host policy and one clock. `runtime` must be the one every layer was opened
-    /// with, so the inbox's prefix and stream waits and each layer's own timeouts are measured by
-    /// the same executor. The machine runner opens all four that way; the inbox cannot check it —
-    /// the layers hold trait objects — so the obligation stays with the caller.
+    /// Every layer must be opened with the **same** [`Floor`](crate::peer::Floor) and the same
+    /// [`Moment`](crate::peer::Moment): a machine that wires a different floor into one gets two
+    /// host policies, and one that wires two clocks measures a single peer's acts against two
+    /// different presents. That holds for the layers [`Self::with_transfers`] and
+    /// [`Self::with_screens`] add as much as for these two. `runtime` must be the one every layer
+    /// was opened with, so the inbox's prefix and stream waits and each layer's own timeouts are
+    /// measured by the same executor. The machine runner opens every layer, and the inbox itself,
+    /// that way; the inbox is given neither the floor nor the moment and no layer hands them back,
+    /// so the obligation stays with the caller.
     #[must_use]
     pub fn new(messages: Arc<Messages>, actions: Arc<Actions>, runtime: Arc<dyn Runtime>) -> Self {
         Self {
             messages,
             actions,
             transfers: None,
+            screens: None,
             runtime,
         }
     }
 
     /// The same inbox, answering whole-file transfers as well.
     ///
-    /// The transfer layer must be opened over the same records and log as the other two, and its
-    /// floor and moment must be the same: a floor that differs from the other two would let
-    /// messages through and refuse files in one place and not the other.
+    /// The transfer layer must be opened over the same records and log as the message and action
+    /// layers, and its floor and moment must be the same: a floor that differs from another
+    /// layer's would let messages through and refuse files in one place and not the other.
     #[must_use]
     pub fn with_transfers(mut self, transfers: Arc<Transfers>) -> Self {
         self.transfers = Some(transfers);
         self
     }
 
+    /// The same inbox, serving views of this machine's screen as well.
+    ///
+    /// The screen layer must be opened over the same records, log, floor and moment as the other
+    /// layers, for the reason [`Self::with_transfers`] gives. It is added even on a machine with
+    /// no capture supply: what that machine answers is the layer's to state.
+    #[must_use]
+    pub fn with_screens(mut self, screens: Arc<Views>) -> Self {
+        self.screens = Some(screens);
+        self
+    }
+
     /// Serve one peer: offer its queued messages and answer every service on the connection.
     ///
     /// Dropping this future stops the reader it started: every wait the crate makes in it is
-    /// bounded, so it reaches the top of its loop and finds the service gone. The waits that
-    /// are not the crate's are the caller's own: the message layer's delivery sink, the action
-    /// layer's executor, the transfer layer's own source and sink, and the audit log's
-    /// cross-process lock. A stream's own task runs on the injected runtime, so a slow action
-    /// holds its stream and no other.
+    /// bounded, so it reaches the top of its loop and finds the service gone. A supplied trait
+    /// answers in its own time, and how long a lock waits is the business of the layer that takes
+    /// it. A stream's own task runs on the injected runtime, so a slow action holds its stream and
+    /// no other.
     ///
     /// `endpoint` is the one the pair's connections run over: the offer loop dials with it
     /// when a message is waiting and the pair has no connection, through the same retry
@@ -145,11 +163,13 @@ impl Inbox {
     ///
     /// One round is one read of the pair's connection and one offer loop over it. A round that
     /// answers a fault of the moment — [`MessageError::deferrable`],
-    /// [`ActionError::deferrable`], [`TransferError::deferrable`]: a file this machine could not
-    /// reach this instant, another writer holding one, a directory that is not there — does not
-    /// end the service. The round ends, `INBOX_POLL` passes, and a fresh round starts; the layer
-    /// re-reads its own file on the next attempt, so a mount that comes back, a lock that is let
-    /// go or a second process that is killed is picked up without anyone restarting anything.
+    /// [`ActionError::deferrable`], [`TransferError::deferrable`],
+    /// [`RightsError::deferrable`](crate::peer::rights::RightsError::deferrable): a file this
+    /// machine could not reach this instant, another writer holding one, a directory that is not
+    /// there — does not end the service. The round ends, `INBOX_POLL` passes, and a fresh round
+    /// starts; the layer re-reads its own file on the next attempt, so a mount that comes back, a
+    /// lock that is let go or a second process that is killed is picked up without anyone
+    /// restarting anything.
     ///
     /// One round between attempts is the bound on that: a fault that passes costs a round's wait
     /// and one read, and a fault that never passes costs the same one read a round rather than a
@@ -288,6 +308,7 @@ impl Inbox {
     async fn answer_stream(
         self: Arc<Self>,
         peer: PeerId,
+        traffic: Traffic,
         send: SendStream,
         mut recv: RecvStream,
         fault: Fault,
@@ -298,6 +319,13 @@ impl Inbox {
                 .receive(peer, send, recv, prefix)
                 .await
                 .map_err(|error| InboxError::Actions(Box::new(error)))
+        } else if prefix.starts_with(screen::REQUEST_MAGIC)
+            && let Some(screens) = &self.screens
+        {
+            screens
+                .receive(peer, traffic, send, recv, prefix)
+                .await
+                .map_err(|error| InboxError::Screens(Box::new(error)))
         } else if prefix.starts_with(transfer::OFFER_MAGIC)
             && let Some(transfers) = &self.transfers
         {
@@ -358,6 +386,7 @@ async fn reader(
         // own task rather than waiting behind it.
         inbox.runtime.spawn(Box::pin(inbox.clone().answer_stream(
             peer,
+            traffic.clone(),
             send,
             recv,
             fault.clone(),
@@ -406,8 +435,9 @@ impl Drop for Stopping {
 /// returns.
 ///
 /// Every layer classifies its own faults — [`MessageError::deferrable`],
-/// [`ActionError::deferrable`], [`TransferError::deferrable`] — and this asks them, so the
-/// service's rule is the layers' one word rather than a second table beside theirs. A
+/// [`ActionError::deferrable`], [`TransferError::deferrable`], and the record's own
+/// [`RightsError::deferrable`](crate::peer::rights::RightsError::deferrable) — and this asks them,
+/// so the service's rule is the layers' one word rather than a second table beside theirs. A
 /// connection that presents the wrong key belongs to no layer: it is a decision about the pair,
 /// so it is not deferrable.
 fn deferrable(error: &InboxError) -> bool {
@@ -415,6 +445,7 @@ fn deferrable(error: &InboxError) -> bool {
         InboxError::Messages(error) => error.deferrable(),
         InboxError::Actions(error) => error.deferrable(),
         InboxError::Transfers(error) => error.deferrable(),
+        InboxError::Screens(error) => error.deferrable(),
         InboxError::WrongPeer { .. } => false,
     }
 }
@@ -442,6 +473,11 @@ pub enum InboxError {
     /// receive a file from, a file that is empty, and the running-transfer limit. A fault of the
     /// moment never arrives here.
     Transfers(Box<TransferError>),
+    /// The screen layer met a fault of the moment while it served a view: a record another writer
+    /// held, a log it could not read this instant. It is retried like every other fault of the
+    /// moment, and it is the only kind that reaches here — a view's own faults are answers on its
+    /// stream, so no screen failure ever ends a pair's runner or the services it carries.
+    Screens(Box<RightsError>),
     /// The pair's connection presents a key that is not the peer's, or none at all. Nothing
     /// read on it could be attributed to the pair, so the service ends instead of receiving
     /// nothing for the connection's life.
@@ -461,6 +497,7 @@ impl fmt::Display for InboxError {
             Self::Messages(error) => error.fmt(f),
             Self::Actions(error) => error.fmt(f),
             Self::Transfers(error) => error.fmt(f),
+            Self::Screens(error) => error.fmt(f),
             Self::WrongPeer {
                 peer,
                 presented,
@@ -484,6 +521,7 @@ impl std::error::Error for InboxError {
             Self::Messages(error) => Some(&**error),
             Self::Actions(error) => Some(&**error),
             Self::Transfers(error) => Some(&**error),
+            Self::Screens(error) => Some(&**error),
             Self::WrongPeer { .. } => None,
         }
     }

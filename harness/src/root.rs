@@ -4,6 +4,7 @@
 //! public. `machine.rs` holds the handle a test is given, and that file does not
 //! name a path at all — the invariant table checks it.
 
+use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -19,7 +20,7 @@ use mahbot_peers::peer::{
 };
 use tempfile::TempDir;
 
-use crate::machine::RootId;
+use crate::machine::{Machine, RootId};
 
 /// A root directory owned by exactly one machine, removed when the last handle is dropped.
 ///
@@ -555,7 +556,7 @@ impl Root {
     }
 
     /// The name the audit log has under this root, as the audit module spells it.
-    fn audit_name(&self) -> io::Result<String> {
+    pub(crate) fn audit_name(&self) -> io::Result<String> {
         self.ensure_alive()?;
         self.relative(&paths::audit(self.dir.path()))
     }
@@ -692,6 +693,39 @@ fn make_private(dir: &Path) -> io::Result<()> {
 /// machine behind it creates one in.
 pub(crate) fn identity_dir() -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("identity-").tempdir()
+}
+
+/// Every file under `machine`'s root, with what it holds, keyed by its name within the root.
+///
+/// The machine handle exposes no path, so this is the rig's one look at a root from outside: a
+/// case that claims a service wrote nothing has to see everything the root holds, including the
+/// files that service must not have made.
+///
+/// # Errors
+///
+/// The filesystem's refusal, as text.
+pub(crate) fn files(machine: &Machine) -> Result<BTreeMap<String, Vec<u8>>, String> {
+    let root = machine.root.path();
+    let mut found = BTreeMap::new();
+    let mut directories = vec![root.to_owned()];
+    while let Some(directory) = directories.pop() {
+        for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
+            let entry = entry.map_err(|error| error.to_string())?;
+            let path = entry.path();
+            let kind = entry.file_type().map_err(|error| error.to_string())?;
+            if kind.is_dir() {
+                directories.push(path);
+                continue;
+            }
+            let name = path
+                .strip_prefix(root)
+                .map_err(|error| error.to_string())?
+                .to_string_lossy()
+                .into_owned();
+            found.insert(name, fs::read(&path).map_err(|error| error.to_string())?);
+        }
+    }
+    Ok(found)
 }
 
 /// An identity with no machine behind it, for a case that needs a key and not a

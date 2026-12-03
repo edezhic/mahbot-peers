@@ -79,10 +79,10 @@ use quinn::Connection;
 
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::rights::{label, person};
-use super::support::{Ready, main_binding, offer_frame, pair, within};
+use super::support::{Ready, main_binding, offer_frame, pair};
 
 /// How many bytes of an answer a case reads: the result cap plus a magic, a version and a few
 /// fields.

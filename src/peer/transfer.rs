@@ -41,10 +41,10 @@
 //!
 //! Every cause is its own answer, never merged into a neighbour, and a product sees them as
 //! [`TransferFailure`]. An offer that arrives before this machine has a pair to decide under is
-//! answered nothing at all, and the sender asks again, as the message and action layers leave
-//! it — with a wait that doubles after each offer the pair left unanswered, so a pair that never
-//! binds is not offered a file once a second for the whole wait bound. Any answer that is not a
-//! bare limit — a `running` answer to an offer, or a throttle after the receiving machine took the
+//! answered nothing at all, and the sender asks again, as the message layer leaves it — with a
+//! wait that doubles after each offer the pair left unanswered, so a pair that never binds is
+//! not offered a file once a second for the whole wait bound. Any answer that is not a bare
+//! limit — a `running` answer to an offer, or a throttle after the receiving machine took the
 //! transfer — starts the count again, so a pair that is there and whose window is full is the
 //! limit it met, and says so.
 //!
@@ -364,7 +364,7 @@ pub enum Read {
 ///
 /// The crate reads one [`TRANSFER_CHUNK`] at a time and never asks for more than the caller's
 /// buffer holds. A read may answer [`Read::NotNow`] instead of blocking, because a source that
-/// blocks the runtime would stall the pair's messages and actions as well.
+/// blocks the runtime would stall the pair's other services as well.
 pub trait Source: Send + Sync {
     /// Write up to `into.len()` bytes starting at `offset` into `into`, and answer how many.
     ///
@@ -403,7 +403,7 @@ pub enum Stored {
     Accepted,
     /// Not now: the sink is not ready and the transfer should ask again rather than block. A sink
     /// that answers this stops this machine reading, which stops the sender through QUIC's flow
-    /// control instead of growing memory, dropping the file or stalling the pair's messages.
+    /// control instead of growing memory, dropping the file or stalling the pair's other services.
     NotNow,
     /// The sink will not take these bytes. The class travels and the sender is answered
     /// `store failed`; the product's own reason is its own, and stays where it is known.
@@ -1233,13 +1233,13 @@ impl Drop for Claim<'_> {
 impl Transfers {
     /// Build the layer over the records and the log the decision reads.
     ///
-    /// The records and the log must be built from the **same** storage root, and the floor
-    /// and the moment must be the ones the message and action layers were given: a floor that
-    /// differs from the other two would allow messages and refuse files in one place and not the
-    /// other. The sink is the product's; `None` is a product with nowhere to put a file, and a
-    /// peer that holds the right meets that at the floor — the crate never reads the product's
-    /// configuration as a rights fact. That floor is this layer's own: it refuses `put files on
-    /// me` when there is no sink, and answers the product's floor for every other permission.
+    /// The records and the log must be built from the **same** storage root, and the floor and the
+    /// moment must be the ones every other layer was given: a floor that differs would allow
+    /// messages and refuse files in one place and not the other. The sink is the product's; `None`
+    /// is a product with nowhere to put a file, and a peer that holds the right meets that at the
+    /// floor — the crate never reads the product's configuration as a rights fact. That floor is
+    /// this layer's own: it refuses `put files on me` when there is no sink, and answers the
+    /// product's floor for every other permission.
     #[must_use]
     pub(crate) fn open(
         records: RecordStore,
@@ -2291,9 +2291,9 @@ impl Transfers {
             match self.rights.may_take_file(peer, &*self.floor, now)? {
                 Admission::Allowed { pair, right, .. } => (pair, right),
                 // Neither a binding nor a claim has arrived, so there is no pair to name yet:
-                // the sender is told nothing and asks again, as the message and action layers
-                // leave it. The claim is released, so the next offer is a fresh one and not a
-                // second stream on a name already being answered.
+                // the sender is told nothing and asks again, as the message layer leaves it.
+                // The claim is released, so the next offer is a fresh one and not a second
+                // stream on a name already being answered.
                 Admission::Unbound => return Ok(Decided::Nothing),
                 Admission::Refused(refusal) => {
                     return Ok(Decided::Answered {
@@ -2655,11 +2655,7 @@ impl Transfers {
         let Some(record) = self.rights.records().reread(peer)? else {
             return Ok(false);
         };
-        let current = record
-            .binding()
-            .map(|binding| Pair::of_binding(*peer, binding))
-            .or_else(|| record.claim().map(|claim| Pair::of_claim(&claim)));
-        Ok(current.as_ref() == Some(pair))
+        Ok(record.pair().as_ref() == Some(pair))
     }
 }
 
@@ -2778,8 +2774,8 @@ async fn answer(runtime: &dyn Runtime, send: SendStream, answer: &TransferAnswer
 /// after the frame, so the frame's own length — not the stream's end — says where it stops.
 ///
 /// The budget covers the whole frame, not one read: a peer that dribbles a byte at a time holds
-/// this stream — one of the sixteen the pair's messages and actions share — for the budget and
-/// not for a budget per byte.
+/// this stream — one of the sixteen the pair's services share — for the budget and not for a
+/// budget per byte.
 async fn read_frame(
     runtime: &dyn Runtime,
     words: &mut Words<'_>,

@@ -35,13 +35,13 @@ use crate::clock::block_on;
 use crate::connect::TrustSet;
 use crate::machine::Machine;
 use crate::messages::{Messaging, NOW, wait_for, wait_for_state};
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::connection::{Managed, closing_peer};
 use super::rights::{fill_log, label, paired_machines, person};
 use super::support::{
     binding, counted_dial, field, holds_bytes, io_error, keep_findable, main_binding, offer_frame,
-    pair, ready, single_ending, spawn_keeper, wait_live, within,
+    pair, ready, single_ending, spawn_keeper, wait_live,
 };
 
 /// Offer one message by hand, as the sender's own service would.

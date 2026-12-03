@@ -23,7 +23,7 @@ use crate::beacon::TestBeacon;
 use crate::invariants::Source;
 use crate::machine::Machine;
 use crate::messages::Messaging;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::connection::Managed;
 use super::peer::NOW;
@@ -403,20 +403,6 @@ pub(crate) fn source(path: &str, text: &str) -> Source {
         path: path.to_owned(),
         text: text.to_owned(),
     }
-}
-
-/// Await `future` while the clock moves, so a transport that never answers fails
-/// the case instead of hanging it: the poll budget only stops a case that spins
-/// without parking.
-pub(crate) async fn within<F: Future>(
-    sim: &Sim,
-    budget: Duration,
-    future: F,
-) -> Result<F::Output, String> {
-    sim.clock()
-        .drive(budget, future)
-        .await
-        .ok_or_else(|| format!("no answer within {budget:?} of virtual time"))
 }
 
 /// A private temporary directory for a case that needs a storage root of its own

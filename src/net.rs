@@ -64,11 +64,13 @@ pub fn refusal(error: &quinn::ConnectionError) -> Option<Refusal> {
 ///
 /// This is a receive window, not a promise about heap: quinn's own bookkeeping sits on top
 /// of it, and it says what a peer can make this machine hold, not what this machine sends.
-/// It is shared by everything the connection carries — messages, actions and file
-/// transfers — so a stalled sink cannot take the credit a message needs.
+/// It is shared by everything the connection carries — messages, actions, file transfers and
+/// screen frames — so a stalled sink cannot take the credit a message needs.
 ///
-/// Two transfers at [`MAX_STREAM_BYTES`] each account for half of it; the other half is
-/// left to messages and actions, whose frames are a few kilobytes.
+/// Two transfers at [`MAX_STREAM_BYTES`] each account for half of it, and a view in each direction
+/// of a pair at [`crate::peer::MAX_FRAME_BYTES`] for a quarter; the rest is left to messages and
+/// actions, whose frames are a few kilobytes. A view holds one frame of credit and no more,
+/// because a frame is in flight until the viewer's sink takes it.
 pub const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 
 /// How many bytes a peer may make this machine buffer on one stream: the per-stream
@@ -77,14 +79,16 @@ pub const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 /// It is also what this machine sends ahead of the peer's reading: quinn cannot buffer more
 /// than the peer's advertised stream window, so with this crate on both sides a transfer
 /// queues at most this much here. Eight mebibytes is one round trip's worth at 50 MB/s and
-/// a 100 ms round trip, and two of them fit in [`MAX_BUFFERED_BYTES`] beside the messages.
+/// a 100 ms round trip, and two of them fit in [`MAX_BUFFERED_BYTES`] beside a view in each
+/// direction and the messages.
 pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 /// How many streams one connection may carry at once.
 ///
-/// Two file transfers, one message offer or action request per round each way, and room for
-/// the binding exchange's stream. A peer that opens more is not refused: it is blocked for want
-/// of credit, because this machine advertises room for this many and no more.
+/// Two file transfers, one message offer or action request per round each way, one view in each
+/// direction of a pair that watches and is watched, and room for the binding exchange's stream. A
+/// peer that opens more is not refused: it is blocked for want of credit, because this machine
+/// advertises room for this many and no more.
 pub const MAX_STREAMS: u32 = 16;
 
 /// Everything about an endpoint that is not a seam: the idle timeout, and how
@@ -154,8 +158,9 @@ impl Transport {
         // The one equation behind the throughput and the memory bound: a peer may make
         // this machine buffer at most `MAX_BUFFERED_BYTES` on a connection, at most
         // `MAX_STREAM_BYTES` on one stream, and at most `MAX_STREAMS` streams at once.
-        // Two transfers therefore account for half the connection's credit, and the rest
-        // stays available to messages and actions, so a stalled sink cannot starve them.
+        // Two transfers therefore account for half the connection's credit, a view in each
+        // direction of a pair for a quarter, and the rest stays available to messages and
+        // actions, so a stalled sink cannot starve them.
         // The same numbers bound what this machine sends: `send_window` is the most of its own
         // writes quinn retains for the peer, so a peer that advertises an enormous window
         // cannot make this machine queue a file. `MAX_BUFFERED_BYTES` is not smaller than

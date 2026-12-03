@@ -9,7 +9,10 @@
 //! the future ends, runs the accept loop, and runs the thirty-second cadence that prunes an
 //! expired attempt, ends a lapsed right, sweeps every peer's message queue and every listed
 //! peer's action memory. [`Machine::peer`] hands out the one runner per paired peer, and
-//! [`Peer::run`] is that peer's keeper and reading service.
+//! [`Peer::run`] is that peer's keeper and reading service. A view of either machine's screen is
+//! the exception to the cadence: the screen layer re-reads its own right on the keeper's
+//! five-second round, wherever the view is waiting, so a view ends within that round rather than
+//! at the machine's thirty seconds.
 //!
 //! Nothing here starts a loop the product did not ask for; dropping the future a runner returns
 //! ends what that runner owns, and dropping the machine closes its endpoint and its registration.
@@ -39,6 +42,7 @@ use crate::peer::record::{Limits, RecordError, RecordStore, Timestamp};
 use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError};
+use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
 use crate::peer::transfer::{
     Digest, Offering, Sink, Source, Transfer, TransferError, TransferName, Transfers,
 };
@@ -78,6 +82,12 @@ pub struct MachineConfig {
     pub source: Option<Arc<dyn Source + Send + Sync>>,
     /// Where an inbound file's bytes land, when this machine takes files.
     pub sink: Option<Arc<dyn Sink + Send + Sync>>,
+    /// Where this machine's screen frames come from, when a peer watches its screen.
+    pub capture: Option<Arc<dyn Capture + Send + Sync>>,
+    /// Where a watched peer's frames land, when this machine watches a screen.
+    pub frames: Option<Arc<dyn Frames + Send + Sync>>,
+    /// Told when a peer starts and ends a view of this machine's screen.
+    pub watcher: Option<Arc<dyn Watcher + Send + Sync>>,
     /// The host's own floor. It can only refuse.
     pub floor: Arc<dyn Floor + Send + Sync>,
     /// The addresses the product knows this machine has.
@@ -310,6 +320,7 @@ struct Inner {
     messages: Arc<Messages>,
     actions: Arc<Actions>,
     transfers: Arc<Transfers>,
+    views: Arc<Views>,
     source: Option<Arc<dyn Source + Send + Sync>>,
     connections: Arc<Connections>,
     presence: Option<Arc<Presence>>,
@@ -378,7 +389,13 @@ fn note_startup_fault(trouble: &Mutex<Option<Refusal>>, error: Refusal) {
 }
 
 /// The layers one machine runner owns.
-type Layers = (Arc<Messages>, Arc<Actions>, Arc<Transfers>, Arc<Inbox>);
+struct Layers {
+    messages: Arc<Messages>,
+    actions: Arc<Actions>,
+    transfers: Arc<Transfers>,
+    views: Arc<Views>,
+    inbox: Arc<Inbox>,
+}
 
 /// Open the layers the machine runner owns, over one root and one log.
 fn open_layers(
@@ -420,7 +437,26 @@ fn open_layers(
     if config.sink.is_some() {
         inbox = inbox.with_transfers(Arc::clone(&transfers));
     }
-    Ok((messages, actions, transfers, Arc::new(inbox)))
+    // The screen layer is built even on a machine that cannot capture; what such a machine
+    // answers is `peer::screen`'s to state.
+    let views = Arc::new(Views::open(
+        store.clone(),
+        audit.clone(),
+        Arc::clone(&config.floor),
+        Arc::clone(&config.moment) as Arc<dyn Moment>,
+        config.capture.clone(),
+        config.frames.clone(),
+        config.watcher.clone(),
+        Arc::clone(&config.runtime),
+    ));
+    inbox = inbox.with_screens(Arc::clone(&views));
+    Ok(Layers {
+        messages,
+        actions,
+        transfers,
+        views,
+        inbox: Arc::new(inbox),
+    })
 }
 
 impl Machine {
@@ -464,7 +500,13 @@ impl Machine {
             }
             note_startup_fault(&trouble, Refusal::from(error));
         }
-        let (messages, actions, transfers, inbox) = open_layers(&config, &store, &audit)?;
+        let Layers {
+            messages,
+            actions,
+            transfers,
+            views,
+            inbox,
+        } = open_layers(&config, &store, &audit)?;
         let endpoint = config.transport.endpoint(
             Arc::clone(&config.socket),
             Arc::clone(&config.runtime),
@@ -507,6 +549,7 @@ impl Machine {
                 messages,
                 actions,
                 transfers,
+                views,
                 source: config.source,
                 connections,
                 presence,
@@ -725,6 +768,13 @@ impl Machine {
         &self.inner.transfers
     }
 
+    /// The screen layer, as the product holds it to see the views this machine runs and to stop the
+    /// view of its own screen that a peer runs. The product's start verb is [`Self::view`].
+    #[must_use]
+    pub fn views(&self) -> &Arc<Views> {
+        &self.inner.views
+    }
+
     /// The rights, as the product holds them to read and to issue a person's acts.
     #[must_use]
     pub fn rights(&self) -> &Arc<Rights> {
@@ -850,6 +900,26 @@ impl Machine {
                 source,
             },
         )
+    }
+
+    /// Start one view of `peer`'s screen, and answer the handle that reads its frames.
+    ///
+    /// The request goes on the pair's live connection and nowhere else: a pair with no connection
+    /// is [`ViewRefusal::NotConnected`] at once, because a live picture is not a queue and a late
+    /// one is worthless. The answer carries the size and the pace the watched machine applied, and
+    /// the frames follow into [`MachineConfig::frames`] until one side ends the view. The right
+    /// that allows it lives on the watched machine, so this asks no local rights question and
+    /// cannot answer one for the far side.
+    ///
+    /// # Errors
+    ///
+    /// [`ViewRefusal`], which names the cause. [`ViewRefusal::NoSink`] is this machine's own
+    /// configuration rather than anything the peer did.
+    pub async fn view(&self, peer: &Fingerprint, want: Want) -> Result<View, ViewRefusal> {
+        self.inner
+            .views
+            .start(&self.inner.connections, peer, want)
+            .await
     }
 }
 

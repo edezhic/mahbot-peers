@@ -27,8 +27,8 @@ mod private;
 // The peer layer: the durable peer record and its two levels, the acquaintance
 // ceremony, the connection manager, the binding exchange, the rights, the record of
 // what happened, the messages one machine composes for another, the actions it asks
-// another to run, the whole file it moves to it, and the one reader that tells them
-// apart.
+// another to run, the whole file it moves to it, the frames of a screen it shows it,
+// and the one reader that tells them apart.
 pub mod peer;
 // TLS 1.3 with raw public keys, pinned to the peer's fingerprint.
 mod tls;

@@ -28,12 +28,12 @@ use mahbot_peers::internals::tls::PeerPolicy;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::connection::Managed;
 use super::peer::NOW;
 use super::rights::{label, paired_machines, person, refused, wait_claim};
-use super::support::{io_error, spawn_keeper, within};
+use super::support::{io_error, spawn_keeper};
 
 /// The bytes a fact opens with: the offset of its version byte is this length.
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";

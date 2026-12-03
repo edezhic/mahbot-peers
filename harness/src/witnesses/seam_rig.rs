@@ -18,13 +18,14 @@ use crate::actions::Executions;
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::messages::NOW;
+use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET};
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::connection::closing_peer;
 use super::peer::Shown;
-use super::seam::{binding, person_name};
-use super::support::{io_error, within};
+use super::seam::person_name;
+use super::support::io_error;
 
 /// Opening the machine prunes an attempt whose lifetime passed, with no start-up call.
 pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
@@ -54,7 +55,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         let store = mahbot_peers::internals::peer::RecordStore::open(machine.root.path(), limits)
             .map_err(|error| error.to_string())?;
@@ -92,7 +93,7 @@ pub(crate) fn a_disproved_pair_stops() -> Result<(), String> {
             &left,
             Arc::new(NoFloor),
             executor(),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         let peer_runner = Runner::start(
             &sim,
@@ -100,7 +101,7 @@ pub(crate) fn a_disproved_pair_stops() -> Result<(), String> {
             &peer,
             Arc::new(NoFloor),
             executor(),
-            binding("right-assistant")?,
+            binding(RIGHT_ASSISTANT)?,
         )?;
         left_runner.run();
         peer_runner.run();
@@ -237,7 +238,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
         store
             .record_pairing(&corrupt.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
-        let assistant = Label::new("left-assistant").map_err(|error| error.to_string())?;
+        let assistant = Label::new(LEFT_ASSISTANT).map_err(|error| error.to_string())?;
         let pair = Pair::new(expiring.fingerprint(), &assistant);
         machine
             .rights()?
@@ -255,7 +256,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         runner.run();
         // Let the spawned cadence take its first poll, which registers its thirty-second timer.
@@ -307,7 +308,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         runner.run();
         // Written after the machine opened, so the open is clean and the read meets it.
@@ -356,7 +357,7 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
             &left,
             Arc::new(NoFloor),
             Executions::new(Arc::clone(&runtime)),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         let right_runner = Runner::start(
             &sim,
@@ -364,7 +365,7 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
             &right,
             Arc::new(NoFloor),
             Executions::new(runtime),
-            binding("right-assistant")?,
+            binding(RIGHT_ASSISTANT)?,
         )?;
         left_runner.run();
         right_runner.run();
@@ -464,7 +465,7 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         lock.unlock().map_err(io_error)?;
         let trouble = runner.state().trouble;

@@ -15,9 +15,9 @@ use crate::connect::{
 };
 use crate::link::{AddressTaken, Fault, FaultPlan, Rates};
 use crate::machine::Machine;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
-use super::support::{endpoint_over, io_error, round_trip, server_tls, within};
+use super::support::{endpoint_over, io_error, round_trip, server_tls};
 
 pub(crate) fn endpoint_from_injected_seams() -> Result<(), String> {
     block_on(async {

@@ -3395,6 +3395,280 @@ const CAPABILITIES: &[Capability] = &[
         "library.peer.seam.disproved",
         "a pair every remembered address answered with another machine's key stops with one `Disproved` reason, and the peer runner ends naming it; the wrong key itself is arranged through the rig's one mechanism, so this entry is reached through it",
     ),
+    Capability::witnessed(
+        "library.peer.screen.view",
+        "a view carries the watched machine's whole frames, in the order they were captured, to the viewer's sink, both ends count them, the watched machine's own surface names the peer, the direction, the applied size and pace and the count, and its person is told once when the view starts",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.clamp",
+        "the ask a viewer makes is lowered to the machine's own ceiling and never raised — a frame larger than `MAX_FRAME_BYTES` arrives as `MAX_FRAME_BYTES`, a pace faster than `MIN_INTERVAL` as `MIN_INTERVAL` and one slower than `MAX_INTERVAL` as `MAX_INTERVAL` — and what the watched machine applies is what it asks its own capture supply for",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.gate",
+        "a frame is in flight until the viewer's sink takes it: a sink answering `NotNow` is offered the same frame again while the watched machine captures nothing more, and its acceptance is what lets the next capture happen",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.one_frame",
+        "at most one frame is outstanding per view, so a sink that takes nothing stops the capture rather than costing a backlog",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.no_storage",
+        "a view writes nothing under either machine's root but the watched machine's `audit.log`: no file appears, every other file is byte for byte what it was, and the viewer's own root does not grow at all",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.allowed_entry",
+        "an allowed view is written to the watched machine's log before the first capture — the entry names the pair, `SEE_SCREEN` and the size and pace that were applied — and no such entry exists before the view is asked for",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.refused_no_entry",
+        "a view refused at the right leaves no screen act in the watched machine's log — the rights layer's own refusal is there and nothing the screen layer would have written — and no frame is captured",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.preflight",
+        "a machine whose screen is locked, that has no screen, or that the platform refuses to let capture answers `Locked`, `NoScreen` or `NotPermitted` once the right is there, and leaves no allowed view in the log",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.not_served",
+        "a machine built with no capture supply answers `NotServed` — its own answer, not a rights refusal — and leaves no allowed view",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.not_connected",
+        "a pair with no live connection answers `NotConnected` without spending a millisecond of the simulation's time, so a start fails at once rather than queueing a picture",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.no_sink",
+        "a machine built with no frame sink refuses its own start as `NoSink` before any request reaches the far machine, and the far machine neither captures nor records",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.not_trusted",
+        "a pair whose record the watched machine no longer holds is refused at the authenticate step on a connection that was live when the request was made, and nothing is captured or recorded",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.no_right",
+        "a pair that holds no `SEE_SCREEN` right is refused at the right step, and nothing is captured",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.floor",
+        "a host whose floor refuses the screen answers the floor step after the right is there, leaves no allowed view, captures nothing, and keeps the person's grant live",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.already_running",
+        "a second start for a pair already running a view in that direction is answered `AlreadyRunning`, and the first view is left running",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.starts",
+        "the six starts one peer may make in one `SCREEN_START_WINDOW` are each answered with a running view, and the seventh is refused with a delay inside the window it is measured in",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.capture_failed",
+        "a capture supply that answers `Failed` ends the view as `CaptureFailed`, and both machines' surfaces are emptied of it",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.no_picture",
+        "a supply that answers `NotNow` for ever ends the view as `NoPicture` once `SCREEN_STALL` has passed with nothing carried: the class says no picture was carried, and not why the supply was quiet",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.capture_waiting",
+        "a supply that answers `Waiting` suspends the stall bound: a person being asked for longer than `SCREEN_STALL` keeps the view running, and the frame the prompt finally allows is carried",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.sink_refused",
+        "a sink that refuses a frame ends the view as `SinkRefused`, and the watched machine stops serving it",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.sink_quiet",
+        "a sink that takes nothing for `SCREEN_STALL` ends the view as `SinkQuiet`, and the watched machine captured nothing beyond the one frame still in flight",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.frame_incomplete",
+        "a picture that begins arriving and stops ends the view as `FrameIncomplete` once `SCREEN_STALL` has passed, rather than leaving a half frame in front of every later one",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.silence",
+        "a watched machine whose view answers and then says nothing, on a connection that stays live, ends the view as `Unanswered` at `SCREEN_SILENCE`: the class names the silence the viewer observed, not a cause it inferred",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.dropped",
+        "a dropped connection ends the view as `Dropped`, and the view does not resume: the pair reconnects with nothing running on either machine",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.peer_gone",
+        "the watched machine's half of the stream ending without a word, on a connection that stays live, ends the view as `PeerGone`: the class names the half that went, not the pair",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.ended",
+        "a right granted with a term ends the view as `RightEnded { at }` within the round the watched machine re-reads its own right in, naming the moment the term passed",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.rebound",
+        "a pair the watched machine rebinds to another assistant ends the view as `Rebound` within `TRUST_POLL`",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.direction",
+        "a pair that watches and is watched at once names two views on each machine, one per `Direction`, each at the size and pace the machine on the other side applied, and a stop naming one direction ends that view alone",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.surface",
+        "each machine's person is told of their own `Watched` view starting and ending, with the peer and the pace that was applied",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.no_starve",
+        "while the viewer's sink holds a frame, a message still crosses the pair and is delivered, an action asked of the watched machine runs and answers, a file offered to it arrives whole, and the view is still running: the gate costs a stale picture and never the pair's traffic",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.fault_is_outcome",
+        "a view that ends by a capture failing, and one that ends by its own sink refusing a frame, each leave both peer runners running and the pair carrying messages both ways",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.restart",
+        "a machine restarted over its own root comes back running no view, and nothing dials one after the pair reconnects",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.unauthorised",
+        "with the peer-driven part of the watched machine's log full, the entry an allowed view writes cannot be made: the start answers `Unauthorised`, no frame is captured and no `ScreenAllowed` entry is written",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.silent",
+        "a live connection whose reader is gone answers `Silent` after `SCREEN_START_BUDGET`, and nothing is captured",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.withdrawn",
+        "a person withdrawing the right under a running view ends it as `RightWithdrawn` within `TRUST_POLL` of the withdrawal, without the viewer asking anything",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.stop_by_viewer",
+        "the viewer's own product stopping a view ends it as `Stopped`, empties the watched machine's surface of it, and tells the watched machine's person it ended",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.stop_by_watch",
+        "the watched machine's person stopping a view ends it as `StoppedByWatch` and records one `ScreenStopped`, and leaves the right alone: the pair still holds it and a fresh start runs",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.stop_full_log",
+        "a person's stop of a view is written even when the part of the log a peer may fill is full: the entry lands in the room kept for a person, the view ends as `StoppedByWatch`, and the file stays under its cap",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.stop_nothing",
+        "a stop for a pair with no view of this machine's screen running is answered as nothing to stop, on either machine, rather than as a fault",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.stop_reaches_waiting",
+        "a viewer's own stop reaches the watched machine while its capture supply is answering `Waiting` — a person is being asked — within a second of the stop: the view ends as `Stopped`, the watched machine stops naming it and its person is told once, without waiting for a frame that the prompt may never produce",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.stop_held_frame",
+        "a viewer's own stop taken while its sink holds a frame ends the view at once as `Stopped`, rather than waiting out the sink's stall bound as `SinkQuiet`: the watched machine stops naming the view and its person is told once",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.stop_by_watch_held",
+        "a watched person's stop taken while the viewer's sink holds a frame ends the view as `StoppedByWatch` within `TRUST_POLL`: both machines' surfaces are emptied of it and the watched person is told once",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.withdrawn_held",
+        "a right withdrawn while the viewer's sink holds a frame ends the view as `RightWithdrawn { at }` within `TRUST_POLL` of the withdrawal, naming the moment it was withdrawn",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.oversized_dropped",
+        "a capture larger than the size the watched machine applied is dropped before a byte of it is written: it is never offered to the sink, the view's own frame count stays at zero, and a supply that produces nothing else ends the view as `NoPicture` at `SCREEN_STALL`",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.frame_over_clamp",
+        "the viewer holds the watched machine to the clamp it published: a frame body larger than the size this view applied ends the view as `Unreadable` without the sink being offered it, although the wire's own cap would have allowed the body",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.frame_exact",
+        "a frame of exactly the size the view applied is a whole frame: it reaches the sink and is counted, rather than being taken for one over the clamp",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.frame_empty",
+        "a frame whose body is empty is a whole frame: it reaches the sink as nothing at all and is counted, rather than being taken for a frame that never arrived",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.failed",
+        "a capture supply that panics when it is asked whether it can capture answers `Failed` — the class names the supply that failed, not a screen the machine never said it lacked — and nothing is captured or recorded for it",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.unknown",
+        "a view whose own task is dropped with the machine ends as `Unknown`, the class for a view this layer cannot name the end of, and leaves no view behind on the surface",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.starts_first_bytes",
+        "a start is counted when the request's first bytes arrive: a peer spends one start per request this build cannot decode, and its seventh request is answered `TooManyStarts` while the rest of that request is still missing",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.clamp_held",
+        "the watched machine may lower a size and slow a pace and may raise neither: a peer that answers the largest frame this build allows at its fastest pace is held to the viewer's ask, and `View::applied` reports the ask rather than the peer's claim",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.locked",
+        "a screen that locks after the view's first frame ends the view as `ScreenLocked`, the frame the screen still had having been carried",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.no_screen",
+        "a screen that goes away after the view's first frame ends the view as `ScreenGone`",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.not_permitted",
+        "a platform permission withdrawn after the view's first frame ends the view as `NotPermitted`",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.pair_gone",
+        "the watched machine's record for the viewer removed under a running view ends it as `PairGone` within `TRUST_POLL`, as a decision the view reports rather than a dropped connection",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.unauthorised_reading",
+        "a record that is no longer a record under a running view ends it as `Unauthorised` within `TRUST_POLL`: the watched machine cannot read the file that authorises the view and says so rather than guessing either way",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.two_viewers",
+        "two peers watching one machine at once are two views on the watched machine, one per peer and both `Watched`; both sinks carry a frame, and the watched machine's supply captured at least as many frames as the two sinks took together",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.unreadable",
+        "an answer this build cannot read — a status no build writes, a magic no build writes, or the watched machine answering that it could not read the request — is `Unreadable`, the class the viewer words itself rather than a guess and never silence",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.slow_sink_round",
+        "a viewer whose sink holds each frame just under the round cannot stretch the watched machine's re-read of the right: a withdrawal taken while a frame is held ends the view within one round of the last re-check, and the watched machine's surface and the person's notice keep the same round",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.callback_panic",
+        "a product callback that panics — the viewer's sink or the watched machine's capture supply — is an outcome and not a decision: the view ends with its own class, neither machine keeps a phantom view in `running()`, and a later start for the same pair runs",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.panicking_watcher",
+        "a watched machine's `Watcher` that panics on every call is a notice and not a decision: the view runs on and its frames reach the sink, a person's stop still ends it, and the pair's runner is still there",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.unsent",
+        "a viewer whose acknowledgement the stream will not take ends the view as `Unsent` — the class for this machine's own failed write, not the far side going away — after its sink took the frame that was waiting for it",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.unreadable_wherever",
+        "a word this build cannot read is `Unreadable` wherever it arrives: at the top of the loop, and while the viewer is listening past an acknowledgement it could not write — one fact, one class",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.reset_ends_watched",
+        "a viewer that ends a view by resetting its half, as the library's own viewer does when its acknowledgement cannot be written, ends the watched machine's view at once: its person is told once and its surface stops naming it, without waiting out the stall bound",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.not_connected_mid_ask",
+        "a start whose connection goes before any of the answer arrived is `NotConnected`, not `Silent`: the pair's own fact outranks the silence the start would otherwise name",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.unreadable_answer",
+        "a start whose answer began arriving and stopped because the connection went is `Unreadable`, not `NotConnected`: the start path applies the precedence the running path does, and what arrived outranks what closed behind it",
+    ),
+    Capability::witnessed(
+        "library.peer.screen.word_incomplete",
+        "a word that begins arriving and stops ends the view as `FrameIncomplete`, not `PeerGone`, wherever it is read — at the top of the loop, and behind a picture whose acknowledgement this machine could not write: the class covers a half that went in the middle of a word, and `PeerGone` is left for a half that went with no word on it at all",
+    ),
+    Capability::unproducible(
+        "library.peer.screen.watcher_order",
+        "a `Watcher`'s `ended` can arrive before its `started` for one view: a stop taken between the view being listed by `Views::running` and its start being announced ends the view first, and the two notices are one view that is over",
+        "which notice comes first is the scheduler's, and every case in this rig is deterministic by construction — a fault is clean, seeded, scripted or a latency, and a trace replays to itself — so a case that asserted the order would fail on a passing implementation. The registration and the start notice are one uninterrupted step on the rig's current-thread runtime, so the window is not even reachable there",
+        "on a multi-threaded runtime, poll `Views::running()` on one thread and call `Views::stop(peer, person)` as soon as a new view is listed, then read what the `Watcher` was told: `ended` arrives before `started`, for the one view",
+    ),
 ];
 
 /// The first `<placeholder>` in a procedure.

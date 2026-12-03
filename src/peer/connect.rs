@@ -447,13 +447,13 @@ struct Watch {
     /// The frames the exchange wrote, once it has finished; `None` while it is still
     /// in flight.
     exchanged: Mutex<Option<Frames>>,
-    /// How many messages, actions or transfers this connection has carried an accepted
-    /// answer for, or a byte of.
+    /// How many messages, actions, transfers or views this connection has carried an accepted
+    /// answer for, or a byte or a frame of.
     taken: AtomicU64,
-    /// The frames up to the end of the last offer, action or transfer round; `None` before
+    /// The frames up to the end of the last offer, action, transfer or view round; `None` before
     /// one ran.
     quiet: Mutex<Option<Frames>>,
-    /// How many offer, action or transfer rounds are in flight now.
+    /// How many offer, action, transfer or view rounds are in flight now.
     rounds: AtomicU32,
     /// The last sign of life the peer gave, sampled by the manager's own reader.
     life: Mutex<Life>,
@@ -577,13 +577,13 @@ impl Frames {
     }
 }
 
-/// One pair's live connection, as the message, action and transfer layers use it.
+/// One pair's live connection, as the message, action, transfer and screen layers use it.
 ///
 /// Cheap to clone: the connection is a handle and the watch is shared with the keeper, so
 /// what the layers above report — a round begun or ended, a request accepted, a transfer that
-/// moved a byte — is what the keeper judges the connection by. An offer, an action request or
-/// a transfer attempt in flight and one that finished are not the pair's traffic; an accepted
-/// answer always is.
+/// moved a byte, a view that moved a frame — is what the keeper judges the connection by. An
+/// offer, an action request, a transfer attempt or a view in flight and one that finished are not
+/// the pair's traffic; an accepted answer always is.
 #[derive(Clone)]
 pub struct Traffic {
     connection: Connection,
@@ -627,9 +627,9 @@ impl Traffic {
 
     /// Whether the binding exchange has finished on this connection.
     ///
-    /// The exchange owns the first stream a kept connection carries, so a message or an
-    /// action is never offered before it: a receiver would take the exchange's stream for a
-    /// request.
+    /// The exchange owns the first stream a kept connection carries, so a message, an action, a
+    /// transfer or a view is never offered before it: a receiver would take the exchange's stream
+    /// for a request.
     #[must_use]
     pub fn exchange_done(&self) -> bool {
         self.watch.exchange_done()
@@ -637,7 +637,7 @@ impl Traffic {
 
     /// How many answers this connection has carried that the peer accepted: a message it took,
     /// an action it ran, ran with a result too large to carry, or answered as already
-    /// executed, or a transfer that moved a byte.
+    /// executed, a transfer that moved a byte, or a view that moved a frame.
     ///
     /// The keeper reads the same counter, beside the in-flight rounds, to tell a lost live pair
     /// from a dial that carried nothing. Hidden from the documented API: it exists for the
@@ -648,8 +648,8 @@ impl Traffic {
         self.watch.taken.load(Ordering::SeqCst)
     }
 
-    /// How many offers, action requests or transfer attempts are in flight on this connection
-    /// now.
+    /// How many offers, action requests, transfer attempts or views are in flight on this
+    /// connection now.
     ///
     /// Hidden for the reason [`Self::taken`] is.
     #[doc(hidden)]
@@ -658,7 +658,7 @@ impl Traffic {
         self.watch.rounds.load(Ordering::SeqCst)
     }
 
-    /// Mark one offer, action request or transfer attempt as started, until the guard is
+    /// Mark one offer, action request, transfer attempt or view as started, until the guard is
     /// dropped.
     ///
     /// Until then the connection is not judged by its frames: a request in flight is this
@@ -670,16 +670,16 @@ impl Traffic {
         Round { traffic: self }
     }
 
-    /// Record that the peer accepted a message offer or an action request, or that a transfer
-    /// moved a byte, over this connection.
+    /// Record that the peer accepted a message offer or an action request, that a transfer moved a
+    /// byte, or that a frame of a screen moved, over this connection.
     ///
     /// The layers agree on what counts: a message the peer took, or an action it ran, ran with
     /// a result too large to carry, or answered as already executed, or a transfer that moved
-    /// at least one byte of the file. A message's repeat is not counted here because its take
-    /// was; an action's repeat is, because its journal proves the receiver accepted the
-    /// operation before; a transfer that was answered `Resume` and then moved nothing is not,
-    /// because a resume is the receiver's answer and not its use. Every other answer —
-    /// refused, not ready, slow down, memory full, not recorded, busy, unsupported,
+    /// at least one byte of the file, or a view that moved a frame. A message's repeat is not
+    /// counted here because its take was; an action's repeat is, because its journal proves the
+    /// receiver accepted the operation before; a transfer that was answered `Resume` and then moved
+    /// nothing is not, because a resume is the receiver's answer and not its use. Every other
+    /// answer — refused, not ready, slow down, memory full, not recorded, busy, unsupported,
     /// unreadable — means the peer took nothing, so a connection that drops after one is not
     /// counted as a link failure.
     pub(crate) fn took(&self) {
@@ -701,7 +701,7 @@ impl Traffic {
     }
 }
 
-/// One offer, action request or transfer attempt in flight, ended when it is dropped however
+/// One offer, action request, transfer attempt or view in flight, ended when it is dropped however
 /// the round ends.
 pub(crate) struct Round<'a> {
     traffic: &'a Traffic,
@@ -1259,8 +1259,8 @@ impl Connections {
         self.current(peer).map(|(_, started_by)| started_by)
     }
 
-    /// The pair's live connection as the message, action and transfer layers use it, or `None`
-    /// when the pair has no live connection.
+    /// The pair's live connection as the message, action, transfer and screen layers use it, or
+    /// `None` when the pair has no live connection.
     ///
     /// A closed connection is not one; see [`Self::live`]. The handle shares the
     /// manager's own measurement of the connection, so what the layers above report back —
@@ -3491,7 +3491,8 @@ pub(crate) fn presented(connection: &Connection) -> Option<Fingerprint> {
 
 /// Whether a connection carried anything the pair used: one QUIC datagram or stream
 /// frame either way, beyond what the connection had when it was adopted, less the
-/// stream frames the binding exchange wrote and those of the last offer or action round.
+/// stream frames the binding exchange wrote and those of the last offer, action, transfer
+/// or view round.
 ///
 /// Keep-alives, handshake frames and acknowledgements are not traffic, so they do
 /// not turn a peer that drops a fresh connection into a link failure. Neither is the
@@ -3503,16 +3504,19 @@ pub(crate) fn presented(connection: &Connection) -> Option<Fingerprint> {
 /// and not only the handshake: traffic the pair sends inside it is discounted too,
 /// which is the price of the bound.
 ///
-/// The message, action and transfer layers are measured the same way and for the same
+/// The message, action, transfer and screen layers are measured the same way and for the same
 /// reason: a request in flight is this machine's own act, and one that finished is measured
 /// back to where the frames stood when the round ended, so neither counts as the pair's use.
 /// A request the peer *accepted* is different — the peer acted on it, which is the pair being
 /// alive — so it counts however the frames are read. An answer that took nothing does not
 /// count: see [`Traffic::took`]. A transfer is the same measurement one step later: it counts
-/// once a byte has moved, and a refusal, an unreadable frame or a failure before the first
-/// byte does not. The receiving half is not measured at all: a stream the peer opened is the
-/// peer acting, and answering it is the pair being used, so only this machine's own rounds are
-/// discounted.
+/// once a byte has moved, and a refusal, an unreadable frame or a failure before the first byte
+/// does not. A view is a transfer's measurement for as long as it runs: the machine that serves it
+/// counts a frame once its header is written, and the machine that watches counts one its sink has
+/// taken, so a picture dropped before a byte of it was written counts for neither. A round's
+/// watermark is what the connection's frame counters added since it was adopted by the time the
+/// round ended, both directions, so a stream the peer opened while the round ran is discounted with
+/// this machine's own.
 fn carried(connection: &Connection, watch: &Watch) -> bool {
     if watch.taken.load(Ordering::SeqCst) > 0 {
         return true;

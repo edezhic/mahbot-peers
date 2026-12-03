@@ -20,10 +20,10 @@ use mahbot_peers::internals::peer::{
 
 use crate::clock::block_on;
 use crate::machine::Machine;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::peer::NOW;
-use super::support::{field, io_error, main_binding, pair, within};
+use super::support::{field, io_error, main_binding, pair};
 
 /// The assistant a case declares. The product's guest declaration changes no decision
 /// the crate makes, so the crate keeps the name alone; see `peer::access::Binding`.

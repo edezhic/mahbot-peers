@@ -22,13 +22,12 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::connect::TrustSet;
 use crate::machine::Machine;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
     BUDGET, carries, counted_dial, io_error, keep_findable, pair, round_trip, socket, spawn_keeper,
-    within,
 };
 
 /// A machine's manager, its endpoint and the accept loop the case spawned.

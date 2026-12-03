@@ -372,4 +372,55 @@ pub mod peer {
             transfers.send(connections, endpoint, peer, offering)
         }
     }
+
+    /// The screen layer's constructor and its viewer's verb, over a root the rig owns.
+    pub mod screen {
+        use std::sync::Arc;
+
+        use quinn::Runtime;
+
+        use crate::peer::audit::AuditLog;
+        use crate::peer::moment::Moment;
+        use crate::peer::record::RecordStore;
+        use crate::peer::rights::Floor;
+        use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
+
+        /// The screen layer over `records` and `audit`.
+        #[must_use]
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "the rig wires one supply per product surface, as the machine runner does"
+        )]
+        pub fn open(
+            records: RecordStore,
+            audit: AuditLog,
+            floor: Arc<dyn Floor + Send + Sync>,
+            moment: Arc<dyn Moment + Send + Sync>,
+            capture: Option<Arc<dyn Capture + Send + Sync>>,
+            frames: Option<Arc<dyn Frames + Send + Sync>>,
+            watcher: Option<Arc<dyn Watcher + Send + Sync>>,
+            runtime: Arc<dyn Runtime>,
+        ) -> Views {
+            Views::open(
+                records, audit, floor, moment, capture, frames, watcher, runtime,
+            )
+        }
+
+        /// Start one view of `peer`'s screen, exactly as the machine runner's verb does.
+        ///
+        /// The method takes the connection manager a product cannot name, so the product's
+        /// spelling is `Machine::view` and this is the rig's.
+        ///
+        /// # Errors
+        ///
+        /// Any [`crate::peer::screen::ViewRefusal`].
+        pub async fn start(
+            views: &Arc<Views>,
+            connections: &Arc<crate::peer::connect::Connections>,
+            peer: &crate::identity::Fingerprint,
+            want: Want,
+        ) -> Result<View, ViewRefusal> {
+            views.start(connections, peer, want).await
+        }
+    }
 }

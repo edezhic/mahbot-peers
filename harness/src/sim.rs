@@ -9,8 +9,10 @@
 //! The endpoints it hands out are driven by tasks on that runtime, so a case
 //! keeps its whole simulation inside one `block_on`.
 
+use std::future::Future;
 use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 
 use ring::rand::SecureRandom;
 use tempfile::TempDir;
@@ -145,4 +147,20 @@ impl Sim {
     pub fn live_roots(&self) -> usize {
         std::fs::read_dir(self.dir.path()).map_or(0, Iterator::count)
     }
+}
+
+/// Drive the simulation until `future` resolves, and fail the case when it does not: the bound a
+/// case keeps on an await that may never resolve.
+///
+/// It lives here because it drives this simulation's clock, and both a case and the rig's own
+/// pairing steps need it.
+pub(crate) async fn within<F: Future>(
+    sim: &Sim,
+    budget: Duration,
+    future: F,
+) -> Result<F::Output, String> {
+    sim.clock()
+        .drive(budget, future)
+        .await
+        .ok_or_else(|| format!("no answer within {budget:?} of virtual time"))
 }

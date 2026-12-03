@@ -2,24 +2,25 @@
 //!
 //! # What it holds
 //!
-//! Every grant, every refusal, every ending, every withdrawal, every return, the
-//! clearing of a pairing attempt lock, and — at the message, action and transfer layers —
-//! every message a receiver refused, every queue that was dropped, every action recorded
-//! before it ran and every transfer authorised before its first byte: what was decided,
-//! under whose rights, and when. The moment is the caller's, like every other moment this
-//! crate records. A message's body, an action's body and a file's bytes are never here: the
-//! entry names the envelope, the operation or the transfer's name, so the log says what
-//! happened without keeping what was said, what was asked or what was moved.
+//! Every act [`Act`] names, with the moment it happened and, where the act has one, the right it
+//! was decided under. The moment is the caller's, like every other moment this crate records. A
+//! message's body, an action's body, a file's bytes and a screen's frames are never here: an
+//! entry names the envelope, the operation, the transfer's name or the view's size and pace, so
+//! the log says what happened without keeping what was said, what was asked, what was moved or
+//! what was shown.
 //!
 //! # Why append-only
 //!
 //! An entry is never rewritten, and each one is written before the act it describes takes
 //! effect: a crash may leave an entry for an act that did not happen, and never an act nobody
-//! recorded. For a person's act the records' lock is taken first, so an act that cannot have the
-//! lock is refused before its entry; for the work a peer causes — an execution, a transfer, a
-//! message leaving — the entry is the authorisation, written before the work it allows.
-//! Rewriting the file would lose all of that: a whole-file publish can lose a concurrent
-//! writer's entry, and the record's own merge rules are for facts that only ever grow.
+//! recorded. For a person's act that changes a record the records' lock is taken first, so an act
+//! that cannot have the lock is refused before its entry; for the work a peer causes — an
+//! execution, a transfer, a view, a message leaving — the entry is the authorisation, written
+//! before the work it allows. There is one exception, and it is deliberate: a person stopping a
+//! view of their own screen is recorded after the stop, because the person's ability to stop being
+//! watched outranks the log — a stop whose entry cannot be written still ends the view. Rewriting
+//! the file would lose all of that: a whole-file publish can lose a concurrent writer's entry, and
+//! the record's own merge rules are for facts that only ever grow.
 //!
 //! # The bytes
 //!
@@ -66,18 +67,16 @@
 //!
 //! The log is not compacted or rotated. It holds at most [`MAX_FILE_BYTES`], and a file
 //! past it is refused rather than read into memory. Within it, the bytes above
-//! [`RESERVED_FOR_PERSON_BYTES`] below the cap are kept for a person's acts. The entries a
-//! peer causes by asking — a refusal, a refused write, the ending a question notices, a
-//! message a receiver refuses, an action a receiver executes and a transfer a receiver
-//! authorises — are not written once they would reach into that reserve, while a grant, a
-//! withdrawal, a trust withdrawal, a return and an attempt-lock clearing still are. So a
-//! peer cannot fill the log and take away the acts that stop it, and a refusal that cannot
-//! be written is still answered: nothing changes when a question is refused, so the answer
-//! does not depend on the entry. An ending that cannot be written leaves its row unmarked
-//! and refuses all the same — the term passed, and the row's own `expires_at` names it.
-//! Nothing frees that room: the log is never compacted, so the part a peer may fill only
-//! shrinks, and an ending or refusal skipped for want of room stays unrecorded. A product
-//! at the cap must decide what to keep before a person's own acts fill the reserve.
+//! [`RESERVED_FOR_PERSON_BYTES`] below the cap are kept for a person's acts: the acts
+//! `Act::is_peer_driven` names are not written once they would reach into that reserve, and
+//! every other act — a person's — still is. So a peer cannot fill the log and take away the
+//! acts that stop it, and a refusal that cannot be written is still answered: nothing changes
+//! when a question is refused, so the answer does not depend on the entry. An ending that
+//! cannot be written leaves its row unmarked and refuses all the same — the term passed, and
+//! the row's own `expires_at` names it. Nothing frees that room: the log is never compacted, so
+//! the part a peer may fill only shrinks, and an ending or refusal skipped for want of room
+//! stays unrecorded. A product at the cap must decide what to keep before a person's own acts
+//! fill the reserve.
 //!
 //! A read is not a repair. `AuditLog::open` and every append cut a torn tail before
 //! they judge the cap, because they hold the file for writing; [`AuditLog::entries`]
@@ -90,6 +89,7 @@ use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
@@ -121,10 +121,9 @@ pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// The bytes below [`MAX_FILE_BYTES`] that the entries a peer can cause may not use.
 ///
 /// A peer causes an entry by asking, and it can ask again and again, so the acts
-/// `Act::is_peer_driven` names stop here, while a person's own acts — a grant, a withdrawal,
-/// a trust withdrawal, a return, an attempt-lock clearing — may use the whole file. One
-/// mebibyte is thousands of acts: far more than a person performs, and small enough that the
-/// volume a peer can write is bounded.
+/// `Act::is_peer_driven` names stop here, while a person's own acts may use the whole file.
+/// One mebibyte is thousands of acts: far more than a person performs, and small enough that
+/// the volume a peer can write is bounded.
 pub const RESERVED_FOR_PERSON_BYTES: u64 = 1024 * 1024;
 
 /// The most bytes of a floor's reason the log keeps.
@@ -155,6 +154,8 @@ mod code {
     pub const MESSAGES_DROPPED: u8 = 10;
     pub const ACTION_EXECUTED: u8 = 11;
     pub const TRANSFER_ALLOWED: u8 = 12;
+    pub const SCREEN_ALLOWED: u8 = 13;
+    pub const SCREEN_STOPPED: u8 = 14;
 }
 
 /// The act body's field tags.
@@ -181,6 +182,8 @@ mod field_tag {
     pub const TRANSFER_NAME: u8 = 0x14;
     pub const TRANSFER_LENGTH: u8 = 0x15;
     pub const TRANSFER_DIGEST: u8 = 0x16;
+    pub const SCREEN_BYTES: u8 = 0x17;
+    pub const SCREEN_EVERY: u8 = 0x18;
 }
 
 /// The entry body's field tags.
@@ -301,6 +304,38 @@ pub enum Act {
         /// The right's term, when it had one.
         expires_at: Option<Timestamp>,
     },
+    /// A view of this machine's screen was allowed, naming the permission, the size and the pace
+    /// the watched machine applied, and the right it ran under. It never carries a frame: what a
+    /// screen showed is the product's, and the crate has none of it.
+    ///
+    /// The entry is written before the first capture, as every entry that authorises work is: a
+    /// machine with the right and no screen leaves no "allowed" entry, and no screen is captured
+    /// before the act is recorded. It is peer-driven, so a peer that keeps asking for views stops
+    /// at the log's part for peer-driven acts; an authorisation that finds no room there is not
+    /// written, and the view is refused as unauthorised.
+    ScreenAllowed {
+        pair: Pair,
+        capability: Capability,
+        /// The most bytes one frame may have, as the watched machine applied it.
+        bytes: u32,
+        /// How often a frame is captured, as the watched machine applied it.
+        every: Duration,
+        /// Who issued the right the view was allowed under.
+        issuer: Issuer,
+        /// The right's term, when it had one.
+        expires_at: Option<Timestamp>,
+    },
+    /// A person stopped a view of this machine's screen.
+    ///
+    /// It is the one entry a person's act writes after the act it describes rather than before:
+    /// the person's ability to stop being watched outranks the log, so a stop whose entry cannot
+    /// be written still ends the view. What it records is that a person stopped a view they found
+    /// running, so it is written even when another cause ended the view in the same instant.
+    ScreenStopped {
+        pair: Pair,
+        /// The person who stopped it.
+        by: PersonName,
+    },
     /// An act a newer build wrote: kept so nothing hides, never acted on.
     Unrecognised { code: u8 },
 }
@@ -357,12 +392,14 @@ impl Act {
     /// Whether a question or a peer's write can cause this act.
     ///
     /// A refused question, a refused write, an ending a question notices, a message a receiver
-    /// refuses, an action a receiver executes and a transfer a receiver authorises are the acts a
-    /// peer causes by asking: none of them changes a right, and a peer that keeps asking can cause
-    /// another one each time — an ending that cannot be marked on the row is noticed again by the
-    /// next question, a peer that keeps sending actions causes an execution entry for each one it
-    /// is allowed, and one that keeps offering files causes an authorisation entry for each
-    /// transfer it is allowed to start.
+    /// refuses, an action a receiver executes, a transfer a receiver authorises and a view of this
+    /// machine's screen allowed are the acts a peer causes by asking: none of them changes a
+    /// right, and a peer that keeps asking can cause another one each time — an ending that cannot
+    /// be marked on the row is noticed again by the next question, a peer that keeps sending
+    /// actions causes an execution entry for each one it is allowed, one that keeps offering files
+    /// causes an authorisation entry for each transfer it is allowed to start, and one that keeps
+    /// asking for a view causes an allowed-view entry for each start its right and the screen's own
+    /// start limit allow.
     /// Every other act is a person's, or the default's at a pair's coming-into-being, and is
     /// bounded by what the record holds. Only these stop at [`RESERVED_FOR_PERSON_BYTES`]. A
     /// drop is not among them: every drop is this machine's own — a sweep, or a withdrawal a
@@ -377,6 +414,7 @@ impl Act {
                 | Self::MessageRefused { .. }
                 | Self::ActionExecuted { .. }
                 | Self::TransferAllowed { .. }
+                | Self::ScreenAllowed { .. }
         )
     }
 }
@@ -895,6 +933,8 @@ struct Fields {
     transfer_name: Option<Vec<u8>>,
     transfer_length: Option<u64>,
     transfer_digest: Option<[u8; 32]>,
+    screen_bytes: Option<u32>,
+    screen_every: Option<u32>,
 }
 
 impl Fields {
@@ -953,10 +993,7 @@ impl Fields {
                     });
                 }
                 field_tag::REMOVED => {
-                    let bytes: [u8; 4] = body
-                        .try_into()
-                        .map_err(|_| field_detail(tag, "is not four bytes"))?;
-                    fields.removed = Some(u32::from_be_bytes(bytes) as usize);
+                    fields.removed = Some(read_u32(tag, body)? as usize);
                 }
                 field_tag::REMOTE => fields.remote = Some(read_peer(tag, body)?),
                 field_tag::WRITE_REFUSAL => {
@@ -987,6 +1024,8 @@ impl Fields {
                             .map_err(|_| field_detail(tag, "is not a 32-byte digest"))?,
                     );
                 }
+                field_tag::SCREEN_BYTES => fields.screen_bytes = Some(read_u32(tag, body)?),
+                field_tag::SCREEN_EVERY => fields.screen_every = Some(read_u32(tag, body)?),
                 // An act field a newer build wrote: read past it, keep the rest.
                 _ => {}
             }
@@ -1049,6 +1088,13 @@ fn read_moment(tag: u8, body: &[u8]) -> Result<Timestamp, String> {
     Ok(Timestamp::from_unix_seconds(
         tlv::u64_of(tag, body).map_err(field_error)?,
     ))
+}
+
+fn read_u32(tag: u8, body: &[u8]) -> Result<u32, String> {
+    let bytes: [u8; 4] = body
+        .try_into()
+        .map_err(|_| field_detail(tag, "is not four bytes"))?;
+    Ok(u32::from_be_bytes(bytes))
 }
 
 /// A `DROPPED` field: 24-byte records of a count and an identifier.
@@ -1212,9 +1258,58 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
                 *expires_at,
             )?;
         }
+        Act::ScreenAllowed {
+            pair,
+            capability,
+            bytes: frame_bytes,
+            every,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::SCREEN_ALLOWED);
+            put_screen_allowed(
+                &mut bytes,
+                pair,
+                *capability,
+                (*frame_bytes, *every),
+                issuer,
+                *expires_at,
+            )?;
+        }
+        Act::ScreenStopped { pair, by } => {
+            bytes.push(code::SCREEN_STOPPED);
+            put_pair(&mut bytes, pair)?;
+            put_person(&mut bytes, by)?;
+        }
         Act::Unrecognised { code } => bytes.push(*code),
     }
     Ok(bytes)
+}
+
+/// Append an allowed view: the pair and capability, the applied size and pace, the issuer and the
+/// term.
+fn put_screen_allowed(
+    act: &mut Vec<u8>,
+    pair: &Pair,
+    capability: Capability,
+    applied: (u32, Duration),
+    issuer: &Issuer,
+    expires_at: Option<Timestamp>,
+) -> Result<(), String> {
+    let (bytes, every) = applied;
+    put_capability(act, pair, capability)?;
+    put_field(act, field_tag::SCREEN_BYTES, &bytes.to_be_bytes())?;
+    let every = u32::try_from(every.as_millis()).map_err(|_| "a view's pace is bounded")?;
+    put_field(act, field_tag::SCREEN_EVERY, &every.to_be_bytes())?;
+    put_issuer(act, issuer)?;
+    if let Some(expires_at) = expires_at {
+        put_field(
+            act,
+            field_tag::EXPIRY,
+            &expires_at.unix_seconds().to_be_bytes(),
+        )?;
+    }
+    Ok(())
 }
 
 /// Append a grant: the pair and capability, the issuer, the term and the kind.
@@ -1460,7 +1555,7 @@ fn decode_act(body: &[u8]) -> Result<Act, String> {
     if code == 0 {
         return Err("the act code is zero".to_owned());
     }
-    if !(code::GRANTED..=code::TRANSFER_ALLOWED).contains(&code) {
+    if !(code::GRANTED..=code::SCREEN_STOPPED).contains(&code) {
         return Ok(Act::Unrecognised { code });
     }
     // A code this build knows but whose fields it cannot read is a newer build's
@@ -1588,6 +1683,20 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
                 .ok_or("the transfer names no issuer")?,
             expires_at: fields.expiry,
         }),
+        code::SCREEN_ALLOWED => Ok(Act::ScreenAllowed {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            bytes: fields.screen_bytes.ok_or("the view names no size")?,
+            every: Duration::from_millis(u64::from(
+                fields.screen_every.ok_or("the view names no pace")?,
+            )),
+            issuer: fields.issuer.clone().ok_or("the view names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::SCREEN_STOPPED => Ok(Act::ScreenStopped {
+            pair: fields.pair()?,
+            by: fields.person()?,
+        }),
         _ => Ok(Act::Unrecognised { code }),
     }
 }
@@ -1613,9 +1722,9 @@ pub enum AuditError {
     TooLarge { path: PathBuf, bytes: u64, cap: u64 },
     /// The entry would use bytes the log keeps for a person's acts.
     ///
-    /// Only an entry a peer causes by asking — the acts the module docs enumerate — is refused
-    /// this way, and nothing a peer asks changes anything, so a caller that only answers a
-    /// question may carry on without the entry.
+    /// Only an entry `Act::is_peer_driven` names is refused this way, and nothing a peer asks
+    /// changes anything, so a caller that only answers a question may carry on without the
+    /// entry.
     NoRoom { path: PathBuf, kept: u64 },
 }
 

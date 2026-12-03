@@ -13,9 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Account, ActionAnswer, ActionId, ActionKind, Authority, Binding, Capability, Instance, Label,
-    Link, MessageError, NoFloor, Opening, Outcome, Pair, PersonName, Recovery, Refusal,
-    Registration, TransferName, TransferState,
+    ActionAnswer, ActionId, ActionKind, Authority, Capability, Label, Link, MessageError, NoFloor,
+    Opening, Outcome, Pair, PersonName, Recovery, Refusal, Registration, TransferName,
+    TransferState,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Comparison, Person};
@@ -26,25 +26,15 @@ use crate::clock::block_on;
 use crate::link::{FaultPlan, Rates};
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
+use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET};
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 use crate::transfers::{Generated, Store};
 
 use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
-use super::support::{io_error, within};
-
-/// The machine's own connection-level fact: the account, instance and assistant the product
-/// names for this machine.
-pub(super) fn binding(assistant: &str) -> Result<Binding, String> {
-    Ok(Binding::new(
-        Account::new("harness-account").map_err(|error| error.to_string())?,
-        Instance::new("harness-instance").map_err(|error| error.to_string())?,
-        Label::new(assistant).map_err(|error| error.to_string())?,
-        NOW,
-    ))
-}
+use super::support::io_error;
 
 /// Two machines a person pairs through the seam, each with its machine runner.
 struct SeamPair {
@@ -85,25 +75,15 @@ impl SeamPair {
 
     /// Run the comparison on both machines and require both to accept it.
     async fn ceremony(&self) -> Result<(), String> {
-        let (left_outcome, right_outcome) = within(&self.sim, SEAM_BUDGET, async {
-            tokio::join!(
-                self.left_runner.machine.pair(
-                    Opening::Initiate(self.right.fingerprint()),
-                    Shown::accepting()
-                ),
-                self.right_runner
-                    .machine
-                    .pair(Opening::Respond, Shown::accepting()),
-            )
-        })
-        .await?;
-        if !matches!(left_outcome, Ok(Outcome::Paired { .. })) {
-            return Err(format!("the initiator did not pair: {left_outcome:?}"));
-        }
-        if !matches!(right_outcome, Ok(Outcome::Paired { .. })) {
-            return Err(format!("the responder did not pair: {right_outcome:?}"));
-        }
-        Ok(())
+        pairing::ceremony(
+            &self.sim,
+            &self.left_runner,
+            &self.right_runner,
+            &self.right,
+            Shown::accepting(),
+            Shown::accepting(),
+        )
+        .await
     }
 
     /// Two machines with their runners, registered with the beacon, and no ceremony run: the
@@ -116,81 +96,41 @@ impl SeamPair {
         source: Option<Arc<dyn mahbot_peers::peer::Source + Send + Sync>>,
         sink: Option<Arc<dyn mahbot_peers::peer::Sink + Send + Sync>>,
     ) -> Result<Self, String> {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let left = sim.machine().map_err(io_error)?;
-        let right = sim.machine().map_err(io_error)?;
-        let runtime = sim.clock().runtime();
-        let executions = Executions::new(Arc::clone(&runtime));
+        let scaffold = pairing::scaffold()?;
         let right_deliveries = Collected::new();
-        let left_runner = Runner::start_with(
-            &sim,
-            Some(&beacon),
-            &left,
-            crate::runner::Supplies {
-                floor: Arc::new(NoFloor),
-                deliveries: Collected::new(),
-                executor: Arc::clone(&executions)
-                    as Arc<dyn mahbot_peers::peer::Executor + Send + Sync>,
-                source: source.clone(),
-                sink: None,
-                binding: binding("left-assistant")?,
-            },
-        )?;
-        let right_runner = Runner::start_with(
-            &sim,
-            Some(&beacon),
-            &right,
-            crate::runner::Supplies {
-                floor: Arc::new(NoFloor),
-                deliveries: Arc::clone(&right_deliveries)
-                    as Arc<dyn mahbot_peers::peer::Deliveries + Send + Sync>,
-                executor: Arc::clone(&executions)
-                    as Arc<dyn mahbot_peers::peer::Executor + Send + Sync>,
-                source: None,
-                sink,
-                binding: binding("right-assistant")?,
-            },
-        )?;
-        left_runner.run();
-        right_runner.run();
-        within(&sim, SEAM_BUDGET, async {
-            loop {
-                if left_runner.state().registration == Some(Registration::Registered)
-                    && right_runner.state().registration == Some(Registration::Registered)
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+        let left = crate::runner::Supplies {
+            source,
+            ..Default::default()
+        };
+        let right = crate::runner::Supplies {
+            deliveries: Arc::clone(&right_deliveries)
+                as Arc<dyn mahbot_peers::peer::Deliveries + Send + Sync>,
+            sink,
+            ..Default::default()
+        };
+        let (left_runner, right_runner) = pairing::runners(&scaffold, left, right)?;
+        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
         Ok(Self {
-            sim,
-            _beacon: beacon,
-            left,
-            right,
+            sim: scaffold.sim,
+            _beacon: scaffold.beacon,
+            left: scaffold.left,
+            right: scaffold.right,
             left_runner,
             right_runner,
-            executions,
+            executions: scaffold.executions,
             right_deliveries,
         })
     }
 
     async fn connected(&self) -> Result<(), String> {
-        within(&self.sim, SEAM_BUDGET, async {
-            loop {
-                let left = self.left_runner.peer_state(&self.right);
-                let right = self.right_runner.peer_state(&self.left);
-                if left.is_some_and(|state| state.link == Link::Up)
-                    && right.is_some_and(|state| state.link == Link::Up)
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?
+        pairing::connected(
+            &self.sim,
+            &self.left_runner,
+            &self.right_runner,
+            &self.left,
+            &self.right,
+        )
+        .await
     }
 
     /// The pair the receiving machine's rights are for: the sender and the receiver's own
@@ -198,7 +138,7 @@ impl SeamPair {
     fn receiving_pair(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.left.fingerprint(),
-            &Label::new("right-assistant").map_err(|error| error.to_string())?,
+            &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
         ))
     }
 
@@ -206,7 +146,7 @@ impl SeamPair {
     fn sending_pair(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.right.fingerprint(),
-            &Label::new("left-assistant").map_err(|error| error.to_string())?,
+            &Label::new(LEFT_ASSISTANT).map_err(|error| error.to_string())?,
         ))
     }
 }
@@ -718,7 +658,7 @@ pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
             .iter()
             .find(|peer| peer.peer == pair.right.fingerprint())
             .and_then(|peer| peer.assistant.clone());
-        if bound.as_ref().map(Label::as_str) != Some("left-assistant") {
+        if bound.as_ref().map(Label::as_str) != Some(LEFT_ASSISTANT) {
             return Err(format!(
                 "the state names the assistant {bound:?}, not the machine's own"
             ));
@@ -757,7 +697,7 @@ pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
         if !state
             .rights
             .iter()
-            .any(|right| right.assistant().as_str() == "left-assistant")
+            .any(|right| right.assistant().as_str() == LEFT_ASSISTANT)
         {
             return Err("the state's rights name another assistant".to_owned());
         }
@@ -1445,7 +1385,7 @@ pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         runner.run();
         wait_registered(&sim, &runner).await?;
@@ -1481,7 +1421,7 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         runner.run();
         wait_registered(&sim, &runner).await?;
@@ -1524,7 +1464,7 @@ pub(crate) fn a_stopped_machine_does_not_renew() -> Result<(), String> {
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         runner.run();
         wait_registered(&sim, &runner).await?;
@@ -1568,7 +1508,7 @@ pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         // A beacon that answers nothing keeps the first dial out for its whole bound.
         sim.link().silence(beacon.address());
@@ -1721,7 +1661,7 @@ pub(crate) fn network_changed_re_registers() -> Result<(), String> {
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding("left-assistant")?,
+            binding(LEFT_ASSISTANT)?,
         )?;
         // A beacon that answers nothing keeps the first dial out, so the change lands while it is
         // still in flight.
@@ -1857,13 +1797,11 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
             Some(&beacon),
             &right,
             crate::runner::Supplies {
-                floor: Arc::new(mahbot_peers::peer::NoFloor),
                 deliveries: right_deliveries,
-                executor: executions,
-                source: None,
-                sink: None,
-                binding: binding("right-assistant")?,
+                ..Default::default()
             },
+            executions,
+            binding(RIGHT_ASSISTANT)?,
         )?;
         let state = restarted
             .peer_state(&left)

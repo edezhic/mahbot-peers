@@ -20,12 +20,12 @@ use mahbot_peers::internals::peer::{
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::messages::Messaging;
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 #[cfg(unix)]
 use super::super::rights::paired_machines;
 use super::super::rights::{label, person};
-use super::super::support::{field, holds_bytes, io_error, pair, within};
+use super::super::support::{field, holds_bytes, io_error, pair};
 use super::{LONG, NOW, PROMPT, Ready, id, ran_with, ready, request, wait_for_executions};
 
 /// The bytes every memory opens with, before its version.

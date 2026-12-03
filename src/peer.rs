@@ -1,17 +1,16 @@
 //! The peer layer: one machine runner and one runner per paired peer.
 //!
 //! [`runner`] is the seam. [`Machine::open`] builds the machine from the product's supplies —
-//! the root, the socket and runtime, the beacon, the clock, the delivery sink, the executor,
-//! the file source and sink, the floor, the declared addresses, the record's limits and this
-//! machine's binding — owns the identity, the endpoint and the layers, prunes an attempt whose
-//! lifetime passed and ends a right whose term passed. It builds the beacon registration without
-//! starting it, so a machine that is not running is not findable. [`Machine::run`] is that
-//! machine's one future: it owns the registration — starting it, keeping it and stopping it when
-//! the future ends — the accept loop, and the thirty-second cadence that prunes an expired
-//! attempt, ends a lapsed right, sweeps every peer's message queue and every listed peer's action
-//! memory, and reports the first fault it could not mend. [`Machine::peer`] hands back the runner
-//! of a peer a person paired, and [`Peer::run`] is the keeper and the reading service for that
-//! peer. The two states, [`MachineState`] and [`PeerState`], are what a product shows.
+//! every field of [`MachineConfig`] — owns the identity, the endpoint and the layers, prunes an
+//! attempt whose lifetime passed and ends a right whose term passed. It builds the beacon
+//! registration without starting it, so a machine that is not running is not findable.
+//! [`Machine::run`] is that machine's one future: it owns the registration — starting it,
+//! keeping it, stopping it when the future ends — the accept loop, and the thirty-second
+//! cadence that prunes an expired attempt, ends a lapsed right, sweeps every peer's message
+//! queue and every listed peer's action memory, and reports the first fault it could not mend.
+//! [`Machine::peer`] hands back the runner of a peer a person paired, and [`Peer::run`] is the
+//! keeper and the reading service for that peer. The two states, [`MachineState`] and
+//! [`PeerState`], are what a product shows.
 //!
 //! What those runners read, and what the product supplies, is public:
 //!
@@ -25,11 +24,9 @@
 //!   runs.
 //! - [`rights`] is the decision and the handle a person's acts are called on, with the host's
 //!   floor.
-//! - [`messages`], [`actions`] and [`transfer`] are what one machine says to another, asks it to
-//!   run, and moves to it; their handles are obtained from the machine.
-//! - [`audit`] is the record of every grant, refusal, ending, withdrawal, return, attempt-lock
-//!   clearing, refused message, dropped queue, executed action and authorised transfer, written
-//!   before the act it describes.
+//! - [`messages`], [`actions`], [`transfer`] and [`screen`] are what one machine says to another,
+//!   asks it to run, moves to it and shows it; their handles are obtained from the machine.
+//! - [`audit`] is the record of the acts [`Act`] names, and states when each is written.
 //! - the record's public half is [`Attempt`], [`Limits`], [`Timestamp`] and [`RecordError`]; the
 //!   store and the record itself are internal.
 //! - [`moment`] is the clock every layer records from, and [`paths`] names what a backup or a
@@ -46,9 +43,10 @@
 //! fields, an action memory's or a transfer's frame by hand, and a queue or memory file's byte
 //! cap is its own business. The layers' malformed reasons are [`MessageMalformed`],
 //! [`ActionMalformed`] and [`Malformed`] for the record, with [`FramingFault`] for the faults the
-//! framing shares — except the transfer layer, which has none: no public entry point takes a
-//! frame, so a frame it cannot read is the sender's "not understood" and nothing more. The
-//! message wire types ([`Message`], [`Answer`]) are public like the beacon's closed message set:
+//! framing shares — except the transfer and screen layers, which have none: no public entry point
+//! takes a frame, so a frame the crate cannot read is the sender's "not understood" and nothing
+//! more.
+//! The message wire types ([`Message`], [`Answer`]) are public like the beacon's closed message set:
 //! a caller names what travels and does not extend it. [`ActionAnswer`] is public because
 //! [`Machine::request`] returns it; `Action` itself is crate-private, because no public entry
 //! point takes one. This crate writes the only answers there are.
@@ -75,6 +73,7 @@ pub(crate) mod record;
 pub mod refusal;
 pub mod rights;
 pub mod runner;
+pub mod screen;
 pub mod transfer;
 
 pub(crate) mod address;
@@ -123,6 +122,11 @@ pub use rights::{Closed, Floor, NoFloor, Restored, Rights, RightsError};
 pub use runner::{
     BeaconConfig, Link, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer,
     PeerState, Recovery,
+};
+pub use screen::{
+    Available, Capture, Captured, Direction, Frames, MAX_FRAME_BYTES, MAX_INTERVAL,
+    MAX_SCREEN_STARTS, MIN_INTERVAL, Running, SCREEN_SILENCE, SCREEN_STALL, SCREEN_START_BUDGET,
+    SCREEN_START_WINDOW, Taken, View, ViewOutcome, ViewRefusal, ViewState, Views, Want, Watcher,
 };
 pub use transfer::{
     Digest, Held, Incoming, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_NAME_BYTES, MAX_TRANSFER_STARTS,

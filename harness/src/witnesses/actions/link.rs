@@ -31,7 +31,7 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::link::{Fault, FaultPlan, Rates};
 use crate::messages::{Messaging, wait_for};
-use crate::sim::Sim;
+use crate::sim::{Sim, within};
 
 use super::super::connection::Managed;
 use super::super::rights::{label, person};
@@ -42,7 +42,7 @@ use super::super::support::carries;
 use super::super::support::counted_dial;
 use super::super::support::{
     field, io_error, keep_findable, main_binding, pair, single_ending, socket, spawn_keeper,
-    wait_live, within,
+    wait_live,
 };
 use super::{
     ACTION_MAGIC, ACTION_VERSION, LONG, NOW, id, offer_bytes, ran_with, ready, request,

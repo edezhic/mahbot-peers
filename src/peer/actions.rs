@@ -333,8 +333,8 @@ impl fmt::Debug for ActionId {
 /// `Command` is the only kind this build knows. A value outside the list exists only in an
 /// action a newer build wrote: the receiver answers it as [`ActionAnswer::Unsupported`] rather
 /// than run it as a command, and the kind travels with the action to the machine's own code so
-/// the seam can carry a second kind later. Screen input is the product's, together with the
-/// screen, and is not built here.
+/// the seam can carry a second kind later. Screen input is not built here: a picture of a screen
+/// is [`crate::peer::screen`]'s, and a click or a key is separate work.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ActionKind(u8);
 

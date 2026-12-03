@@ -704,6 +704,15 @@ impl PeerRecord {
         Fact::decode(bytes).ok().map(|fact| fact.claim(self.key))
     }
 
+    /// The pair this record names: its own binding when it has one, and the other side's
+    /// claim otherwise.
+    #[must_use]
+    pub fn pair(&self) -> Option<Pair> {
+        self.binding()
+            .map(|binding| Pair::of_binding(self.key, binding))
+            .or_else(|| self.claim().map(|claim| Pair::of_claim(&claim)))
+    }
+
     /// Every right on file, for every pair.
     #[must_use]
     pub fn rights(&self) -> &[Right] {

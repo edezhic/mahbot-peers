@@ -1,9 +1,8 @@
 //! `[tag][len u16 big-endian][body]`: the one framing every peer file and frame shares.
 //!
-//! Every format this crate writes spells it — a record's fields, an audit entry's fields, a
-//! fact's fields, a queue or action file's fields (and those of the records inside one), and
-//! the message, action and answer frames — and each reader must refuse a length that runs
-//! past the end the same way.
+//! Every format this crate writes spells it — every durable file's fields, and every wire
+//! frame's body except a frame of picture, which is the product's own bytes — and each reader
+//! must refuse a length that runs past the end the same way.
 
 use std::fmt;
 

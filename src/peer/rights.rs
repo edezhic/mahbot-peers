@@ -53,13 +53,12 @@
 //! written: `Busy` is answered only by a writer that holds the records longer than a publish
 //! takes, and a records directory that has gone away is a fault of the moment, retried rather
 //! than recorded. A log with no room left for a person's act refuses the act before it lands.
-//! The entries a peer causes by asking —
-//! the audit module names them — can be caused again and again, so the log keeps room
+//! The entries a peer causes by asking can be caused again and again, so the log keeps room
 //! below its cap for a person's acts: a peer-driven entry that finds no room there is
 //! answered without one — a refusal changes nothing, and an ending is a fact of the clock
-//! whether or not its row records it — while a person's grant, withdrawal, trust
-//! withdrawal, return and attempt-lock clearing may use the whole file. A peer therefore
-//! cannot fill the log and take away the acts that stop it.
+//! whether or not its row records it — while a person's own acts may use the whole file, as
+//! [`crate::peer::audit`] states. A peer therefore cannot fill the log and take away the acts
+//! that stop it.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -161,32 +160,60 @@ pub(crate) enum Writing {
     Refused(Refusal),
 }
 
-/// Whether this machine may take a peer's message, run a peer's action or let a peer's file
-/// land now, and as which pair.
+/// Whether this machine may take a peer's message, run a peer's action, let a peer's file land or
+/// show a peer its screen now, and as which pair.
 ///
-/// The receiver's side of the decision: `Rights::may_take_message`, `Rights::may_run_action` and
-/// `Rights::may_take_file` answer it with the same fixed order and the same record as
-/// [`Rights::decide`], and the layer above turns it into one wire answer. The capability is the
-/// layer's, never the body's: a message asks "write to me", an action asks "work on me" and a
-/// file asks "put files on me", and none of them names one.
+/// The receiver's side of the decision: `Rights::may_take_message`, `Rights::may_run_action`,
+/// `Rights::may_take_file` and `Rights::may_show_screen` answer it with the same fixed order and
+/// the same record as [`Rights::decide`], and the layer above turns it into whatever its own wire
+/// carries. The capability is the layer's, never the body's: the layer's question fixes which one
+/// it is, and nothing a peer sends names it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Admission {
     /// The request may be taken, as this pair and under this right.
     Allowed {
         /// The pair the request travels under.
         pair: Pair,
-        /// The right that allowed it, which the action layer names in its record of the run.
+        /// The right that allowed it, recorded by the layers that write an act before their work.
         right: Right,
         /// This machine's most recent withdrawal of trust in the peer, from the same record
         /// read that named the pair. The action memory treats everything recorded before it as
-        /// gone; the message layer ignores it.
+        /// gone; the message, transfer and screen layers ignore it.
         since: Option<Timestamp>,
     },
-    /// Neither a binding this machine decided nor a claim has arrived: there is no pair to
-    /// name yet, so the sender is told nothing and asks again.
+    /// Neither a binding this machine decided nor a claim has arrived: there is no pair to name
+    /// yet, and each layer above answers that in its own wire's terms.
     Unbound,
     /// The decision refused this request.
     Refused(Refusal),
+}
+
+/// Whether the right a running view was allowed under still stands, as the screen layer's
+/// re-check answers it.
+///
+/// A closed set, and the screen tells the viewer which one ended the view, so the viewer's product
+/// shows it without a sentence from the far side. Every cause has its own class except
+/// [`Self::Gone`], which gathers the ones a viewer cannot tell apart: a record that no longer
+/// supports the view, however it stopped doing so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Recheck {
+    /// The right still stands.
+    Holds,
+    /// A person withdrew it, at this moment.
+    Withdrawn {
+        /// When the right was withdrawn.
+        at: Timestamp,
+    },
+    /// Its term passed, at this moment.
+    Ended {
+        /// When the term ended.
+        at: Timestamp,
+    },
+    /// The record names another pair now: this machine is bound to another assistant.
+    Rebound,
+    /// The record no longer supports the view, however it stopped doing so; `screen_standing` is
+    /// where the cases are decided.
+    Gone,
 }
 
 /// This machine's standing say over what it will allow at all.
@@ -510,6 +537,68 @@ impl Rights {
         self.admission(peer, Capability::PUT_FILES, floor, now)
     }
 
+    /// The receiver's question: may this machine show `peer` its screen now?
+    ///
+    /// The same order and the same record as [`Self::may_take_message`], with
+    /// [`Capability::SEE_SCREEN`] — what that one capability covers is its own to state. The
+    /// capability is fixed here and never comes from the view's request, which is what the
+    /// `screen.capability_from_the_layer` invariant scans for.
+    ///
+    /// # Errors
+    ///
+    /// The record's and the log's own refusals.
+    pub(crate) fn may_show_screen(
+        &self,
+        peer: &Fingerprint,
+        floor: &dyn Floor,
+        now: Timestamp,
+    ) -> Result<Admission, RightsError> {
+        self.admission(peer, Capability::SEE_SCREEN, floor, now)
+    }
+
+    /// Whether the right a running view was allowed under still stands.
+    ///
+    /// The screen layer asks this on the keeper's five-second round, wherever the view is
+    /// waiting — between captures, while a frame waits for the viewer's acknowledgement, and at
+    /// the top of every pass — because a view is a live picture of a person's screen and the
+    /// right that allows it must stop it rather than the next request.
+    ///
+    /// The pair is re-derived from the record the way [`Self::admission`] derives it, so a machine
+    /// bound to another assistant is a different pair and the view allowed under the old one is
+    /// over. Nothing is written and nothing is refused: an ending is the decision's to record when
+    /// the next question meets it, and this only answers what the screen must do now.
+    ///
+    /// # Errors
+    ///
+    /// The record's own refusal.
+    pub(crate) fn screen_standing(
+        &self,
+        peer: &Fingerprint,
+        pair: &Pair,
+        now: Timestamp,
+    ) -> Result<Recheck, RightsError> {
+        let Some(record) = self.records.reread(peer)? else {
+            return Ok(Recheck::Gone);
+        };
+        if record.untrusted(&self.records.limits()).is_some() {
+            return Ok(Recheck::Gone);
+        }
+        let current = record.pair();
+        match current {
+            Some(current) if current == *pair => {}
+            Some(_) => return Ok(Recheck::Rebound),
+            None => return Ok(Recheck::Gone),
+        }
+        let Some(right) = record.right(pair, Capability::SEE_SCREEN) else {
+            return Ok(Recheck::Gone);
+        };
+        Ok(match right.standing(now) {
+            Standing::Live => Recheck::Holds,
+            Standing::Withdrawn(at) => Recheck::Withdrawn { at },
+            Standing::Ended(at) => Recheck::Ended { at },
+        })
+    }
+
     /// The one admission every service asks: a fresh record, the pair it names, the decision.
     fn admission(
         &self,
@@ -523,10 +612,7 @@ impl Rights {
             // peer, so the answer is the one the authenticate step gives.
             return Ok(Admission::Refused(Refusal::NotPaired));
         };
-        let pair = record
-            .binding()
-            .map(|binding| Pair::of_binding(*peer, binding))
-            .or_else(|| record.claim().map(|claim| Pair::of_claim(&claim)));
+        let pair = record.pair();
         let since = record.last_withdrawn_at();
         let Some(pair) = pair else {
             return Ok(Admission::Unbound);

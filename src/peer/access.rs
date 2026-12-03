@@ -40,8 +40,7 @@
 //!
 //! Write to me, take files from me, work on me, see the screen, put files on me. The
 //! list is closed: a capability that is not one of the five is never satisfied by
-//! anything. "See the screen" is one capability covering both watching and acting.
-//! A right stored by a newer build for a capability this build does not know is kept
+//! anything. A right stored by a newer build for a capability this build does not know is kept
 //! and written back untouched, and no question this build can ask matches it.
 //!
 //! The two file capabilities are different rights and are named so a person cannot
@@ -343,7 +342,13 @@ impl Capability {
     pub const TAKE_FILES: Self = Self(2);
     /// Work on me: run a tool, act on this machine.
     pub const WORK: Self = Self(3);
-    /// See the screen: one capability covering watching and acting. Inert: nothing serves it.
+    /// See the screen: one capability covering watching and acting, served by
+    /// [`crate::peer::screen`]. Never granted by the default.
+    ///
+    /// It covers watching now and input that ships later, and the host's floor refuses the whole
+    /// thing: it cannot say "watch yes, act no". A machine with no capture supply must not grant
+    /// it, in the same way a machine with no file sink must not grant "put files on me";
+    /// [`crate::peer::screen`] states what such a machine answers a viewer.
     pub const SEE_SCREEN: Self = Self(4);
     /// Put files on me: a peer lands a file on this machine, through
     /// [`crate::peer::transfer`]. Never granted by the default.

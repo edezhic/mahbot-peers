@@ -15,7 +15,8 @@ use crate::beacon::timeout;
 /// How many bytes of a frame the dispatcher reads before it knows whose frame it is.
 ///
 /// The longest request magic is `mahbot-peer-transfer`; a whole prefix is enough to tell a
-/// message from an action or a transfer, and the layer that owns the frame reads the rest.
+/// message from an action, a transfer or a screen request, and the layer that owns the frame reads
+/// the rest.
 pub(crate) const PREFIX_BYTES: usize = 32;
 
 /// How long the dispatcher waits for a frame's first bytes.
@@ -56,7 +57,9 @@ pub(crate) async fn read_upto(
     want: usize,
     budget: Duration,
 ) -> bool {
-    let mut buffer = [0u8; 256];
+    // One read per chunk rather than per byte: a frame of picture is megabytes, and a 256-byte
+    // buffer would cost thousands of reads for one frame.
+    let mut buffer = [0u8; 4096];
     let ended = timeout(runtime, budget, async {
         while bytes.len() < want {
             let room = (want - bytes.len()).min(buffer.len());
@@ -100,8 +103,8 @@ pub(crate) async fn read_rest(
 
 /// Write `bytes` whole, bounded; `false` when the stream took less than all of them.
 ///
-/// A budget that passes cancels `write_all` where it stands, so a caller that gets `false` has
-/// a fragment on the stream and must treat it as broken rather than writing after it.
+/// A budget that passes cancels `write_all` where it stands, so a caller that gets `false` may have
+/// a fragment on the stream and must treat the stream as broken rather than writing after it.
 pub(crate) async fn write_whole(
     runtime: &dyn Runtime,
     send: &mut SendStream,
