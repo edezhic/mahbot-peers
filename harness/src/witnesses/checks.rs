@@ -474,14 +474,15 @@ pub(crate) fn ambient_forms_are_caught() -> Result<(), String> {
     Ok(())
 }
 
-/// The two transfer invariants must be able to fail as well as pass.
+/// The three transfer invariants must be able to fail as well as pass.
 ///
 /// Each is checked three ways: its own positive control is flagged, snippets of the code the
 /// layer really holds are not, and every source under its scope — the transfer module and its
 /// submodules, which the summary scan reads too — is clean. A checker that had gone blind fails
 /// here instead of passing over nothing. The name's opacity is a second claim inside the first
 /// invariant, so an interpretation of the text is checked against the module that owns a name
-/// and against the frame codec, which parses frames and not names.
+/// and against the frame codec, which parses frames and not names; the third is the sink's
+/// promise, checked against the sink itself.
 pub(crate) fn the_transfer_invariants_are_two_way() -> Result<(), String> {
     let sources = crate::invariants::workspace_sources();
     for (id, clean) in [
@@ -500,6 +501,10 @@ pub(crate) fn the_transfer_invariants_are_two_way() -> Result<(), String> {
         ),
         (
             "transfers.name_is_not_a_path",
+            "let name = offer.name.as_str();",
+        ),
+        (
+            "transfers.one_name_to_a_path",
             "let name = offer.name.as_str();",
         ),
     ] {
@@ -524,9 +529,49 @@ pub(crate) fn the_transfer_invariants_are_two_way() -> Result<(), String> {
             }
         }
     }
+    // The one file allowed to name a path must prove the name first: a sink that built a path
+    // without the proof is flagged, one built through the rule's one path builder is clean, a
+    // second path beside it is flagged, and a proof named only in a comment is flagged too,
+    // because prose is not proof.
+    let sink = crate::invariants::find("transfers.one_name_to_a_path")
+        .ok_or_else(|| "transfers.one_name_to_a_path is not in the invariant table".to_owned())?;
+    for (what, text, flagged) in [
+        (
+            "a path with no proof",
+            "let path = self.dir.join(name.as_str());",
+            true,
+        ),
+        (
+            "the rule's one path builder",
+            "fn path_of(&self, name: Bare<'_>) -> PathBuf {\n    self.dir.join(name.as_str())\n}\n\
+             fn bare(name: &TransferName) -> Option<Bare<'_>> {\n    Some(Bare(name))\n}",
+            false,
+        ),
+        (
+            "a second path beside the builder",
+            "fn path_of(&self, name: Bare<'_>) -> PathBuf { self.dir.join(name.as_str()) }\n\
+             fn bare(name: &TransferName) -> Option<Bare<'_>> { Some(Bare(name)) }\n\
+             let other = self.dir.join(other_name.as_str());",
+            true,
+        ),
+        (
+            "a proof named only in a comment",
+            "// fn path_of(&self, name: Bare<'_>) { self.dir.join(name.as_str()) }\n\
+             let path = self.dir.join(name.as_str());",
+            true,
+        ),
+    ] {
+        let sink_source = source(crate::invariants::TRANSFER_SINK_FILE, text);
+        if (!(sink.check)(&sink_source).is_empty()) != flagged {
+            return Err(format!(
+                "transfers.one_name_to_a_path disagrees about {what}"
+            ));
+        }
+    }
     // A name is opaque in the module that owns it: an interpretation of the text — a split, a
     // trim, a prefix or suffix match, a parse, a case fold — is flagged there, and the same
-    // line elsewhere in the layer is not, because the frame codec parses frames.
+    // line elsewhere in the layer is not, because the frame codec parses frames and the sink
+    // proves a name is one path component.
     let opaque = crate::invariants::find("transfers.name_decides_nothing")
         .ok_or_else(|| "transfers.name_decides_nothing is not in the invariant table".to_owned())?;
     for control in [
@@ -541,11 +586,16 @@ pub(crate) fn the_transfer_invariants_are_two_way() -> Result<(), String> {
                  owns a name"
             ));
         }
-        if !(opaque.check)(&source("src/peer/transfer/wire.rs", control)).is_empty() {
-            return Err(format!(
-                "transfers.name_decides_nothing flags `{control}` in the frame codec, which \
-                 parses frames"
-            ));
+        for elsewhere in [
+            "src/peer/transfer/wire.rs",
+            crate::invariants::TRANSFER_SINK_FILE,
+        ] {
+            if !(opaque.check)(&source(elsewhere, control)).is_empty() {
+                return Err(format!(
+                    "transfers.name_decides_nothing flags `{control}` in {elsewhere}, which \
+                     does not own a name"
+                ));
+            }
         }
     }
     Ok(())

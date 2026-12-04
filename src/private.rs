@@ -1,4 +1,4 @@
-//! The one way this crate publishes a private file: a temporary file beside the
+//! The one way this crate publishes a private file of its own: a temporary file beside the
 //! destination, given the rule and checked, flushed, and published by one rename.
 //!
 //! The key file, the peer record, the audit log's creation, the message queues and the
@@ -15,6 +15,15 @@
 //! are made and checked by the one function here too: a directory another account can
 //! write lets it delete what this crate keeps, which is a silent un-pairing, so a directory
 //! this crate creates is hardened before it is checked and one it finds is checked.
+//!
+//! One caller is not under the root. The file sink (`peer::transfer::Directory`) keeps the
+//! product's received files and its unfinished ones in a directory the product names, which may
+//! be anywhere the product can write; it creates and checks that directory and its `.unfinished`
+//! child with [`create_private_dir`], and appends each unfinished file through
+//! [`append_private`]. Its finished file is the one publish that does not come through here: the
+//! unfinished file is already private and already whole, so the sink gives it its final name with
+//! a hard link, which cannot replace one that is there. Nothing else outside the root uses this
+//! module.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
@@ -63,6 +72,45 @@ fn held(opening: io::Result<Opening>) -> Result<Option<File>, PrivateFileError> 
     match access::check(&file) {
         Ok(Some(reason)) => Err(PrivateFileError::Insecure(reason)),
         Ok(None) => Ok(Some(file)),
+        Err(source) => Err(PrivateFileError::Io(source)),
+    }
+}
+
+/// Open `path` for appending, creating it privately when it is not there.
+///
+/// The one caller outside the root is the file sink's unfinished file: it is created with the
+/// rule's mode from its first instant where the platform can, and a link at that path is never
+/// followed. An existing file is checked like any other private one, so a file another account
+/// can read is refused rather than appended to.
+pub(crate) fn append_private(path: &Path) -> Result<File, PrivateFileError> {
+    let mut options = OpenOptions::new();
+    options.read(true).append(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(path) {
+        Ok(file) => {
+            access::make_private(&file, path).map_err(PrivateFileError::Io)?;
+            match access::check(&file) {
+                Ok(Some(reason)) => Err(PrivateFileError::Insecure(reason)),
+                Ok(None) => Ok(file),
+                Err(source) => Err(PrivateFileError::Io(source)),
+            }
+        }
+        // There already: opened and checked the way every private file of this crate is, so a
+        // link or a file another account can read is refused rather than appended to.
+        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+            let mut options = OpenOptions::new();
+            options.read(true).append(true);
+            held(access::open(path, &mut options))?.ok_or_else(|| {
+                PrivateFileError::Io(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "the file vanished while it was opened",
+                ))
+            })
+        }
         Err(source) => Err(PrivateFileError::Io(source)),
     }
 }

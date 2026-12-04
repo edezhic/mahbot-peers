@@ -7,7 +7,8 @@
 //! [`Machine::run`] is that machine's one future: it owns the registration — starting it,
 //! keeping it, stopping it when the future ends — the accept loop, and the thirty-second
 //! cadence that prunes an expired attempt, ends a lapsed right, sweeps every peer's message
-//! queue and every listed peer's action memory, and reports the first fault it could not mend.
+//! queue and every listed peer's action memory, ends every transfer that waited out its pair,
+//! and reports the first fault it could not mend.
 //! [`Machine::peer`] hands back the runner of a peer a person paired, and [`Peer::run`] is the
 //! keeper and the reading service for that peer. The two states, [`MachineState`] and
 //! [`PeerState`], are what a product shows.
@@ -30,7 +31,9 @@
 //! - [`messages`], [`actions`], [`tools`], [`transfer`] and [`screen`] are what one machine says
 //!   to another, asks it to run, offers it, moves to it and shows it. The message, action,
 //!   transfer and screen handles are obtained from the machine; the tools layer is not a handle a
-//!   product holds, and its verbs are [`Machine::list_tools`] and [`Machine::invoke`].
+//!   product holds, and its verbs are [`Machine::list_tools`] and [`Machine::invoke`]. [`Directory`]
+//!   is the sink [`transfer`] ships: a product names one directory and receives offered files into
+//!   it, and a product with another arrangement writes its own [`Sink`].
 //! - [`audit`] is the record of the acts [`Act`] names, and states when each is written.
 //! - the record's public half is [`Attempt`], [`Limits`], [`Timestamp`] and [`RecordError`]; the
 //!   store and the record itself are internal.
@@ -172,9 +175,11 @@ pub use tools::{
     MAX_LISTINGS_PER_WINDOW, MAX_TOOL_NAME_BYTES, Tool, ToolError, ToolNameError,
 };
 pub use transfer::{
-    Digest, Held, Incoming, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_NAME_BYTES, MAX_TRANSFER_STARTS,
-    Offering, Read, Sink, Source, Stored, TRANSFER_CHUNK, TRANSFER_GRACE, TRANSFER_STALL,
+    Digest, Directory, Held, Incoming, MAX_PUBLISHED_NAMES, MAX_RUNNING_TRANSFERS,
+    MAX_TRANSFER_BYTES, MAX_TRANSFER_NAME_BYTES, MAX_TRANSFER_STARTS, Offering, Read, Settled,
+    Sink, SinkError, Source, Stored, TRANSFER_CHUNK, TRANSFER_GRACE, TRANSFER_STALL,
     TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, Transfer, TransferError,
-    TransferFailure, TransferLimit, TransferName, TransferState, Transfers,
+    TransferFailure, TransferLimit, TransferName, TransferOutcome, TransferState, Transfers,
+    UNFINISHED_DIR, Unfinished,
 };
 pub use traverse::{MAX_CANDIDATES, PUNCH_REARM};

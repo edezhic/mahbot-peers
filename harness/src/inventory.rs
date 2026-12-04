@@ -951,6 +951,17 @@ fn platform_capabilities() -> Vec<Capability> {
             PEER_RECORD_INSECURE_HOW,
         )
     };
+    let sink_private = if cfg!(unix) {
+        Capability::witnessed("library.peer.transfer.sink_private", SINK_PRIVATE_CLAIM)
+            .with_procedure(SINK_PRIVATE_HOW)
+    } else {
+        Capability::unproducible(
+            "library.peer.transfer.sink_private",
+            SINK_PRIVATE_CLAIM,
+            "the case sets unix modes on the sink's directory and reads them back: this host has no mode bits, and the state it would need instead — a directory granting `Everyone` read — is one no case here builds, because this workspace has no Windows host and its access-list reader is only type-checked, by `windows-check`, for both Windows targets",
+            SINK_PRIVATE_HOW,
+        )
+    };
     let peer_record_insecure_dir = if cfg!(unix) {
         Capability::witnessed(
             "library.peer.record.insecure_directory",
@@ -1100,6 +1111,7 @@ fn platform_capabilities() -> Vec<Capability> {
         unix_names,
         peer_record_insecure,
         peer_record_insecure_dir,
+        sink_private,
         audit_before_effect,
         audit_private,
         audit_private_on_write,
@@ -1219,6 +1231,12 @@ const PEER_RECORD_INSECURE_CLAIM: &str = "a peer record whose mode lets group or
 /// What a host that can produce [`PEER_RECORD_INSECURE_CLAIM`] does: the mode is
 /// unix's, so a unix host runs the case and the procedure only records it.
 const PEER_RECORD_INSECURE_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_readers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 644` on that record file in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 600` on the same file in the same scratch root makes the same store open and the pairing readable.";
+
+/// The claim about the directory the shipped file sink receives into.
+const SINK_PRIVATE_CLAIM: &str = "the shipped sink creates its directory and its unfinished place private to the account and publishes received files private too; a directory another account can read is refused when the sink is built, with the directory named and the mode left as it was found, and a link at the path is refused as a link";
+
+/// What a host that can produce [`SINK_PRIVATE_CLAIM`] does.
+const SINK_PRIVATE_HOW: &str = "In a scratch root, run the case `the_sink_directory_is_private` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens a `Directory` over a path that does not exist and reads both the directory and `.unfinished` — each is 0700 — then receives one file and reads its mode, 0600. It makes another directory with `chmod 755` in the same scratch root and opens a `Directory` over it, which refuses with `SinkError::Insecure` naming that directory and leaves its mode at 0755; a symbolic link at a third path in the same scratch root is refused too. On Windows, grant `Everyone` read on the directory and open a `Directory` over it, which refuses with the same error class.";
 
 /// The claim about the records directory itself being writable by another account.
 const PEER_RECORD_INSECURE_DIR_CLAIM: &str = "a peer-record directory whose mode lets group or other write it is refused as insecure, distinct from unreadable and from malformed, and never becomes trust";
@@ -2986,11 +3004,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "harness.invariant.transfer_permission",
-        "the claim that the transfer layer names no capability, asks no question of its own and reads no meaning into a name can fail: its own control is flagged, the snippets of the layer's one decision and of a name carried and compared are left alone, and every source under its scope is clean",
+        "the claim that the transfer layer names no capability, asks no question of its own, and that the module deciding a transfer reads no meaning into a name can fail: its own control is flagged, the snippets of the layer's one decision and of a name carried and compared are left alone, and every source under its scope is clean",
     ),
     Capability::witnessed(
         "harness.invariant.transfer_name",
-        "the claim that the transfer layer never turns a name into a path and never touches a file can fail: its own control is flagged, a snippet that only reads a name is left alone, and every source under its scope is clean",
+        "the claim that the module deciding a transfer never turns a name into a path and never touches a file, and that the one file keeping received files proves a name is one path component before it builds a path, can fail: its own control is flagged, a snippet that only reads a name is left alone, and every source under its scope is clean",
     ),
     Capability::witnessed(
         "harness.clock.deadline_order",
@@ -3107,6 +3125,10 @@ const CAPABILITIES: &[Capability] = &[
         "a transfer that waits longer than `TRANSFER_WAIT` for a pair that never comes back is reported by the receiving machine as `no pair` rather than as waiting, and the sending machine's handle ends the same way",
     ),
     Capability::witnessed(
+        "library.peer.transfer.cadence_ends",
+        "a transfer that has waited `TRANSFER_WAIT` for its pair is ended by the machine runner's own cadence, with no product call at all: its sink is told `unfinished` and the transfer is not told to it earlier, while nothing here asks the receiving machine for its view or stops the transfer",
+    ),
+    Capability::witnessed(
         "library.peer.transfer.record_unreadable",
         "a sending machine whose own record for the peer becomes unreadable mid-transfer ends the transfer `no progress` after `TRANSFER_WAIT`, never `no pair`, rather than retrying for ever and holding one of this machine's places for the peer",
     ),
@@ -3179,12 +3201,76 @@ const CAPABILITIES: &[Capability] = &[
         "a sink that refuses the bytes is answered as the receiving side's own failure: the sender ends `store failed`, never `no progress` and never `digest mismatch`, and the sink keeps nothing",
     ),
     Capability::witnessed(
+        "library.peer.transfer.ended",
+        "the sink is told how a transfer it wrote into ended, exactly once: a file that arrives is `matched`, a repeat of it is answered already complete without the sink being told again, and a file whose bytes do not match the digest it was offered under is `mismatched`",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.ended_unfinished",
+        "a transfer that took bytes from the sink and ended with no verdict tells it `unfinished` exactly once, whether the receiving machine's person stopped it or the sending machine's source failed",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.publish_failed",
+        "a sink that answers `failed` to a matched transfer makes the sender end `store failed` and never `finished`, so a file the product could not put in place is not reported as delivered",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.replaced_tells_sink",
+        "a transfer that took bytes and then waited for a lost pair is told `unfinished` exactly once when a fresh offer of the same name replaces it, and not before that offer is answered `conflict`",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.size_bound",
+        "an offer larger than `MAX_TRANSFER_BYTES` is answered at the offer with the size refusal before the name, the right and the sink, so no transfer is remembered, no `transfer allowed` entry is written and the sink is handed nothing; the sending machine refuses the same size locally before writing an offer, and a file exactly at the bound is accepted",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.directory",
+        "the shipped directory sink writes a received file into the directory it was built over, under the name the sender sent and byte-exact, and leaves nothing in its unfinished place",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.bare_name",
+        "a transfer name that is not one bare file name — a separator, a drive letter, a trailing dot or space, or a device name Windows reserves in any case and before any extension — is refused at the sink's first write, so the sender ends `store failed` and neither the directory nor the parent an escape would land in gains a file",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.crash_left",
+        "a full unfinished file a crash left under `Unfinished::Keep` is put in place by the next offer: the sink hashes what it kept, publishes it under its final name, the offer is answered already complete, and the unfinished place empties",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.no_replace",
+        "on a sink that has published nothing in this process — what a restart leaves — a name the directory already holds is reported as taken, so the offer is answered `conflict` before a byte moves, the file's bytes are unchanged, no unfinished file is made, and no `transfer allowed` entry is written",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.already_published",
+        "a repeat of a file the sink published is answered already complete while the file is still there with the length it published, and a product that deletes the file gets the next offer delivered again, byte-exact",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.published_memory",
+        "the memory of published names is bounded at `MAX_PUBLISHED_NAMES`: a name past that bound is accepted at the offer, uploaded, and refused at the end where the sink finds the file in the way, so the sender ends `store failed`, while the newest names are still remembered with their digest and length, and a sink that has published nothing refuses such a name at the offer instead",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.mismatch_discards",
+        "a file whose digest does not match the one it was offered with is discarded from the sink's unfinished place, so the sender ends `digest mismatch` and the same name offered again with the correct digest lands byte-exact",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.two_peers",
+        "two peers offering one name cannot overwrite each other: the second peer's offer of a name the first peer published is answered `conflict`, and the directory still holds the first peer's bytes",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.publish_race",
+        "a name that appears in the directory while a transfer is in the middle of the file is never replaced: the digest matches but the hard link cannot be made, so the sender ends `store failed`, the name still holds the bytes the other writer put there, and the finished file is discarded under `Remove` and kept under `Keep`",
+    ),
+    Capability::witnessed(
         "library.peer.floor.by_permission",
         "the host's floor is asked which permission is at stake, so a machine can allow a peer's messages while refusing its files: the message arrives, the file is refused at the floor rather than at the right, and the refusal is recorded naming the permission and the step",
     ),
     Capability::witnessed(
         "library.peer.transfer.restart",
         "the crate keeps no transfer state across a process restart on either side: a transfer interrupted by both machines restarting is gone from the transfer layer, the product's own sink still holds the bytes it took, and a fresh offer of the same name, length and digest resumes from the offset that sink states and lands byte-exact",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.restart_keep",
+        "a partial file a crash left is kept by `Unfinished::Keep`, so a sink opened over the same directory after a restart still holds it and the next offer of that name resumes from where it stopped: the file lands byte-exact, and the unfinished place is empty once it does",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.restart_remove",
+        "`Unfinished::Remove` sweeps what a crash left when the sink is built, so a sink opened over the same directory after a restart finds the unfinished place empty and the next offer of that name starts from zero and lands byte-exact",
     ),
     Capability::witnessed(
         "library.peer.transfer.stall",
@@ -3385,6 +3471,12 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.transfer.clean_end",
         "a sending side that finished writing while the sink was still answering \"not now\" is the receiving machine's own store failure — answered `store failed`, not a failed peer source — and the sink holds nothing",
+    ),
+    Capability::unproducible(
+        "library.peer.transfer.ended_required",
+        "a sink that does not implement `Sink::ended` does not compile, so no existing sink keeps compiling while silently leaving a mismatched name unusable",
+        "a compile failure is not a runtime case: the rig can only run what compiles, so the absence of a method is decided by the compiler and by the consumer-view gate, not by a witness",
+        "In a scratch root, make a crate whose manifest depends on the published `mahbot-peers` by path, and give it one source file that imports `Sink`, `Held`, `Stored`, `Digest` and `TransferName` from `mahbot_peers::peer` and declares `struct S` with an `impl Sink for S` that answers what the sink holds, takes the bytes and names the digest it assembled, and has no `ended`. Running cargo check on that crate must fail with `E0046`, naming `ended` as the method the impl is missing. Adding `ended`, which records the outcome and answers `Settled::Done`, makes the same command pass, so the failure is about the missing method and nothing else.",
     ),
     Capability::unproducible(
         "library.net.transfer_throughput",

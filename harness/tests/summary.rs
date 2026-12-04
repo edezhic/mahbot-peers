@@ -55,10 +55,11 @@ fn every_slow_case_passes() {
 /// argued rather than drifted, and each bound catches a different drift: the ratio fails when
 /// cases leave the standard run and cannot see one come back, the standard ceiling fails when cases
 /// accumulate there whichever run they came from, and the slow ceiling fails when the slow run
-/// becomes the place cases are parked. That ceiling leaves room for the next case that earns its
-/// place, so adding one is not itself a red tree. Which cases are slow is the `slow:`
-/// marker in the table, where a move is reviewed with the case it moves, and `harness/tests/costs.rs`
-/// is how the costs behind a move are measured again.
+/// becomes the place cases are parked. Both ceilings leave room for the next case that earns its
+/// place: growth past one is a decision about that run's cost, not a side effect of adding a
+/// case. Which cases are slow is the `slow:` marker in the table, where a move is reviewed with
+/// the case it moves, and `harness/tests/costs.rs` is how the costs behind a move are measured
+/// again.
 #[test]
 fn the_split_is_the_one_argued_here() {
     let standard = witnesses::standard().len();
@@ -69,7 +70,7 @@ fn the_split_is_the_one_argued_here() {
         standard + slow
     );
     assert!(
-        standard <= 500,
+        standard <= 520,
         "the standard run holds {standard} cases: growth past this is a decision about the run's cost, not a side effect of adding a case"
     );
     assert!(

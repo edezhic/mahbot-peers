@@ -155,6 +155,11 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         peer::peer_record_refuses_a_symlinked_directory
     ),
     witness!(
+        "the_sink_directory_is_private",
+        ["library.peer.transfer.sink_private"],
+        transfers::the_sink_directory_is_private
+    ),
+    witness!(
         "a_decision_outlives_its_round",
         ["library.peer.inbox.decision_outlives_its_round"],
         transfers::a_decision_outlives_its_round
@@ -422,6 +427,11 @@ const WITNESSES: &[Witness] = &[
         "a_right_lapses_on_time",
         ["library.peer.seam.right_lapses"],
         seam::a_right_lapses_on_time
+    ),
+    witness!(
+        slow: "a_waiting_transfer_is_ended_by_the_machines_own_cycle",
+        ["library.peer.transfer.cadence_ends"],
+        seam::a_waiting_transfer_is_ended_by_the_machines_own_cycle
     ),
     witness!(
         slow: "a_pair_comes_back_by_itself",
@@ -2355,6 +2365,56 @@ const WITNESSES: &[Witness] = &[
         transfers::a_sink_that_refuses_is_its_own_answer
     ),
     witness!(
+        "a_directory_sink_receives_the_file",
+        ["library.peer.transfer.directory"],
+        transfers::a_directory_sink_receives_the_file
+    ),
+    witness!(
+        "a_name_that_is_not_a_bare_name_is_refused",
+        ["library.peer.transfer.bare_name"],
+        transfers::a_name_that_is_not_a_bare_name_is_refused
+    ),
+    witness!(
+        "a_full_unfinished_file_is_published_by_the_next_offer",
+        ["library.peer.transfer.crash_left"],
+        transfers::a_full_unfinished_file_is_published_by_the_next_offer
+    ),
+    witness!(
+        "an_existing_name_is_never_replaced",
+        ["library.peer.transfer.no_replace"],
+        transfers::an_existing_name_is_never_replaced
+    ),
+    witness!(
+        "a_repeat_of_a_published_file_is_already_complete",
+        ["library.peer.transfer.already_published"],
+        transfers::a_repeat_of_a_published_file_is_already_complete
+    ),
+    witness!(
+        "a_published_name_the_sink_forgot_is_refused_at_the_end",
+        ["library.peer.transfer.published_memory"],
+        transfers::a_published_name_the_sink_forgot_is_refused_at_the_end
+    ),
+    witness!(
+        "a_mismatched_digest_discards_the_file",
+        ["library.peer.transfer.mismatch_discards"],
+        transfers::a_mismatched_digest_discards_the_file
+    ),
+    witness!(
+        "two_peers_offering_one_name_do_not_overwrite",
+        ["library.peer.transfer.two_peers"],
+        transfers::two_peers_offering_one_name_do_not_overwrite
+    ),
+    witness!(
+        "a_name_that_appears_during_a_transfer_is_not_replaced",
+        ["library.peer.transfer.publish_race"],
+        transfers::a_name_that_appears_during_a_transfer_is_not_replaced
+    ),
+    witness!(
+        "an_oversized_offer_is_refused_before_a_byte",
+        ["library.peer.transfer.size_bound"],
+        transfers::an_oversized_offer_is_refused_before_a_byte
+    ),
+    witness!(
         "the_hosts_floor_can_allow_messages_and_refuse_files",
         ["library.peer.floor.by_permission"],
         transfers::the_hosts_floor_can_allow_messages_and_refuse_files
@@ -2363,6 +2423,16 @@ const WITNESSES: &[Witness] = &[
         slow: "a_restart_forgets_the_transfer_and_the_product_offers_again",
         ["library.peer.transfer.restart"],
         transfers::a_restart_forgets_the_transfer_and_the_product_offers_again
+    ),
+    witness!(
+        "a_kept_unfinished_file_resumes_after_a_restart",
+        ["library.peer.transfer.restart_keep"],
+        transfers::a_kept_unfinished_file_resumes_after_a_restart
+    ),
+    witness!(
+        "a_restart_removes_what_it_left",
+        ["library.peer.transfer.restart_remove"],
+        transfers::a_restart_removes_what_it_left
     ),
     witness!(
         "a_stalled_transfer_is_abandoned",
@@ -2393,6 +2463,26 @@ const WITNESSES: &[Witness] = &[
         "a_digest_mismatch_is_never_complete",
         ["library.peer.transfer.digest_mismatch"],
         transfers::a_digest_mismatch_is_never_complete
+    ),
+    witness!(
+        "a_finished_transfer_tells_the_sink_matched",
+        ["library.peer.transfer.ended"],
+        transfers::a_finished_transfer_tells_the_sink_matched
+    ),
+    witness!(
+        "an_unfinished_transfer_tells_the_sink_unfinished",
+        ["library.peer.transfer.ended_unfinished"],
+        transfers::an_unfinished_transfer_tells_the_sink_unfinished
+    ),
+    witness!(
+        "a_failed_publish_is_a_failed_transfer",
+        ["library.peer.transfer.publish_failed"],
+        transfers::a_failed_publish_is_a_failed_transfer
+    ),
+    witness!(
+        "a_waiting_transfer_replaced_by_another_offer_tells_the_sink",
+        ["library.peer.transfer.replaced_tells_sink"],
+        transfers::a_waiting_transfer_replaced_by_another_offer_tells_the_sink
     ),
     witness!(
         "the_receiver_states_its_offset_only_after_the_right",

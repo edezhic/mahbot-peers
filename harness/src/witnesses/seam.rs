@@ -17,7 +17,8 @@ use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, ActionKind, Authority, Binding, Capability, Catalogue,
     DropReason, Dropped, Envelope, Instance, Issuer, Label, Link, Listing, MESSAGE_RETENTION,
     MessageError, NoFloor, Opening, Outcome, Pair, PersonName, QueueState, Recovery, Refusal,
-    RefusedReason, Registration, Standing, Tool, TransferName, TransferState,
+    RefusedReason, Registration, Standing, TRANSFER_WAIT, Tool, TransferName, TransferOutcome,
+    TransferState,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Comparison, Person};
@@ -2286,6 +2287,119 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
         .await??;
         if sink.bytes(&pair.left.peer_id(), &name).len() != 4096 {
             return Err("the receiver does not hold the whole file".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A transfer whose pair never comes back is ended by the machine's own cadence: no product call.
+///
+/// Nothing here asks the receiving machine for its view and nothing stops the transfer, so the only
+/// thing that can end it is the expiry the machine runner runs every cadence round. The sending
+/// side moves a byte, then the receiving machine's connection goes away and neither address
+/// answers, so the transfer is one waiting for a pair — which no stall bound touches, because its
+/// connection is gone rather than stuck — and its sink is told `unfinished` and its name released
+/// with nobody looking. This is the slow run's: ten minutes of virtual time is a walk the standard
+/// run does not pay for.
+pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<(), String> {
+    block_on_slow(async {
+        let source = Generated::new("cadence-file", 4 * 64 * 1024);
+        // One chunk a second, so the transfer is still crossing — and the receiving machine's
+        // task is waiting on the next one — when the pair goes away, rather than racing the case
+        // to the file's end.
+        source.stall_every(1);
+        let sink = Store::hashing();
+        let pair = SeamPair::start_catalogued(
+            Some(source.clone()),
+            Some(sink.clone()),
+            Catalogue::new(Vec::new()),
+            Catalogue::new(Vec::new()),
+        )
+        .await?;
+        pair.connected().await?;
+        pair.right_runner
+            .machine
+            .rights()
+            .grant(
+                &pair.receiving_pair()?,
+                Capability::PUT_FILES,
+                Authority::Person(person_name("egor")?),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let name = TransferName::new("cadence-file").map_err(|error| error.to_string())?;
+        let offering = source.offering();
+        let transfer = pair
+            .left_runner
+            .machine
+            .offer(
+                &pair.right.fingerprint(),
+                name.clone(),
+                offering.length,
+                offering.digest,
+            )
+            .map_err(|error| error.to_string())?;
+        within(&pair.sim, SEAM_BUDGET, async {
+            loop {
+                match transfer.state() {
+                    TransferState::Running { moved, .. } if moved > 0 => {
+                        return Ok::<(), String>(());
+                    }
+                    TransferState::Failed { failure } => {
+                        return Err(format!(
+                            "the transfer failed before the pair went away: {failure:?}"
+                        ));
+                    }
+                    _ => tokio::task::yield_now().await,
+                }
+            }
+        })
+        .await??;
+        let quiet = pair.sim.clock().elapsed();
+        // The receiving machine's own connection goes away — the product's news that its network
+        // changed closes what is live — and both addresses stop answering, so no keeper can bring
+        // the pair back: the transfer is left waiting for a pair, which no stall bound touches,
+        // because its connection is gone rather than stuck.
+        pair.right_runner.machine.network_changed();
+        pair.sim.link().silence(pair.right.addr());
+        pair.sim.link().silence(pair.left.addr());
+        let budget = TRANSFER_WAIT + Duration::from_secs(120);
+        let ended = pair
+            .sim
+            .clock()
+            .advance_until(budget, Duration::from_secs(5), || {
+                sink.outcome_count(&pair.left.peer_id(), &name) == 1
+            })
+            .await;
+        if !ended {
+            return Err(format!(
+                "the machine's own cadence did not end the transfer within {budget:?} of virtual \
+                 time: the sink was told {} time(s)",
+                sink.outcome_count(&pair.left.peer_id(), &name)
+            ));
+        }
+        let outcome = sink.outcome(&pair.left.peer_id(), &name);
+        if outcome != Some(TransferOutcome::Unfinished) {
+            return Err(format!(
+                "the sink was told `{outcome:?}` of a transfer whose pair never came back, not \
+                 `unfinished`"
+            ));
+        }
+        // A transfer the stall bound ended would have been told inside a minute; the wait bound is
+        // the only thing that takes this long.
+        let took = pair.sim.clock().elapsed() - quiet;
+        if took < TRANSFER_WAIT {
+            return Err(format!(
+                "the sink was told after {took:?} of virtual time, inside the {TRANSFER_WAIT:?} a \
+                 transfer waits for its pair: something other than the wait bound ended it"
+            ));
+        }
+        if sink.outcome_count(&pair.left.peer_id(), &name) != 1 {
+            return Err(format!(
+                "the sink was told how the transfer ended {} times, not once",
+                sink.outcome_count(&pair.left.peer_id(), &name)
+            ));
         }
         Ok(())
     })

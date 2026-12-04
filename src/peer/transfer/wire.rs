@@ -118,6 +118,7 @@ mod status {
     pub const RESUME: u8 = 11;
     pub const COMPLETE: u8 = 12;
     pub const MALFORMED: u8 = 13;
+    pub const TOO_LARGE: u8 = 14;
 }
 
 /// What one offer says, as a reader takes it.
@@ -181,6 +182,7 @@ pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
         TransferAnswer::Resume { have } => (status::RESUME, Some(*have), None, None),
         TransferAnswer::Complete => (status::COMPLETE, None, None, None),
         TransferAnswer::Malformed => (status::MALFORMED, None, None, None),
+        TransferAnswer::TooLarge => (status::TOO_LARGE, None, None, None),
     };
     tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
     if let Some(offset) = offset {
@@ -244,6 +246,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
         status::RESUME => TransferAnswer::Resume { have: offset? },
         status::COMPLETE => TransferAnswer::Complete,
         status::MALFORMED => TransferAnswer::Malformed,
+        status::TOO_LARGE => TransferAnswer::TooLarge,
         // A status this build does not know: an answer in a vocabulary it cannot read, which
         // reaches the sender as "not understood" and never as a guess.
         _ => return None,

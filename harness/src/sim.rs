@@ -62,6 +62,15 @@ impl Sim {
         &self.link
     }
 
+    /// A path inside the simulation's parent that nothing has created.
+    ///
+    /// For a product surface that owns a directory of its own — the file sink's receiving
+    /// directory is the one — so a case can watch the surface create and harden it.
+    #[must_use]
+    pub fn place(&self, name: &str) -> std::path::PathBuf {
+        self.dir.path().join(name)
+    }
+
     /// Create a machine: its own root with a key file in it, and its own address.
     pub fn machine(&self) -> io::Result<Machine> {
         self.machine_on(self.root()?, None)

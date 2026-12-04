@@ -54,6 +54,12 @@
 //! only where the platform applies the access list after the creation, and the Windows arm of
 //! that is reached by neither this crate nor a case on this host. What it does check is every
 //! access decision either layer makes.
+//!
+//! The file sink (`peer::transfer::Directory`) is the same case: it holds no `#[cfg(windows)]`
+//! code, and the parts of it that touch the access list — `private::create_private_dir` for its
+//! directory and its `.unfinished` child, `private::append_private` for each unfinished file —
+//! reach the module checked here. The rest of it is the bare-name rule and a hard link, which
+//! are the same on every platform.
 // The same lint set the library's root enables, with the same allowances: these are the
 // library's own sources, and this crate is the only one that lints their Windows half.
 #![warn(clippy::pedantic)]

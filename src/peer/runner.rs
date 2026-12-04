@@ -8,11 +8,11 @@
 //! [`Machine::run`] is that machine's one future: it starts the registration and keeps it until
 //! the future ends, runs the accept loop, and runs the thirty-second cadence that prunes an
 //! expired attempt, ends a lapsed right, sweeps every peer's message queue and every listed
-//! peer's action memory. [`Machine::peer`] hands out the one runner per paired peer, and
-//! [`Peer::run`] is that peer's keeper and reading service. A view of either machine's screen is
-//! the exception to the cadence: the screen layer re-reads its own right on the keeper's
-//! five-second round, wherever the view is waiting, so a view ends within that round rather than
-//! at the machine's thirty seconds.
+//! peer's action memory, and ends every transfer that has waited out its pair.
+//! [`Machine::peer`] hands out the one runner per paired peer, and [`Peer::run`] is that peer's
+//! keeper and reading service. A view of either machine's screen is the exception to the cadence:
+//! the screen layer re-reads its own right on the keeper's five-second round, wherever the view is
+//! waiting, so a view ends within that round rather than at the machine's thirty seconds.
 //!
 //! A machine may be less than a product's main one: it may host no assistant or take no message,
 //! which is [`MachineConfig::binding`] or [`MachineConfig::deliveries`] left `None`.
@@ -53,8 +53,8 @@ use crate::peer::transfer::{
 
 /// How often the machine runner's cadence runs: an attempt whose lifetime passed is pruned, a right
 /// whose term passed is ended, every peer's message queue and every listed peer's action memory is
-/// swept, and the first fault the round could not mend is reported and the next round does the
-/// work again.
+/// swept, a transfer that waited out its pair is ended and its sink told, and the first fault the
+/// round could not mend is reported and the next round does the work again.
 const CADENCE: Duration = Duration::from_secs(30);
 
 /// The beacon this machine registers at: where it is and the key it is pinned to.
@@ -94,6 +94,12 @@ pub struct MachineConfig {
     /// Where an offered file's bytes come from, when this machine offers files.
     pub source: Option<Arc<dyn Source + Send + Sync>>,
     /// Where an inbound file's bytes land, when this machine takes files.
+    ///
+    /// [`Directory`](crate::peer::Directory) is the sink this crate ships: a product that only
+    /// wants received files in one directory names it and writes no receiving code. A product
+    /// with its own storage writes its own [`Sink`]. Either way a machine with a sink may grant
+    /// [`Capability::PUT_FILES`](crate::peer::Capability::PUT_FILES); a machine without one
+    /// refuses it at its own floor.
     pub sink: Option<Arc<dyn Sink + Send + Sync>>,
     /// Where this machine's screen frames come from, when a peer watches its screen.
     pub capture: Option<Arc<dyn Capture + Send + Sync>>,
@@ -724,7 +730,8 @@ impl Machine {
     ///
     /// Every thirty seconds the cadence prunes an attempt whose lifetime passed, ends a right
     /// whose term passed, sweeps every peer's message queue and every listed peer's action memory,
-    /// and reports the first fault it could not mend in [`MachineState::trouble`].
+    /// ends every transfer that waited out its pair, and reports the first fault it could not mend
+    /// in [`MachineState::trouble`].
     ///
     /// The future is [`Send`], so a product spawns it on any runtime it likes.
     pub fn run(self: &Arc<Self>) -> impl std::future::Future<Output = ()> + Send + 'static {
@@ -759,6 +766,7 @@ impl Machine {
             let rights = Arc::clone(&inner.rights);
             let messages = Arc::clone(&inner.messages);
             let actions = Arc::clone(&inner.actions);
+            let transfers = Arc::clone(&inner.transfers);
             let trouble = Arc::clone(&inner.trouble);
             drop(inner);
             let accept = connections.serve(endpoint);
@@ -780,6 +788,10 @@ impl Machine {
                     if let Err(error) = messages.sweep() {
                         failed.get_or_insert_with(|| Refusal::from(error));
                     }
+                    // A transfer whose pair never came back would otherwise wait for ever, with
+                    // its sink's unfinished bytes and its name held: the product's own view runs
+                    // the same expiry, but a product that never looks still has its sink told.
+                    transfers.sweep();
                     match store.listed() {
                         Ok(listed) => {
                             for peer in &listed {
@@ -1015,8 +1027,9 @@ impl Machine {
     ///
     /// # Errors
     ///
-    /// The transfer layer's refusal, or [`TransferError::NoSource`] when the machine was
-    /// built without a source.
+    /// The transfer layer's refusal, [`TransferError::TooLarge`] when the file is larger than
+    /// [`MAX_TRANSFER_BYTES`](crate::peer::MAX_TRANSFER_BYTES), or [`TransferError::NoSource`]
+    /// when the machine was built without a source.
     pub fn offer(
         &self,
         peer: &Fingerprint,

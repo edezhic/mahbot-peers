@@ -5,8 +5,8 @@ and remember each other by key. This crate is the network half — keys, address
 messages one machine queues for another, the actions one asks another to run, the tools one offers
 and lists, the bytes of a whole file in flight, and the frames of a screen one machine shows
 another; the product knows people, accounts, rights, what a message means, what an action or a tool
-runs, where a file lands and what happens to a partial one, how to capture a screen and how to show
-one.
+runs, which directory receives a file and what happens to one left unfinished, how to capture a
+screen and how to show one.
 
 The seam is `mahbot_peers::peer`: one `Machine` built from the product's supplies and run, and
 one `Peer` runner per peer a person paired. The public modules are `identity` and `peer`;
@@ -14,8 +14,9 @@ one `Peer` runner per peer a person paired. The public modules are `identity` an
 
 ## What you supply, and what the crate does not do
 
-The library reads no ambient state. `Machine::open` takes a `MachineConfig`: the storage root,
-the `quinn::AsyncUdpSocket` and `quinn::Runtime` the endpoint runs over, an optional
+The library reads no ambient state, with one exception: the shipped file sink resolves the
+directory it was given once, when it is opened. `Machine::open` takes a `MachineConfig`: the
+storage root, the `quinn::AsyncUdpSocket` and `quinn::Runtime` the endpoint runs over, an optional
 `BeaconConfig { address, pinned }`, the `Moment` every layer records from, the optional
 `Deliveries` inbound messages go to and the `Executor` inbound actions go to, the `Catalogue` of
 tools this machine offers, an optional `Source` and `Sink` for files, an optional `Capture` for
@@ -23,7 +24,7 @@ this machine's screen and `Frames` for a watched peer's, an optional `Watcher` t
 this machine's screen starts and ends, the host's `Floor`, the addresses the product knows this
 machine has, the record's `Limits`, the `Transport`, and an optional `MachineConfig::binding` —
 the account, the instance and the assistant this machine's pairs are bound to. It opens no socket,
-builds no runtime and resolves no path or configuration.
+builds no runtime and resolves no other path or configuration.
 
 A machine may host no assistant of its own. `MachineConfig::binding` is then `None`: a finished
 ceremony leaves the pair unbound and invents no assistant, and the far side's claim is what names
@@ -35,10 +36,14 @@ the `Catalogue`, the `Limits`, the `Transport` and the declared addresses are re
 product hosts; the beacon, the binding, the delivery sink, the file `Source` and `Sink`, the
 screen's `Capture`, `Frames` and `Watcher` may each be absent.
 
-It mints the machine's key only when the root has none, and never a second one. It never hashes a
-transferred file or turns its name into a path, never invents an account name or label, and never
-executes a message, an action body or a file: an action goes to the product's `Executor`, a
-file's bytes to its `Sink`, and a message body is opaque. The product runs the runners:
+It mints the machine's key only when the root has none, and never a second one. It never invents an
+account name or label, and never executes a message, an action body or a file: an action goes to
+the product's `Executor`, a file's bytes to its `Sink`, and a message body is opaque. It turns a
+transfer's name into a path in exactly one place — the sink it ships,
+`peer::transfer::Directory` — and that place accepts nothing but a bare file name; apart from that
+sink the crate reads and writes no file of a transfer's. It never hashes a transferred file, except
+that shipped sink, which hashes what it receives because the receiving machine is what verifies the
+digest. The product runs the runners:
 `Machine::run` once, and one `Peer::run` for each peer where `machine.peer` answers `Ok`; the
 crate spawns only on the runtime it was handed, and a future the product stops stays stopped.
 
@@ -49,7 +54,7 @@ the rule appends one, a runnable command; `identity::access` is the exact wordin
 
 ## The storage root
 
-One root is one machine. Everything the crate keeps durably is under it:
+One root is one machine. Everything this crate keeps durably of its own is under it:
 
 - `identity.key` — the machine's ed25519 identity (`peer::paths::identity`).
 - `peers/<64 hex>.record` — the durable peer records, and the one lock file
@@ -60,9 +65,16 @@ One root is one machine. Everything the crate keeps durably is under it:
 
 All five are private to the account the product runs as, and the five formats are permanent. A
 transfer, a view of a screen and a catalogue of tools are not a sixth, a seventh and an eighth:
-none adds a format of its own. A transfer and a view each leave an audit entry as their
-authorisation, a view keeps nothing at all — no frame reaches the disk — and the catalogue lives in
-memory for the process's life, so it is not written anywhere.
+none adds a format of its own under the root. A transfer and a view each leave an audit entry as
+their authorisation, a view keeps nothing at all — no frame reaches the disk — and the catalogue
+lives in memory for the process's life, so it is not written anywhere.
+
+A received file is neither the crate's format nor under the root: the sink the product supplies
+keeps it wherever the product says. The shipped `Directory` sink keeps it in the directory the
+product named, and what a crash left in `.unfinished` beside it; neither is a sixth durable format
+of this crate's. A product must not name the root itself: every file of this crate is already
+there, so a received file named after one is refused rather than written, but nothing tells the
+sink which directory it was given.
 
 ## The identity
 
@@ -89,20 +101,20 @@ builds the endpoint and the connection manager, and prunes expired pairing attem
 rights at start-up. A missing root is refused, not created. It builds the beacon registration
 stopped: the registration belongs to `Machine::run`, so a machine that is not running is not
 findable. `Machine::peer` is what hands out one runner per paired peer. The machine runner's own
-cadence prunes expired attempts, expires lapsed rights, and sweeps every peer's message queue and
-every listed peer's action memory, including a peer whose runner has ended; a product has no call
-for any of them.
+cadence prunes expired attempts, expires lapsed rights, sweeps every peer's message queue and
+every listed peer's action memory, including a peer whose runner has ended, and ends every
+transfer that has waited out its pair; a product has no call for any of them.
 
 `Machine::run` takes `self: &Arc<Self>` and returns a `'static`, `Send` future that is the accept
-loop and the cadence that prunes expired attempts, expires lapsed rights, and sweeps every peer's
-message queue and every listed peer's action memory. It is single-shot: a second concurrent call
-answers at once and starts no second accept loop or cadence. The future holds only a weak
-reference, so dropping the product's `Arc<Machine>` closes the endpoint and stops the beacon
-registration, and this future then ends; it also ends when the endpoint closes for any other
-reason. The registration belongs to the future: it is kept while the runner runs and stopped when
-the runner ends, however it ends — a closed endpoint or a product that drops the future — so a
-machine nothing is accepting for is never left looking findable at the beacon. A later run
-registers again.
+loop and the cadence that prunes expired attempts, expires lapsed rights, sweeps every peer's
+message queue and every listed peer's action memory, and ends every transfer that has waited out
+its pair. It is single-shot: a second concurrent call answers at once and starts no second accept
+loop or cadence. The future holds only a weak reference, so dropping the product's `Arc<Machine>`
+closes the endpoint and stops the beacon registration, and this future then ends; it also ends
+when the endpoint closes for any other reason. The registration belongs to the future: it is kept
+while the runner runs and stopped when the runner ends, however it ends — a closed endpoint or a
+product that drops the future — so a machine nothing is accepting for is never left looking
+findable at the beacon. A later run registers again.
 
 The addresses the product knows this machine has arrive in `MachineConfig.declared`; nothing here
 reads an interface. `machine.network_changed()` tells the machine runner the network changed; the
@@ -365,12 +377,20 @@ responsibility: the library authorises acting, hands the body over and never loo
 ## Files
 
 A whole file moves over the pair's own connection, and the direction is one: a machine offers a
-file and it lands on the peer. Nothing fetches. The product supplies a `Source` and a `Sink`, and,
-at offer time, the length and the SHA-256 the file must have; `machine.offer` is the offer,
-`machine.transfers()` the handle, and `peer::transfer` states what each must answer. A transfer
-layer opened with no sink refuses `PUT_FILES` at its own floor, and a machine built with no sink
-leaves that layer out of its inbox, so an offer it receives is answered as a message this build
-cannot read. A product with no sink must not grant `Capability::PUT_FILES`.
+file and it lands on the peer. Nothing fetches. The product supplies a `Source` and, at offer time,
+the length and the SHA-256 the file must have; `machine.offer` is the offer, `machine.transfers()`
+the handle, and `peer::transfer` states what each must answer. A file is at most
+`MAX_TRANSFER_BYTES`, one gibibyte, enforced on both sides before a byte moves.
+
+Receiving needs a `Sink`. `peer::transfer::Directory` is the one this crate ships: a product names
+one directory and received files land there, private to the account, under a name that is one bare
+file name and never over a file that is already there. The product chooses once what becomes of a
+file left unfinished — keep it, so a later offer resumes from where it stopped, or remove it,
+which is the default. A product with its own storage writes its own `Sink`, and `peer::transfer`
+states what it must answer, including how every transfer it wrote into ended. A transfer layer
+opened with no sink refuses `PUT_FILES` at its own floor, and a machine built with no sink leaves
+that layer out of its inbox, so an offer it receives is answered as a message this build cannot
+read. A product with no sink must not grant `Capability::PUT_FILES`.
 
 ## The screen
 
@@ -446,11 +466,12 @@ New on the seam: `peer::Machine`/`MachineConfig`, `MachineError`, `MachineState`
 identity, the endpoint and the layers, and prunes expired attempts and ends lapsed rights at
 start-up; `Machine::peer` hands each paired peer its runner. `Machine::run` owns the beacon
 registration and is the accept loop and the cadence that prunes expired attempts, expires lapsed
-rights, and sweeps every peer's message queue and every listed peer's action memory;
-`Machine::pair` binds and issues the default when the machine has a binding; `Machine::claim` reads
-the far side's claim; `Machine::network_changed` tells the machine runner,
-which re-registers and restarts affected pairs; a withdrawal makes the peer runner's keeper close
-the live connection and end within one keeper round after `withdraw_trust`.
+rights, sweeps every peer's message queue and every listed peer's action memory, and ends every
+transfer that has waited out its pair; `Machine::pair` binds and issues the default when the
+machine has a binding; `Machine::claim` reads the far side's claim; `Machine::network_changed`
+tells the machine runner, which re-registers and restarts affected pairs; a withdrawal makes the
+peer runner's keeper close the live connection and end within one keeper round after
+`withdraw_trust`.
 
 Two `MachineConfig` fields are optional, which is a source break for every config literal outside
 this workspace: `binding` (`None` on a machine that hosts no assistant, which then pairs without
@@ -512,11 +533,20 @@ is nothing to report about the peer — the machine was dropped, or this runner 
 The states carry four fault slots in one vocabulary: `PairedPeer::trouble` is why one peer's record
 could not be read, `MachineState.trouble` is what the machine's own start-up work or cadence could
 not do, `MachineState.unread` is what the state read itself could not do, and `PeerState.trouble`
-is what this machine could not read or find for that peer. Each may be `Refusal::Momentary` (a fault the
-runner retries) or a decision, and each is `None` when its own work succeeded. `Recovery::Idle`
-says nothing is dialling: the runner has not been started, a runner the product started was
-cancelled, or a stop's cause a person has since removed; `Recovery::Stopped { cause }` is a stop
-that still holds.
+is what this machine could not read or find for that peer. Each may be `Refusal::Momentary` (a
+fault the runner retries) or a decision, and each is `None` when its own work succeeded.
+`Recovery::Idle` says nothing is dialling: the runner has not been started, a runner the product
+started was cancelled, or a stop's cause a person has since removed; `Recovery::Stopped { cause }`
+is a stop that still holds.
+
+A file sink is new in this release: `peer::transfer::Directory`, with `Unfinished`, `SinkError`,
+`UNFINISHED_DIR` and `MAX_PUBLISHED_NAMES`, receives offered files into one directory the product
+names. `Sink` gained a required `ended`, and `Held` gained `taken`, so both are source breaks in
+this unpublished crate; `TransferOutcome`, `Settled`, `TransferFailure::TooLarge`,
+`TransferError::TooLarge` and `MAX_TRANSFER_BYTES` are new, and a machine's cadence now ends a
+transfer that waited out its pair. The old boundary — the product decides where a file lands —
+is now: the product names the directory and chooses what happens to an unfinished file, and the
+library writes there.
 
 ## Building and testing
 
@@ -537,15 +567,15 @@ cargo build -p mahbot-beacon-server
 `cargo test` is the standard run: at the workspace root, on a warm build, with nothing else
 running, it finishes in well under two minutes. It holds every recorded case that answers in a
 moment and runs them in parallel. Every case is bounded — the runner abandons one that never
-answers, at the bound `harness/src/inventory.rs` sets, and fails the run with that case's name — so
-a case that gets stuck costs a bound and a message rather than the whole round. A case that costs
-more than that per-case budget is named the same way.
+answers, at the bound `harness/src/inventory.rs` sets, and fails the run with that case's name —
+so a case that gets stuck costs a bound and a message rather than the whole round. A case that
+costs more than that per-case budget is named the same way.
 
-A case whose cost is work at the size of what it proves — a screen driven through its lifecycle, a
-log filled to its cap and the room kept for a person, a hundred mebibytes moved or a resume counted,
-minutes of virtual time walked through the keeper, the dial and the ceremony — is not in the standard
-run. It is still recorded in the inventory and still witnessed; it belongs to the slow run, which is
-started on purpose:
+A case whose cost is work at the size of what it proves — a screen driven through its lifecycle,
+a log filled to its cap and the room kept for a person, a hundred mebibytes moved or a resume
+counted, minutes of virtual time walked through the keeper, the dial and the ceremony — is not in
+the standard run. It is still recorded in the inventory and still witnessed; it belongs to the
+slow run, which is started on purpose:
 
 ```sh
 cargo test -p mahbot-peers-harness --test summary -- --ignored
@@ -560,9 +590,9 @@ cargo test -p mahbot-peers-harness --test costs -- --ignored --nocapture
 ```
 
 `the_split_is_the_one_argued_here` in `harness/tests/summary.rs` holds the standard run to at least
-three quarters of the cases and to its own ceiling, and the slow run to a ceiling that leaves room
-for the next case that earns its place; run the slow command before trusting a change to anything
-the listing names.
+three quarters of the cases and to its own ceiling, and each run to a ceiling that leaves room for
+the next case that earns its place; run the slow command before trusting a change to anything the
+listing names.
 
 That is the whole difference between the two commands: `--ignored` runs the slow cases and the
 standard run skips them (`--include-ignored` runs both in one go, and the measurement above with

@@ -13,13 +13,16 @@
 //! [`drive_transfer`].
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::peer::{
-    Digest, Held, Offering, Read, Sink, Source, Stored, Transfer, TransferName, TransferState,
+    Digest, Directory, Held, Offering, Read, Settled, Sink, Source, Stored, Transfer, TransferName,
+    TransferOutcome, TransferState, UNFINISHED_DIR, Unfinished,
 };
 use ring::digest::{Context, SHA256};
 
@@ -262,6 +265,11 @@ pub struct Store {
     /// cannot tell what they are does.
     silent: AtomicBool,
     files: Mutex<BTreeMap<(PeerId, TransferName), Assembled>>,
+    /// Every outcome the crate told this sink, in the order it told them.
+    outcomes: Mutex<Vec<(PeerId, TransferName, TransferOutcome)>>,
+    /// Whether a matched transfer cannot be put in place, as a product whose directory refuses
+    /// the file cannot.
+    unpublishable: AtomicBool,
 }
 
 impl Store {
@@ -292,6 +300,8 @@ impl Store {
             forgotten: AtomicBool::new(false),
             silent: AtomicBool::new(false),
             files: Mutex::new(BTreeMap::new()),
+            outcomes: Mutex::new(Vec::new()),
+            unpublishable: AtomicBool::new(false),
         })
     }
 
@@ -392,6 +402,38 @@ impl Store {
         self.silent.store(true, Ordering::SeqCst);
     }
 
+    /// Answer [`Sink::ended`] with "failed" for a matched transfer, as a product that cannot put
+    /// the file in place does.
+    pub fn refuse_publish(&self) {
+        self.unpublishable.store(true, Ordering::SeqCst);
+    }
+
+    /// The outcomes the crate told this sink, in the order it told them.
+    fn outcomes(&self) -> Vec<(PeerId, TransferName, TransferOutcome)> {
+        self.outcomes
+            .lock()
+            .expect("the transfer sink is not poisoned")
+            .clone()
+    }
+
+    /// How many times the crate told this sink how the transfer under `name` ended.
+    #[must_use]
+    pub fn outcome_count(&self, peer: &PeerId, name: &TransferName) -> usize {
+        self.outcomes()
+            .iter()
+            .filter(|(each, called, _)| each == peer && called == name)
+            .count()
+    }
+
+    /// The outcome the crate told this sink for `name`, when it told one.
+    #[must_use]
+    pub fn outcome(&self, peer: &PeerId, name: &TransferName) -> Option<TransferOutcome> {
+        self.outcomes()
+            .into_iter()
+            .find(|(each, called, _)| each == peer && called == name)
+            .map(|(_, _, outcome)| outcome)
+    }
+
     /// Flip the byte at `at` in what this sink holds for `name`, as a damaged file is
     /// damaged.
     pub fn corrupt(&self, peer: &PeerId, name: &TransferName, at: u64) {
@@ -420,6 +462,7 @@ impl Sink for Store {
             .map_or(Held::nothing(), |held| Held {
                 bytes: held.count,
                 toward: (!self.forgotten.load(Ordering::SeqCst)).then_some(held.toward),
+                taken: false,
             })
     }
 
@@ -501,6 +544,90 @@ impl Sink for Store {
             digest_of_context(held.context.clone())
         })
     }
+
+    fn ended(&self, peer: &PeerId, name: &TransferName, outcome: TransferOutcome) -> Settled {
+        self.outcomes
+            .lock()
+            .expect("the transfer sink is not poisoned")
+            .push((*peer, name.clone(), outcome));
+        // This sink's storage policy is its own: it keeps what it was handed, which is what a
+        // case that looks at the bytes after the transfer ended needs.
+        if outcome == TransferOutcome::Matched && self.unpublishable.load(Ordering::SeqCst) {
+            return Settled::Failed;
+        }
+        Settled::Done
+    }
+}
+
+/// A directory the shipped sink receives files into, and a way to look inside it.
+///
+/// The path is the simulation's own, so a case watches the sink create and harden a directory
+/// that did not exist, and opens a second sink over the same directory for a restart.
+pub struct Received {
+    dir: PathBuf,
+    sink: Arc<Directory>,
+}
+
+impl Received {
+    /// A sink over `dir`, which is created private if it is missing.
+    ///
+    /// # Errors
+    ///
+    /// The sink's own refusal, as text: a directory that cannot be created or read, or one
+    /// another account can reach.
+    pub fn open(dir: PathBuf, policy: Unfinished) -> Result<Self, String> {
+        let sink = Directory::open(&dir, policy).map_err(|error| error.to_string())?;
+        Ok(Self {
+            dir,
+            sink: Arc::new(sink),
+        })
+    }
+
+    /// The sink, as a machine takes it.
+    #[must_use]
+    pub fn sink(&self) -> Arc<dyn Sink + Send + Sync> {
+        self.sink.clone()
+    }
+
+    /// The directory itself.
+    #[must_use]
+    pub fn dir(&self) -> &Path {
+        &self.dir
+    }
+
+    /// The final files in the directory, by name, in order.
+    #[must_use]
+    pub fn names(&self) -> Vec<String> {
+        entries(&self.dir)
+            .into_iter()
+            .filter(|name| name != UNFINISHED_DIR)
+            .collect()
+    }
+
+    /// The unfinished files, by name, in order.
+    #[must_use]
+    pub fn unfinished(&self) -> Vec<String> {
+        entries(&self.dir.join(UNFINISHED_DIR))
+    }
+
+    /// The bytes of one final file.
+    #[must_use]
+    pub fn read(&self, name: &str) -> Option<Vec<u8>> {
+        fs::read(self.dir.join(name)).ok()
+    }
+}
+
+/// The entry names under `dir`, in order.
+fn entries(dir: &Path) -> Vec<String> {
+    let Ok(listing) = fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = listing
+        .flatten()
+        .filter_map(|entry| entry.file_name().into_string().ok())
+        .collect();
+    names.sort();
+    names
 }
 
 /// Move the clock until `transfer` is over, and answer how it ended.

@@ -240,6 +240,8 @@ pub const PRESENCE_FILE: &str = "src/peer/presence.rs";
 /// The module that owns a transfer's name: the one place a name could be read rather than
 /// carried.
 pub const TRANSFER_MODULE: &str = "src/peer/transfer.rs";
+/// The sink this crate ships: the one file of the transfer layer that may turn a name into a path.
+pub const TRANSFER_SINK_FILE: &str = "src/peer/transfer/sink.rs";
 
 /// The two files that accept a stream of the pair's connection. They are the only entries
 /// [`EXEMPT`] excuses from `peer.one_stream_acceptor`, and the summary check proves the two
@@ -390,7 +392,7 @@ pub const STATIC_LOOKALIKES: &[&str] = &[
 pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         id: "workspace.no_ambient_configuration",
-        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path",
+        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — with one exception: the shipped file sink resolves the directory it was given with `fs::canonicalize`, which reads the working directory for a relative path",
         scope: &[],
         control: r#"let root = std::env::var("MAHBOT_ROOT").unwrap();"#,
         check: no_ambient_configuration,
@@ -491,17 +493,24 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "transfers.name_decides_nothing",
-        claim: "the transfer layer names no `Capability` value of its own, asks no question of its own and reads no meaning into a name: its one decision is `Rights::may_take_file`, whose inputs are the transport's peer, the floor and the moment, so a transfer's name cannot select a permission or reach a grant; and in the module that owns the name it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate only ever compares two names for equality",
+        claim: "the transfer layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_take_file`, whose inputs are the transport's peer, the floor and the moment, so a transfer's name cannot select a permission or reach a grant; the module that owns the name reads no meaning into it — it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate compares two names for equality — while the shipped sink is the one place that reads a name's characters for anything else: to prove it is one path component before it becomes a path",
         scope: &["src/peer/transfer.rs", "src/peer/transfer/"],
         control: r#"let capability = Capability::WORK;"#,
         check: name_decides_nothing,
     },
     Invariant {
         id: "transfers.name_is_not_a_path",
-        claim: "the transfer layer never turns a transfer's name into a filesystem path and never writes a file: it compares two names for equality and hands the bytes to the product's sink, which is the only thing that decides where they land",
-        scope: &["src/peer/transfer.rs", "src/peer/transfer/"],
+        claim: "the module that carries a transfer's name never turns it into a filesystem path and never writes a file: it compares two names for equality and hands the bytes to a sink — the shipped `Directory` or the product's own — which is the only thing that decides where they land",
+        scope: &["src/peer/transfer.rs"],
         control: r#"let path = std::path::Path::new(name.as_str());"#,
         check: name_is_not_a_path,
+    },
+    Invariant {
+        id: "transfers.one_name_to_a_path",
+        claim: "of the files under the transfer layer's directory, only the shipped sink turns a transfer's name into a path: it builds a final path in one place, that place takes the value its bare-name rule returns, and the value is built nowhere else, so no name reaches the directory unproved; every other file compares two names for equality and is path-free",
+        scope: &["src/peer/transfer/"],
+        control: r#"let path = std::path::Path::new(name.as_str());"#,
+        check: one_name_to_a_path,
     },
     Invariant {
         id: "screen.capability_from_the_layer",
@@ -905,8 +914,9 @@ fn name_decides_nothing(source: &Source) -> Vec<Finding> {
     forbidden(source, &tokens)
 }
 
-/// The transfer layer never turns a name into a path and never touches a file: the sink is
-/// the only thing that decides where bytes land.
+/// The module that owns the transfer's decisions never turns a name into a path and never touches
+/// a file: a sink — the shipped `Directory` or the product's own — is the only thing that decides
+/// where bytes land.
 fn name_is_not_a_path(source: &Source) -> Vec<Finding> {
     forbidden(
         source,
@@ -924,6 +934,46 @@ fn name_is_not_a_path(source: &Source) -> Vec<Finding> {
             "canonicalize",
         ],
     )
+}
+
+/// The transfer layer's other files keep that promise, and the one that keeps the product's
+/// received files must prove a name is one path component before it builds one: it builds a final
+/// path in one place, that place takes the proof the rule returns, and the proof is built nowhere
+/// else.
+fn one_name_to_a_path(source: &Source) -> Vec<Finding> {
+    if source.path != TRANSFER_SINK_FILE {
+        return name_is_not_a_path(source);
+    }
+    let mut joins = 0;
+    let mut proofs = 0;
+    let mut takes_proof = false;
+    for (_, text) in code_lines(&source.text) {
+        joins += text.matches("self.dir.join(").count();
+        proofs += text.matches("Bare(").count();
+        takes_proof |= text.contains("fn path_of(") && text.contains("name: Bare");
+    }
+    let mut findings = Vec::new();
+    let mut finding = |detail: String| {
+        findings.push(Finding {
+            path: source.path.clone(),
+            line: 1,
+            detail,
+        });
+    };
+    if joins != 1 {
+        finding(format!(
+            "builds a final path in {joins} places, not the one"
+        ));
+    }
+    if !takes_proof {
+        finding("its path builder does not take the value the bare-name rule returns".to_owned());
+    }
+    if proofs != 1 {
+        finding(format!(
+            "builds that value in {proofs} places, not the rule's one"
+        ));
+    }
+    findings
 }
 
 /// No file under the peer layer accepts a stream of the pair's connection: the two
