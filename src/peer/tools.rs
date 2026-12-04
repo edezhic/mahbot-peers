@@ -35,7 +35,7 @@
 //! grant now also permits enumerating the catalogue, and a peer bound to a restricted assistant
 //! sees every tool name the machine declares: that is what one right covering both means.
 //!
-//! The host's floor is asked freshly on every request, exactly as it is for an action, and with
+//! The floor is asked freshly on every request, exactly as it is for an action, and with
 //! the pair and the capability only. It therefore cannot say "may run tools but may not see the
 //! catalogue"; a machine that needs that distinction must not declare tools it would not show.
 //!

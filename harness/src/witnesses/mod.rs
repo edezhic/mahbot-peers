@@ -277,9 +277,61 @@ const WITNESSES: &[Witness] = &[
         peer::a_services_own_throttle_names_at_least_a_second
     ),
     witness!(
+        "an_unbound_machine_pairs_reads_the_claim_and_speaks",
+        [
+            "library.peer.seam.unbound_ceremony",
+            "library.peer.seam.claim_read",
+            "library.peer.seam.unbound_messages",
+        ],
+        seam::an_unbound_machine_pairs_reads_the_claim_and_speaks
+    ),
+    witness!(
+        "a_product_binds_from_the_claim_without_a_second_ceremony",
+        [
+            "library.peer.seam.bind_from_claim",
+            "library.peer.access.binding"
+        ],
+        seam::a_product_binds_from_the_claim_without_a_second_ceremony
+    ),
+    witness!(
+        "a_bound_machine_with_no_delivery_sink_refuses_a_message_once",
+        ["library.peer.messages.no_delivery_sink"],
+        seam::a_bound_machine_with_no_delivery_sink_refuses_a_message_once
+    ),
+    witness!(
+        "a_withdrawn_write_on_a_claim_named_pair_is_not_ready",
+        ["library.peer.messages.claim_write_withdrawn"],
+        seam::a_withdrawn_write_on_a_claim_named_pair_is_not_ready
+    ),
+    witness!(
+        "a_claim_read_over_an_unreadable_record_is_the_reads_fault",
+        ["library.peer.seam.claim_fault"],
+        seam::a_claim_read_over_an_unreadable_record_is_the_reads_fault
+    ),
+    witness!(
+        "a_claim_a_held_record_kept_out_is_carried_by_the_next_connection",
+        ["library.peer.seam.claim_redelivered"],
+        seam::a_claim_a_held_record_kept_out_is_carried_by_the_next_connection
+    ),
+    witness!(
+        "a_pair_named_before_its_default_is_issued_refuses_a_message",
+        ["library.peer.seam.claim_before_default"],
+        seam::a_pair_named_before_its_default_is_issued_refuses_a_message
+    ),
+    witness!(
         slow: "a_machine_runner_pairs_and_speaks",
         ["library.peer.seam.machine_runner"],
         seam::a_machine_runner_pairs_and_speaks
+    ),
+    witness!(
+        slow: "a_never_named_pair_expires_a_message_through_the_runners",
+        ["library.peer.seam.never_named_expiry"],
+        seam::a_never_named_pair_expires_a_message_through_the_runners
+    ),
+    witness!(
+        slow: "a_refused_message_is_never_offered_again",
+        ["library.peer.messages.no_delivery_sink_across_retention"],
+        seam::a_refused_message_is_never_offered_again
     ),
     witness!(
         "withdrawal_stops_the_peer_runner",
@@ -1513,13 +1565,21 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "an_untaken_message_is_dropped_after_retention_and_recorded",
-        ["library.peer.messages.retention"],
+        [
+            "library.peer.messages.retention",
+            "library.peer.messages.waiting_for_pair"
+        ],
         messages::an_untaken_message_is_dropped_after_retention_and_recorded
     ),
     witness!(
         "a_withdrawn_trust_drops_the_queue_and_records_it",
         ["library.peer.messages.trust_withdrawn"],
         messages::a_withdrawn_trust_drops_the_queue_and_records_it
+    ),
+    witness!(
+        "a_withdrawn_pair_refuses_a_message_rather_than_deferring_it",
+        ["library.peer.messages.withdrawn_not_waiting"],
+        messages::a_withdrawn_pair_refuses_a_message_rather_than_deferring_it
     ),
     witness!(
         "the_same_envelope_reaches_the_caller_once",
@@ -1547,12 +1607,12 @@ const WITNESSES: &[Witness] = &[
         messages::a_rewound_count_is_declared_and_the_message_is_delivered
     ),
     witness!(
-        "the_queue_waits_for_the_binding_and_a_message_composed_while_away_arrives",
+        "the_queue_waits_for_the_pair_and_a_message_composed_while_away_arrives",
         [
-            "library.peer.messages.waiting_for_binding",
+            "library.peer.messages.waiting_for_pair",
             "library.peer.messages.offered_when_connected"
         ],
-        messages::the_queue_waits_for_the_binding_and_a_message_composed_while_away_arrives
+        messages::the_queue_waits_for_the_pair_and_a_message_composed_while_away_arrives
     ),
     witness!(
         slow: "order_is_kept_within_a_pair_and_two_peers_do_not_share_it",

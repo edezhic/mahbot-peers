@@ -161,8 +161,8 @@ pub fn scaffold() -> Result<Scaffold, String> {
     })
 }
 
-/// One machine's runner over `supplies`, with the rig's executor and the assistant's binding
-/// filled in.
+/// One machine's runner over `supplies`, with the rig's executor filled in: `binding` is the
+/// machine's own fact, `None` for a machine that hosts no assistant.
 ///
 /// # Errors
 ///
@@ -172,7 +172,7 @@ pub fn runner(
     beacon: &TestBeacon,
     machine: &Machine,
     supplies: Supplies,
-    assistant: &str,
+    binding: Option<Binding>,
     executor: &Arc<Executions>,
 ) -> Result<Arc<Runner>, String> {
     Runner::start_with(
@@ -181,11 +181,12 @@ pub fn runner(
         machine,
         supplies,
         Arc::clone(executor) as Arc<dyn Executor + Send + Sync>,
-        binding(assistant)?,
+        binding,
     )
 }
 
-/// The two runners of a scaffold's pair, started, so each registers at the beacon.
+/// The two runners of a scaffold's pair, started, so each registers at the beacon: `left_binding`
+/// and `right_binding` are each machine's own fact, `None` for a machine that hosts no assistant.
 ///
 /// # Errors
 ///
@@ -194,13 +195,15 @@ pub fn runners(
     scaffold: &Scaffold,
     left: Supplies,
     right: Supplies,
+    left_binding: Option<Binding>,
+    right_binding: Option<Binding>,
 ) -> Result<(Arc<Runner>, Arc<Runner>), String> {
     let left_runner = runner(
         &scaffold.sim,
         &scaffold.beacon,
         &scaffold.left,
         left,
-        LEFT_ASSISTANT,
+        left_binding,
         &scaffold.executions,
     )?;
     let right_runner = runner(
@@ -208,7 +211,7 @@ pub fn runners(
         &scaffold.beacon,
         &scaffold.right,
         right,
-        RIGHT_ASSISTANT,
+        right_binding,
         &scaffold.executions,
     )?;
     left_runner.run();

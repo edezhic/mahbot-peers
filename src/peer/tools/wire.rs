@@ -102,7 +102,8 @@ pub(super) fn catalogue(catalogue: &Catalogue) -> Vec<u8> {
     bytes
 }
 
-/// The answer that says no binding is decided on this machine and no claim has arrived.
+/// The answer that says the pair has no name yet: neither this machine's binding nor the far
+/// side's claim has arrived.
 pub(super) fn not_ready() -> Vec<u8> {
     answer(status::NOT_READY)
 }

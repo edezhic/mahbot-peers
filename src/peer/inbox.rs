@@ -112,6 +112,8 @@ impl Inbox {
     /// host policies, and one that wires two clocks measures a single peer's acts against two
     /// different presents. That holds for the tools layer and for the layers
     /// [`Self::with_transfers`] and [`Self::with_screens`] add as much as for the first two.
+    /// The one exception is a layer's refusal for what this machine was not supplied: it wraps the
+    /// caller's floor rather than replacing its policy, so the machine still has one host policy.
     /// `runtime` must be the one every layer was opened with, so the inbox's prefix and stream
     /// waits and each layer's own timeouts are measured by the same executor. The machine runner
     /// opens every layer, and the inbox itself, that way; the inbox is given neither the floor nor

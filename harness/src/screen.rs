@@ -439,7 +439,13 @@ impl Duo {
     /// Two machines with their runners, registered with the beacon, and the ceremony run.
     async fn paired(left: Supplies, right: Supplies) -> Result<Self, String> {
         let scaffold = pairing::scaffold()?;
-        let (left_runner, right_runner) = pairing::runners(&scaffold, left, right)?;
+        let (left_runner, right_runner) = pairing::runners(
+            &scaffold,
+            left,
+            right,
+            Some(pairing::binding(LEFT_ASSISTANT)?),
+            Some(pairing::binding(RIGHT_ASSISTANT)?),
+        )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
         pairing::ceremony(
             &scaffold.sim,
@@ -482,7 +488,7 @@ impl Duo {
             &self._beacon,
             &self.right,
             supplies,
-            RIGHT_ASSISTANT,
+            Some(pairing::binding(RIGHT_ASSISTANT)?),
             &self.executions,
         )?;
         restarted.run();
@@ -528,7 +534,7 @@ impl Duo {
             &self._beacon,
             &machine,
             supplies,
-            THIRD_ASSISTANT,
+            Some(pairing::binding(THIRD_ASSISTANT)?),
             &self.executions,
         )?;
         third.run();

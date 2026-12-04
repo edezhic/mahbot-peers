@@ -16,14 +16,24 @@ one `Peer` runner per peer a person paired. The public modules are `identity` an
 
 The library reads no ambient state. `Machine::open` takes a `MachineConfig`: the storage root,
 the `quinn::AsyncUdpSocket` and `quinn::Runtime` the endpoint runs over, an optional
-`BeaconConfig { address, pinned }`, the `Moment` every layer records from, the `Deliveries` and
-`Executor` for inbound messages and actions, the `Catalogue` of tools this machine offers, an
-optional `Source` and `Sink` for files, an optional `Capture` for this machine's screen and
-`Frames` for a watched peer's, an optional `Watcher` told when a view of this machine's screen
-starts and ends, the host's `Floor`, the addresses the product knows this machine has, the
-record's `Limits`, the `Transport`, and `MachineConfig::binding` — the account, the instance and
-the assistant every new pair is bound to until a person chooses another. It opens no socket,
+`BeaconConfig { address, pinned }`, the `Moment` every layer records from, the optional
+`Deliveries` inbound messages go to and the `Executor` inbound actions go to, the `Catalogue` of
+tools this machine offers, an optional `Source` and `Sink` for files, an optional `Capture` for
+this machine's screen and `Frames` for a watched peer's, an optional `Watcher` told when a view of
+this machine's screen starts and ends, the host's `Floor`, the addresses the product knows this
+machine has, the record's `Limits`, the `Transport`, and an optional `MachineConfig::binding` —
+the account, the instance and the assistant this machine's pairs are bound to. It opens no socket,
 builds no runtime and resolves no path or configuration.
+
+A machine may host no assistant of its own. `MachineConfig::binding` is then `None`: a finished
+ceremony leaves the pair unbound and invents no assistant, and the far side's claim is what names
+the pair, read with `machine.claim(&peer)` until the product binds this machine to that assistant
+with `machine.rights().bind`. A machine may also take no message: `MachineConfig::deliveries` is
+then `None`, and the messages section says what a peer sees and what the product must not claim
+about such a machine. The root, the socket, the runtime, the `Moment`, the `Executor`, the `Floor`,
+the `Catalogue`, the `Limits`, the `Transport` and the declared addresses are required whatever the
+product hosts; the beacon, the binding, the delivery sink, the file `Source` and `Sink`, the
+screen's `Capture`, `Frames` and `Watcher` may each be absent.
 
 It mints the machine's key only when the root has none, and never a second one. It never hashes a
 transferred file or turns its name into a path, never invents an account name or label, and never
@@ -110,24 +120,34 @@ closure stays ended until the product asks for it again. A peer that refuses thi
 does not end the runner: an address taken over by another machine can change, so it is a dial
 outcome the recovery policy retries, not a decision about the pair.
 
+`machine.claim(&peer)` is the far side's claim, read fresh: `None` when none has arrived, and the
+fact the peer's machine last sent when one has. It names the pair for this machine's own person and
+grants nothing; what it allows is this machine's decision, never the far side's word. A claim on
+file always reads — it is decoded before it is stored — so the only other answer is the record's
+own read fault. A claim that could not be written when it arrived is carried again by the peer's
+next connection; `peer::connect` states the mechanism.
+
 ## What the product calls, runs and shows
 
 A person's acts are on `machine.rights()`: `grant`, `withdraw`, `withdraw_trust`, `restore_trust`,
 `clear_attempt_lock` and `bind`. The ceremony (`machine.pair`) binds the peer to
-`MachineConfig.binding` and issues the default; `machine.rights().bind` is the person's act that
-moves a peer to another assistant, which is a new pair. Rights whose term passed are marked ended
-by the machine runner's own cadence, and a product has no call for it. `withdraw_trust` is the
-person's act; the peer runner's keeper sees the withdrawal, closes the live connection and ends,
-with no second call from the product.
+`MachineConfig.binding` when the machine has one, and issues the default; `machine.rights().bind`
+is the act that moves a peer to another assistant, which is a new pair — a person's on a machine
+that hosts one, and the product's on a machine binding itself to the assistant a claim names.
+Rights whose term passed are marked ended by the machine runner's own cadence, and a product has no
+call for it. `withdraw_trust` is the person's act; the peer runner's keeper sees the withdrawal,
+closes the live connection and ends, with no second call from the product.
 
 - `machine.pair(opening, person)` runs a ceremony and, on success, binds the peer and issues the
-  default, so the pair can speak with no second call. The machine runner must be running: a
-  ceremony rides the machine's beacon registration, and the registration belongs to the run.
+  default, so the pair can speak with no second call — on a machine that has a binding. One that
+  has none pairs the peer unbound, and `machine.claim` is how its product learns which assistant
+  to bind to. The machine runner must be running: a ceremony rides the machine's beacon
+  registration, and the registration belongs to the run.
 - `machine.send(peer, composed_at, body)`, `machine.request(peer, id, kind, body)`,
   `machine.invoke(peer, id, name, body)`, `machine.list_tools(peer)`,
   `machine.offer(peer, name, length, digest)` and `machine.view(peer, want)` are the message,
   action, tool, tool-listing, file and screen entries.
-- `machine.audit().entries()` reads the log.
+- `machine.audit().entries()` reads the log, and `machine.claim(peer)` the far side's claim.
 - `peer::paths::{records, record, record_lock, audit, messages, message_queue, message_lock,
   actions, action_memory, action_lock, identity}` names what the crate owns on a root without
   opening it, for a backup or a repair.
@@ -144,19 +164,21 @@ ended is dialled again only when the product runs it again; restarting is the pr
 `machine.state()` gives the identity, an optional `Registration` (`Idle` — not registered, whether
 because the runner is not running or because no dial has answered yet — `Registered`, `Renewing`,
 `Unreachable { retry_at, dials, last }`), `Vec<PairedPeer>` and two faults of its own, `trouble`
-and `unread`. Each `PairedPeer` carries the peer, the assistant it is bound to and its own
-`trouble` — why this machine could not read that peer's record — so one unreadable record is
-shown beside the peer it belongs to instead of hiding the rest. The machine's `trouble` is what
-its own work could not do — the start-up prune or rights expiry, or a cadence round's attempt
-prune, rights expiry, message sweep or action-memory sweep — and its `unread` is what the read
-itself could not do: a records directory that could not be listed, which is why `peers` is then
-empty. Both are in the same `Refusal` vocabulary and may be `Refusal::Momentary` (a fault the
-runner retries); each is `None` when its own work succeeded. `peer.state()` gives `Some(PeerState)`
-— `link`, `recovery`, `last`, `rights`, `queued`, `waiting` and `trouble` — read now, or `None`
-once the machine is dropped. Its `trouble` is what this machine could not read or find for the peer at that instant —
-a record or a queue it could not read, or `NotPaired` when the record has gone — in that same
-vocabulary. Both are true at the instant they are read: the registration while a re-registration
-is in flight, and the last refusal while the pair happens to be connected.
+and `unread`. Each `PairedPeer` carries the peer, the assistant it is bound to when this machine
+has bound one, and its own `trouble` — why this machine could not read that peer's record — so one
+unreadable record is shown beside the peer it belongs to instead of hiding the rest. The machine's
+`trouble` is what its own work could not do — the start-up prune or rights expiry, or a cadence
+round's attempt prune, rights expiry, message sweep or action-memory sweep — and its `unread` is
+what the read itself could not do: a records directory that could not be listed, which is why
+`peers` is then empty. Both are in the same `Refusal` vocabulary and may be `Refusal::Momentary` (a
+fault the runner retries); each is `None` when its own work succeeded. `peer.state()` gives
+`Some(PeerState)` — `link`, `recovery`, `last`, `rights`, `queued`, `waiting` and `trouble` — read
+now, or `None` once the machine is dropped. Its `trouble` is what this machine could not read or
+find for the peer at that instant — a record or a queue it could not read, or `NotPaired` when the
+record has gone — in that same vocabulary. Both are true at the instant they are read: the
+registration while a re-registration is in flight, and the last refusal while the pair happens to
+be connected. A machine that hosts no assistant must not be presented as paired to one until the
+product has bound it.
 
 The layer handles (`Messages`, `Actions`, `Transfers`, `Views`, `Rights` and `AuditLog`)
 are public and obtained from the machine. Their constructors are crate-internal, so the seam is
@@ -179,9 +201,11 @@ cannot lose a record. A person's act and the ceremony try it for a bounded time;
 — a claim, the runner's prune, an ending, a proof, a disproof — answers `RecordError::Busy` at
 once. `RecordError::deferrable` is the one rule for what a retry may outlast.
 
-A finished ceremony binds the peer to the assistant in `MachineConfig.binding` and issues the
-pair's default; `Rights::bind` remains the act that moves the machine to another assistant, which
-is a new pair, and the other side keeps a `Claim` that grants nothing.
+A finished ceremony binds the peer to the assistant in `MachineConfig.binding` when the machine has
+one and issues the pair's default; a machine that hosts no assistant binds nothing, and its pair is
+named by the far side's claim until a product binds it to that assistant with `Rights::bind`.
+`Rights::bind` remains the act that moves the machine to another assistant, which is a new pair,
+and the other side keeps a `Claim` that grants nothing.
 
 ## The acquaintance ceremony
 
@@ -219,7 +243,7 @@ seam.
 
 The layer handles no longer carry the product's verbs: `Actions::request`, `Messages::send`,
 `Transfers::send`, `Views::start` and `Rights::audit` are gone, and the verbs are
-`Machine::{send, request, invoke, list_tools, offer, view, audit}`. `Machine::declare` and
+`Machine::{send, request, invoke, list_tools, offer, view, audit, claim}`. `Machine::declare` and
 `Machine::peer_state` are gone too: declared addresses arrive in `MachineConfig.declared`, and a
 peer's state is `Peer::state() -> Option<PeerState>`.
 
@@ -231,18 +255,19 @@ characters.
 
 `Transport` is public because it is in `MachineConfig`, and a product may tune the idle timeout
 and the keep-alive. `Rights::rights` is a fresh read of one pair's rows, and `Rights::bound_pair`
-is the pair a person's act names, so both are the seam's own vocabulary. `Recovery` is the seam's
-projection of the internal pacing, and it carries the dial's own failure — a `Refusal` — for the
-layers that show it. `Rights::decide`, `Question`, `Decision`, `Speaker`, `on_acquaintance` and
-`end_expired` are closed: the seam's layers and the machine runner own them, and a product that
-asked would be deciding for the pair. The layer handles (`Messages`, `Actions`, `Transfers`,
-`Views`, `Rights`, `AuditLog`) are public but their constructors are crate-internal, so the machine
-runner is the only way in. `Messages::sweep` and `Actions::sweep` stay public as a repair tool's manual
-sweep — the machine runner's cadence already performs both, so a product that never calls them
-loses nothing. `Refusal::Step` and `Refusal::step` are the audit log's frozen step numbering, not
-a product decision: a refusal read back from the log carries it. The one two-phase attach is
-`Connections::attach_rights`, used by both the machine runner and the rig, and it is not on the
-published surface either. `internals` is the rig's one mechanism, behind a non-default feature,
+is the pair a person's act names, so both are the seam's own vocabulary; `Machine::claim` is the
+far side's fact, read so a product on a machine that hosts no assistant can bind on it. `Recovery`
+is the seam's projection of the internal pacing, and it carries the dial's own failure — a
+`Refusal` — for the layers that show it. `Rights::decide`, `Question`, `Decision`, `Speaker`,
+`on_acquaintance` and `end_expired` are closed: the seam's layers and the machine runner own them,
+and a product that asked would be deciding for the pair. The layer handles (`Messages`, `Actions`,
+`Transfers`, `Views`, `Rights`, `AuditLog`) are public but their constructors are crate-internal, so
+the machine runner is the only way in. `Messages::sweep` and `Actions::sweep` stay public as a repair
+tool's manual sweep — the machine runner's cadence already performs both, so a product that never
+calls them loses nothing. `Refusal::Step` and `Refusal::step` are the audit log's frozen step
+numbering, not a product decision: a refusal read back from the log carries it. The one two-phase
+attach is `Connections::attach_rights`, used by both the machine runner and the rig, and it is not
+on the published surface either. `internals` is the rig's one mechanism, behind a non-default feature,
 enabled by the harness, the beacon library and the beacon server, and not a product surface. The
 consumer build keeps dead-code detection everywhere except the eight modules whose items the rig
 alone calls (`beacon`, `beacon/wire`, `net`, `peer/connect`, `peer/pair`, `peer/record`,
@@ -299,6 +324,15 @@ A body is opaque: escape it, and take the author from `Delivery::sender`, the co
 attested peer — never from anything in the body. Store durably inside `Deliveries::deliver` and
 deduplicate on the identifier. Do not re-send after a restart: the queue is durable.
 `machine.send` is the enqueue, `machine.messages()` the handle, and `peer::messages` the contract.
+
+`Deliveries` is optional and the two answers are different. A `deliver` that answers `false` is
+"not now": the crate keeps the message and offers it again. A machine built with no `Deliveries` at
+all cannot take one ever: `peer::messages` states what it answers instead and what a peer then does.
+
+A pair is named by this machine's binding or by the far side's claim, and
+`QueueState::WaitingForPair` states the one case a message waits in. A pair of two machines that each
+host no assistant stays unnamed, which is not a product configuration: the machine that hosts the
+assistants is the one whose binding names them.
 
 The peer runner reads the pair's connection and hands each frame to its layer. A fault of the
 moment is retried inside the runner; a decision — bad bytes, a pair not paired, withdrawn or
@@ -413,12 +447,26 @@ identity, the endpoint and the layers, and prunes expired attempts and ends laps
 start-up; `Machine::peer` hands each paired peer its runner. `Machine::run` owns the beacon
 registration and is the accept loop and the cadence that prunes expired attempts, expires lapsed
 rights, and sweeps every peer's message queue and every listed peer's action memory;
-`Machine::pair` binds and issues the default; `Machine::network_changed` tells the machine runner,
+`Machine::pair` binds and issues the default when the machine has a binding; `Machine::claim` reads
+the far side's claim; `Machine::network_changed` tells the machine runner,
 which re-registers and restarts affected pairs; a withdrawal makes the peer runner's keeper close
 the live connection and end within one keeper round after `withdraw_trust`.
 
-The product's verbs are `Machine::{send, request, invoke, list_tools, offer, view, audit}`, and a
-peer's state is `Peer::state() -> Option<PeerState>`. The layer handles (`Messages`, `Actions`,
+Two `MachineConfig` fields are optional, which is a source break for every config literal outside
+this workspace: `binding` (`None` on a machine that hosts no assistant, which then pairs without
+inventing one) and `deliveries` (`None` on a machine that takes no message, which then refuses
+"write to me" at its own floor so a peer drops the message once). `Machine::claim(&peer)` is new:
+`Ok(None)` until a claim arrives, and the claim itself after that, with the record's own read fault
+as the only other answer. `QueueState::WaitingForBinding` is renamed `QueueState::WaitingForPair`,
+because the state means no pair has a name yet: neither a binding nor a claim has arrived, which on
+a machine with no binding may last for ever. `QueueState::WaitingForPair` states the one case a
+message waits in. Three refusal strings follow the floor's widened meaning, because a floor refusal
+is now also this machine's own configuration refusing a capability it was not given:
+`Refusal::Floor` prints "the floor refused: …", `Step::Floor` prints "the floor", and
+`RefusedReason::Rights` prints "the receiver refused the message".
+
+The product's verbs are `Machine::{send, request, invoke, list_tools, offer, view, audit, claim}`,
+and a peer's state is `Peer::state() -> Option<PeerState>`. The layer handles (`Messages`, `Actions`,
 `Transfers`, `Views`, `Rights`, `AuditLog`) are public, but `Actions::request`,
 `Messages::send`, `Transfers::send`, `Views::start` and `Rights::audit` are not:
 the machine's verbs are the way in. `Machine::declare`,

@@ -51,10 +51,17 @@
 //! # What a refusal says, and what it does not
 //!
 //! A refusal on the wire is a class and not a sentence: [`Answer::Refused`] says the
-//! receiver's rights refused this message and nothing more. The receiver's words stay on
-//! the receiver — the host's floor is local policy — and nothing a peer sends is written
+//! receiver refused this message and nothing more. The receiver's words stay on
+//! the receiver — the floor is local policy — and nothing a peer sends is written
 //! into the log: the entry a sender writes when its message is refused or unreadable is
 //! this crate's own phrase.
+//!
+//! # A machine that takes no message
+//!
+//! A product with no delivery sink supplies no [`Deliveries`]: the machine then refuses "write to
+//! me" at its own floor, so the far side drops the message once and records the refusal rather than
+//! offering it again. Which pairs a message waits for and which it is refused on is the queue
+//! state's own statement: [`QueueState`].
 //!
 //! # Retention and throttling
 //!
@@ -125,7 +132,7 @@ use crate::peer::messages::store::{MessageStore, Outcome};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::recovery::ConnectFailure;
-use crate::peer::rights::{Admission, Floor, Refusal, Rights, RightsError, Writing};
+use crate::peer::rights::{Admission, Floor, Ingress, Refusal, Rights, RightsError, Writing};
 use crate::peer::stream::{self, ReadFault};
 use crate::peer::sweep::Due;
 use crate::peer::window::Windows;
@@ -321,8 +328,8 @@ pub enum Answer {
     /// a receiver that answered this and then discarded the message would leave the sender's log
     /// silent about it.
     AlreadyTaken,
-    /// The receiver's rights refused it. The class is all the sender is told: why is the
-    /// receiver's business, and its words stay there.
+    /// The receiver decided against it: its rights, or its floor. The class is all the sender is
+    /// told: why is the receiver's business, and its words stay there.
     Refused,
     /// Too many offers in the window; wait this long before offering again.
     Throttled {
@@ -404,6 +411,10 @@ pub enum Gap {
 /// and the crate offers it again rather than record an identifier for a message nobody
 /// kept. It runs with no lock held, so it may take as long as it must; a caller that cannot
 /// answer from here hands the delivery to its own task and answers `true`.
+///
+/// A product with no delivery sink supplies no `Deliveries` at all: the module says what the
+/// machine answers instead. `false` is the different answer — "not now" — and the far side keeps
+/// offering. A machine that takes no message must not be presented to a person as able to receive.
 pub trait Deliveries: Send + Sync {
     /// Hand one message over, answering whether it was taken.
     fn deliver(&self, delivery: Delivery) -> bool;
@@ -414,11 +425,20 @@ pub trait Deliveries: Send + Sync {
 pub enum QueueState {
     /// There is nothing queued for the peer.
     Empty,
-    /// There is something queued, but neither a binding nor a claim has arrived.
-    WaitingForBinding,
+    /// There is something queued, but there is no pair this machine can offer it under yet: neither
+    /// this machine's binding nor the far side's claim has named one. A withdrawn or closed peer is
+    /// [`Self::Untrusted`] instead, and a pair one of them names is [`Self::NoRight`] when it holds
+    /// no live "write to me" — a pair that can be named never waits.
+    ///
+    /// The far side's next connection carrying its fact ends the state, because the claim then
+    /// names the pair. A far side that sends no fact leaves the message waiting until a person or
+    /// the product binds it, and one that waits here for [`MESSAGE_RETENTION`] is dropped, with the
+    /// sender's own entry.
+    WaitingForPair,
     /// There is something queued, but this machine does not trust the peer.
     Untrusted,
-    /// There is something queued, but the pair's "write to me" is not live.
+    /// There is something queued, but the pair holds no live "write to me": none on file, one
+    /// withdrawn, or one whose term ended.
     NoRight {
         /// The decision's refusal.
         refusal: Refusal,
@@ -449,7 +469,8 @@ pub struct Messages {
     rights: Rights,
     floor: Arc<dyn Floor + Send + Sync>,
     moment: Arc<dyn Moment + Send + Sync>,
-    deliveries: Arc<dyn Deliveries + Send + Sync>,
+    /// Where an inbound message goes; `None` on a machine that takes none.
+    deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
     runtime: Arc<dyn Runtime>,
     store: MessageStore,
     /// The sender's view of each receiver's throttle: when it may offer again.
@@ -491,8 +512,8 @@ impl Messages {
     /// `messages/` directory is created on the first start and held to the key file's rule.
     ///
     /// The records and the log are the caller's handles — build them over the same root —
-    /// and the decision is built from them here. The floor, the clock, the delivery sink and
-    /// the runtime are injected: this crate has no runtime of its own, and the layer needs one
+    /// and the decision is built from them here. The floor, the clock, the optional delivery sink
+    /// and the runtime are injected: this crate has no runtime of its own, and the layer needs one
     /// to measure its waits and to answer a peer through the inbox.
     ///
     /// # Errors
@@ -505,11 +526,13 @@ impl Messages {
         audit: AuditLog,
         floor: Arc<dyn Floor + Send + Sync>,
         moment: Arc<dyn Moment + Send + Sync>,
-        deliveries: Arc<dyn Deliveries + Send + Sync>,
+        deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self, MessageError> {
         let store = MessageStore::open(root)?;
         let rights = Rights::new(records, audit);
+        let floor: Arc<dyn Floor + Send + Sync> =
+            Arc::new(Ingress::messages(floor, deliveries.is_some()));
         Ok(Self {
             rights,
             floor,
@@ -605,7 +628,7 @@ impl Messages {
                 Some(until) if until > now => QueueState::Throttled { until },
                 _ => QueueState::Ready,
             },
-            Writing::Unbound => QueueState::WaitingForBinding,
+            Writing::Unbound => QueueState::WaitingForPair,
             Writing::Untrusted => QueueState::Untrusted,
             Writing::Refused(refusal) => QueueState::NoRight { refusal },
         };
@@ -915,6 +938,12 @@ impl Messages {
         };
         match self.rights.may_take_message(peer, &*self.floor, now) {
             Ok(Admission::Allowed { .. }) => {
+                // `open` builds the floor from this same option, so a sink is here exactly when
+                // the floor would have refused: an allowed take always has one.
+                let deliveries = self
+                    .deliveries
+                    .as_ref()
+                    .expect("an allowed take has a delivery sink");
                 // A caller's panic is caught here and nowhere else: unwinding through this
                 // task would leave the pair receiving nothing while the service went on
                 // looking healthy, which is the one thing this layer must not do silently.
@@ -923,7 +952,7 @@ impl Messages {
                 let panicked = Cell::new(false);
                 let accepted = self.store.accept(peer, &message, now, |delivery| {
                     let kept =
-                        panic::catch_unwind(AssertUnwindSafe(|| self.deliveries.deliver(delivery)));
+                        panic::catch_unwind(AssertUnwindSafe(|| deliveries.deliver(delivery)));
                     kept.unwrap_or_else(|_| {
                         panicked.set(true);
                         false
@@ -1112,7 +1141,7 @@ pub enum MessageError {
     /// The peer's queue already holds [`MAX_QUEUE`] messages.
     Full { peer: Fingerprint, limit: usize },
     /// The pair is not working, in the one vocabulary: not paired, trust withdrawn, closed,
-    /// a record that cannot be read, or a host floor that refused.
+    /// a record that cannot be read, or a floor that refused.
     Refused(Refusal),
     /// The body is longer than [`MAX_BODY_BYTES`].
     Body { bytes: usize, limit: usize },

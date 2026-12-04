@@ -137,7 +137,9 @@
 //! live and stops with [`NotTrustedCause::Withdrawn`], and the handshake refuses the
 //! key before the manager sees it. A binding changed while the connection is up is a
 //! reconnection — the peer runner closes the pair's connection when its runner ends, and the
-//! keeper dials again — and the next connection carries the new fact.
+//! keeper dials again — and the next connection carries the new fact. That is also how a claim
+//! this machine could not write reaches it: the far side sends its fact on every connection, and
+//! a claim is re-sent until it lands.
 //!
 //! # Whose record the manager reads
 //!
@@ -3162,9 +3164,16 @@ impl Connections {
     /// connection's [`Watch`], so a connection that only exchanged its binding and then died is
     /// judged as one that carried nothing. The local fact is read from the store this manager
     /// holds, which the reach that adopted the connection has just re-read from disk: a binding
-    /// written before the connection is what travels. A binding changed while the connection is up
-    /// is a reconnection, and the peer runner's ending closes the connection so the keeper makes
-    /// one.
+    /// written before the connection is what travels, and a machine whose record names no binding
+    /// sends nothing.
+    ///
+    /// A binding changed while the connection is up is a reconnection, and the peer runner's
+    /// ending closes the connection so the keeper makes one.
+    ///
+    /// The other side's fact is kept best effort — one attempt, no wait — because the far side
+    /// sends it again on every connection, as the module states. It is the only thing that names
+    /// the pair on a machine with no binding, so the default for that pair is issued here too, once
+    /// the claim is on file.
     fn start_exchange(
         &self,
         peer: PeerId,

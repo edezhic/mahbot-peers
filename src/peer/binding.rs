@@ -5,9 +5,9 @@
 //! The binding is this machine's own decision about the pair. When a connection is
 //! established, each side sends the fact it holds — a [`Fact`], or nothing — over one
 //! bidirectional stream, and takes the other side's as a
-//! [`crate::peer::access::Claim`]. The claim names the pair for its person and grants
-//! nothing: the decision never reads it, and the crate never allows anything because
-//! another machine said so.
+//! [`crate::peer::access::Claim`]. The claim names the pair — on a machine with no binding it is
+//! the only thing that names it — and grants nothing: nothing is allowed because another machine
+//! said so.
 //!
 //! # Why the exchange is best effort
 //!

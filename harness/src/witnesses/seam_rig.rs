@@ -55,7 +55,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding(LEFT_ASSISTANT)?,
+            Some(binding(LEFT_ASSISTANT)?),
         )?;
         let store = mahbot_peers::internals::peer::RecordStore::open(machine.root.path(), limits)
             .map_err(|error| error.to_string())?;
@@ -93,7 +93,7 @@ pub(crate) fn a_disproved_pair_stops() -> Result<(), String> {
             &left,
             Arc::new(NoFloor),
             executor(),
-            binding(LEFT_ASSISTANT)?,
+            Some(binding(LEFT_ASSISTANT)?),
         )?;
         let peer_runner = Runner::start(
             &sim,
@@ -101,7 +101,7 @@ pub(crate) fn a_disproved_pair_stops() -> Result<(), String> {
             &peer,
             Arc::new(NoFloor),
             executor(),
-            binding(RIGHT_ASSISTANT)?,
+            Some(binding(RIGHT_ASSISTANT)?),
         )?;
         left_runner.run();
         peer_runner.run();
@@ -256,7 +256,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding(LEFT_ASSISTANT)?,
+            Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
         // Let the spawned cadence take its first poll, which registers its thirty-second timer.
@@ -308,7 +308,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding(LEFT_ASSISTANT)?,
+            Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
         // Written after the machine opened, so the open is clean and the read meets it.
@@ -357,7 +357,7 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
             &left,
             Arc::new(NoFloor),
             Executions::new(Arc::clone(&runtime)),
-            binding(LEFT_ASSISTANT)?,
+            Some(binding(LEFT_ASSISTANT)?),
         )?;
         let right_runner = Runner::start(
             &sim,
@@ -365,7 +365,7 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
             &right,
             Arc::new(NoFloor),
             Executions::new(runtime),
-            binding(RIGHT_ASSISTANT)?,
+            Some(binding(RIGHT_ASSISTANT)?),
         )?;
         left_runner.run();
         right_runner.run();
@@ -465,7 +465,7 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
             &machine,
             Arc::new(NoFloor),
             Executions::new(sim.clock().runtime()),
-            binding(LEFT_ASSISTANT)?,
+            Some(binding(LEFT_ASSISTANT)?),
         )?;
         lock.unlock().map_err(io_error)?;
         let trouble = runner.state().trouble;

@@ -16,9 +16,12 @@
 //! The unit is a machine together with the assistant it is connected to. A right
 //! belongs to that pair and to no other, so a machine moved to another assistant
 //! starts with the new pair's rights and never inherits the previous pair's. The
-//! assistant a machine is connected to is decided by the machine it is connected
-//! to, and only that machine's binding decides it; the other side is shown a
-//! [`Claim`], which names the pair for its own person and grants nothing.
+//! assistant a machine is connected to is a decision on that machine — its own
+//! binding — and the other side is shown that decision as a [`Claim`], which names
+//! the pair for its own person and grants nothing. A machine that hosts no assistant
+//! of its own may bind itself to the assistant a claim names — a [`Binding`] that is
+//! then that machine's own record of the pair, not authority over the far side;
+//! [`crate::peer::MachineConfig::binding`] states what a machine without one does.
 //!
 //! The plan's guest rule is the default's own shape: one capability, "write to me",
 //! for every assistant, so a guest is never defaulted "work on me", "see the
@@ -252,13 +255,13 @@ macro_rules! label_role {
 
 label_role! {
     "account",
-    /// The account on an instance, as the deciding machine names it.
+    /// The account on an instance, as the machine that decided the fact names it.
     Account
 }
 
 label_role! {
     "instance",
-    /// The instance the account lives on, as the deciding machine names it.
+    /// The instance the account lives on, as the machine that decided the fact names it.
     Instance
 }
 
@@ -345,13 +348,13 @@ impl Capability {
     ///
     /// One right covers acting and enumerating, so a peer that may run a tool may also see the
     /// catalogue, and a peer bound to a restricted assistant sees every tool name the machine
-    /// declares. The host's floor is asked with the pair and this capability only, so it cannot
+    /// declares. The floor is asked with the pair and this capability only, so it cannot
     /// say "may run tools but may not see the catalogue".
     pub const WORK: Self = Self(3);
     /// See the screen: one capability covering watching and acting, served by
     /// [`crate::peer::screen`]. Never granted by the default.
     ///
-    /// It covers watching now and input that ships later, and the host's floor refuses the whole
+    /// It covers watching now and input that ships later, and the floor refuses the whole
     /// thing: it cannot say "watch yes, act no". A machine with no capture supply must not grant
     /// it, in the same way a machine with no file sink must not grant "put files on me";
     /// [`crate::peer::screen`] states what such a machine answers a viewer.
@@ -685,13 +688,15 @@ fn take_moment(bytes: &[u8]) -> Result<(Option<Timestamp>, &[u8]), String> {
     }
 }
 
-/// The connection level as the deciding machine recorded it: the account on the
-/// instance, the assistant it bound the machine to, and when it decided.
+/// The connection level as this machine recorded it: the account on the instance, the
+/// assistant it bound the peer to, and when it decided.
 ///
-/// The binding is this machine's own decision, and it is exactly the [`Fact`] that
-/// travels: one field set, one encoder, one decoder, and the record's body is the
-/// fact's bytes. What the other side receives is a [`Claim`] — never authority. Its
-/// fields are [`Fact`]'s, reached through [`Self::fact`], the way a [`Claim`]'s are.
+/// The binding is this machine's own decision — a person's on a machine that hosts an
+/// assistant, or the product's on one that binds itself to the assistant a [`Claim`] names —
+/// and it is exactly the [`Fact`] that travels: one field set, one encoder, one decoder, and
+/// the record's body is the fact's bytes. What the other side receives is a [`Claim`] — never
+/// authority, and never the other machine's binding. Its fields are [`Fact`]'s, reached
+/// through [`Self::fact`], the way a [`Claim`]'s are.
 ///
 /// The guest declaration the product makes about an assistant is not part of it;
 /// [`Fact`] says why, and no decision reads it.
@@ -701,7 +706,8 @@ pub struct Binding {
 }
 
 impl Binding {
-    /// The binding a person on the deciding machine made.
+    /// The binding this machine records: the account and instance it calls itself, the
+    /// assistant it holds the pair under, and when it decided.
     #[must_use]
     pub const fn new(
         account: Account,
@@ -741,9 +747,9 @@ impl Binding {
 /// What the other side's decision says, as this machine keeps it.
 ///
 /// A claim names the pair for this machine's person and grants nothing: nothing is
-/// allowed because another machine said so. The crate never reads it to decide. The
-/// machine it came from is the record's own peer, and [`Pair::of_claim`] is the one
-/// reader of it.
+/// allowed because another machine said so. [`Pair::of_claim`] is the one reader of it, for that
+/// name and for nothing else — it is the pair a decision is made on when this machine has bound
+/// none — and the machine it came from is the record's own peer.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Claim {
     peer: Fingerprint,
@@ -751,7 +757,7 @@ pub struct Claim {
 }
 
 impl Claim {
-    /// The fact the deciding machine sent, as this build read it.
+    /// The fact the other machine sent, as this build read it.
     #[must_use]
     pub const fn fact(&self) -> &Fact {
         &self.fact
@@ -772,9 +778,9 @@ impl Claim {
 ///
 /// The two sides keep this differently. The receiver keeps the bytes it was sent
 /// verbatim — a [`Claim`] — so a field this build does not know survives there
-/// untouched. The deciding machine keeps its own decision as a [`Binding`], and rewrites
-/// it from the fields it knows on every record publish, so a field a newer build added
-/// to a binding is dropped by an older build that rewrites that record. That is the
+/// untouched. The machine that wrote the fact keeps its own decision as a [`Binding`], and
+/// rewrites it from the fields it knows on every record publish, so a field a newer build
+/// added to a binding is dropped by an older build that rewrites that record. That is the
 /// price of the binding being this machine's own words; a field that must survive a
 /// rewrite is a new *record* tag, which the record keeps as an unknown field.
 ///
@@ -879,7 +885,7 @@ impl Fact {
         &self.assistant
     }
 
-    /// When the deciding machine decided.
+    /// When the machine that wrote this fact decided.
     #[must_use]
     pub const fn decided_at(&self) -> Timestamp {
         self.decided_at

@@ -1,10 +1,11 @@
 //! The seam as the rig runs it: one machine runner and one runner per paired peer.
 //!
 //! The cases that prove the seam build it exactly as a product does: a storage root, the
-//! machine's socket, the beacon's address and key, the clock, the delivery sink, the executor,
-//! the floor and the declared addresses. The rig's own machine handle is built on the one
-//! `internals` mechanism, so this file reaches it through that handle rather than through the
-//! seam alone; the seam cases it drives use only what a consumer of the published crate can call.
+//! machine's socket, the beacon's address and key, the clock, the delivery sink a case supplies,
+//! the executor, the floor and the declared addresses. The rig's own machine handle is built on
+//! the one `internals` mechanism, so this file reaches it through that handle rather than through
+//! the seam alone; the seam cases it drives use only what a consumer of the published crate can
+//! call.
 
 use std::future::Future as _;
 use std::sync::{Arc, Mutex};
@@ -43,7 +44,7 @@ impl Runner {
         machine: &Machine,
         floor: Arc<dyn Floor + Send + Sync>,
         executor: Arc<dyn Executor + Send + Sync>,
-        binding: Binding,
+        binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
         Self::start_with(
             sim,
@@ -69,7 +70,7 @@ impl Runner {
         machine: &Machine,
         supplies: Supplies,
         executor: Arc<dyn Executor + Send + Sync>,
-        binding: Binding,
+        binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
         let Supplies {
             floor,
@@ -241,15 +242,15 @@ impl Drop for Runner {
     }
 }
 
-/// What a case supplies to a machine runner: the harness's own floor and deliveries, and the
-/// product surfaces the case varies.
+/// What a case supplies to a machine runner: the harness's own floor, the delivery sink it may
+/// leave out, and the product surfaces the case varies.
 ///
-/// The executor and the binding are not here: they are machine facts the rig fills in when it
-/// builds a runner, so a `Supplies` can never name a machine that runs nothing or is bound to a
-/// placeholder.
+/// A `deliveries` of `None` is a machine that takes no message: `peer::messages` states what that
+/// costs a peer. The executor and the binding are not here: they are machine facts the rig fills in
+/// when it builds a runner, so a `Supplies` can never name a machine that runs nothing.
 pub struct Supplies {
     pub floor: Arc<dyn Floor + Send + Sync>,
-    pub deliveries: Arc<dyn Deliveries + Send + Sync>,
+    pub deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
     pub source: Option<Arc<dyn Source + Send + Sync>>,
     pub sink: Option<Arc<dyn Sink + Send + Sync>>,
     pub capture: Option<Arc<dyn Capture + Send + Sync>>,
@@ -264,7 +265,7 @@ impl Default for Supplies {
     fn default() -> Self {
         Self {
             floor: Arc::new(mahbot_peers::peer::NoFloor),
-            deliveries: Collected::new(),
+            deliveries: Some(Collected::new()),
             source: None,
             sink: None,
             capture: None,

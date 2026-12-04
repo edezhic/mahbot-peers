@@ -130,11 +130,12 @@
 //!
 //! # The connection level's own rules
 //!
-//! - **The binding is the deciding machine's, the claim is a claim.** [`Binding`] is
-//!   written only by the machine that decided which assistant the peer is connected
-//!   to. The other side keeps the fact it was shown as a claim, byte for byte, and
-//!   nothing reads it to decide: it names the pair for a person, and a right is this
-//!   machine's own.
+//! - **The binding is this machine's own record of the pair, the claim is a claim.** [`Binding`]
+//!   is written only by the machine whose pair it is — the one that decided which assistant the
+//!   peer is connected to, or the one that bound itself to the assistant the far side's claim
+//!   names. The other side keeps the fact it was shown as a claim, byte for byte, and the claim
+//!   grants nothing: it names the pair — [`PeerRecord::pair`] falls back to it when this machine
+//!   bound none — and what that pair is allowed is this machine's own decision.
 //! - **A claim keeps the newer decision.** A fact whose moment is older than the one
 //!   on file is ignored, so a re-delivered stale fact cannot undo a rebind.
 //! - **The default acts once per pair.** Its marker is written with its one grant, and
@@ -696,8 +697,10 @@ impl PeerRecord {
     /// The other side's fact, as this machine keeps it: a claim its person may be
     /// shown, never authority.
     ///
-    /// `None` when no claim arrived, or when the bytes are a fact this build cannot
-    /// read; the bytes are kept either way.
+    /// `None` when no claim arrived. A claim is decoded before it is stored —
+    /// [`Self::record_claim`] refuses bytes that are not a fact — so a claim on file always
+    /// reads; a record this machine cannot read at all is that read's own refusal, not this
+    /// answer.
     #[must_use]
     pub fn claim(&self) -> Option<Claim> {
         let bytes = self.claim.as_deref()?;
@@ -1293,12 +1296,12 @@ impl RecordStore {
 
     /// Keep the other side's fact, as it arrived.
     ///
-    /// This is the storage step of a received claim: the bytes are kept verbatim, so a
-    /// fact a newer build wrote survives this build's rewrite and this build's decoder
-    /// reads its known fields. It decides nothing, and nothing reads a claim to allow
-    /// anything. A fact older than the one already kept is ignored: the claim is the
-    /// deciding machine's latest decision, and a re-delivered stale one does not undo
-    /// it.
+    /// This is the storage step of a received claim: the bytes are decoded first and then kept
+    /// verbatim, so a fact a newer build wrote survives this build's rewrite, this build's decoder
+    /// reads its known fields, and a claim on file always reads. It grants nothing: a claim names
+    /// the pair the record falls back to when this machine has no binding, and every decision on
+    /// that pair is this machine's own. A fact older than the one already kept is ignored: the
+    /// claim is the far side's latest decision, and a re-delivered stale one does not undo it.
     ///
     /// An empty body is no fact at all — a peer with no binding writes nothing — and is
     /// answered as kept with nothing written: a caller that received no bytes does not

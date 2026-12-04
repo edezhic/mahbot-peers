@@ -382,7 +382,7 @@ pub enum Act {
 /// so a newer build's reason costs the detail of that one entry, never the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefusedReason {
-    /// The receiver's rights refused the message.
+    /// The receiver decided against the message: its rights, or its floor.
     Rights,
     /// The receiver could not read the frame.
     Unreadable,
@@ -391,7 +391,7 @@ pub enum RefusedReason {
 impl fmt::Display for RefusedReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
-            Self::Rights => "the receiver's rights refused the message",
+            Self::Rights => "the receiver refused the message",
             Self::Unreadable => "the receiver could not read the message",
         })
     }

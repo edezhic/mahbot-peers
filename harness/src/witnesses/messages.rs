@@ -594,6 +594,11 @@ pub(crate) fn a_queue_another_writer_holds_is_busy() -> Result<(), String> {
 }
 
 /// A message untaken after the retention is dropped, and the drop is recorded once.
+///
+/// The pair has no binding and no claim, so nothing ever names it: the queue waits for a pair that
+/// never comes, and the message expires with the sender's own drop entry rather than being offered.
+/// This is the sweep a machine's cadence runs, driven here at the layer; the same expiry through
+/// the runners is the slow run's `a_never_named_pair_expires_a_message_through_the_runners`.
 pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -606,6 +611,15 @@ pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Re
             b"nobody was there to take this",
         )
         .map_err(|error| error.to_string())?;
+        let state = messaging
+            .messages
+            .state(&main.peer_id())
+            .map_err(|error| error.to_string())?;
+        if state != QueueState::WaitingForPair {
+            return Err(format!(
+                "a pair with no binding and no claim reports `{state:?}`, not `WaitingForPair`"
+            ));
+        }
         let at = NOW.plus(MESSAGE_RETENTION);
         // The layer reads one clock, so the case moves that clock rather than passing a
         // second moment beside it: nothing is expired before its own retention.
@@ -760,6 +774,73 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
             )),
             Ok(_) => Err("a message to a withdrawn machine was queued".to_owned()),
         }
+    })
+}
+
+/// A withdrawn pair refuses an offered message instead of deferring it.
+///
+/// A withdrawal removes the pair's "write to me", but a pair nobody trusts is a decision and not a
+/// pair nothing has named, so the receiver must answer and record rather than stay silent while the
+/// sender offers again.
+pub(crate) fn a_withdrawn_pair_refuses_a_message_rather_than_deferring_it() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        let connection = wait_live(
+            &sim,
+            &connected.laptop_managed.connections,
+            &connected.main.peer_id(),
+        )
+        .await?;
+        connected
+            .main
+            .rights()?
+            .withdraw_trust(&connected.laptop.peer_id(), person("owner")?, NOW)
+            .map_err(|error| error.to_string())?;
+        let body = b"offered to a machine that no longer trusts";
+        let envelope = messages::send(
+            &connected.laptop_messages.messages,
+            &connected.main.peer_id(),
+            NOW,
+            body,
+        )
+        .map_err(|error| error.to_string())?;
+        let message = Message::new(envelope, body.to_vec()).map_err(|error| error.to_string())?;
+        let answer = offer_raw(&connection, &message)
+            .await
+            .map_err(|error| format!("a withdrawn pair answered nothing at all: {error}"))?;
+        if answer != Answer::Refused {
+            return Err(format!(
+                "a withdrawn pair answered `{answer:?}` instead of refusing the message"
+            ));
+        }
+        let recorded = connected
+            .main
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?;
+        let refusal = recorded
+            .iter()
+            .find_map(|entry| match &entry.act {
+                Act::Refused {
+                    capability,
+                    refusal,
+                    ..
+                } if *capability == Capability::WRITE => Some(refusal.clone()),
+                _ => None,
+            })
+            .ok_or("a withdrawn pair refused a message without recording it")?;
+        if refusal.step() != Step::Authenticate {
+            return Err(format!(
+                "a withdrawn pair recorded the refusal at the `{}` step, not the authenticate step",
+                refusal.step()
+            ));
+        }
+        Ok(())
     })
 }
 
@@ -1569,9 +1650,9 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
     })
 }
 
-/// A queue composed while the peer was away waits for the binding and arrives when the
-/// peer returns, in order.
-pub(crate) fn the_queue_waits_for_the_binding_and_a_message_composed_while_away_arrives()
+/// A queue composed while the peer was away waits for the pair and arrives when the peer returns,
+/// in order.
+pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arrives()
 -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1595,10 +1676,9 @@ pub(crate) fn the_queue_waits_for_the_binding_and_a_message_composed_while_away_
             .messages
             .state(&main.peer_id())
             .map_err(|error| error.to_string())?;
-        if state != QueueState::WaitingForBinding {
+        if state != QueueState::WaitingForPair {
             return Err(format!(
-                "a queue with no binding and no claim reports `{state:?}`, not waiting for the \
-                 binding"
+                "a queue with no binding and no claim reports `{state:?}`, not `WaitingForPair`"
             ));
         }
         if !main_messages.collected.is_empty() {
@@ -2808,8 +2888,9 @@ pub(crate) fn a_replaced_connection_still_carries_messages() -> Result<(), Strin
 // The rights around an offer
 // ---------------------------------------------------------------------------
 
-/// The host's own floor can refuse a message a right gives: the sender is told the class,
-/// the host's words stay on the receiver, and the right is untouched.
+/// The machine's floor can refuse a message a right gives: the host's policy is what it asks behind
+/// the machine's own, the sender is told the class, the host's words stay on the receiver, and the
+/// right is untouched.
 pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2888,7 +2969,7 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
             .ok_or("the receiver recorded no refusal of the message")?;
         if refusal.step() != Step::Floor {
             return Err(format!(
-                "the receiver recorded the refusal at the `{}` step, not the host's floor",
+                "the receiver recorded the refusal at the `{}` step, not the floor",
                 refusal.step()
             ));
         }

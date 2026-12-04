@@ -543,6 +543,14 @@ impl Root {
         self.replace_with_a_directory(&self.audit_name()?)
     }
 
+    /// Put the audit log back after [`Self::replace_audit_with_a_directory`].
+    pub(crate) fn restore_audit(&self, bytes: &[u8]) -> io::Result<()> {
+        let path = self.resolve(&self.audit_name()?)?;
+        self.ensure_alive()?;
+        fs::remove_dir(path)?;
+        self.write_audit(bytes)
+    }
+
     /// Turn `peer`'s action memory into a directory, so the next read is refused: a hard fault
     /// rather than the journal's own refusals.
     pub(crate) fn replace_action_with_a_directory(&self, peer: &PeerId) -> io::Result<()> {

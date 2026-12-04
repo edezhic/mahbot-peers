@@ -470,28 +470,28 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "messages.no_capability_from_a_body",
-        claim: "the message layer names no capability and asks no question of its own: its one decision is `Rights::may_take_message`, whose inputs are the transport's peer, the host's floor and the moment, so a body cannot select a capability or reach a grant",
+        claim: "the message layer names no capability and asks no question of its own: its one decision is `Rights::may_take_message`, whose inputs are the transport's peer, the floor and the moment, so a body cannot select a capability or reach a grant",
         scope: &["src/peer/messages.rs", "src/peer/messages/"],
         control: r#"let capability = Capability::WORK;"#,
         check: layer_names_no_capability,
     },
     Invariant {
         id: "actions.no_capability_from_a_body",
-        claim: "the action layer names no `Capability` value of its own and asks no question of its own: its decisions are `Rights::may_run_action`, for an action and for a named tool call alike, whose inputs are the transport's peer, the host's floor and the moment, plus a lookup of the tool's name in this machine's own catalogue, which decides only whether this machine has that tool and never what is allowed; so a body cannot select a capability or reach a grant, and the capability it records is the one that decision returned",
+        claim: "the action layer names no `Capability` value of its own and asks no question of its own: its decisions are `Rights::may_run_action`, for an action and for a named tool call alike, whose inputs are the transport's peer, the floor and the moment, plus a lookup of the tool's name in this machine's own catalogue, which decides only whether this machine has that tool and never what is allowed; so a body cannot select a capability or reach a grant, and the capability it records is the one that decision returned",
         scope: &["src/peer/actions.rs", "src/peer/actions/"],
         control: r#"let capability = Capability::WORK;"#,
         check: layer_names_no_capability,
     },
     Invariant {
         id: "tools.no_capability_from_a_name",
-        claim: "the tools layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_list_tools`, whose inputs are the transport's peer, the host's floor and the moment, so a tool's name, a description or a listing cannot select a capability or reach a grant; the catalogue is a machine-wide declaration and nothing a peer sends can change it",
+        claim: "the tools layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_list_tools`, whose inputs are the transport's peer, the floor and the moment, so a tool's name, a description or a listing cannot select a capability or reach a grant; the catalogue is a machine-wide declaration and nothing a peer sends can change it",
         scope: &["src/peer/tools.rs", "src/peer/tools/"],
         control: r#"let capability = Capability::WORK;"#,
         check: layer_names_no_capability,
     },
     Invariant {
         id: "transfers.name_decides_nothing",
-        claim: "the transfer layer names no `Capability` value of its own, asks no question of its own and reads no meaning into a name: its one decision is `Rights::may_take_file`, whose inputs are the transport's peer, the host's floor and the moment, so a transfer's name cannot select a permission or reach a grant; and in the module that owns the name it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate only ever compares two names for equality",
+        claim: "the transfer layer names no `Capability` value of its own, asks no question of its own and reads no meaning into a name: its one decision is `Rights::may_take_file`, whose inputs are the transport's peer, the floor and the moment, so a transfer's name cannot select a permission or reach a grant; and in the module that owns the name it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate only ever compares two names for equality",
         scope: &["src/peer/transfer.rs", "src/peer/transfer/"],
         control: r#"let capability = Capability::WORK;"#,
         check: name_decides_nothing,
@@ -505,7 +505,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "screen.capability_from_the_layer",
-        claim: "the screen layer names no `Capability` value of its own and asks no question of its own: its two decisions are `Rights::may_show_screen` and `Rights::screen_standing`, whose inputs are the transport's peer, the host's floor and the moment, so a view's request cannot select a capability or reach a grant",
+        claim: "the screen layer names no `Capability` value of its own and asks no question of its own: its two decisions are `Rights::may_show_screen` and `Rights::screen_standing`, whose inputs are the transport's peer, the floor and the moment, so a view's request cannot select a capability or reach a grant",
         scope: &["src/peer/screen.rs", "src/peer/screen/"],
         control: r#"let capability = Capability::SEE_SCREEN;"#,
         check: layer_names_no_capability,
@@ -852,7 +852,7 @@ fn one_beacon_registration(source: &Source) -> Vec<Finding> {
 
 /// A peer layer names no capability and asks no question of its own.
 ///
-/// Its one decision is a rights method whose inputs are the transport's peer, the host's floor
+/// Its one decision is a rights method whose inputs are the transport's peer, the floor
 /// and the moment: nothing a body says is an input, so no body can select a capability, ask a
 /// question or reach a grant. The tokens are the layer's own: a grant, a withdrawal, a binding
 /// or a decision taken here would be a second path from bytes to a right. The scan is lexical —

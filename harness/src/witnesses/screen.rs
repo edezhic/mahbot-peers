@@ -2085,7 +2085,7 @@ pub(crate) fn a_slow_viewer_never_starves_the_pair() -> Result<(), String> {
         let source = Generated::new("screen-file", 4096);
         let stored = Store::holding();
         let watched = Supplies {
-            deliveries: Arc::clone(&mail) as Arc<dyn Deliveries + Send + Sync>,
+            deliveries: Some(Arc::clone(&mail) as Arc<dyn Deliveries + Send + Sync>),
             sink: Some(Arc::clone(&stored) as Arc<dyn Sink + Send + Sync>),
             ..serving(&reel, None)
         };
@@ -2224,11 +2224,11 @@ pub(crate) fn a_view_that_ends_leaves_the_runner_and_the_pair() -> Result<(), St
             let viewer_mail = Collected::new();
             let watched_mail = Collected::new();
             let watching = Supplies {
-                deliveries: Arc::clone(&viewer_mail) as Arc<dyn Deliveries + Send + Sync>,
+                deliveries: Some(Arc::clone(&viewer_mail) as Arc<dyn Deliveries + Send + Sync>),
                 ..watching(&sink)
             };
             let watched = Supplies {
-                deliveries: Arc::clone(&watched_mail) as Arc<dyn Deliveries + Send + Sync>,
+                deliveries: Some(Arc::clone(&watched_mail) as Arc<dyn Deliveries + Send + Sync>),
                 ..serving(&reel, None)
             };
             let duo = Duo::start(watching, watched).await?;
@@ -3460,7 +3460,7 @@ impl BareViewer {
             &beacon,
             &watched,
             supplies,
-            RIGHT_ASSISTANT,
+            Some(pairing::binding(RIGHT_ASSISTANT)?),
             &executions,
         )?;
         runner.run();

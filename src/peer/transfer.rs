@@ -123,7 +123,7 @@ use crate::peer::connect::{Connections, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::refusal::Refusal;
-use crate::peer::rights::{Admission, FileIngress, Floor, Rights, RightsError, Step};
+use crate::peer::rights::{Admission, Floor, Ingress, Rights, RightsError, Step};
 use crate::peer::stream;
 use crate::peer::window::Windows;
 
@@ -195,8 +195,8 @@ pub(crate) const TRANSFER_POLL: Duration = Duration::from_secs(1);
 
 /// The longest a transfer waits between two offers the pair left unanswered.
 ///
-/// A stated choice: an offer the receiving machine does not answer — no binding yet, a
-/// connection that went away before the answer — must not be retried once a second for the
+/// A stated choice: an offer the receiving machine does not answer — nothing has named the pair
+/// yet, a connection that went away before the answer — must not be retried once a second for the
 /// whole wait bound, because each attempt costs a start of the receiving machine's
 /// [`MAX_TRANSFER_STARTS`] window before the decision is even asked. The wait starts at
 /// [`TRANSFER_POLL`], doubles after each offer the pair left unanswered, and is capped here; an
@@ -250,7 +250,7 @@ pub const MAX_TRANSFER_STARTS: u32 = 6;
 /// How many offers in a row this machine may write and get nothing back before a throttle it
 /// then meets is read as the window it filled itself.
 ///
-/// A pair with no binding to decide under answers every offer with nothing, and every one of
+/// A pair nothing has named answers every offer with nothing, and every one of
 /// those offers spends a start of the receiving machine's [`MAX_TRANSFER_STARTS`] window — so a
 /// window this machine filled by itself is exactly that many offers. A throttle met after one is
 /// the pair's own limit; a throttle met after a whole window of silence is this machine's own
@@ -609,7 +609,7 @@ pub enum TransferFailure {
     /// The pair never answered: its connection did not come back, its binding exchange never
     /// finished, this machine could not open a stream or write its offer and spent the whole wait
     /// bound doing so, or the offers went unanswered for the rest of the wait bound — either every
-    /// offer it made, which is what a pair with no binding to decide under looks like from here, or
+    /// offer it made, which is what a pair nothing has named looks like from here, or
     /// every offer after the last one it answered. That last reading is the accepted residual: a
     /// pair that is present and answers nothing is reported this way, and it is not a claim that
     /// the pair was absent. So a pair that answers and then goes silent still ends this way at the
@@ -973,8 +973,7 @@ enum Attempt {
     /// why it is not [`Self::Unanswered`]: the pair answered nothing because it was asked nothing.
     Unusable,
     /// The offer was written and nothing came back: no answer, no word, or a stream that went
-    /// away before its answer did — what a pair with no binding to decide under looks like from
-    /// here.
+    /// away before its answer did — what a pair nothing has named looks like from here.
     Unanswered,
     /// The transfer is over, with this state.
     Done(TransferState),
@@ -1250,12 +1249,7 @@ impl Transfers {
         sink: Option<Arc<dyn Sink + Send + Sync>>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
-        // A product with nowhere to put a file has not granted file ingress, and the layer's
-        // own floor is where that is decided: the refusal is the same step, and the same
-        // recorded entry, as a host floor's, and the crate never reads the product's
-        // configuration as a rights fact.
-        let has_sink = sink.is_some();
-        let floor: Arc<dyn Floor + Send + Sync> = Arc::new(FileIngress::new(floor, has_sink));
+        let floor: Arc<dyn Floor + Send + Sync> = Arc::new(Ingress::files(floor, sink.is_some()));
         Self {
             rights: Rights::new(records, audit),
             floor,
@@ -1489,7 +1483,7 @@ impl Transfers {
         // is never slowed by it.
         let mut retry = TRANSFER_POLL;
         // How many offers in a row the pair answered with nothing at all, which is what a pair
-        // with no binding to decide under does. Any answer clears it, so a throttle met after
+        // nothing has named does. Any answer clears it, so a throttle met after
         // one is the limit it met — and a throttle met after a whole window of this machine's
         // own unanswered offers is that window, which is the pair's own cause.
         let mut unanswered = 0u32;
@@ -1639,10 +1633,10 @@ impl Transfers {
                         return state;
                     }
                 }
-                // The same, and the pair is what did not answer — which is what a pair with no
-                // binding to decide under does, and what tells a throttle this machine caused
-                // from one the pair meant. The pause grows from one poll to the cap, so a pair
-                // that never binds is not offered a file once a second for the whole wait bound.
+                // The same, and the pair is what did not answer — which is what a pair nothing has
+                // named does, and what tells a throttle this machine caused from one the pair
+                // meant. The pause grows from one poll to the cap, so a pair that never binds is
+                // not offered a file once a second for the whole wait bound.
                 Attempt::Unanswered => {
                     offered = true;
                     unanswered += 1;
@@ -1770,7 +1764,7 @@ impl Transfers {
                     });
                 }
                 // The offer was written and the stream ended before a byte of answer did: what
-                // a pair with no binding to decide it under does.
+                // a pair nothing has named does.
                 Heard::Gone => return Attempt::Unanswered,
                 Heard::Silent => {}
             }
@@ -2223,7 +2217,7 @@ impl Transfers {
 
     /// Judge one offer: whether a transfer runs, and from where.
     ///
-    /// The order is the start limit, the running limit, the right, the host's floor (which is
+    /// The order is the start limit, the running limit, the right, the floor (which is
     /// also where a product with no sink is refused), then what the sink already holds — stated
     /// only after the transfer is authorised. A resume asks only whether the pair this transfer
     /// was authorised under is still this machine's pair: a machine moved to another assistant

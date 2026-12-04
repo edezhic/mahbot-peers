@@ -54,9 +54,10 @@ pub enum Refusal {
         /// The capability that was asked for.
         capability: Capability,
     },
-    /// The host's own floor refused the capability.
+    /// The floor refused the capability: the host's policy, or the one refusal this machine
+    /// makes for what it was not supplied — no file sink, or no delivery sink.
     Floor {
-        /// The host's reason, in its own words.
+        /// The reason, in the words of the policy that refused.
         reason: String,
     },
     /// An address answered with a key that is not the peer's.
@@ -129,7 +130,7 @@ pub enum Step {
     Authenticate,
     /// The pair holds no right the question could use.
     Right,
-    /// The host's own floor.
+    /// The floor: the host's policy, or this machine's own refusal for what it was not supplied.
     Floor,
 }
 
@@ -159,7 +160,7 @@ impl fmt::Display for Step {
         match self {
             Self::Authenticate => f.write_str("authenticate"),
             Self::Right => f.write_str("right"),
-            Self::Floor => f.write_str("the host's floor"),
+            Self::Floor => f.write_str("the floor"),
         }
     }
 }
@@ -183,7 +184,7 @@ impl Refusal {
     /// Whether a person's act can change this answer.
     ///
     /// True for everything a person decides or repairs — a pairing, a trust, a right, the
-    /// host's floor, an unreadable record, a copied root — and false for everything the
+    /// floor, an unreadable record, a copied root — and false for everything the
     /// network, the beacon or a moment decides.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
@@ -231,7 +232,7 @@ impl fmt::Display for Refusal {
                 write!(f, "the right ended at unix second {}", at.unix_seconds())
             }
             Self::NoRight { capability } => write!(f, "the pair holds no right to {capability}"),
-            Self::Floor { reason } => write!(f, "the host's own policy refused: {reason}"),
+            Self::Floor { reason } => write!(f, "the floor refused: {reason}"),
             Self::WrongKey { answered } => {
                 let first = answered.first();
                 match (first, answered.len()) {

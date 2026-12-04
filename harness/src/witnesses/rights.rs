@@ -100,7 +100,7 @@ pub(super) fn paired_machines(sim: &Sim) -> Result<(Machine, Machine), String> {
 /// the claim, so a claim on file is also the measurement landed. The read is `reread`,
 /// so a store opened before the claim landed sees it: the claim is written by the
 /// manager's own handle, not this one. A second connection replaces the claim only
-/// when the deciding machine's newer fact arrives, so a case that asserts on a new
+/// when the other machine's newer fact arrives, so a case that asserts on a new
 /// binding names the assistant it expects: the previous claim is still on file.
 pub(super) async fn wait_claim(
     sim: &Sim,
@@ -133,7 +133,7 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         let rights = main.rights()?;
-        // The deciding machine decides, and the default acts for the pair it makes.
+        // The main binds, and the default acts for the pair it makes.
         let issued = rights
             .bind(&laptop.peer_id(), main_binding(&admin)?, NOW)
             .map_err(|error| error.to_string())?;
@@ -147,7 +147,7 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
                 issued.issuer()
             ));
         }
-        // The binding is durable on the deciding machine: a fresh open reads it.
+        // The binding is durable on the machine that decided it: a fresh open reads it.
         let reopened = main.reopen_records()?;
         let record = reopened
             .get(&laptop.peer_id())
@@ -185,7 +185,7 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
             || claim.fact().instance().label().as_str() != "main-instance"
         {
             return Err(
-                "the claim does not carry the labels the deciding machine supplied".to_owned(),
+                "the claim does not carry the labels the machine that bound supplied".to_owned(),
             );
         }
         // Nothing is allowed because another machine said so: the crate's own pair
@@ -206,7 +206,9 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
             .as_ref()
             != Some(&Pair::new(laptop.peer_id(), &admin))
         {
-            return Err("the deciding machine's own pair is not its binding's".to_owned());
+            return Err(
+                "the machine that bound reports a pair that is not its binding's".to_owned(),
+            );
         }
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
@@ -997,6 +999,12 @@ pub(crate) fn an_untrusted_machine_is_refused_before_any_right() -> Result<(), S
         if refusal != Refusal::TrustWithdrawn {
             return Err(format!(
                 "a machine whose trust was withdrawn refused as {refusal}"
+            ));
+        }
+        if refusal.step() != Step::Authenticate {
+            return Err(format!(
+                "a machine whose trust was withdrawn refused at step `{}`",
+                refusal.step()
             ));
         }
         let record = main

@@ -589,6 +589,14 @@ impl<'a> Storage<'a> {
     pub fn replace_audit_with_a_directory(&self) -> io::Result<()> {
         self.root.replace_audit_with_a_directory()
     }
+    /// Put the audit log back after [`Self::replace_audit_with_a_directory`].
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's refusal.
+    pub fn restore_audit(&self, bytes: &[u8]) -> io::Result<()> {
+        self.root.restore_audit(bytes)
+    }
 
     /// Give `peer`'s record a mode, as an installation whose root was never hardened
     /// leaves it reachable by another account.

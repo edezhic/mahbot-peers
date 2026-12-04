@@ -4,11 +4,11 @@
 //! # The one question
 //!
 //! Everything the peer layer records exists to answer `Rights::decide`, in the
-//! plan's order and no other: authenticate, right, the host's own floor. The answer
+//! plan's order and no other: authenticate, right, the floor. The answer
 //! names either the right that allowed it or the step and the reason that refused,
 //! and a reason is one of six: not authenticated, the machine is not trusted, no
-//! right for this pair, the right was withdrawn, the right ended, or the host's
-//! floor refused it. Each refusal belongs to exactly one step, so none can be
+//! right for this pair, the right was withdrawn, the right ended, or the floor
+//! refused it. Each refusal belongs to exactly one step, so none can be
 //! reported as another's; [`Refusal::step`] is the one place that mapping lives.
 //!
 //! Nothing executes here. The decision is an answer; whatever asked the question acts
@@ -29,12 +29,15 @@
 //! not reachable through [`Rights::grant`]: its two moments are
 //! `Rights::on_acquaintance` (and [`Rights::bind`]) and [`Rights::restore_trust`].
 //!
-//! # The host's own floor
+//! # The floor
 //!
 //! The floor is this machine's standing say over what it will allow at all. It is
 //! applied after a right exists and can only refuse what the right already gives,
 //! never add. A refusal at the floor is not a withdrawal: the right stays on file
 //! and simply does not reach past the floor, and both facts are written down.
+//!
+//! The floor asked is the caller's policy wrapped with the refusals this machine's own
+//! configuration makes.
 //!
 //! # A fresh answer, never a stale one
 //!
@@ -151,12 +154,13 @@ pub(crate) use decision::{Decision, Question, Speaker};
 pub(crate) enum Writing {
     /// The pair may be written to, and this is the pair.
     Allowed(Pair),
-    /// Neither a binding this machine decided nor a claim has arrived: there is no
-    /// pair to name.
+    /// There is no pair this machine can offer under yet: neither a binding this machine decided
+    /// nor a claim has arrived. [`crate::peer::messages::QueueState::WaitingForPair`] states which
+    /// pairs those are.
     Unbound,
     /// The machine is not trusted: no pairing, a closed pair, or a withdrawn trust.
     Untrusted,
-    /// The record is trusted, but the pair's "write to me" is not live here.
+    /// The record is trusted, but the pair holds no live "write to me".
     Refused(Refusal),
 }
 
@@ -196,8 +200,11 @@ pub(crate) enum Admission {
         /// gone; the message, transfer, screen and tools layers ignore it.
         since: Option<Timestamp>,
     },
-    /// Neither a binding this machine decided nor a claim has arrived: there is no pair to name
-    /// yet, and each layer above answers that in its own wire's terms.
+    /// There is no pair this machine can decide under yet: neither a binding this machine decided
+    /// nor a claim has arrived. Nothing is decided, nothing is recorded and the floor is not asked;
+    /// each layer above answers in its own wire's terms, and
+    /// [`QueueState::WaitingForPair`](crate::peer::messages::QueueState::WaitingForPair) says what
+    /// ends the wait.
     Unbound,
     /// The decision refused this request.
     Refused(Refusal),
@@ -233,9 +240,9 @@ pub(crate) enum Recheck {
 
 /// This machine's standing say over what it will allow at all.
 ///
-/// The crate never decides what the floor says: the product supplies it. It can only
-/// refuse what a right already gives — `None` keeps the right, `Some(reason)` refuses
-/// it in the host's own words — and a refusal is not a withdrawal.
+/// The crate never decides what the host's policy says: the product supplies it, and it can only
+/// refuse what a right already gives — `None` keeps the right, `Some(reason)` refuses it in the
+/// host's own words — and a refusal is not a withdrawal.
 pub trait Floor {
     /// `None` when the floor keeps what the right gives, the host's own words when it
     /// does not.
@@ -263,28 +270,57 @@ impl Floor for NoFloor {
 }
 
 /// A machine's own floor over the caller's: the caller's policy, plus the one refusal this
-/// machine makes for itself.
+/// machine makes for a capability it was given nowhere to carry out.
 ///
-/// A product that gave the transfer layer nowhere to put a file has not granted "put files on
-/// me", and the refusal is a floor's — the same step, and the same recorded entry, as a host
-/// policy's. That is what keeps the crate from reading a product's configuration as a rights
-/// fact: it asks the floor, and the floor is where a machine's own policy lives.
-pub(crate) struct FileIngress {
+/// The product states what it supplied and never the refusal, so the crate does not read a
+/// product's configuration as a rights fact; [`crate::peer::messages::Deliveries`] says what
+/// that absence means to a peer.
+pub(crate) struct Ingress {
     floor: Arc<dyn Floor + Send + Sync>,
-    has_sink: bool,
+    /// The capability this machine supplied nowhere to carry out, and the refusal in its words.
+    missing: Option<(Capability, &'static str)>,
 }
 
-impl FileIngress {
-    /// `floor`, with file ingress refused unless this machine has somewhere to put a file.
-    pub(crate) fn new(floor: Arc<dyn Floor + Send + Sync>, has_sink: bool) -> Self {
-        Self { floor, has_sink }
+impl Ingress {
+    /// `floor`, with "put files on me" refused unless this machine has somewhere to put a file.
+    pub(crate) fn files(floor: Arc<dyn Floor + Send + Sync>, supplied: bool) -> Self {
+        Self::new(
+            floor,
+            supplied,
+            Capability::PUT_FILES,
+            "this machine has nowhere to put a file",
+        )
+    }
+
+    /// `floor`, with "write to me" refused unless this machine has somewhere to put a message.
+    pub(crate) fn messages(floor: Arc<dyn Floor + Send + Sync>, supplied: bool) -> Self {
+        Self::new(
+            floor,
+            supplied,
+            Capability::WRITE,
+            "this machine has nowhere to put a message",
+        )
+    }
+
+    fn new(
+        floor: Arc<dyn Floor + Send + Sync>,
+        supplied: bool,
+        capability: Capability,
+        words: &'static str,
+    ) -> Self {
+        Self {
+            floor,
+            missing: (!supplied).then_some((capability, words)),
+        }
     }
 }
 
-impl Floor for FileIngress {
+impl Floor for Ingress {
     fn refuses(&self, pair: &Pair, capability: Capability) -> Option<String> {
-        if !self.has_sink && capability == Capability::PUT_FILES {
-            return Some("this machine has nowhere to put a file".to_owned());
+        if let Some((missing, words)) = self.missing
+            && missing == capability
+        {
+            return Some(words.to_owned());
         }
         self.floor.refuses(pair, capability)
     }
@@ -375,8 +411,8 @@ impl Rights {
     /// decided one: a machine bound to another assistant is that pair, and the rows
     /// of the pair it left are the record of what it held, not a right it still has.
     /// A question naming a pair the binding does not is refused at the right step.
-    /// On the other side there is no binding, and the pair is the one the claim names
-    /// for its own person — [`Pair::of_claim`] — which is that person's act.
+    /// A machine that has not bound itself has no binding, and the pair is the one the
+    /// claim names for its own person — [`Pair::of_claim`] — which is that person's act.
     // The rig reaches this one through `internals`; a build without the feature has no caller.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn decide(
@@ -390,14 +426,14 @@ impl Rights {
 
     /// Whether this machine may speak to `peer` now, and as which pair.
     ///
-    /// The sender's question, answered from one fresh read of the record. The record
-    /// must be trusted; when this machine decided the binding, the pair is the
-    /// binding's and its "write to me" must be live; when it did not, the claim names
-    /// the pair and the receiver decides, so the claim alone allows. `Unbound` when
-    /// neither a binding nor a claim has arrived.
+    /// The sender's question, answered from one fresh read of the record. The record must be
+    /// trusted, and the pair it names — the binding's when this machine decided one, the claim's
+    /// otherwise — must hold a live "write to me". Only a pair nothing has named is
+    /// [`Writing::Unbound`]; [`crate::peer::messages::QueueState::WaitingForPair`] states which
+    /// pairs those are.
     ///
-    /// Nothing is written and nothing is recorded — the answer changes no state, and
-    /// the entry that matters is the receiver's.
+    /// Nothing is written and nothing is recorded — the answer changes no state, and the entry that
+    /// matters is the receiver's.
     ///
     /// # Errors
     ///
@@ -413,34 +449,26 @@ impl Rights {
         if !record.trusted(&self.records.limits()) {
             return Ok(Writing::Untrusted);
         }
-        if let Some(binding) = record.binding() {
-            let pair = Pair::of_binding(*peer, binding);
-            let Some(right) = record.right(&pair, Capability::WRITE) else {
-                return Ok(Writing::Refused(Refusal::NoRight {
-                    capability: Capability::WRITE,
-                }));
-            };
-            return Ok(match right.standing(now) {
-                Standing::Live => Writing::Allowed(pair),
-                Standing::Withdrawn(at) => Writing::Refused(Refusal::RightWithdrawn { at }),
-                Standing::Ended(at) => Writing::Refused(Refusal::RightEnded { at }),
-            });
-        }
-        if let Some(claim) = record.claim() {
-            return Ok(Writing::Allowed(Pair::of_claim(&claim)));
-        }
-        Ok(Writing::Unbound)
+        let Some(pair) = record.pair() else {
+            return Ok(Writing::Unbound);
+        };
+        let Some(right) = record.right(&pair, Capability::WRITE) else {
+            return Ok(Writing::Refused(Refusal::NoRight {
+                capability: Capability::WRITE,
+            }));
+        };
+        Ok(match right.standing(now) {
+            Standing::Live => Writing::Allowed(pair),
+            Standing::Withdrawn(at) => Writing::Refused(Refusal::RightWithdrawn { at }),
+            Standing::Ended(at) => Writing::Refused(Refusal::RightEnded { at }),
+        })
     }
 
     /// The receiver's question: may a message from `peer` be taken now?
     ///
     /// The same fixed order and the same record of what happened as [`Self::decide`]: the
-    /// question is the pair's assistant asking to "write to me", with the host's floor. The
-    /// pair is the binding's when this machine decided one, the claim's otherwise; with neither
-    /// there is no pair to name, so the answer is [`Admission::Unbound`] — nothing decided,
-    /// nothing recorded — and the sender offers again rather than losing its message to a state
-    /// that is about to change. A peer with no record at all is [`Refusal::NotPaired`], the
-    /// authenticate step's answer.
+    /// question is the pair's assistant asking to "write to me", with the floor. A peer with no
+    /// record at all is [`Refusal::NotPaired`], the authenticate step's answer.
     ///
     /// # Errors
     ///
@@ -587,6 +615,9 @@ impl Rights {
     }
 
     /// The one admission every service asks: a fresh record, the pair it names, the decision.
+    ///
+    /// Only a pair nothing has named is [`Admission::Unbound`]; see
+    /// [`crate::peer::messages::QueueState::WaitingForPair`].
     fn admission(
         &self,
         peer: &Fingerprint,
@@ -721,12 +752,12 @@ impl Rights {
     ///
     /// A person's grant sets the term it names and becomes the row's issuer, so a
     /// guest assistant a person widens past "write to me" records that person's act.
-    /// The default is not reachable here: its two moments are
-    /// `Self::on_acquaintance` and [`Self::restore_trust`], so there is one path to
-    /// its one act per pair. A grant for a pair the binding does not name is kept — a
-    /// person's act is not unmade — and `Self::decide` refuses it while the machine
-    /// is bound to another assistant; a move back to that assistant resumes the
-    /// pair's rows.
+    /// The default is not reachable here: its moments are a pair coming into being — a bind,
+    /// whether the ceremony's or the product's, and a claim that names the pair — and
+    /// [`Self::restore_trust`], so there is one path to its one act per pair. A grant for a pair
+    /// the binding does not name is kept — a person's act is not unmade — and `Self::decide`
+    /// refuses it while the machine is bound to another assistant; a move back to that assistant
+    /// resumes the pair's rows.
     ///
     /// # Errors
     ///
@@ -855,13 +886,13 @@ impl Rights {
 
     /// Issue the default for a pair that has just come into being.
     ///
-    /// The machine runner calls this as part of the act that makes two machines acquainted —
-    /// the ceremony's bind, and a claim that arrives for a peer a person already paired. A
-    /// product has no call here: the ceremony and the runner are the one path. The pair is
-    /// the binding's whenever this machine decided one, and
-    /// the caller's otherwise — the other side of a connection, where the pair comes from
-    /// the claim. `None` means the default already acted for the pair, so nothing was
-    /// written and nothing was recorded: the default never acts again.
+    /// The machine runner calls this when the far side's claim arrives for a peer a person already
+    /// paired: on a machine with no binding it is the only automatic act that names the pair
+    /// ([`Self::bind`] is the product's, and the ceremony's bind issues the default itself). A
+    /// product has no call here: the runner is the one path. The pair is the binding's whenever
+    /// this machine decided one, and the caller's otherwise — the other side of a connection,
+    /// where the pair comes from the claim. `None` means the default already acted for the pair, so
+    /// nothing was written and nothing was recorded: the default never acts again.
     pub(crate) fn on_acquaintance(
         &self,
         pair: &Pair,
@@ -1173,9 +1204,10 @@ impl Rights {
     /// The pair this machine decided for `peer`, read fresh.
     ///
     /// The product asks with this on the machine that made the decision, so the pair a
-    /// question names is that decision and not a label from a message. On the other
-    /// side there is no binding, and the pair is the one its person names from the
-    /// claim — [`Pair::of_claim`] — which is the person's act and not the crate's.
+    /// question names is that decision and not a label from a message. A machine that has bound
+    /// itself to the assistant its claim names answers that binding; one that has not answers
+    /// `None`, and the pair is then the one its person names from the claim —
+    /// [`Pair::of_claim`] — which is the person's act and not the crate's.
     pub fn bound_pair(&self, peer: &Fingerprint) -> Result<Option<Pair>, RightsError> {
         let Some(record) = self.records.reread(peer)? else {
             return Ok(None);
@@ -1281,9 +1313,9 @@ impl Rights {
 /// The pair this machine decided for `record`'s machine, when it decided one; the
 /// caller's pair otherwise.
 ///
-/// The binding is this machine's own decision, so on the deciding machine the pair a
-/// default is issued for is the binding's and never a label a caller passed. The other
-/// side has no binding, and its pair comes from the claim, which is its person's act.
+/// The binding is this machine's own record of the pair, so on a machine that bound the peer the
+/// pair a default is issued for is the binding's and never a label a caller passed. A machine that
+/// has not bound itself has no binding, and its pair is the one the far side's claim names.
 fn decided_pair(record: &PeerRecord, pair: &Pair) -> Pair {
     record.binding().map_or_else(
         || pair.clone(),

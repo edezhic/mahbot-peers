@@ -14,6 +14,9 @@
 //! five-second round, wherever the view is waiting, so a view ends within that round rather than
 //! at the machine's thirty seconds.
 //!
+//! A machine may be less than a product's main one: it may host no assistant or take no message,
+//! which is [`MachineConfig::binding`] or [`MachineConfig::deliveries`] left `None`.
+//!
 //! Nothing here starts a loop the product did not ask for; dropping the future a runner returns
 //! ends what that runner owns, and dropping the machine closes its endpoint and its registration.
 
@@ -29,7 +32,7 @@ use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 
 use crate::identity::{Fingerprint, Identity};
 use crate::net::Transport;
-use crate::peer::access::{Binding, Label, Right};
+use crate::peer::access::{Binding, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, ActionKind, Actions, Executor};
 use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::connect::Connections;
@@ -75,8 +78,10 @@ pub struct MachineConfig {
     pub beacon: Option<BeaconConfig>,
     /// The clock every layer records a moment from.
     pub moment: Arc<dyn Moment + Send + Sync>,
-    /// Where an inbound message goes.
-    pub deliveries: Arc<dyn Deliveries + Send + Sync>,
+    /// Where an inbound message goes, when this machine takes messages.
+    ///
+    /// `None` is a machine that takes none: [`Deliveries`] says what a peer then sees.
+    pub deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
     /// What runs an inbound action.
     pub executor: Arc<dyn Executor + Send + Sync>,
     /// The tools this machine offers, in the order a peer's listing returns them.
@@ -96,16 +101,21 @@ pub struct MachineConfig {
     pub frames: Option<Arc<dyn Frames + Send + Sync>>,
     /// Told when a peer starts and ends a view of this machine's screen.
     pub watcher: Option<Arc<dyn Watcher + Send + Sync>>,
-    /// The host's own floor. It can only refuse.
+    /// The floor every decision ends at. It can only refuse.
     pub floor: Arc<dyn Floor + Send + Sync>,
     /// The addresses the product knows this machine has.
     pub declared: Vec<SocketAddr>,
     /// The record's attempt limit and attempt lifetime.
     pub limits: Limits,
-    /// This machine's own connection-level fact: the account, the instance and the assistant
-    /// every new pair is bound to until a person chooses another. The ceremony binds a peer to
-    /// it, so a finished ceremony leaves a pair that can speak.
-    pub binding: Binding,
+    /// This machine's own connection-level fact: the account, the instance and the assistant a
+    /// new pair is bound to. `None` on a machine that hosts no assistant of its own: a finished
+    /// ceremony then leaves the pair unbound and invents no assistant, and the pair is named by
+    /// the far side's claim — [`Machine::claim`] is that read — until the product binds this
+    /// machine to one with [`Rights::bind`].
+    ///
+    /// On a machine that has one, the ceremony binds a peer to it, so a finished ceremony leaves a
+    /// pair that can speak.
+    pub binding: Option<Binding>,
     /// The transport the endpoint is built from.
     pub transport: Transport,
 }
@@ -236,13 +246,14 @@ pub struct MachineState {
     pub unread: Option<Refusal>,
 }
 
-/// One peer a person paired, and the assistant this machine is bound to for it.
+/// One peer a person paired, and the assistant this machine bound it to, if it has one.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PairedPeer {
     /// The peer.
     pub peer: Fingerprint,
-    /// The assistant the binding names, when this machine decided one.
+    /// The assistant the binding names, when this machine decided one: `None` on a machine that
+    /// hosts no assistant and has not bound itself to the one a claim names.
     pub assistant: Option<Label>,
     /// What this machine could not read for the peer at this instant, when it could not read the
     /// peer's record. The peer is still listed — one unreadable record does not hide the rest —
@@ -344,7 +355,7 @@ struct Inner {
     source: Option<Arc<dyn Source + Send + Sync>>,
     connections: Arc<Connections>,
     presence: Option<Arc<Presence>>,
-    binding: Binding,
+    binding: Option<Binding>,
     inbox: Arc<Inbox>,
     runtime: Arc<dyn Runtime>,
     moment: Arc<dyn Moment + Send + Sync>,
@@ -431,7 +442,7 @@ fn open_layers(
         audit.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment) as Arc<dyn Moment>,
-        Arc::clone(&config.deliveries),
+        config.deliveries.clone(),
         Arc::clone(&config.runtime),
     )?);
     let actions = Arc::new(Actions::open(
@@ -828,13 +839,15 @@ impl Machine {
 
     /// Run one acquaintance ceremony and answer the comparison through `person`.
     ///
-    /// The default right for the pair is issued as part of the act: a finished ceremony
-    /// leaves a pair that can speak, without a second call. The pair is bound to
-    /// [`MachineConfig::binding`] unless this machine's record already names a binding — a
-    /// ceremony does not move a pair to another assistant, [`Rights::bind`] is that act — and
-    /// the decision is made from the record the ceremony itself wrote, so a fault of the moment
-    /// on the record or on the act that carries the decision out surfaces as an error rather than
-    /// a silent success.
+    /// On a machine that has a [`MachineConfig::binding`], the pair is bound to it as part of the
+    /// act and the default right is issued for it, so a finished ceremony leaves a pair that can
+    /// speak without a second call — unless this machine's record already names a binding, because
+    /// a ceremony does not move a pair to another assistant; [`Rights::bind`] is that act. A
+    /// machine with no binding binds nothing and issues nothing: the pair stays unnamed until the
+    /// far side's claim arrives, [`Self::claim`] is that read, and the default is issued for the
+    /// pair the claim names. Where the act does run, it asks the record the ceremony itself wrote
+    /// whether a binding is already there, and a fault of the moment on the record or on the bind
+    /// surfaces as an error rather than a silent success.
     ///
     /// # Errors
     ///
@@ -850,7 +863,9 @@ impl Machine {
             person,
         )
         .await?;
-        if let Outcome::Paired { peer, .. } | Outcome::AlreadyPaired { peer } = &outcome {
+        if let Outcome::Paired { peer, .. } | Outcome::AlreadyPaired { peer } = &outcome
+            && let Some(binding) = self.inner.binding.clone()
+        {
             // The act the product must not have to remember: the pair is bound to this machine's
             // assistant, and `bind` issues the default for it. A fault of the moment is retried
             // here, and the question "is there a binding already" is asked of the record the
@@ -860,11 +875,9 @@ impl Machine {
                 crate::peer::pair::retry_record(
                     &*self.inner.runtime,
                     || {
-                        self.inner.rights.bind(
-                            &peer_id,
-                            self.inner.binding.clone(),
-                            self.inner.moment.now(),
-                        )
+                        self.inner
+                            .rights
+                            .bind(&peer_id, binding.clone(), self.inner.moment.now())
                     },
                     RightsError::deferrable,
                 )
@@ -873,6 +886,24 @@ impl Machine {
             }
         }
         Ok(outcome)
+    }
+
+    /// The far side's claim about the pair, read fresh: the fact the peer's machine last sent,
+    /// naming the assistant it decided this machine's pair is.
+    ///
+    /// `None` when no claim has arrived — a peer whose machine has recorded no binding sends
+    /// nothing, and a peer this machine holds no record for has no claim either. A claim on file
+    /// always reads: it is decoded before it is stored, so bytes this build cannot read are refused
+    /// then rather than kept.
+    ///
+    /// # Errors
+    ///
+    /// [`Refusal`] when the peer's record cannot be read at this instant.
+    pub fn claim(&self, peer: &Fingerprint) -> Result<Option<Claim>, Refusal> {
+        match self.inner.store.reread(&peer.peer_id()) {
+            Ok(record) => Ok(record.and_then(|record| record.claim())),
+            Err(error) => Err(Refusal::from(error)),
+        }
     }
 
     /// Enqueue one message for `peer`.

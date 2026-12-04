@@ -12,18 +12,21 @@
 //! keeper and the reading service for that peer. The two states, [`MachineState`] and
 //! [`PeerState`], are what a product shows.
 //!
+//! A machine may host no assistant of its own or take no message: [`MachineConfig::binding`] and
+//! [`MachineConfig::deliveries`] say what each absence means.
+//!
 //! What those runners read, and what the product supplies, is public:
 //!
 //! - [`access`] is the connection level's vocabulary: the account on the instance, the
 //!   assistant, the pair, the five capabilities, the rights, and the small versioned fact the
-//!   binding travels as.
+//!   binding travels as. [`Machine::claim`] is the far side's copy of that fact, read as the
+//!   hint a product binds on.
 //! - [`refusal`] is the one vocabulary for a pair that is not working, and
 //!   [`Refusal::person_can_help`] says whether a person's act can change it.
 //! - the acquaintance ceremony's caller side — [`Opening`], [`Person`], [`Outcome`] and the
 //!   comparison, re-exported here from the internal `pair` module — which [`Machine::pair`]
 //!   runs.
-//! - [`rights`] is the decision and the handle a person's acts are called on, with the host's
-//!   floor.
+//! - [`rights`] is the decision and the handle a person's acts are called on, with the floor.
 //! - [`messages`], [`actions`], [`tools`], [`transfer`] and [`screen`] are what one machine says
 //!   to another, asks it to run, offers it, moves to it and shows it. The message, action,
 //!   transfer and screen handles are obtained from the machine; the tools layer is not a handle a

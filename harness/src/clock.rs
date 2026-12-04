@@ -547,10 +547,16 @@ impl Runtime for DroppingRuntime {
 /// at most.
 const POLL_BUDGET: u64 = 100_000;
 
-/// One case under the poll budget: see [`POLL_BUDGET`].
+/// The same for a case the slow run holds: a case that walks days of virtual time wakes its
+/// services once per round of their own timers, so its poll count is the work it does rather than
+/// a spin.
+const SLOW_POLL_BUDGET: u64 = 2_000_000;
+
+/// One case under its own poll budget: see [`POLL_BUDGET`] and [`SLOW_POLL_BUDGET`].
 struct Watchdog<F: Future> {
     inner: Pin<Box<F>>,
     polls: u64,
+    budget: u64,
 }
 
 impl<F: Future> Future for Watchdog<F> {
@@ -560,8 +566,9 @@ impl<F: Future> Future for Watchdog<F> {
         let this = self.get_mut();
         this.polls += 1;
         assert!(
-            this.polls < POLL_BUDGET,
-            "the case was polled {POLL_BUDGET} times without parking: it cannot make progress"
+            this.polls < this.budget,
+            "the case was polled {} times without parking: it cannot make progress",
+            this.budget
         );
         this.inner.as_mut().poll(cx)
     }
@@ -578,12 +585,23 @@ impl<F: Future> Future for Watchdog<F> {
 ///
 /// When the future is polled the poll budget's worth of times without parking.
 pub fn block_on<F: Future>(future: F) -> F::Output {
+    block_on_budget(future, POLL_BUDGET)
+}
+
+/// The same, for a case the slow run holds: a long walk of virtual time is thousands of polls by
+/// construction, and this is the run that pays for them.
+pub fn block_on_slow<F: Future>(future: F) -> F::Output {
+    block_on_budget(future, SLOW_POLL_BUDGET)
+}
+
+fn block_on_budget<F: Future>(future: F, budget: u64) -> F::Output {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .expect("a current-thread runtime builds")
         .block_on(Watchdog {
             inner: Box::pin(future),
             polls: 0,
+            budget,
         })
 }
 

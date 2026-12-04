@@ -15,7 +15,7 @@
 //! # The direction of every fact
 //!
 //! The right lives on the watched machine and this layer makes the decision there, in the plan's
-//! order: authenticate, right, the host's floor. The viewer's product asks no local rights
+//! order: authenticate, right, the floor. The viewer's product asks no local rights
 //! question and cannot answer one for the far side: it starts a view, and the answer — allowed or
 //! refused, and why — is the outcome. There is no separate "ask" call on either side.
 //!
@@ -88,7 +88,7 @@
 //! # The right, and "not served"
 //!
 //! The right is [`Capability::SEE_SCREEN`](crate::peer::Capability::SEE_SCREEN), and what it
-//! covers — watching now and input that ships later, refused as one thing by the host's floor — is
+//! covers — watching now and input that ships later, refused as one thing by the floor — is
 //! that capability's to state. This layer adds one answer of its own: once the right and the floor
 //! have allowed the view, a machine with no capture supply answers [`ViewRefusal::NotServed`]
 //! instead of serving it. The capability comes from the rights decision and never from a request,

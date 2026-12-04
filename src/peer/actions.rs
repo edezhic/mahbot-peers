@@ -50,13 +50,13 @@
 //! # What the receiving machine decides, and in what order
 //!
 //! The connection's attested peer is the author; nothing in the body can change that or choose
-//! which right is asked. The order is authenticate, the right, the host's own floor, the kind, a
+//! which right is asked. The order is authenticate, the right, the floor, the kind, a
 //! tool name the catalogue does not hold, the journal, the record of the execution, then the run.
 //! A request is refused unless the peer is trusted, the pair is known to this machine and the
 //! sender holds "work on me" for that pair's assistant; the pair is the one the message layer
 //! uses — this machine's own binding where it decided, and otherwise the claim it was sent. A
-//! pair whose binding has not arrived is answered [`ActionAnswer::NotReady`], which is neither a
-//! refusal nor an execution. A refusal names the step that refused it and is recorded; it is a
+//! pair that has neither is answered [`ActionAnswer::NotReady`], which is neither a refusal nor an
+//! execution. A refusal names the step that refused it and is recorded; it is a
 //! refusal of that action and never of the pair. The kind is checked after the right and the
 //! floor, so a peer without "work on me" is refused at that step whatever kind it names; a kind
 //! this build does not know is then answered [`ActionAnswer::Unsupported`] rather than run as a
@@ -134,7 +134,7 @@
 //! This module hands the body to the [`Executor`] the product supplied and takes back whether
 //! it ran and what came back. It names no capability and asks no question of its own: its
 //! decisions are `Rights::may_run_action`, for an action and for a named tool call alike, whose
-//! inputs are the transport's peer, the host's floor and the moment, plus a lookup of the tool's
+//! inputs are the transport's peer, the floor and the moment, plus a lookup of the tool's
 //! name in this machine's own catalogue, which decides only whether this machine has that tool
 //! and never what is allowed. The invariant `actions.no_capability_from_a_body` scans these
 //! sources to keep it that way, so no path leads from a body to a right, a grant or a capability.
@@ -512,14 +512,14 @@ pub enum ActionAnswer {
     /// cost as a crash between remembering and running. The decline is answered before any
     /// memory refusal can end the service or be retried, so it never becomes an unknown.
     NotRun,
-    /// The receiver's rights refused it, at this step. The class is all the sender is told:
-    /// why is the receiver's business, and its words stay there.
+    /// The receiver refused it, at this step. The class is all the sender is told: why is the
+    /// receiver's business, and its words stay there.
     Refused {
         /// The step that refused.
         step: Step,
     },
-    /// Neither a binding this machine decided nor a claim has arrived: the caller may ask
-    /// again once one has.
+    /// The pair has no name yet — neither this machine's binding nor the far side's claim has
+    /// arrived: the caller may ask again once one has.
     NotReady,
     /// This build does not know the action's kind; it was not run and is not remembered.
     Unsupported,

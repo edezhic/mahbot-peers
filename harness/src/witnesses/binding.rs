@@ -1,5 +1,5 @@
 //! The binding as a wire fact and the manager's handling of it: the claim keeps the
-//! deciding machine's newer decision, a fact of a newer version is read as this
+//! other machine's newer decision, a fact of a newer version is read as this
 //! version's prefix, a malformed fact changes nothing, a connection that only
 //! exchanged its binding carried nothing, a withdrawn machine is not reached, and a
 //! rebind takes effect at the next connection.
@@ -44,7 +44,7 @@ const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
 /// closed before it landed is judged as one that carried nothing.
 const EXCHANGE_TURNS: usize = 32;
 
-/// The connection level a deciding machine records, decided at `at`.
+/// The connection level a machine that binds records, decided at `at`.
 fn binding_at(assistant: &Label, at: Timestamp) -> Result<Binding, String> {
     Ok(Binding::new(
         Account::new("main-account").map_err(|error| error.to_string())?,
@@ -148,7 +148,7 @@ fn same_fields(found: &Fact, expected: &Fact) -> Result<(), String> {
     ))
 }
 
-/// The claim is the deciding machine's latest decision: an older fact does not undo it,
+/// The claim is the other machine's latest decision: an older fact does not undo it,
 /// a newer one replaces it.
 pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
     block_on(async {
@@ -191,7 +191,7 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             ));
         }
 
-        // A newer fact is the deciding machine's latest decision, and it is durable.
+        // A newer fact is the other machine's latest decision, and it is durable.
         store
             .record_claim(&peer, &fact_at(&second, newer)?)
             .map_err(|error| error.to_string())?;
@@ -372,7 +372,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
-        // The deciding machine binds the laptop, so every connection the laptop makes
+        // The main binds the laptop, so every connection the laptop makes
         // is answered with a fact and the exchange runs to its end.
         main.rights()?
             .bind(&laptop.peer_id(), binding_at(&admin, NOW)?, NOW)
@@ -450,7 +450,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
             ));
         }
         keeper.abort();
-        // The exchange really ran: the laptop holds the fact the deciding machine sent.
+        // The exchange really ran: the laptop holds the fact the main sent.
         let claim = wait_claim(&sim, &claims, &main.peer_id(), None).await?;
         if claim.fact().assistant() != &admin {
             return Err(format!(
@@ -683,7 +683,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
             ));
         }
 
-        // The deciding machine changes its mind while the connection is up. The
+        // The main changes its mind while the connection is up. The
         // connection carries the old binding until it is closed and made again.
         main.rights()?
             .bind(&laptop.peer_id(), binding_at(&second, at)?, at)

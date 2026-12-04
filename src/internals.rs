@@ -342,7 +342,15 @@ pub mod peer {
             deliveries: Arc<dyn Deliveries + Send + Sync>,
             runtime: Arc<dyn Runtime>,
         ) -> Result<Messages, MessageError> {
-            Messages::open(root, records, audit, floor, moment, deliveries, runtime)
+            Messages::open(
+                root,
+                records,
+                audit,
+                floor,
+                moment,
+                Some(deliveries),
+                runtime,
+            )
         }
 
         /// Enqueue one message for `peer`, exactly as the machine runner's verb does.

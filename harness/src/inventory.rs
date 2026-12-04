@@ -1199,7 +1199,7 @@ const MOMENTARY_RUNNER_CLAIM: &str = "a fault of the moment — a records direct
 const MOMENTARY_RUNNER_HOW: &str = "In a scratch root, run the case `a_momentary_fault_does_not_end_the_runner` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, starts both runners, moves one machine's `peers/` directory aside for ten clock seconds, and asserts that neither runner has ended; it then puts the directory back and waits for the pair to be live again. Nothing in the scratch root is kept";
 
 /// The claim about a finished ceremony.
-const CEREMONY_DEFAULT_CLAIM: &str = "a finished ceremony leaves a pair that can speak: both machines hold a right for the pair, and a message composed after it reaches the far side's sink with no second call a product can forget — including when the records directory is hidden while the ceremony's own record write is still ahead";
+const CEREMONY_DEFAULT_CLAIM: &str = "a finished ceremony on machines that each have a binding leaves a pair that can speak: both machines hold a right for the pair, and a message composed after it reaches the far side's delivery sink with no second call a product can forget — including when the records directory is hidden while the ceremony's own record write is still ahead";
 
 /// What a host that can hide a records directory does.
 const CEREMONY_DEFAULT_HOW: &str = "In a scratch root, run the case `the_ceremony_leaves_a_working_pair` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines through their machine runners, requires both to hold a right, and sends a message that the far side's delivery sink receives; then, in a fresh pair, it hides the initiating machine's `peers/` directory after both people have answered the comparison and restores it while the ceremony's record write is still ahead, and requires the same `Paired` outcome and the same delivery. Nothing in the scratch root is kept";
@@ -1988,11 +1988,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.access.binding",
-        "the machine that decides the connection level records which account on which instance and which assistant it bound the peer to, durably across a restart, and the other side is shown that fact as a claim over the direct connection",
+        "the machine that decides the connection level records which account on which instance and which assistant it bound the peer to — whether the assistant came from a person or from the far side's claim — durably across a restart, and each side learns the other's fact only as a claim over the direct connection, which names the pair and grants nothing",
     ),
     Capability::witnessed(
         "library.peer.access.claim_not_authority",
-        "a claim names the pair for the other machine's person and allows nothing on its strength: the decision on that pair refuses for want of a right",
+        "a claim names the pair for the other machine's person and allows nothing on its strength: a decision on that pair refuses for want of a right for a capability this machine's own policy did not issue, so nothing is allowed because the far side said so",
     ),
     Capability::witnessed(
         "library.peer.rights.put_files",
@@ -2114,7 +2114,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.rights.steps",
-        "the six refusals each report the step they belong to — authenticate, right, or the host's floor — and no two refusals are the same",
+        "the six refusals each report the step they belong to — authenticate, right, or the floor — and no two refusals are the same",
     ),
     Capability::witnessed(
         "library.peer.audit.every_act",
@@ -2134,7 +2134,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.access.claim_newest",
-        "a claim keeps the deciding machine's newer decision: a re-delivered older fact changes nothing, and a newer fact replaces the claim on file",
+        "a claim keeps the far side's newer decision: a re-delivered older fact changes nothing, and a newer fact replaces the claim on file",
     ),
     Capability::witnessed(
         "library.peer.access.fact_version",
@@ -2316,11 +2316,15 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.messages.retention",
-        "a message untaken after 72 hours is dropped and the drop is recorded",
+        "a message untaken after 72 hours is dropped at the layer and the drop is recorded",
     ),
     Capability::witnessed(
         "library.peer.messages.trust_withdrawn",
         "withdrawing trust drops that pair's queue and records it",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.withdrawn_not_waiting",
+        "a pair whose trust was withdrawn refuses an offered message at the authenticate step and records the refusal, rather than being deferred as a pair nothing has named yet",
     ),
     Capability::witnessed(
         "library.peer.messages.taken_once",
@@ -2347,8 +2351,8 @@ const CAPABILITIES: &[Capability] = &[
         "a message composed while the peer was away arrives when it returns",
     ),
     Capability::witnessed(
-        "library.peer.messages.waiting_for_binding",
-        "a pair whose binding has not arrived is not spoken to, and the queue says so",
+        "library.peer.messages.waiting_for_pair",
+        "a pair with neither this machine's binding nor the far side's claim is not spoken to, and the queue says so; a message composed while no claim ever arrives waits there and expires with the sender's own drop entry",
     ),
     Capability::witnessed(
         "library.peer.messages.order",
@@ -2368,7 +2372,19 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.messages.floor",
-        "the host's own floor can refuse a message a right gives, and the host's words stay on the receiver while the right stays live",
+        "the machine's own floor can refuse a message a right gives, and the host's words stay on the receiver while the right stays live",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.no_delivery_sink",
+        "a machine with a binding and no delivery sink refuses \"write to me\" at its own floor even though its own policy issued the right, so the far side drops the message once and records the refusal, and the receiver records it once",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.no_delivery_sink_across_retention",
+        "a message a sinkless machine refused is never offered again: across the whole retention window, with a reconnect, the sender records one drop and the receiver one refusal, the queue stays empty and the sender's sweep expires nothing — witnessed on a machine that hosts no assistant, where the far side's claim names the pair",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.claim_write_withdrawn",
+        "a pair the far side's claim names is held to its \"write to me\": with the right withdrawn the queue reports `NoRight` and nothing is offered, rather than reporting `Ready` and sending the message under a right this machine's person withdrew",
     ),
     Capability::witnessed(
         "library.peer.messages.refusal_is_final",
@@ -2538,7 +2554,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.not_ready",
-        "a pair whose binding has not arrived is answered as not ready, which is neither a refusal nor an execution, and the same identifier runs once the binding arrives",
+        "a pair nothing has named — neither this machine's binding nor the far side's claim — is answered as not ready, which is neither a refusal nor an execution, and the same identifier runs once the pair has a name",
     ),
     Capability::witnessed(
         "library.peer.actions.closed_pair",
@@ -3472,7 +3488,39 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.seam.machine_runner",
-        "one machine runner and one runner per paired peer do the whole job — the presence, the accept loop, a keeper and a reader per peer — so a product that runs only them pairs two machines and carries a message with no other long-running piece; a peer that refuses this machine's key is a dial outcome the runner retries, not a decision that ends it, and of the dial outcomes only a set of addresses with nothing left to dial ends the runner, beside the decisions that end it too: a person's stop, a record that has gone and a record it cannot read",
+        "one machine runner and one runner per paired peer do the whole job — the presence, the accept loop, a keeper and a reader per peer — so a product that runs only them pairs two machines that each have a binding and carries a message with no other long-running piece; a peer that refuses this machine's key is a dial outcome the runner retries, not a decision that ends it, and of the dial outcomes only a set of addresses with nothing left to dial ends the runner, beside the decisions that end it too: a person's stop, a record that has gone and a record it cannot read",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.claim_before_default",
+        "a pair a claim has named but whose default this machine has not issued yet is answered once and not held: a message offered then is refused with no right, so the sender drops its copy and records the drop and the receiver records the refusal",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.never_named_expiry",
+        "a message on a pair that never gets a name waits in the sender's queue and is expired by the machine runner's cadence once its retention has passed, with the sender's own drop entry naming the count and the identifier",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.unbound_ceremony",
+        "a machine that hosts no assistant pairs a peer and the ceremony succeeds without inventing one: the pair is listed with no assistant and nothing is bound locally",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.claim_read",
+        "the far side's claim is readable through the machine's own call, with no claim told apart from a claim naming a pair: before any connection carries a fact the read answers `None`, and afterwards it names the assistant the far side bound this machine to, while the pair still reports only what is bound locally",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.unbound_messages",
+        "an unbound machine with a delivery sink exchanges messages under the default its own policy issues for the pair the claim names, so a machine with no binding is not a machine without rights",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.bind_from_claim",
+        "a product that started unbound reads the claim and binds itself to the assistant it names — its own account and instance, no second ceremony — and then holds the pair under that assistant and a person's grant beyond the default for it, with the claim and the binding both durable in a fresh store",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.claim_fault",
+        "a claim read over a record this machine cannot read answers the record's own refusal in the one vocabulary, so a fault is never read as a pair nothing has named yet",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.claim_redelivered",
+        "a claim whose write met another writer's lock is carried again by the pair's next connection: the read answers `None` while the record is held, and the fact names the pair once a later connection carries it",
     ),
     Capability::witnessed(
         "library.peer.seam.withdrawal_stops",
