@@ -1,10 +1,14 @@
-//! The capability inventory and the check that pairs it with recorded cases.
+//! The capability inventory, the check that pairs it with recorded cases, and the run that asks
+//! those cases for their verdicts.
 //!
 //! Every behaviour this workspace exposes is an entry here: either witnessed by
 //! a recorded case or recorded as unproducible, with the fact that puts the case out
 //! of reach here and the procedure that produces it elsewhere. The check runs in
 //! both directions, because either half can drift: an entry with no case fails, and
 //! a case whose entry no longer exists fails.
+//!
+//! The pairing reads the tables and runs nothing; [`run`] runs the cases, as wide as the machine
+//! and with a bound on each one, so a stuck case fails the run by name instead of ending it.
 //!
 //! The list is maintained by hand and the check cannot prove it exhaustive; it
 //! proves that what is listed is witnessed, and that nothing is witnessed that
@@ -32,6 +36,13 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::num::NonZeroUsize;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread::{self, available_parallelism};
+use std::time::Duration;
+
+use crate::clock::{Bounded, bounded};
 
 /// One behaviour this workspace exposes, and whether a case witnesses it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -96,8 +107,22 @@ pub struct Witness {
     pub id: &'static str,
     /// The capability ids this case speaks for.
     pub capabilities: &'static [&'static str],
+    /// Which run holds it: the standard one, or the slow one started on purpose.
+    pub run: Run,
     /// The case itself. It returns `Err` with the reason it failed.
     pub case: fn() -> Result<(), String>,
+}
+
+/// Which run a case belongs to.
+///
+/// `Standard` is `cargo test`; `Slow` is the command the README's "Building and testing" names,
+/// started on purpose.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Run {
+    /// Runs under `cargo test`.
+    Standard,
+    /// Runs under the slow command only; see the README's "Building and testing".
+    Slow,
 }
 
 impl fmt::Debug for Witness {
@@ -109,7 +134,8 @@ impl fmt::Debug for Witness {
     }
 }
 
-/// One way the inventory and the witness table disagree.
+/// One way a check fails: a disagreement between the inventory and the witness table, a case's
+/// verdict, or a case's cost.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Violation {
     DuplicateCapability(&'static str),
@@ -167,6 +193,21 @@ pub enum Violation {
         witness: &'static str,
         capability: &'static str,
         detail: String,
+    },
+    /// A case answered, but cost more real time than any case in the run should: it has grown
+    /// past its neighbours, and its cost is the work it does. Cost is a property of the case, not
+    /// of each claim it speaks for, so this is reported once.
+    Slow {
+        witness: &'static str,
+        took: Duration,
+        budget: Duration,
+    },
+    /// The case did not answer within the bound the run gave it: it waits on something no clock
+    /// will wake, and the runner abandoned it rather than wait for it.
+    TimedOut {
+        witness: &'static str,
+        capability: &'static str,
+        bound: Duration,
     },
     /// A procedure names an item the published crate does not expose, so an operator
     /// following it would reach for something a consumer cannot call.
@@ -250,6 +291,24 @@ impl fmt::Display for Violation {
             } => {
                 write!(f, "witness {witness} for {capability} panicked: {detail}")
             }
+            Self::Slow {
+                witness,
+                took,
+                budget,
+            } => write!(
+                f,
+                "witness {witness} took {took:?}, at or past the {budget:?} the run allows: it has \
+                 grown past its neighbours, and its cost is the work it does"
+            ),
+            Self::TimedOut {
+                witness,
+                capability,
+                bound,
+            } => write!(
+                f,
+                "witness {witness} for {capability} did not answer within {bound:?}: it waits on \
+                 something no clock will wake"
+            ),
             Self::ProcedureNamesPrivate { capability, name } => write!(
                 f,
                 "capability {capability} has a procedure naming `{name}`, which the published \
@@ -2805,7 +2864,19 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "harness.check.inventory_two_way",
-        "the inventory check reports an empty inventory, a duplicate entry or case, an entry with no witness, a witness with no entry, a failing case, a panicking case, an entry unproducible without a reason, one without a procedure, one whose procedure has an unfilled placeholder, one whose procedure changes a key file without saying its root is a scratch one, one whose procedure quotes a repair ending in `it`, and a case for an unproducible entry",
+        "the inventory check reports an empty inventory, a duplicate entry or case, an entry with no witness, a witness with no entry, an entry unproducible without a reason, one without a procedure, one whose procedure has an unfilled placeholder, one whose procedure changes a key file without saying its root is a scratch one, one whose procedure quotes a repair ending in `it`, and a case for an unproducible entry",
+    ),
+    Capability::witnessed(
+        "harness.check.case_bound",
+        "the case runner passes a case that holds, reports a case that fails and a case that panics with its message, abandons a case that waits on something no clock will wake at the bound it was given, naming the case, and asks each entry once, in table order",
+    ),
+    Capability::witnessed(
+        "harness.check.case_budget",
+        "a case that costs more than the budget the run was given is named once, whatever the number of claims it speaks for, and a run given no budget names none",
+    ),
+    Capability::witnessed(
+        "harness.check.abandoned_limit",
+        "a run that has abandoned its limit of cases stops asking instead of paying the bound for every case left, and its report counts the cases it asked rather than the cases it was handed",
     ),
     Capability::witnessed(
         "harness.check.invariant_two_way",
@@ -2869,9 +2940,9 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::unproducible(
         "harness.clock.no_wall_clock_wait",
-        "no case in the suite waits on wall time",
-        "no single case can prove an absence across the suite, and measuring elapsed wall time inside one would need the clock this harness forbids, and would be flaky besides; the absence is enforced structurally instead — in a default build the harness's tokio has no `time` feature, so a timer sleep does not compile, the runtime it builds has no timer driver, so a sleep that did compile would panic, and the single-source-of-time invariant forbids a thread sleep",
-        "read `harness/Cargo.toml` for the absent `time` feature, and run the default suite; a change that adds the feature or a driver fails the review of that file, and a thread sleep anywhere fails `workspace.single_source_of_time`",
+        "no case in the suite waits on wall time to pass: the time a case observes is virtual",
+        "no single case can prove an absence across the suite, and measuring elapsed wall time inside one would need the clock this harness forbids, and would be flaky besides; the absence is enforced structurally instead — in a default build the harness's tokio has no `time` feature, so a timer sleep does not compile, the runtime it builds has no timer driver, so a sleep that did compile would panic, and the single-source-of-time invariant forbids a thread sleep or a real-time wait outside `clock.rs`. The one real-time wait in the rig is the runner's bound on a case (`clock::bounded`), which no case waits on to make time pass: it is what abandons a case that waits on nothing wakable",
+        "read `harness/Cargo.toml` for the absent `time` feature, and run the default suite; a change that adds the feature or a driver fails the review of that file, and a thread sleep or a real-time wait anywhere outside `harness/src/clock.rs` fails `workspace.single_source_of_time`",
     ),
     Capability::witnessed(
         "harness.beacon.in_process_server",
@@ -3891,13 +3962,19 @@ pub fn seam_file_violations(seam_text: &str) -> Vec<Violation> {
     }
 }
 
-/// Check the inventory against the witness table, then run every witness whose capability
-/// exists. Both directions are checked: an entry with no witness and a witness with no entry
-/// are each a violation.
+/// Check the inventory against the witness table. Both directions are checked: an entry with no
+/// witness and a witness with no entry are each a violation.
 ///
-/// A witness names every capability its case speaks for — the rig's mediator speaks
-/// for both the ceremony's interposition and the harness capability — and its case
-/// runs once; each entry gets the verdict.
+/// A witness names every capability its case speaks for — the rig's mediator speaks for both the
+/// ceremony's interposition and the harness capability — and an entry declared unproducible here
+/// cannot be witnessed on this host.
+///
+/// This is the table check: it refuses a duplicate entry or case, an entry with no case, a case for
+/// an entry that does not exist, an unproducible entry without a reason and a procedure, a
+/// procedure with an unfilled placeholder, one that changes a key file outside a scratch root, a
+/// pathless command, or a name the published surface keeps private — and it runs no case. [`run`]
+/// asks the cases for their verdicts, which is the part that costs time and the part that needs a
+/// bound.
 #[must_use]
 pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
     let mut report = Report::new(
@@ -3971,7 +4048,6 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
                 .violations
                 .push(Violation::DuplicateWitness(witness.id));
         }
-        let mut runs = Vec::new();
         for capability in witness.capabilities {
             let Some(entry) = inventory.iter().find(|entry| entry.id == *capability) else {
                 report.violations.push(Violation::OrphanWitness {
@@ -3987,30 +4063,202 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
                     witness: witness.id,
                     capability,
                 });
-                continue;
-            }
-            runs.push(*capability);
-        }
-        if runs.is_empty() {
-            continue;
-        }
-        let outcome = std::panic::catch_unwind(witness.case);
-        for capability in runs {
-            match &outcome {
-                Ok(Ok(())) => {}
-                Ok(Err(detail)) => report.violations.push(Violation::Failed {
-                    witness: witness.id,
-                    capability,
-                    detail: detail.clone(),
-                }),
-                Err(payload) => report.violations.push(Violation::Panicked {
-                    witness: witness.id,
-                    capability,
-                    detail: crate::report::panic_message(payload.as_ref()),
-                }),
             }
         }
     }
 
     report
+}
+
+/// How long one case may take before the run abandons it and names it.
+///
+/// The rig's time is a value a case moves, so a case's cost is work rather than waiting; the cases
+/// that prove the bound itself are the only ones that pay real time, and every case in the tree
+/// finishes well inside this. The bound is a ceiling for a stuck case, not a budget for a slow one;
+/// `clock::bounded` says what it catches. Both runs share it, and a slow case does larger work, so
+/// its margin is thinner: a slow case that grows past it wants its own bound rather than a higher
+/// one here.
+pub const CASE_BOUND: Duration = Duration::from_secs(60);
+
+/// The most real time one case may cost before the run names it.
+///
+/// A guard against growth, not a load meter: a case's cost is the work it does, and how long that
+/// work takes depends on how busy the host is, so a budget anywhere near a case's cost would fail
+/// healthy rounds on a loaded machine. This sits far above every case the standard run holds and
+/// below the hard bound, so what it names is a case that has grown pathologically rather than one
+/// that met a busy CPU; the hard bound is what catches a hang.
+pub const CASE_BUDGET: Duration = Duration::from_secs(40);
+
+/// Run every case, on as many threads as this machine has, and report each failure against the
+/// capabilities the case speaks for.
+///
+/// The cases share nothing — each builds what it needs, and no case reads what another built — so
+/// the run is as wide as the machine. Each case is given `bound` on a thread of its own and reported
+/// by name if the bound takes it; what an abandoned thread holds, no other case reads.
+///
+/// `budget` is the most real time a case may cost before its cost is reported: a case at or past
+/// it has grown past its neighbours. The slow run passes `None`: its cases are slow on purpose.
+///
+/// A run that has abandoned the limit's worth of cases has already failed, and the bound is what
+/// every remaining case would cost, so it stops asking rather than spend a round proving the same
+/// thing again. The abandoned cases are named in the report either way.
+///
+/// Which cases a run holds, and whether each one speaks for an entry the inventory lists, are
+/// [`check`]'s questions; this one asks the cases it is given for their verdicts.
+#[must_use]
+pub fn run(witnesses: &[Witness], bound: Duration, budget: Option<Duration>) -> Report {
+    let next = AtomicUsize::new(0);
+    let abandoned = AtomicUsize::new(0);
+    let ran = AtomicUsize::new(0);
+    let spoken_for = AtomicUsize::new(0);
+    let pending: Mutex<Vec<(usize, Violation)>> = Mutex::new(Vec::new());
+    thread::scope(|scope| {
+        for _ in 0..workers().min(witnesses.len().max(1)) {
+            scope.spawn(|| {
+                loop {
+                    if abandoned.load(Ordering::Relaxed) >= ABANDONED_LIMIT {
+                        return;
+                    }
+                    let index = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(witness) = witnesses.get(index) else {
+                        return;
+                    };
+                    ran.fetch_add(1, Ordering::Relaxed);
+                    spoken_for.fetch_add(witness.capabilities.len(), Ordering::Relaxed);
+                    let (outcome, took) = outcome(witness, bound);
+                    if matches!(&outcome, Outcome::TimedOut) {
+                        abandoned.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut found = pending.lock().expect("the failure list is not poisoned");
+                    found.extend(witness.capabilities.iter().filter_map(|capability| {
+                        outcome
+                            .violation(witness.id, capability, bound)
+                            .map(|violation| (index, violation))
+                    }));
+                    // Cost is a property of the case, not of each claim it speaks for.
+                    if let (Some(budget), Some(took)) = (budget, took)
+                        && took >= budget
+                    {
+                        found.push((
+                            index,
+                            Violation::Slow {
+                                witness: witness.id,
+                                took,
+                                budget,
+                            },
+                        ));
+                    }
+                }
+            });
+        }
+    });
+    // The counts are what the run did, not what it was handed: a run that stopped asking reports
+    // the cases it asked, so a failing report cannot imply the rest were proven.
+    let mut report = Report::new(
+        ("witnesses", ran.load(Ordering::Relaxed)),
+        ("capabilities", spoken_for.load(Ordering::Relaxed)),
+    );
+    let mut failures = pending
+        .into_inner()
+        .expect("the failure list is not poisoned");
+    failures.sort_by_key(|(index, _)| *index);
+    report
+        .violations
+        .extend(failures.into_iter().map(|(_, violation)| violation));
+    report
+}
+
+/// Time every case on its own, in table order: the measurement the slow split was made from.
+///
+/// One case at a time, so a number is the case's own work rather than a share of the machine. A case
+/// that does not answer costs the bound, and a case that panics costs what it took to panic. This is
+/// a measurement, not a check: it answers what each case costs, and the split those costs justify is
+/// pinned in the summary test.
+#[must_use]
+pub fn serial_costs(witnesses: &[Witness], bound: Duration) -> Vec<(&'static str, Duration)> {
+    witnesses
+        .iter()
+        .map(|witness| (witness.id, outcome(witness, bound).1.unwrap_or(bound)))
+        .collect()
+}
+
+/// How many cases a run asks at once: one per core.
+pub(crate) fn workers() -> usize {
+    available_parallelism().map_or(1, NonZeroUsize::get)
+}
+
+/// How many cases a run lets the bound take before it stops asking.
+///
+/// One is a run that has failed: the case is named, and every further case would cost the bound
+/// again to say the same thing, so the run stops at the first. That keeps a suite that has come
+/// apart to one bound rather than a bound per stuck case.
+pub(crate) const ABANDONED_LIMIT: usize = 1;
+
+/// What one case answered.
+enum Outcome {
+    Passed,
+    Failed(String),
+    Panicked(String),
+    /// It did not answer within the bound it was given.
+    TimedOut,
+}
+
+impl Outcome {
+    /// The violation this outcome is for one of the case's capabilities, or `None` when it held.
+    fn violation(
+        &self,
+        witness: &'static str,
+        capability: &'static str,
+        bound: Duration,
+    ) -> Option<Violation> {
+        match self {
+            Self::Passed => None,
+            Self::Failed(detail) => Some(Violation::Failed {
+                witness,
+                capability,
+                detail: detail.clone(),
+            }),
+            Self::Panicked(detail) => Some(Violation::Panicked {
+                witness,
+                capability,
+                detail: detail.clone(),
+            }),
+            Self::TimedOut => Some(Violation::TimedOut {
+                witness,
+                capability,
+                bound,
+            }),
+        }
+    }
+}
+
+/// One case's verdict, taken on its own thread so the bound holds whatever it waits on, and what
+/// it cost when it answered.
+fn outcome(witness: &Witness, bound: Duration) -> (Outcome, Option<Duration>) {
+    let case = witness.case;
+    match bounded(witness.id, bound, move || std::panic::catch_unwind(case)) {
+        Bounded::Answered {
+            answer: Ok(Ok(())),
+            took,
+        } => (Outcome::Passed, Some(took)),
+        Bounded::Answered {
+            answer: Ok(Err(detail)),
+            took,
+        } => (Outcome::Failed(detail), Some(took)),
+        Bounded::Answered {
+            answer: Err(payload),
+            took,
+        } => (
+            Outcome::Panicked(crate::report::panic_message(payload.as_ref())),
+            Some(took),
+        ),
+        Bounded::TimedOut => (Outcome::TimedOut, None),
+        // A thread that ended without answering gave the run no verdict, which is a failure. The
+        // `catch_unwind` above covers the case body, so no case in the tree can reach this: it is
+        // the rig itself coming apart, and it is reported as such rather than waited for.
+        Bounded::Lost => (
+            Outcome::Failed("its thread ended without answering".to_owned()),
+            None,
+        ),
+    }
 }

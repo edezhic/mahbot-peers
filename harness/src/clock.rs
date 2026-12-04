@@ -2,9 +2,10 @@
 //!
 //! Time is a value the test moves. `quinn` reads it and creates its timers
 //! through this clock, so a transport timeout fires exactly when the test says
-//! so and never because wall time passed. The one wall-clock reading in this
-//! workspace's own sources is captured here, at construction, and only to have
-//! an `Instant` to add durations to.
+//! so and never because wall time passed. Real time is read in this file and
+//! nowhere else in the rig: the clock's origin, captured at construction to have
+//! an `Instant` to add durations to, and `bounded`, which measures what a case
+//! cost.
 //!
 //! The runtime built by [`block_on`] has no timer and no I/O driver, and the
 //! harness's `tokio` has no `time` feature at all: a timer sleep does not
@@ -584,4 +585,53 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
             inner: Box::pin(future),
             polls: 0,
         })
+}
+
+/// What a bounded run answered.
+pub(crate) enum Bounded<T> {
+    /// It finished, with this answer, after this much real time.
+    Answered {
+        /// What the work returned.
+        answer: T,
+        /// How long it took, read here because this file owns real time.
+        took: Duration,
+    },
+    /// It had not answered within the bound.
+    TimedOut,
+    /// Its thread ended without answering: the work panicked outside its own guard, or never
+    /// reached its end.
+    Lost,
+}
+
+/// Run `work` on a thread of its own and answer what it returned, or why it did not.
+///
+/// This is the harness's one real-time wait, and it exists because a case can wait on something no
+/// clock will ever wake: the poll budget stops a case that spins, and every wait the rig drives is
+/// bounded by virtual time, but a future parked on a waker nobody holds cannot be stopped from the
+/// inside. The runner watches it from outside instead, so a stuck case becomes a named failure at
+/// the bound rather than a suite that never ends.
+///
+/// A case abandoned here keeps its thread, and whatever that thread holds, until the process ends;
+/// nothing it holds is another case's.
+pub(crate) fn bounded<T: Send + 'static>(
+    name: &str,
+    bound: Duration,
+    work: impl FnOnce() -> T + Send + 'static,
+) -> Bounded<T> {
+    let (sender, receiver) = std::sync::mpsc::channel();
+    let started = Instant::now();
+    std::thread::Builder::new()
+        .name(name.to_owned())
+        .spawn(move || {
+            let _ = sender.send(work());
+        })
+        .expect("a case's own thread starts");
+    match receiver.recv_timeout(bound) {
+        Ok(answer) => Bounded::Answered {
+            answer,
+            took: started.elapsed(),
+        },
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Bounded::TimedOut,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Bounded::Lost,
+    }
 }

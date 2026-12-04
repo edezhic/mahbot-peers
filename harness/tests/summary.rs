@@ -1,32 +1,81 @@
 //! The summary checks: cross-cutting claims, made once over the whole workspace.
 //!
-//! These are the tests that must not pass vacuously. The inventory check runs
-//! every recorded case and refuses both a capability with no case and a case for
-//! a capability that no longer exists, over exactly the table the host composes.
-//! The invariant check scans every source file and refuses an empty
-//! scan, an invariant whose own control it fails to catch, and an invariant that
-//! does not hold. A source file may be exempt from named invariants: `check` itself
-//! keeps the exemption narrow (nothing the file still trips goes unreported), and
-//! the test below proves it load-bearing (every exempted invariant still trips it).
+//! These are the tests that must not pass vacuously. The inventory check pairs every
+//! capability with a case, refusing both a capability with no case and a case for a
+//! capability that no longer exists, over exactly the table the host composes. The cases
+//! themselves are then run through the inventory's runner: the ones `cargo test` holds, and
+//! the ones the slow command the README names holds. The invariant check scans every
+//! source file and refuses an empty scan, an invariant whose own control it fails to catch,
+//! and an invariant that does not hold. A source file may be exempt from named invariants:
+//! `check` itself keeps the exemption narrow (nothing the file still trips goes unreported),
+//! and the test below proves it load-bearing (every exempted invariant still trips it).
 //! Every scanned source must also belong to a declared scope, so a new crate cannot
 //! sit outside the claims about shipped code.
 //!
 //! The checks themselves are proven able to fail in-process by the harness's own cases in the
-//! witness table, which the first test runs like any other.
+//! witness table, which the run executes like any other.
 
 use mahbot_peers_harness::invariants::{
     ACCEPTOR_FILES, BINDING_FILE, ENTRY_FILE, EXEMPT, INBOX_FILE, INVARIANTS, SHIPPED_SCOPE,
     Source, UNSHIPPED_SCOPE, check as check_invariants, find, workspace_sources,
 };
 use mahbot_peers_harness::inventory::{
-    Violation, attribute_at, capabilities, cfg_gates_internals, check, seam_file_violations,
+    CASE_BOUND, CASE_BUDGET, Violation, attribute_at, capabilities, cfg_gates_internals, check,
+    run, seam_file_violations,
 };
 use mahbot_peers_harness::witnesses;
 
+/// The inventory is the two-way pairing, over both runs: an entry with no case and a case with no
+/// entry are each a failure, and a case is a case wherever it runs.
 #[test]
 fn every_capability_has_a_witness_and_every_witness_a_capability() {
     let report = check(&capabilities(), &witnesses::witnesses());
     assert!(report.is_ok(), "{}", report.describe());
+}
+
+/// The standard run: every case that costs a moment, on as many threads as the machine has.
+#[test]
+fn every_standard_case_passes() {
+    let report = run(&witnesses::standard(), CASE_BOUND, Some(CASE_BUDGET));
+    assert!(report.is_ok(), "{}", report.describe());
+}
+
+/// The slow run: the cases the standard run does not pay for. They are not in `cargo test`; the
+/// command that runs them is in the README's "Building and testing". A slow case is slow on
+/// purpose, so this run has no budget for one.
+#[test]
+#[ignore = "the slow run: started on purpose, not part of `cargo test`"]
+fn every_slow_case_passes() {
+    let report = run(&witnesses::slow(), CASE_BOUND, None);
+    assert!(report.is_ok(), "{}", report.describe());
+}
+
+/// The split between the two runs is a hand-kept decision, so it is pinned here the way the
+/// exemption table is. A case in the slow run has no verdict in `cargo test`, so the split is
+/// argued rather than drifted, and each bound catches a different drift: the ratio fails when
+/// cases leave the standard run and cannot see one come back, the standard ceiling fails when cases
+/// accumulate there whichever run they came from, and the slow ceiling fails when the slow run
+/// becomes the place cases are parked. That ceiling leaves room for the next case that earns its
+/// place, so adding one is not itself a red tree. Which cases are slow is the `slow:`
+/// marker in the table, where a move is reviewed with the case it moves, and `harness/tests/costs.rs`
+/// is how the costs behind a move are measured again.
+#[test]
+fn the_split_is_the_one_argued_here() {
+    let standard = witnesses::standard().len();
+    let slow = witnesses::slow().len();
+    assert!(
+        standard * 4 >= (standard + slow) * 3,
+        "the standard run holds {standard} of {} cases: a case leaves it only by an argued change, since every case it loses is a verdict `cargo test` no longer gives",
+        standard + slow
+    );
+    assert!(
+        standard <= 500,
+        "the standard run holds {standard} cases: growth past this is a decision about the run's cost, not a side effect of adding a case"
+    );
+    assert!(
+        slow <= 130,
+        "the slow run holds {slow} cases: it is for the cases whose cost is the work they do, not the ones the standard run would rather not pay for"
+    );
 }
 
 #[test]

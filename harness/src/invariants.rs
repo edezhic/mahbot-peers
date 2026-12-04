@@ -213,8 +213,8 @@ pub fn forbidden(source: &Source, needles: &[&str]) -> Vec<Finding> {
         .collect()
 }
 
-/// The one file allowed to read the wall clock: it captures the origin every
-/// virtual instant is measured from.
+/// The rig's one file allowed to read the wall clock: it captures the origin every virtual instant
+/// is measured from, and it holds the runner's bound on a case.
 pub const CLOCK_FILE: &str = "harness/src/clock.rs";
 
 /// The file that holds the checkers and this table. It is not scanned: it
@@ -404,7 +404,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "workspace.single_source_of_time",
-        claim: "time comes from the injected clock: no wall-clock instant, no sleep, no runtime timer",
+        claim: "time comes from the injected clock: no wall-clock instant, no sleep, no runtime timer, no real-time wait",
         scope: &[],
         control: "let started = std::time::Instant::now();",
         check: single_source_of_time,
@@ -679,6 +679,11 @@ fn single_source_of_time(source: &Source) -> Vec<Finding> {
             "SystemTime::now",
             "thread::sleep",
             "tokio::time",
+            "recv_timeout",
+            ".recv()",
+            "::recv()",
+            "thread::park",
+            "Condvar",
         ],
     )
 }

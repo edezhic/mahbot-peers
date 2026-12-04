@@ -479,11 +479,50 @@ and a Windows type-check crate. The workspace gates are:
 
 ```sh
 cargo test
+cargo test -p mahbot-peers-harness --test summary -- --ignored   # the slow run: the only verdict for what it alone witnesses
 cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 cargo package --offline -p mahbot-peers   # needs a committed tree
 cargo build -p mahbot-beacon-server
 ```
+
+`cargo test` is the standard run: at the workspace root, on a warm build, with nothing else
+running, it finishes in well under two minutes. It holds every recorded case that answers in a
+moment and runs them in parallel. Every case is bounded — the runner abandons one that never
+answers, at the bound `harness/src/inventory.rs` sets, and fails the run with that case's name — so
+a case that gets stuck costs a bound and a message rather than the whole round. A case that costs
+more than that per-case budget is named the same way.
+
+A case whose cost is work at the size of what it proves — a screen driven through its lifecycle, a
+log filled to its cap and the room kept for a person, a hundred mebibytes moved or a resume counted,
+minutes of virtual time walked through the keeper, the dial and the ceremony — is not in the standard
+run. It is still recorded in the inventory and still witnessed; it belongs to the slow run, which is
+started on purpose:
+
+```sh
+cargo test -p mahbot-peers-harness --test summary -- --ignored
+```
+
+That run is not decoration: for some capabilities it is the only verdict there is, and a green
+`cargo test` says nothing at all about them. Which ones is not a list to keep in prose —
+`harness/tests/costs.rs` prints the set and its size, and what each standard case costs beside it:
+
+```sh
+cargo test -p mahbot-peers-harness --test costs -- --ignored --nocapture
+```
+
+`the_split_is_the_one_argued_here` in `harness/tests/summary.rs` holds the standard run to at least
+three quarters of the cases and to its own ceiling, and the slow run to a ceiling that leaves room
+for the next case that earns its place; run the slow command before trusting a change to anything
+the listing names.
+
+That is the whole difference between the two commands: `--ignored` runs the slow cases and the
+standard run skips them (`--include-ignored` runs both in one go, and the measurement above with
+them). Put a new case whose cost is work there rather than in the standard run. The work is a
+durability flush on every durable write, a full device flush on macOS, the files and directories
+every case creates and removes, a record re-read on every state poll, and a log walked end to end at
+its cap. None of it is fixed by weakening the library's durability; the lever is how many
+flush-paying cases the standard run holds.
 
 `harness`, `beacon` and `beacon-server` enable `mahbot-peers/internals`, and `harness` and `beacon`
 are default workspace members, so `cargo test`, `cargo clippy --workspace` and `cargo doc
@@ -499,8 +538,10 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mahbot-peers
 These see the default feature set only; a consumer build must not enable `internals`.
 
 `windows-check` type-checks and lints the Windows reader for both Windows targets on a host that
-is not Windows. The default suite needs no external host, no service and no wall-clock waiting,
-and keeps no process-global state, so it runs in parallel.
+is not Windows. The standard run needs no external host and no service. A case never waits for wall
+time to pass: the rig's time is a value a case moves, and the only real time the harness spends is
+the runner's bound on a case that does not answer. The run keeps no process-global state, so it
+runs in parallel.
 
 ## Dependencies
 

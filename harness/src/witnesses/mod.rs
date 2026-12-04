@@ -1,14 +1,21 @@
 //! The recorded cases.
 //!
 //! Each case is a plain function returning `Result<(), String>`, and the tables
-//! below are the one place a case is listed. The summary check in
-//! `tests/summary.rs` runs the whole table through the inventory check, so a
-//! failure names the case that failed; there are no per-case `#[test]` wrappers
-//! to keep in step with it.
+//! below are the one place a case is listed. `tests/summary.rs` asks the tables for
+//! their verdicts through the inventory's runner, so a failure names the case that
+//! failed; there are no per-case `#[test]` wrappers to keep in step with it.
+//!
+//! The tables are one list, marked `slow:` for the cases the slow run holds. `cargo test` runs
+//! the rest; the slow command the README names runs those on purpose. `Run` says what belongs
+//! where, `inventory::run` says how a run is made, and the inventory lists both, so a slow case
+//! is moved and never dropped.
+//!
+//! Every case runs under the runner's bound: `clock::bounded` is the one place that says what a
+//! case which never answers costs the run.
 //!
 //! Cases that need the transport drive it on a current-thread runtime with no
 //! timer or I/O driver, and the harness's `tokio` has no `time` feature, so a
-//! timer sleep does not compile and a wall-clock wait cannot pass quietly.
+//! timer sleep does not compile and a wall-clock wait inside a case cannot pass quietly.
 //!
 //! The cases are grouped by the seam they exercise. Each is `pub(crate)` and
 //! reached only through the tables below, so a case that is not in one of them is
@@ -27,16 +34,25 @@
 //! tables are composed for the host rather than silently shortened, so what this
 //! host cannot produce is named as unreachable, with what to do about it.
 
-use crate::inventory::Witness;
+use crate::inventory::{Run, Witness};
 
 /// One table entry.
 ///
-/// The macro is the table's only shape: `case` is the case's path as an expression.
+/// The macro is the table's only shape: `case` is the case's path as an expression, and a `slow:`
+/// prefix puts the case in the slow run rather than the standard one. The `Witness` literal is
+/// written once, in the arm the other two expand to.
 macro_rules! witness {
     ($id:literal, [$($capability:literal),* $(,)?], $($path:ident)::+) => {
+        witness!(run: Run::Standard, $id, [$($capability),*], $($path)::+)
+    };
+    (slow: $id:literal, [$($capability:literal),* $(,)?], $($path:ident)::+) => {
+        witness!(run: Run::Slow, $id, [$($capability),*], $($path)::+)
+    };
+    (run: $run:expr, $id:literal, [$($capability:literal),* $(,)?], $($path:ident)::+) => {
         Witness {
             id: $id,
             capabilities: &[$($capability),*],
+            run: $run,
             case: $($path)::+,
         }
     };
@@ -65,13 +81,32 @@ mod transfers;
 mod transport;
 mod traverse;
 
-/// Every recorded case this host can run, and the capability it speaks for.
+/// Every recorded case, in both runs, and the capability each speaks for.
 #[must_use]
 pub fn witnesses() -> Vec<Witness> {
     let mut all = WITNESSES.to_vec();
     all.extend_from_slice(UNIX_WITNESSES);
     all.extend_from_slice(MACOS_WITNESSES);
     all
+}
+
+/// The cases the standard run holds: `cargo test`.
+#[must_use]
+pub fn standard() -> Vec<Witness> {
+    in_run(Run::Standard)
+}
+
+/// The cases the slow run holds, started on purpose and recorded in the inventory like any other.
+#[must_use]
+pub fn slow() -> Vec<Witness> {
+    in_run(Run::Slow)
+}
+
+fn in_run(run: Run) -> Vec<Witness> {
+    witnesses()
+        .into_iter()
+        .filter(|witness| witness.run == run)
+        .collect()
 }
 
 /// The cases that need unix modes, links and ownership — including the ones that hide a records
@@ -145,7 +180,7 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         messages::a_message_file_is_private_to_the_account
     ),
     witness!(
-        "a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends",
+        slow: "a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends",
         ["library.peer.messages.service_reports_a_broken_queue"],
         messages::a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends
     ),
@@ -155,7 +190,7 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         actions::memory::an_action_file_is_private_to_the_account
     ),
     witness!(
-        "an_untraceable_unknown_names_both_outcomes",
+        slow: "an_untraceable_unknown_names_both_outcomes",
         ["library.peer.actions.untraced"],
         actions::memory::an_untraceable_unknown_names_both_outcomes
     ),
@@ -179,14 +214,14 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         connection::a_transient_record_fault_keeps_the_connection
     ),
     witness!(
-        "a_transient_record_fault_defers_an_action",
+        slow: "a_transient_record_fault_defers_an_action",
         ["library.peer.actions.deferred_record"],
         actions::link::a_transient_record_fault_defers_an_action
     ),
     // The ceremony's stronger half hides a records directory behind a placeholder no account may
     // enter while the ceremony's own record write is still ahead; the placeholder's mode is unix's.
     witness!(
-        "the_ceremony_leaves_a_working_pair",
+        slow: "the_ceremony_leaves_a_working_pair",
         ["library.peer.seam.ceremony_default"],
         seam::the_ceremony_leaves_a_working_pair
     ),
@@ -242,7 +277,7 @@ const WITNESSES: &[Witness] = &[
         peer::a_services_own_throttle_names_at_least_a_second
     ),
     witness!(
-        "a_machine_runner_pairs_and_speaks",
+        slow: "a_machine_runner_pairs_and_speaks",
         ["library.peer.seam.machine_runner"],
         seam::a_machine_runner_pairs_and_speaks
     ),
@@ -262,12 +297,12 @@ const WITNESSES: &[Witness] = &[
         seam::a_second_peer_runner_starts_nothing
     ),
     witness!(
-        "a_cancelled_runner_lets_go",
+        slow: "a_cancelled_runner_lets_go",
         ["library.peer.seam.cancel_lets_go"],
         seam::a_cancelled_runner_lets_go
     ),
     witness!(
-        "a_cancelled_dial_is_idle",
+        slow: "a_cancelled_dial_is_idle",
         ["library.peer.seam.cancel_dial_idle"],
         seam::a_cancelled_dial_is_idle
     ),
@@ -287,12 +322,12 @@ const WITNESSES: &[Witness] = &[
         seam::a_lapsed_term_is_ended_at_startup
     ),
     witness!(
-        "a_runner_restarts_after_a_decision",
+        slow: "a_runner_restarts_after_a_decision",
         ["library.peer.seam.restart_after_decision"],
         seam::a_runner_restarts_after_a_decision
     ),
     witness!(
-        "a_restored_pair_is_idle_before_restart",
+        slow: "a_restored_pair_is_idle_before_restart",
         ["library.peer.seam.recovery_idle_after_restore"],
         seam::a_restored_pair_is_idle_before_restart
     ),
@@ -302,12 +337,12 @@ const WITNESSES: &[Witness] = &[
         seam::the_machine_state_is_true_when_read
     ),
     witness!(
-        "the_peer_state_shows_everything",
+        slow: "the_peer_state_shows_everything",
         ["library.peer.seam.peer_state"],
         seam::the_peer_state_shows_everything
     ),
     witness!(
-        "one_vocabulary_one_key",
+        slow: "one_vocabulary_one_key",
         ["library.peer.seam.one_vocabulary"],
         seam::one_vocabulary_one_key
     ),
@@ -317,7 +352,7 @@ const WITNESSES: &[Witness] = &[
         seam::paths_name_a_backup
     ),
     witness!(
-        "the_persons_acts_through_the_seam",
+        slow: "the_persons_acts_through_the_seam",
         ["library.peer.seam.persons_acts"],
         seam::the_persons_acts_through_the_seam
     ),
@@ -337,7 +372,7 @@ const WITNESSES: &[Witness] = &[
         seam::a_right_lapses_on_time
     ),
     witness!(
-        "a_pair_comes_back_by_itself",
+        slow: "a_pair_comes_back_by_itself",
         ["library.peer.seam.recovery"],
         seam::a_pair_comes_back_by_itself
     ),
@@ -372,7 +407,7 @@ const WITNESSES: &[Witness] = &[
         seam_rig::an_unreadable_record_does_not_hide_other_peers
     ),
     witness!(
-        "an_unreadable_record_keeps_a_stop",
+        slow: "an_unreadable_record_keeps_a_stop",
         ["library.peer.seam.stop_survives_an_unreadable_record"],
         seam_rig::an_unreadable_record_keeps_a_stop
     ),
@@ -387,7 +422,7 @@ const WITNESSES: &[Witness] = &[
         seam_rig::startup_prunes_expired_attempts
     ),
     witness!(
-        "a_disproved_pair_stops",
+        slow: "a_disproved_pair_stops",
         ["library.peer.seam.disproved"],
         seam_rig::a_disproved_pair_stops
     ),
@@ -570,6 +605,21 @@ const WITNESSES: &[Witness] = &[
         "inventory_check_is_two_way",
         ["harness.check.inventory_two_way"],
         checks::inventory_check_is_two_way
+    ),
+    witness!(
+        "the_runner_answers_for_what_a_case_did",
+        ["harness.check.case_bound"],
+        checks::the_runner_answers_for_what_a_case_did
+    ),
+    witness!(
+        "a_case_that_costs_too_much_is_named",
+        ["harness.check.case_budget"],
+        checks::a_case_that_costs_too_much_is_named
+    ),
+    witness!(
+        "a_run_stops_asking_after_the_limit",
+        ["harness.check.abandoned_limit"],
+        checks::a_run_stops_asking_after_the_limit
     ),
     witness!(
         "procedures_are_runnable",
@@ -820,7 +870,7 @@ const WITNESSES: &[Witness] = &[
         peer::a_proof_beats_an_older_disproof
     ),
     witness!(
-        "a_fact_beyond_the_held_bound_is_dropped",
+        slow: "a_fact_beyond_the_held_bound_is_dropped",
         ["library.peer.record.held_facts_bounded"],
         peer::a_fact_beyond_the_held_bound_is_dropped
     ),
@@ -845,7 +895,7 @@ const WITNESSES: &[Witness] = &[
         peer::peer_record_refuses_an_oversized_write
     ),
     witness!(
-        "the_record_holds_many_pairs_at_their_largest",
+        slow: "the_record_holds_many_pairs_at_their_largest",
         ["library.peer.record.cap"],
         peer::the_record_holds_many_pairs_at_their_largest
     ),
@@ -960,7 +1010,7 @@ const WITNESSES: &[Witness] = &[
         connection::connect_with_tries_the_hint_first
     ),
     witness!(
-        "reconnect_falls_back_to_the_beacon",
+        slow: "reconnect_falls_back_to_the_beacon",
         ["library.peer.connect.beacon_second"],
         connection::reconnect_falls_back_to_the_beacon
     ),
@@ -1035,7 +1085,7 @@ const WITNESSES: &[Witness] = &[
         connection::keeper_reconnects_without_a_caller
     ),
     witness!(
-        "keeper_bounds_a_peer_that_keeps_closing",
+        slow: "keeper_bounds_a_peer_that_keeps_closing",
         ["library.peer.connect.keeper_bound"],
         connection::keeper_bounds_a_peer_that_keeps_closing
     ),
@@ -1085,7 +1135,7 @@ const WITNESSES: &[Witness] = &[
         connection::keeper_redials_a_link_failure
     ),
     witness!(
-        "keeper_redials_a_used_connection",
+        slow: "keeper_redials_a_used_connection",
         ["library.peer.connect.keeper_carried"],
         connection::keeper_redials_a_used_connection
     ),
@@ -1178,7 +1228,7 @@ const WITNESSES: &[Witness] = &[
         connection::an_unmeasured_silence_is_not_concluded
     ),
     witness!(
-        "a_recheck_is_spread_by_the_machine",
+        slow: "a_recheck_is_spread_by_the_machine",
         ["library.peer.connect.recheck_spread"],
         connection::a_recheck_is_spread_by_the_machine
     ),
@@ -1306,17 +1356,17 @@ const WITNESSES: &[Witness] = &[
         rights::an_append_cuts_a_torn_tail_left_by_another_process
     ),
     witness!(
-        "a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged",
+        slow: "a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged",
         ["library.peer.audit.torn_tail_past_cap"],
         rights::a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged
     ),
     witness!(
-        "a_full_log_keeps_room_for_a_person",
+        slow: "a_full_log_keeps_room_for_a_person",
         ["library.peer.audit.person_room"],
         rights::a_full_log_keeps_room_for_a_person
     ),
     witness!(
-        "an_ending_with_no_room_is_answered_without_marking_the_row",
+        slow: "an_ending_with_no_room_is_answered_without_marking_the_row",
         ["library.peer.audit.ending_room"],
         rights::an_ending_with_no_room_is_answered_without_marking_the_row
     ),
@@ -1376,7 +1426,7 @@ const WITNESSES: &[Witness] = &[
         binding::a_peer_without_a_binding_leaves_no_claim
     ),
     witness!(
-        "a_binding_only_connection_carried_nothing",
+        slow: "a_binding_only_connection_carried_nothing",
         ["library.peer.connect.binding_not_traffic"],
         binding::a_binding_only_connection_carried_nothing
     ),
@@ -1432,7 +1482,7 @@ const WITNESSES: &[Witness] = &[
         messages::a_message_is_queued_and_stored_as_written
     ),
     witness!(
-        "a_full_queue_is_refused",
+        slow: "a_full_queue_is_refused",
         ["library.peer.messages.queue_bounded"],
         messages::a_full_queue_is_refused
     ),
@@ -1505,7 +1555,7 @@ const WITNESSES: &[Witness] = &[
         messages::the_queue_waits_for_the_binding_and_a_message_composed_while_away_arrives
     ),
     witness!(
-        "order_is_kept_within_a_pair_and_two_peers_do_not_share_it",
+        slow: "order_is_kept_within_a_pair_and_two_peers_do_not_share_it",
         ["library.peer.messages.order"],
         messages::order_is_kept_within_a_pair_and_two_peers_do_not_share_it
     ),
@@ -1545,12 +1595,12 @@ const WITNESSES: &[Witness] = &[
         messages::a_refusal_is_final_and_the_queue_moves_on
     ),
     witness!(
-        "a_peer_cannot_fill_the_log_with_refusals",
+        slow: "a_peer_cannot_fill_the_log_with_refusals",
         ["library.peer.messages.peer_cannot_fill_the_log"],
         messages::a_peer_cannot_fill_the_log_with_refusals
     ),
     witness!(
-        "a_flood_is_throttled_and_the_sender_is_told",
+        slow: "a_flood_is_throttled_and_the_sender_is_told",
         ["library.peer.messages.throttle"],
         messages::a_flood_is_throttled_and_the_sender_is_told
     ),
@@ -1585,7 +1635,7 @@ const WITNESSES: &[Witness] = &[
         messages::a_standing_message_does_not_let_a_closing_peer_escape_the_bound
     ),
     witness!(
-        "a_taken_message_is_the_pairs_traffic",
+        slow: "a_taken_message_is_the_pairs_traffic",
         ["library.peer.messages.offering_is_not_traffic"],
         messages::a_taken_message_is_the_pairs_traffic
     ),
@@ -1610,7 +1660,7 @@ const WITNESSES: &[Witness] = &[
         messages::an_unreadable_frame_is_answered
     ),
     witness!(
-        "a_held_queue_does_not_stop_the_service",
+        slow: "a_held_queue_does_not_stop_the_service",
         ["library.peer.messages.held_queue"],
         messages::a_held_queue_does_not_stop_the_service
     ),
@@ -1762,7 +1812,7 @@ const WITNESSES: &[Witness] = &[
         actions::rights::an_unknown_kind_is_refused
     ),
     witness!(
-        "an_action_that_cannot_be_recorded_does_not_run",
+        slow: "an_action_that_cannot_be_recorded_does_not_run",
         [
             "library.peer.actions.audit_first",
             "library.peer.actions.audit_full_stops",
@@ -1812,7 +1862,7 @@ const WITNESSES: &[Witness] = &[
         actions::link::a_malformed_action_is_answered_unreadable
     ),
     witness!(
-        "a_flood_of_actions_is_throttled_and_messages_are_unaffected",
+        slow: "a_flood_of_actions_is_throttled_and_messages_are_unaffected",
         [
             "library.peer.actions.throttle",
             "library.peer.actions.separate_window",
@@ -1841,7 +1891,7 @@ const WITNESSES: &[Witness] = &[
         actions::link::a_failed_dial_holds_nothing
     ),
     witness!(
-        "a_slow_execution_is_unknown_and_another_pair_is_unaffected",
+        slow: "a_slow_execution_is_unknown_and_another_pair_is_unaffected",
         [
             "library.peer.actions.execution_bounded",
             "library.peer.actions.one_pair_at_a_time"
@@ -1879,22 +1929,22 @@ const WITNESSES: &[Witness] = &[
         actions::memory::an_identifier_round_trips_through_its_hex
     ),
     witness!(
-        "a_request_that_never_left_is_not_spent",
+        slow: "a_request_that_never_left_is_not_spent",
         ["library.peer.actions.not_sent_not_spent"],
         actions::link::a_request_that_never_left_is_not_spent
     ),
     witness!(
-        "a_request_whose_write_does_not_finish_is_not_spent",
+        slow: "a_request_whose_write_does_not_finish_is_not_spent",
         ["library.peer.actions.not_sent_not_spent"],
         actions::link::a_request_whose_write_does_not_finish_is_not_spent
     ),
     witness!(
-        "an_answer_behind_a_write_that_did_not_finish_is_read",
+        slow: "an_answer_behind_a_write_that_did_not_finish_is_read",
         ["library.peer.actions.answer_behind_failed_write"],
         actions::link::an_answer_behind_a_write_that_did_not_finish_is_read
     ),
     witness!(
-        "one_request_has_one_total_budget",
+        slow: "one_request_has_one_total_budget",
         ["library.peer.actions.one_budget"],
         actions::link::one_request_has_one_total_budget
     ),
@@ -1939,7 +1989,7 @@ const WITNESSES: &[Witness] = &[
         tools::a_listing_to_a_peer_that_is_not_there_names_the_failure
     ),
     witness!(
-        "a_listing_whose_answer_never_comes_answers_not_reached",
+        slow: "a_listing_whose_answer_never_comes_answers_not_reached",
         ["library.peer.tools.not_reached"],
         tools::a_listing_whose_answer_never_comes_answers_not_reached
     ),
@@ -1974,7 +2024,7 @@ const WITNESSES: &[Witness] = &[
         tools::the_hosts_floor_refuses_a_listing
     ),
     witness!(
-        "a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffected",
+        slow: "a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffected",
         ["library.peer.tools.throttle"],
         tools::a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffected
     ),
@@ -2004,7 +2054,7 @@ const WITNESSES: &[Witness] = &[
         tools::a_repeated_tool_call_is_already_executed
     ),
     witness!(
-        "a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_not_retried",
+        slow: "a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_not_retried",
         ["library.peer.tools.outcome_unknown"],
         tools::a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_not_retried
     ),
@@ -2049,7 +2099,7 @@ const WITNESSES: &[Witness] = &[
         tools::a_tool_call_without_the_right_is_refused_and_does_not_run
     ),
     witness!(
-        "the_tool_rows_stop_at_the_person_reserved_room",
+        slow: "the_tool_rows_stop_at_the_person_reserved_room",
         ["library.peer.tools.peer_driven"],
         tools::the_tool_rows_stop_at_the_person_reserved_room
     ),
@@ -2205,17 +2255,17 @@ const WITNESSES: &[Witness] = &[
         transfers::an_older_peer_answers_in_the_message_vocabulary
     ),
     witness!(
-        "a_transfer_resumes_after_a_reconnect",
+        slow: "a_transfer_resumes_after_a_reconnect",
         ["library.peer.transfer.resume"],
         transfers::a_transfer_resumes_after_a_reconnect
     ),
     witness!(
-        "a_transfer_that_ran_past_the_wait_bound_still_resumes",
+        slow: "a_transfer_that_ran_past_the_wait_bound_still_resumes",
         ["library.peer.transfer.wait_anchor"],
         transfers::a_transfer_that_ran_past_the_wait_bound_still_resumes
     ),
     witness!(
-        "a_waiting_transfer_that_never_resumes_ends",
+        slow: "a_waiting_transfer_that_never_resumes_ends",
         ["library.peer.transfer.wait_ends"],
         transfers::a_waiting_transfer_that_never_resumes_ends
     ),
@@ -2225,7 +2275,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_record_that_cannot_be_read_ends_the_transfer
     ),
     witness!(
-        "a_retry_never_reports_its_own_transfer_as_running",
+        slow: "a_retry_never_reports_its_own_transfer_as_running",
         ["library.peer.transfer.retry_not_running"],
         transfers::a_retry_never_reports_its_own_transfer_as_running
     ),
@@ -2250,7 +2300,7 @@ const WITNESSES: &[Witness] = &[
         transfers::the_hosts_floor_can_allow_messages_and_refuse_files
     ),
     witness!(
-        "a_restart_forgets_the_transfer_and_the_product_offers_again",
+        slow: "a_restart_forgets_the_transfer_and_the_product_offers_again",
         ["library.peer.transfer.restart"],
         transfers::a_restart_forgets_the_transfer_and_the_product_offers_again
     ),
@@ -2260,7 +2310,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_stalled_transfer_is_abandoned
     ),
     witness!(
-        "a_transfer_without_a_pair_ends",
+        slow: "a_transfer_without_a_pair_ends",
         ["library.peer.transfer.no_pair"],
         transfers::a_transfer_without_a_pair_ends
     ),
@@ -2295,7 +2345,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_withdrawn_right_does_not_stop_a_running_transfer
     ),
     witness!(
-        "a_moved_machine_refuses_the_resume",
+        slow: "a_moved_machine_refuses_the_resume",
         ["library.peer.transfer.binding_recheck"],
         transfers::a_moved_machine_refuses_the_resume
     ),
@@ -2375,17 +2425,17 @@ const WITNESSES: &[Witness] = &[
         transfers::a_transfer_frame_is_not_an_action
     ),
     witness!(
-        "a_hundred_mebibytes_arrive_within_thirty_round_trips",
+        slow: "a_hundred_mebibytes_arrive_within_thirty_round_trips",
         ["library.peer.transfer.round_trips"],
         transfers::a_hundred_mebibytes_arrive_within_thirty_round_trips
     ),
     witness!(
-        "a_file_beyond_every_window_arrives_in_one_transfer",
+        slow: "a_file_beyond_every_window_arrives_in_one_transfer",
         ["library.peer.transfer.one_go"],
         transfers::a_file_beyond_every_window_arrives_in_one_transfer
     ),
     witness!(
-        "the_transport_bounds_what_a_peer_can_buffer",
+        slow: "the_transport_bounds_what_a_peer_can_buffer",
         ["library.net.buffer_bound"],
         transfers::the_transport_bounds_what_a_peer_can_buffer
     ),
@@ -2395,7 +2445,7 @@ const WITNESSES: &[Witness] = &[
         transfers::the_peer_connection_advertises_only_what_it_serves
     ),
     witness!(
-        "a_third_transfer_to_one_peer_is_refused",
+        slow: "a_third_transfer_to_one_peer_is_refused",
         ["library.peer.transfer.two_running"],
         transfers::a_third_transfer_to_one_peer_is_refused
     ),
@@ -2405,22 +2455,22 @@ const WITNESSES: &[Witness] = &[
         transfers::the_start_limit_is_checked_before_the_decision
     ),
     witness!(
-        "a_resume_does_not_count_against_the_start_limit",
+        slow: "a_resume_does_not_count_against_the_start_limit",
         ["library.peer.transfer.resume_not_counted"],
         transfers::a_resume_does_not_count_against_the_start_limit
     ),
     witness!(
-        "an_allowed_transfer_is_recorded_before_it_starts",
+        slow: "an_allowed_transfer_is_recorded_before_it_starts",
         ["library.peer.transfer.audit"],
         transfers::an_allowed_transfer_is_recorded_before_it_starts
     ),
     witness!(
-        "a_transfer_that_cannot_be_recorded_is_not_run",
+        slow: "a_transfer_that_cannot_be_recorded_is_not_run",
         ["library.peer.transfer.not_recorded"],
         transfers::a_transfer_that_cannot_be_recorded_is_not_run
     ),
     witness!(
-        "a_transfer_counts_as_carried_only_once_it_moved",
+        slow: "a_transfer_counts_as_carried_only_once_it_moved",
         ["library.peer.transfer.carried"],
         transfers::a_transfer_counts_as_carried_only_once_it_moved
     ),
@@ -2430,7 +2480,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_transfer_causes_a_dial
     ),
     witness!(
-        "a_slow_sink_never_makes_the_sender_abandon_the_file",
+        slow: "a_slow_sink_never_makes_the_sender_abandon_the_file",
         ["library.peer.transfer.slow_sink"],
         transfers::a_slow_sink_never_makes_the_sender_abandon_the_file
     ),
@@ -2440,7 +2490,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_stopped_waiting_transfer_stays_stopped
     ),
     witness!(
-        "a_stop_is_visible_from_the_stop",
+        slow: "a_stop_is_visible_from_the_stop",
         ["library.peer.transfer.stop_visible"],
         transfers::a_stop_is_visible_from_the_stop
     ),
@@ -2485,7 +2535,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_clean_stream_end_at_a_slow_sink_is_a_store_failure
     ),
     witness!(
-        "a_pair_that_never_binds_ends_as_the_pair",
+        slow: "a_pair_that_never_binds_ends_as_the_pair",
         ["library.peer.transfer.unbound"],
         transfers::a_pair_that_never_binds_ends_as_the_pair
     ),
@@ -2535,7 +2585,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_stop_during_a_dial_is_stopped
     ),
     witness!(
-        "a_peer_that_repeats_one_offset_is_abandoned",
+        slow: "a_peer_that_repeats_one_offset_is_abandoned",
         ["library.peer.transfer.repeated_offset"],
         transfers::a_peer_that_repeats_one_offset_is_abandoned
     ),
@@ -2545,7 +2595,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_bound_pair_with_no_room_is_the_limit_it_met
     ),
     witness!(
-        "a_pair_that_comes_back_and_moves_nothing_spends_the_wait",
+        slow: "a_pair_that_comes_back_and_moves_nothing_spends_the_wait",
         ["library.peer.transfer.spent_wait"],
         transfers::a_pair_that_comes_back_and_moves_nothing_spends_the_wait
     ),
@@ -2585,7 +2635,7 @@ const WITNESSES: &[Witness] = &[
         transfers::an_attempt_that_never_left_is_still_the_first_offer
     ),
     witness!(
-        "a_store_that_spends_its_whole_bound_is_heard",
+        slow: "a_store_that_spends_its_whole_bound_is_heard",
         ["library.peer.transfer.verdict_margin"],
         transfers::a_store_that_spends_its_whole_bound_is_heard
     ),
@@ -2595,12 +2645,12 @@ const WITNESSES: &[Witness] = &[
         transfers::an_offset_stated_before_a_throttle_is_not_growth
     ),
     witness!(
-        "an_offset_stated_while_parked_is_not_growth",
+        slow: "an_offset_stated_while_parked_is_not_growth",
         ["library.peer.transfer.progress"],
         transfers::an_offset_stated_while_parked_is_not_growth
     ),
     witness!(
-        "a_write_the_stream_accepts_is_not_progress",
+        slow: "a_write_the_stream_accepts_is_not_progress",
         ["library.peer.transfer.progress"],
         transfers::a_write_the_stream_accepts_is_not_progress
     ),
@@ -2613,7 +2663,7 @@ const WITNESSES: &[Witness] = &[
         traverse::a_home_router_punch_is_the_handshake
     ),
     witness!(
-        "the_outcome_table",
+        slow: "the_outcome_table",
         ["library.peer.traverse.outcome_table"],
         traverse::the_outcome_table
     ),
@@ -2663,7 +2713,7 @@ const WITNESSES: &[Witness] = &[
         traverse::the_wrong_key_reaches_a_pair_that_came_up_while_dialling
     ),
     witness!(
-        "a_candidate_from_the_network_is_filtered",
+        slow: "a_candidate_from_the_network_is_filtered",
         ["library.peer.traverse.candidate_filter"],
         traverse::a_candidate_from_the_network_is_filtered
     ),
@@ -2678,7 +2728,7 @@ const WITNESSES: &[Witness] = &[
         traverse::a_coordination_payload_never_reaches_a_ceremony
     ),
     witness!(
-        "a_coordination_payload_rearms_a_wait_at_most_once",
+        slow: "a_coordination_payload_rearms_a_wait_at_most_once",
         ["library.peer.connect.punch_rearm_after_an_episode"],
         traverse::a_coordination_payload_rearms_a_wait_at_most_once
     ),
@@ -2693,7 +2743,7 @@ const WITNESSES: &[Witness] = &[
         traverse::more_than_two_completed_dials_end_with_one_connection
     ),
     witness!(
-        "the_candidate_ceiling_is_enforced",
+        slow: "the_candidate_ceiling_is_enforced",
         ["library.peer.traverse.candidate_ceiling"],
         traverse::the_candidate_ceiling_is_enforced
     ),
@@ -2703,12 +2753,12 @@ const WITNESSES: &[Witness] = &[
         traverse::a_punch_of_many_candidates_is_one_dial
     ),
     witness!(
-        "coordination_is_not_sent_while_a_ceremony_runs",
+        slow: "coordination_is_not_sent_while_a_ceremony_runs",
         ["library.peer.presence.coordination_quiet"],
         traverse::coordination_is_not_sent_while_a_ceremony_runs
     ),
     witness!(
-        "a_stale_opening_does_not_hold_the_punch_off",
+        slow: "a_stale_opening_does_not_hold_the_punch_off",
         ["library.peer.traverse.stale_opening"],
         traverse::a_stale_opening_does_not_hold_the_punch_off
     ),
@@ -2728,7 +2778,7 @@ const WITNESSES: &[Witness] = &[
         traverse::a_refusal_is_answered_beside_a_live_connection
     ),
     witness!(
-        "an_empty_connection_is_paced",
+        slow: "an_empty_connection_is_paced",
         ["library.peer.connect.empty_connection_is_paced"],
         connection::an_empty_connection_is_paced
     ),
@@ -2743,7 +2793,7 @@ const WITNESSES: &[Witness] = &[
         connection::a_used_up_episode_keeps_its_recheck
     ),
     witness!(
-        "a_network_change_does_not_refund_a_used_up_episode",
+        slow: "a_network_change_does_not_refund_a_used_up_episode",
         ["library.peer.connect.network_change_does_not_refund_an_episode"],
         connection::a_network_change_does_not_refund_a_used_up_episode
     ),
@@ -2753,7 +2803,7 @@ const WITNESSES: &[Witness] = &[
         connection::a_recheck_that_dies_unjudged_still_waits
     ),
     witness!(
-        "a_payload_hurries_a_used_up_episode",
+        slow: "a_payload_hurries_a_used_up_episode",
         ["library.peer.connect.punch_rearm_after_an_episode"],
         traverse::a_payload_hurries_a_used_up_episode
     ),
@@ -2793,37 +2843,37 @@ const WITNESSES: &[Witness] = &[
         traverse::a_late_candidate_list_rearms_the_next_dial
     ),
     witness!(
-        "network_changed",
+        slow: "network_changed",
         ["library.peer.connect.network_changed"],
         connection::network_changed
     ),
     witness!(
-        "a_pair_nothing_asks_about_is_released",
+        slow: "a_pair_nothing_asks_about_is_released",
         ["library.peer.connect.bookkeeping_released"],
         connection::a_pair_nothing_asks_about_is_released
     ),
     witness!(
-        "a_view_shows_whole_frames",
+        slow: "a_view_shows_whole_frames",
         ["library.peer.screen.view"],
         screen::a_view_shows_whole_frames
     ),
     witness!(
-        "the_watched_machine_clamps_the_ask",
+        slow: "the_watched_machine_clamps_the_ask",
         ["library.peer.screen.clamp"],
         screen::the_watched_machine_clamps_the_ask
     ),
     witness!(
-        "a_frame_is_in_flight_until_the_sink_takes_it",
+        slow: "a_frame_is_in_flight_until_the_sink_takes_it",
         ["library.peer.screen.gate", "library.peer.screen.one_frame"],
         screen::a_frame_is_in_flight_until_the_sink_takes_it
     ),
     witness!(
-        "a_view_writes_nothing_under_the_root",
+        slow: "a_view_writes_nothing_under_the_root",
         ["library.peer.screen.no_storage"],
         screen::a_view_writes_nothing_under_the_root
     ),
     witness!(
-        "an_allowed_view_is_recorded_before_the_first_capture",
+        slow: "an_allowed_view_is_recorded_before_the_first_capture",
         ["library.peer.screen.allowed_entry"],
         screen::an_allowed_view_is_recorded_before_the_first_capture
     ),
@@ -2833,7 +2883,7 @@ const WITNESSES: &[Witness] = &[
         screen::a_refused_view_leaves_no_screen_entry
     ),
     witness!(
-        "a_machine_with_no_screen_leaves_no_entry",
+        slow: "a_machine_with_no_screen_leaves_no_entry",
         ["library.peer.screen.preflight"],
         screen::a_machine_with_no_screen_leaves_no_entry
     ),
@@ -2853,7 +2903,7 @@ const WITNESSES: &[Witness] = &[
         screen::a_machine_with_no_sink_refuses_its_own_start
     ),
     witness!(
-        "an_untrusted_pair_is_refused_at_the_authenticate_step",
+        slow: "an_untrusted_pair_is_refused_at_the_authenticate_step",
         ["library.peer.screen.not_trusted"],
         screen::an_untrusted_pair_is_refused_at_the_authenticate_step
     ),
@@ -2863,17 +2913,17 @@ const WITNESSES: &[Witness] = &[
         screen::a_pair_without_the_right_is_refused_at_the_right_step
     ),
     witness!(
-        "the_hosts_floor_refuses_a_view_after_the_right",
+        slow: "the_hosts_floor_refuses_a_view_after_the_right",
         ["library.peer.screen.floor"],
         screen::the_hosts_floor_refuses_a_view_after_the_right
     ),
     witness!(
-        "a_second_start_is_answered_already_running",
+        slow: "a_second_start_is_answered_already_running",
         ["library.peer.screen.already_running"],
         screen::a_second_start_is_answered_already_running
     ),
     witness!(
-        "view_starts_are_bounded_per_peer",
+        slow: "view_starts_are_bounded_per_peer",
         ["library.peer.screen.starts"],
         screen::view_starts_are_bounded_per_peer
     ),
@@ -2883,27 +2933,27 @@ const WITNESSES: &[Witness] = &[
         screen::a_too_many_starts_delay_from_the_wire_is_bounded
     ),
     witness!(
-        "a_failing_capture_ends_the_view",
+        slow: "a_failing_capture_ends_the_view",
         ["library.peer.screen.capture_failed"],
         screen::a_failing_capture_ends_the_view
     ),
     witness!(
-        "a_quiet_capture_ends_the_view",
+        slow: "a_quiet_capture_ends_the_view",
         ["library.peer.screen.no_picture"],
         screen::a_quiet_capture_ends_the_view
     ),
     witness!(
-        "a_capture_waiting_for_a_person_keeps_the_view",
+        slow: "a_capture_waiting_for_a_person_keeps_the_view",
         ["library.peer.screen.capture_waiting"],
         screen::a_capture_waiting_for_a_person_keeps_the_view
     ),
     witness!(
-        "a_sink_that_refuses_ends_the_view",
+        slow: "a_sink_that_refuses_ends_the_view",
         ["library.peer.screen.sink_refused"],
         screen::a_sink_that_refuses_ends_the_view
     ),
     witness!(
-        "a_sink_that_takes_nothing_ends_the_view",
+        slow: "a_sink_that_takes_nothing_ends_the_view",
         ["library.peer.screen.sink_quiet"],
         screen::a_sink_that_takes_nothing_ends_the_view
     ),
@@ -2918,7 +2968,7 @@ const WITNESSES: &[Witness] = &[
         screen::a_watched_machine_that_stops_answering_is_unanswered
     ),
     witness!(
-        "a_dropped_connection_ends_the_view",
+        slow: "a_dropped_connection_ends_the_view",
         ["library.peer.screen.dropped"],
         screen::a_dropped_connection_ends_the_view
     ),
@@ -2928,17 +2978,17 @@ const WITNESSES: &[Witness] = &[
         screen::a_half_that_ends_without_a_word_is_peer_gone
     ),
     witness!(
-        "an_expiring_term_ends_the_view_within_the_round",
+        slow: "an_expiring_term_ends_the_view_within_the_round",
         ["library.peer.screen.ended"],
         screen::an_expiring_term_ends_the_view_within_the_round
     ),
     witness!(
-        "a_rebound_pair_ends_the_view",
+        slow: "a_rebound_pair_ends_the_view",
         ["library.peer.screen.rebound"],
         screen::a_rebound_pair_ends_the_view
     ),
     witness!(
-        "a_pair_watching_and_watched_names_both",
+        slow: "a_pair_watching_and_watched_names_both",
         [
             "library.peer.screen.direction",
             "library.peer.screen.surface"
@@ -2946,17 +2996,17 @@ const WITNESSES: &[Witness] = &[
         screen::a_pair_watching_and_watched_names_both
     ),
     witness!(
-        "a_slow_viewer_never_starves_the_pair",
+        slow: "a_slow_viewer_never_starves_the_pair",
         ["library.peer.screen.no_starve"],
         screen::a_slow_viewer_never_starves_the_pair
     ),
     witness!(
-        "two_peers_watch_one_screen",
+        slow: "two_peers_watch_one_screen",
         ["library.peer.screen.two_viewers"],
         screen::two_peers_watch_one_screen
     ),
     witness!(
-        "an_oversized_capture_is_neither_shown_nor_counted",
+        slow: "an_oversized_capture_is_neither_shown_nor_counted",
         ["library.peer.screen.oversized_dropped"],
         screen::an_oversized_capture_is_neither_shown_nor_counted
     ),
@@ -2971,27 +3021,27 @@ const WITNESSES: &[Witness] = &[
         screen::a_claimed_clamp_is_held_to_the_ask
     ),
     witness!(
-        "a_locked_screen_ends_the_view",
+        slow: "a_locked_screen_ends_the_view",
         ["library.peer.screen.locked"],
         screen::a_locked_screen_ends_the_view
     ),
     witness!(
-        "a_screen_that_goes_away_ends_the_view",
+        slow: "a_screen_that_goes_away_ends_the_view",
         ["library.peer.screen.no_screen"],
         screen::a_screen_that_goes_away_ends_the_view
     ),
     witness!(
-        "a_permission_withdrawn_ends_the_view",
+        slow: "a_permission_withdrawn_ends_the_view",
         ["library.peer.screen.not_permitted"],
         screen::a_permission_withdrawn_ends_the_view
     ),
     witness!(
-        "a_removed_record_ends_the_view",
+        slow: "a_removed_record_ends_the_view",
         ["library.peer.screen.pair_gone"],
         screen::a_removed_record_ends_the_view
     ),
     witness!(
-        "an_unreadable_record_ends_the_view",
+        slow: "an_unreadable_record_ends_the_view",
         ["library.peer.screen.unauthorised_reading"],
         screen::an_unreadable_record_ends_the_view
     ),
@@ -3001,47 +3051,47 @@ const WITNESSES: &[Witness] = &[
         screen::a_viewers_stop_reaches_a_waiting_capture
     ),
     witness!(
-        "a_viewers_stop_ends_a_held_frame",
+        slow: "a_viewers_stop_ends_a_held_frame",
         ["library.peer.screen.stop_held_frame"],
         screen::a_viewers_stop_ends_a_held_frame
     ),
     witness!(
-        "a_held_frame_ends_on_the_watched_persons_stop",
+        slow: "a_held_frame_ends_on_the_watched_persons_stop",
         ["library.peer.screen.stop_by_watch_held"],
         screen::a_held_frame_ends_on_the_watched_persons_stop
     ),
     witness!(
-        "a_held_frame_ends_on_a_withdrawal",
+        slow: "a_held_frame_ends_on_a_withdrawal",
         ["library.peer.screen.withdrawn_held"],
         screen::a_held_frame_ends_on_a_withdrawal
     ),
     witness!(
-        "a_view_that_ends_leaves_the_runner_and_the_pair",
+        slow: "a_view_that_ends_leaves_the_runner_and_the_pair",
         ["library.peer.screen.fault_is_outcome"],
         screen::a_view_that_ends_leaves_the_runner_and_the_pair
     ),
     witness!(
-        "a_restart_leaves_no_view_running",
+        slow: "a_restart_leaves_no_view_running",
         ["library.peer.screen.restart"],
         screen::a_restart_leaves_no_view_running
     ),
     witness!(
-        "a_view_whose_entry_cannot_be_written_is_refused",
+        slow: "a_view_whose_entry_cannot_be_written_is_refused",
         ["library.peer.screen.unauthorised"],
         screen::a_view_whose_entry_cannot_be_written_is_refused
     ),
     witness!(
-        "a_watched_machine_that_never_answers_is_silent",
+        slow: "a_watched_machine_that_never_answers_is_silent",
         ["library.peer.screen.silent"],
         screen::a_watched_machine_that_never_answers_is_silent
     ),
     witness!(
-        "an_answer_this_build_cannot_read_is_unreadable",
+        slow: "an_answer_this_build_cannot_read_is_unreadable",
         ["library.peer.screen.unreadable"],
         screen::an_answer_this_build_cannot_read_is_unreadable
     ),
     witness!(
-        "a_withdrawn_right_ends_the_view",
+        slow: "a_withdrawn_right_ends_the_view",
         ["library.peer.screen.withdrawn"],
         screen::a_withdrawn_right_ends_the_view
     ),
@@ -3051,12 +3101,12 @@ const WITNESSES: &[Witness] = &[
         screen::the_viewers_stop_ends_the_view
     ),
     witness!(
-        "the_watched_persons_stop_ends_the_view",
+        slow: "the_watched_persons_stop_ends_the_view",
         ["library.peer.screen.stop_by_watch"],
         screen::the_watched_persons_stop_ends_the_view
     ),
     witness!(
-        "a_stop_is_recorded_when_the_log_is_full",
+        slow: "a_stop_is_recorded_when_the_log_is_full",
         ["library.peer.screen.stop_full_log"],
         screen::a_stop_is_recorded_when_the_log_is_full
     ),
@@ -3066,22 +3116,22 @@ const WITNESSES: &[Witness] = &[
         screen::a_stop_with_nothing_running_answers_nothing
     ),
     witness!(
-        "a_slow_sink_cannot_stretch_the_round",
+        slow: "a_slow_sink_cannot_stretch_the_round",
         ["library.peer.screen.slow_sink_round"],
         screen::a_slow_sink_cannot_stretch_the_round
     ),
     witness!(
-        "a_panicking_callback_leaves_no_phantom_view",
+        slow: "a_panicking_callback_leaves_no_phantom_view",
         ["library.peer.screen.callback_panic"],
         screen::a_panicking_callback_leaves_no_phantom_view
     ),
     witness!(
-        "a_panicking_watcher_leaves_the_view_running",
+        slow: "a_panicking_watcher_leaves_the_view_running",
         ["library.peer.screen.panicking_watcher"],
         screen::a_panicking_watcher_leaves_the_view_running
     ),
     witness!(
-        "frames_at_the_edges_of_the_clamp_are_taken",
+        slow: "frames_at_the_edges_of_the_clamp_are_taken",
         [
             "library.peer.screen.frame_exact",
             "library.peer.screen.frame_empty"
@@ -3089,7 +3139,7 @@ const WITNESSES: &[Witness] = &[
         screen::frames_at_the_edges_of_the_clamp_are_taken
     ),
     witness!(
-        "a_supply_that_panics_before_a_view_is_failed",
+        slow: "a_supply_that_panics_before_a_view_is_failed",
         ["library.peer.screen.failed"],
         screen::a_supply_that_panics_before_a_view_is_failed
     ),

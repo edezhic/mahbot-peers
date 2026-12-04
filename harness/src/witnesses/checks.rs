@@ -1,13 +1,16 @@
-//! The two-way checks: the inventory check and the invariant check must each
-//! catch a broken entry as well as pass a good one.
+//! The two-way checks: the inventory check and the invariant check must each catch a broken entry
+//! as well as pass a good one, and the runner must answer for what a case did rather than for what
+//! the table says.
 
 use std::fmt;
+use std::time::Duration;
 
 use crate::invariants::{
     Invariant, Source, Violation as InvariantViolation, check as check_invariants, forbidden,
 };
 use crate::inventory::{
-    Capability, Violation as InventoryViolation, Witness, check as check_inventory,
+    Capability, Run, Violation as InventoryViolation, Witness, check as check_inventory,
+    run as run_cases,
 };
 use crate::report::Report;
 
@@ -23,6 +26,22 @@ fn failing_case() -> Result<(), String> {
 
 fn panicking_case() -> Result<(), String> {
     panic!("this case cannot answer");
+}
+
+/// A case that waits on something no clock will wake.
+fn never_answers() -> Result<(), String> {
+    crate::clock::block_on(std::future::pending::<()>());
+    Ok(())
+}
+
+/// One table entry for a case of the check's own, so the shape of a `Witness` is written once.
+fn witness_of(capabilities: &'static [&'static str], case: fn() -> Result<(), String>) -> Witness {
+    Witness {
+        id: "test.case",
+        capabilities,
+        run: Run::Standard,
+        case,
+    }
 }
 
 fn must_report<V>(report: &Report<V>, expected: &V) -> Result<(), String>
@@ -132,13 +151,9 @@ pub(crate) fn procedures_are_runnable() -> Result<(), String> {
 
 pub(crate) fn inventory_check_is_two_way() -> Result<(), String> {
     let claim = Capability::witnessed("test.claim", "a claim");
-    let case = |case: fn() -> Result<(), String>| Witness {
-        id: "test.case",
-        capabilities: &["test.claim"],
-        case,
-    };
+    let entry = |case: fn() -> Result<(), String>| witness_of(&["test.claim"], case);
 
-    let sound = check_inventory(&[claim], &[case(ok_case)]);
+    let sound = check_inventory(&[claim], &[entry(ok_case)]);
     if !sound.is_ok() || sound.scanned() != 1 || sound.checked() != 1 {
         return Err(format!(
             "a sound inventory did not pass: {}",
@@ -154,11 +169,7 @@ pub(crate) fn inventory_check_is_two_way() -> Result<(), String> {
             "no case can exist here",
             "a host that can runs the procedure",
         )],
-        &[Witness {
-            id: "test.case",
-            capabilities: &["test.impossible"],
-            case: ok_case,
-        }],
+        &[witness_of(&["test.impossible"], ok_case)],
     );
     must_report(
         &impossible,
@@ -174,23 +185,11 @@ pub(crate) fn inventory_check_is_two_way() -> Result<(), String> {
         },
     )?;
     must_report(
-        &check_inventory(
-            &[],
-            &[Witness {
-                id: "test.case",
-                capabilities: &["test.gone"],
-                case: ok_case,
-            }],
-        ),
+        &check_inventory(&[], &[witness_of(&["test.gone"], ok_case)]),
         &InventoryViolation::OrphanWitness {
             witness: "test.case",
             capability: "test.gone",
         },
-    )?;
-    must_report_where(
-        &check_inventory(&[claim], &[case(failing_case)]),
-        "a failing case",
-        |violation| matches!(violation, InventoryViolation::Failed { witness, .. } if *witness == "test.case"),
     )?;
     must_report_where(
         &check_inventory(
@@ -265,12 +264,7 @@ pub(crate) fn inventory_check_is_two_way() -> Result<(), String> {
         "an unproducible entry quoting a pathless repair",
         |violation| matches!(violation, InventoryViolation::PathlessCommand { .. }),
     )?;
-    must_report_where(
-        &check_inventory(&[claim], &[case(panicking_case)]),
-        "a case that panicked",
-        |violation| matches!(violation, InventoryViolation::Panicked { witness, .. } if *witness == "test.case"),
-    )?;
-    let duplicated = check_inventory(&[claim, claim], &[case(ok_case), case(ok_case)]);
+    let duplicated = check_inventory(&[claim, claim], &[entry(ok_case), entry(ok_case)]);
     must_report(
         &duplicated,
         &InventoryViolation::DuplicateCapability("test.claim"),
@@ -279,6 +273,157 @@ pub(crate) fn inventory_check_is_two_way() -> Result<(), String> {
         &duplicated,
         &InventoryViolation::DuplicateWitness("test.case"),
     )
+}
+
+/// The runner answers for what a case did, not for what the table says: a case that holds passes,
+/// one that returns a reason fails, one that panics is reported with its message, one that waits
+/// on something no clock will wake is abandoned at the bound it was given and named, and each case
+/// is asked once, in table order. The bound is what the suite's own run relies on, so it is proved
+/// here rather than trusted. The entry that never answers is abandoned with its thread and whatever
+/// that thread holds; this case and `a_run_stops_asking_after_the_limit` are the only ones the
+/// standard run abandons, so a passing run leaves a worker's worth of parked threads behind, which
+/// is the price of proving the bound and the only price either case pays.
+pub(crate) fn the_runner_answers_for_what_a_case_did() -> Result<(), String> {
+    let entry = |case: fn() -> Result<(), String>| witness_of(&["test.claim"], case);
+    // Only the case that never answers pays a bound, so a generous one costs nothing; five seconds
+    // is far past anything a case that answers needs and keeps a broken runner from spending a
+    // minute on each entry before it says so.
+    let patient = Duration::from_secs(5);
+    let quick = Duration::from_millis(50);
+
+    let sound = run_cases(&[entry(ok_case)], patient, None);
+    if !sound.is_ok() || sound.scanned() != 1 {
+        return Err(format!(
+            "a case that holds did not pass: {}",
+            sound.describe()
+        ));
+    }
+    must_report_where(
+        &run_cases(&[entry(failing_case)], patient, None),
+        "a failing case",
+        |violation| matches!(violation, InventoryViolation::Failed { witness, .. } if *witness == "test.case"),
+    )?;
+    must_report_where(
+        &run_cases(&[entry(panicking_case)], patient, None),
+        "a case that panicked",
+        |violation| matches!(violation, InventoryViolation::Panicked { witness, detail, .. } if *witness == "test.case" && detail == "this case cannot answer"),
+    )?;
+    must_report(
+        &run_cases(&[entry(never_answers)], quick, None),
+        &InventoryViolation::TimedOut {
+            witness: "test.case",
+            capability: "test.claim",
+            bound: quick,
+        },
+    )?;
+
+    // Each entry is asked once, and the report keeps the table's order: a failing, a panicking
+    // and a failing entry answer in that order, once each.
+    let thrice = run_cases(
+        &[
+            entry(failing_case),
+            entry(panicking_case),
+            entry(failing_case),
+        ],
+        patient,
+        None,
+    );
+    let mut answered = Vec::new();
+    for violation in &thrice.violations {
+        answered.push(match violation {
+            InventoryViolation::Failed { .. } => "failed",
+            InventoryViolation::Panicked { .. } => "panicked",
+            other => return Err(format!("an entry answered {other}, which is not a failure")),
+        });
+    }
+    if answered != ["failed", "panicked", "failed"] {
+        return Err(format!(
+            "three entries answered {answered:?}, not once each in table order: {}",
+            thrice.describe()
+        ));
+    }
+    Ok(())
+}
+
+/// A case that costs more than the budget the run was given is named once, whatever the number of
+/// claims it speaks for, and a run given no budget names none. A budget of zero is under every
+/// case's cost.
+pub(crate) fn a_case_that_costs_too_much_is_named() -> Result<(), String> {
+    let entry = witness_of(&["test.claim", "test.claim_two"], ok_case);
+    let patient = Duration::from_secs(5);
+    // A budget of zero is under every case's cost.
+    let over = run_cases(&[entry], patient, Some(Duration::ZERO));
+    must_report_where(
+        &over,
+        "a case past the budget",
+        |violation| matches!(violation, InventoryViolation::Slow { witness, budget, .. } if *witness == "test.case" && *budget == Duration::ZERO),
+    )?;
+    // Two claims and one cost: the report names the case once.
+    let named = over
+        .violations
+        .iter()
+        .filter(|violation| matches!(violation, InventoryViolation::Slow { .. }))
+        .count();
+    if named != 1 {
+        return Err(format!(
+            "one over-budget case was named {named} times: {}",
+            over.describe()
+        ));
+    }
+    let unbudgeted = run_cases(&[entry], patient, None);
+    if !unbudgeted.is_ok() {
+        return Err(format!(
+            "a run with no budget named a case for its cost: {}",
+            unbudgeted.describe()
+        ));
+    }
+    Ok(())
+}
+
+/// A suite that has come apart is not worth finishing: once a run has abandoned the limit's worth
+/// of cases it stops asking, so the cases it never asked are not reported as passed and a failing
+/// run costs one bound rather than one per stuck case. The cases it abandons keep their threads and
+/// whatever those threads hold until the process ends — the price of proving the bound, paid only by
+/// a run that is already failing.
+pub(crate) fn a_run_stops_asking_after_the_limit() -> Result<(), String> {
+    // Two claims each, so the report's case count and its violation count cannot be confused.
+    const CLAIMS: [&str; 2] = ["test.claim", "test.claim_two"];
+    let stuck = witness_of(&CLAIMS, never_answers);
+    // One more entry than the run has threads, so the limit rather than the table running out is
+    // what keeps the last one from being asked. That holds while the limit is no more than the
+    // run's width, which one always is.
+    let many = vec![stuck; crate::inventory::workers() + 1];
+    // Short enough to cost a moment: these cases never answer, so the bound is all they pay.
+    let report = run_cases(&many, Duration::from_millis(50), None);
+    let abandoned = report
+        .violations
+        .iter()
+        .filter(|violation| matches!(violation, InventoryViolation::TimedOut { .. }))
+        .count();
+    if abandoned == CLAIMS.len() * many.len() {
+        return Err(format!(
+            "the run asked all {} cases after they kept waiting: {}",
+            many.len(),
+            report.describe()
+        ));
+    }
+    if abandoned < CLAIMS.len() * crate::inventory::ABANDONED_LIMIT {
+        return Err(format!(
+            "the run stopped after {} abandoned cases, before the limit: {}",
+            abandoned / CLAIMS.len(),
+            report.describe()
+        ));
+    }
+    // What the report counts is what the run asked, not what it was handed.
+    if report.scanned() != abandoned / CLAIMS.len() {
+        return Err(format!(
+            "the report counts {} witnesses for {} asked: {}",
+            report.scanned(),
+            abandoned / CLAIMS.len(),
+            report.describe()
+        ));
+    }
+    Ok(())
 }
 
 fn needle_invariant() -> Invariant {
