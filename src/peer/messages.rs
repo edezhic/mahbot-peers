@@ -40,13 +40,43 @@
 //!
 //! Only a remembered identifier suppresses a message. One this machine took before is
 //! answered [`Answer::AlreadyTaken`]: by the peer's own account the message reached a caller,
-//! so the sender drops its copy and records nothing. Every other identifier is delivered,
+//! so the sender drops its copy and writes its [`Receipt`]. Every other identifier is delivered,
 //! whatever its count. The count orders and declares, and it never destroys: a count above
 //! the next expected one arrives with [`Gap::Missing`] saying how many are missing, and a
 //! count that does not move forward — a sender whose queue was lost or restored, or a retry
 //! of a message whose identifier this machine has forgotten — arrives with [`Gap::Rewound`],
 //! because that count was used before and nothing is missing. Neither is a promise to find
 //! anything; both are declarations the caller can act on.
+//!
+//! # The receipt
+//!
+//! A message this machine sent leaves one fact behind when the far side takes it: a [`Receipt`],
+//! its identifier and the moment this machine recorded the take. It is written when the answer is
+//! [`Answer::Taken`] or [`Answer::AlreadyTaken`] — both mean the far side's caller has the message
+//! — and in the same durable write as the message's removal from the queue, so a crash can leave
+//! neither a message that left the outbox without its receipt nor a receipt for a message still
+//! waiting. An identifier that already has a receipt keeps it: the write is idempotent, and a
+//! second "already taken" for the same identifier changes nothing.
+//!
+//! The moment is this machine's own clock reading taken when it applies the answer — not the far
+//! side's time, which is never sent and never trusted, and not the instant the answer arrived: a
+//! queue another writer held, or a retry, pushes it later. The receipt attests the far side's
+//! answer, not that a person read anything.
+//!
+//! Nothing is written for a message the far side refused, one this machine dropped at the end of
+//! its life or when trust was withdrawn, or one never answered; nor for an answer this build
+//! cannot read ([`Answer::Unreadable`]). A take that arrives after the message has left the queue
+//! writes nothing either: its removal and its receipt are one write, so a message that is gone
+//! either has its receipt, had one that has since aged out or been shed to keep the file under its
+//! cap, or was dropped. Messages taken before this build kept receipts have none, so a missing
+//! receipt is not a claim that the message was not taken.
+//!
+//! The receipts are the queue's and not the log's: a take adds no entry to the audit. They live
+//! in the queue file, so the root gains no new format. They are the peer's, not a pair's: after
+//! this machine binds the peer to another assistant the list still holds what the same machine
+//! took, and the product's own identifier-to-body map is what separates one conversation from
+//! another. Everything longer than the receipt — bodies, order, gaps, rewinds and what a person
+//! has read — stays with the product.
 //!
 //! # What a refusal says, and what it does not
 //!
@@ -68,7 +98,10 @@
 //! A queued message is dropped once [`MESSAGE_RETENTION`] has passed since it was queued,
 //! and the drop is recorded. The taken identifiers are kept for [`TAKEN_RETENTION`] so a
 //! slow retry is still recognised as one this machine took, and the oldest beyond `MAX_TAKEN`
-//! are forgotten first. A queue holds at most [`MAX_QUEUE`] messages: a full queue refuses a
+//! are forgotten first. The receipts are kept for the same [`TAKEN_RETENTION`] and the newest
+//! [`MAX_RECEIPTS`] of them, oldest forgotten first; the count is usually what decides, because
+//! a pair that talks fills it long before the week is out, so a product that wants a receipt for
+//! longer keeps its own. A queue holds at most [`MAX_QUEUE`] messages: a full queue refuses a
 //! new message rather than dropping an old one, because only the caller knows which
 //! message matters.
 //!
@@ -87,11 +120,12 @@
 //!
 //! There is no product layer here: what a message means is the product's, and so is what a picture
 //! of a screen shows — this crate carries the frames and never decodes them,
-//! [`crate::peer::screen`]. A message is not a file: a whole file is its own thing on the same
-//! connection, [`crate::peer::transfer`], with its own stream, its own decision and its own
-//! answer set, and the one reader that tells a message from an action, a listing of this
-//! machine's tools, a transfer or a screen request on the pair's connection is the inbox. The
-//! at-most-once command is [`crate::peer::actions`].
+//! [`crate::peer::screen`]. There is no conversation history here either: the one fact this crate
+//! keeps about a message it sent is its [`Receipt`]. A message is not a file: a whole file is its
+//! own thing on the same connection, [`crate::peer::transfer`], with its own stream, its own
+//! decision and its own answer set, and the one reader that tells a message from an action, a
+//! listing of this machine's tools, a transfer or a screen request on the pair's connection is the
+//! inbox. The at-most-once command is [`crate::peer::actions`].
 //!
 //! # The files
 //!
@@ -149,12 +183,15 @@ pub const MAX_QUEUE: usize = 64;
 /// How many taken identifiers one peer's queue remembers.
 pub(crate) const MAX_TAKEN: usize = 2048;
 
+/// How many receipts one peer's queue keeps: the newest, oldest forgotten first.
+pub const MAX_RECEIPTS: usize = MAX_TAKEN;
+
 /// The most bytes one peer's queue file may have.
 ///
-/// A queue at [`MAX_QUEUE`] with full bodies, plus the taken identifiers, sits under this;
-/// the cap keeps a hostile file from being read into memory and refuses a write that would
-/// produce a file this build could not read back. It is the format's own number, so it is
-/// named here and not re-exported at `peer`, as the record's and the log's caps are not.
+/// The cap keeps a hostile file from being read into memory and refuses a write that would
+/// produce a file this build could not read back; the `store` module states how a publish stays
+/// under it. It is the format's own number, so it is named here and not re-exported at `peer`,
+/// as the record's and the log's caps are not.
 pub const MAX_MESSAGES_BYTES: u64 = 512 * 1024;
 
 /// How long a queued message waits before it is dropped.
@@ -247,6 +284,31 @@ impl Envelope {
     #[must_use]
     pub const fn composed_at(&self) -> Timestamp {
         self.composed_at
+    }
+}
+
+/// One message this machine sent that the far side took: its identifier, and the moment this
+/// machine recorded the take.
+///
+/// The module states when a receipt is written and what its moment is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Receipt {
+    id: EnvelopeId,
+    at: Timestamp,
+}
+
+impl Receipt {
+    /// The identifier the message was sent under: the one [`Envelope::id`] and
+    /// [`Machine::send`](crate::peer::Machine::send) answered.
+    #[must_use]
+    pub const fn id(&self) -> EnvelopeId {
+        self.id
+    }
+
+    /// When this machine recorded the take, by its own clock.
+    #[must_use]
+    pub const fn recorded_at(&self) -> Timestamp {
+        self.at
     }
 }
 
@@ -595,6 +657,19 @@ impl Messages {
         self.store.pending(peer)
     }
 
+    /// The receipts for `peer`: what this machine sent that the far side took, newest last.
+    ///
+    /// A peer with no queue answers an empty list, and a queue that is not a queue is the store's
+    /// refusal rather than an empty one. The peer needs no runner: a withdrawn or closed pair's
+    /// receipts read exactly as a live one's, and the sweep is what ages them out.
+    ///
+    /// # Errors
+    ///
+    /// The store's own refusals: a queue that cannot be read, or one whose bytes are not a queue.
+    pub fn receipts(&self, peer: &Fingerprint) -> Result<Vec<Receipt>, MessageError> {
+        self.store.receipts(peer)
+    }
+
     /// Why the queue for `peer` is, or is not, offering.
     ///
     /// # Errors
@@ -829,6 +904,10 @@ impl Messages {
     }
 
     /// Sweep one peer's queue, answering what went.
+    ///
+    /// A withdrawn peer's queued messages are dropped and recorded, and its identifiers and
+    /// receipts age out like any other peer's: a withdrawn conversation is exactly the one a
+    /// product still reads, so its receipts must not outlive the retention the queue gives them.
     fn sweep_peer(&self, peer: &Fingerprint) -> Result<Sweep, MessageError> {
         let now = self.moment.now();
         let withdrawn = self
@@ -841,12 +920,12 @@ impl Messages {
             sweep.withdrawn = self.store.drop_queue(peer, |dropped| {
                 self.note(now, dropped_act(peer, dropped, DropReason::TrustWithdrawn));
             })?;
-            return Ok(sweep);
+        } else {
+            sweep.expired = self.store.drop_expired(peer, now, |expired| {
+                self.note(now, dropped_act(peer, expired, DropReason::Expired));
+            })?;
         }
-        sweep.expired = self.store.drop_expired(peer, now, |expired| {
-            self.note(now, dropped_act(peer, expired, DropReason::Expired));
-        })?;
-        self.store.expire_taken(peer, now)?;
+        self.store.expire(peer, now)?;
         Ok(sweep)
     }
 
@@ -871,11 +950,11 @@ impl Messages {
     /// again (or `already taken` when the message had been taken), so nothing changes and
     /// nothing is lost.
     ///
-    /// The entry is written before the message leaves, as every entry that authorises work is. A
-    /// removal that another writer held, or a crash in between, therefore repeats the entry on
-    /// the next round — and the entry names the message, so a person reading the log can see
-    /// that it is the same one. The other order would trade a repeated line for a drop nobody
-    /// recorded, which is the wrong way round.
+    /// A refusal's entry is written before the message leaves, as every entry that authorises
+    /// work is, so a removal another writer held or a crash in between repeats the entry on the
+    /// next round — the entry names the message, so a person reading the log can see it is the same
+    /// one. The other order would trade a repeated line for a drop nobody recorded, which is the
+    /// wrong way round.
     fn settle(
         &self,
         peer: &Fingerprint,
@@ -886,20 +965,22 @@ impl Messages {
         let now = self.moment.now();
         let id = message.envelope().id();
         let count = message.envelope().count();
-        let act = match answer {
+        let left = match answer {
             // The peer took it: the pair's use, however the frames are counted, because the
             // round's own measurement ends after the answer arrived. An answer that it took
             // this identifier before counts the same way — by the peer's own account the
-            // message reached it — so a take whose answer the sender never sees still counts
-            // whenever the answer it does see says so. Nothing is recorded for either: the
-            // queue's removal is the record.
+            // message reached it.
             Some(Answer::Taken | Answer::AlreadyTaken) => {
                 traffic.took();
-                None
+                self.store.take(peer, &id, now)
             }
-            Some(Answer::Refused) => Some(refused_act(peer, id, count, RefusedReason::Rights)),
+            Some(Answer::Refused) => {
+                self.note(now, refused_act(peer, id, count, RefusedReason::Rights));
+                self.store.remove(peer, &id)
+            }
             Some(Answer::Unreadable) => {
-                Some(refused_act(peer, id, count, RefusedReason::Unreadable))
+                self.note(now, refused_act(peer, id, count, RefusedReason::Unreadable));
+                self.store.remove(peer, &id)
             }
             // Nothing left the queue: the peer asked this machine to wait, or the offer went
             // unanswered.
@@ -910,15 +991,7 @@ impl Messages {
             }
             None => return Ok(false),
         };
-        if let Some(act) = act {
-            self.note(now, act);
-        }
-        self.forget(peer, &id)
-    }
-
-    /// Take one answered message off the queue, answering whether it left.
-    fn forget(&self, peer: &Fingerprint, id: &EnvelopeId) -> Result<bool, MessageError> {
-        match self.store.remove(peer, id) {
+        match left {
             Ok(()) => Ok(true),
             Err(MessageError::Busy { .. }) => Ok(false),
             Err(error) => Err(error),
@@ -1136,7 +1209,8 @@ pub enum MessageError {
         path: PathBuf,
         reason: MessageMalformed,
     },
-    /// The queue would be larger than `MAX_MESSAGES_BYTES`, so it was not written.
+    /// The queue would be larger than `MAX_MESSAGES_BYTES` even after the oldest receipts were
+    /// shed, so it was not written.
     TooLarge { path: PathBuf, bytes: u64 },
     /// The peer's queue already holds [`MAX_QUEUE`] messages.
     Full { peer: Fingerprint, limit: usize },

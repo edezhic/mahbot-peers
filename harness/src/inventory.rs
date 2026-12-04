@@ -2357,6 +2357,34 @@ const CAPABILITIES: &[Capability] = &[
         "a taken identifier is remembered for a week and then forgotten: a retry inside it is answered `already taken`, one after it is delivered again, and a fresh identifier under a count already used is delivered with the rewind declared — a sender whose queue was lost is never wedged for the pair's life",
     ),
     Capability::witnessed(
+        "library.peer.messages.receipt",
+        "a message the far side takes leaves a receipt — its identifier and the moment this machine recorded the take — written in the same publish that removes the message from the queue, and the log gains nothing; a message the far side refused, one dropped at the end of its life and one never answered leave none",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.unreadable_answer_no_receipt",
+        "an answer this build cannot read drops the message and records the refusal, and leaves no receipt: nothing took it",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.receipt_gone_message",
+        "a take answer for a message the queue no longer holds — one another writer dropped while the offer was in flight — writes no receipt: the receipt belongs to the removal",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.receipt_survives_restart",
+        "a receipt is the queue file's, not the layer's: a layer restarted over the same root reads the same receipts",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.receipt_idempotent",
+        "an identifier that already has a receipt keeps it: a repeated already-taken answer, however much later, changes neither the list nor the moment",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.receipt_bounded",
+        "receipts are bounded by the newest 2048 and by the taken identifiers' seven days, oldest first, and a withdrawn peer's are bounded too; the worst case this build writes fits the file's cap, and a publish with no room sheds the oldest receipts rather than refuse the message",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.receipt_read",
+        "the receipts are read by peer from the public surface, newest last, empty for a peer with no queue, the queue's own refusal for a file that is not one, and readable for a withdrawn peer with no running service",
+    ),
+    Capability::witnessed(
         "library.peer.messages.delivery_declined",
         "a caller that cannot store is handed the message again and nothing is recorded as taken until it says it kept it",
     ),
@@ -2482,7 +2510,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.messages.format",
-        "a message file's unknown fields are kept and written back, so the format is additive",
+        "a message file's unknown fields are kept and written back at every level — the queue's own, a queued message's, a taken identifier's and a receipt's — so the format is additive",
     ),
     Capability::witnessed(
         "library.peer.messages.malformed",

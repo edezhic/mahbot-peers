@@ -95,6 +95,15 @@ pub(crate) trait Coded: Sized {
     fn too_large(path: &Path, bytes: u64) -> Self::Error;
     /// A fault this module met, in the layer's words.
     fn fault(fault: Fault) -> Self::Error;
+    /// Drop what this layer may forget to get under [`Self::CAP`], given `over` bytes of
+    /// overflow: answers whether anything was dropped.
+    ///
+    /// A layer with nothing to forget answers `false`, and [`Files::write_coded`] then refuses the
+    /// file; `over` is a bound, so dropping more is allowed and the loop repeats only when a
+    /// layer's estimate was short.
+    fn shed(&mut self, _over: u64) -> bool {
+        false
+    }
 }
 
 /// The directory one layer keeps under a storage root, and this process's writer for it.
@@ -176,10 +185,21 @@ impl Files {
         Ok(())
     }
 
-    /// Publish one coded file, refusing one past its own cap before anything is written.
-    pub(crate) fn write_coded<T: Coded>(&self, peer: &PeerId, file: &T) -> Result<(), T::Error> {
+    /// Publish one coded file, shedding what the layer may forget to stay under its cap and
+    /// refusing one still past it before anything is written.
+    ///
+    /// Shedding happens in `file` itself, so what is published is what the caller's value holds
+    /// when this returns.
+    pub(crate) fn write_coded<T: Coded>(
+        &self,
+        peer: &PeerId,
+        file: &mut T,
+    ) -> Result<(), T::Error> {
         let path = self.path(peer);
-        let bytes = file.encode(&path)?;
+        let mut bytes = file.encode(&path)?;
+        while bytes.len() as u64 > T::CAP && file.shed(bytes.len() as u64 - T::CAP) {
+            bytes = file.encode(&path)?;
+        }
         if bytes.len() as u64 > T::CAP {
             return Err(T::too_large(&path, bytes.len() as u64));
         }

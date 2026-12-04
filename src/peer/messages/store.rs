@@ -6,18 +6,20 @@
 //! fields: `0x01` the next count to mint (8, big-endian, at least one), `0x02` the
 //! highest count ever delivered (8, a high-water mark that is never lowered, and what a gap
 //! in either direction is measured from), `0x03` one queued message, repeated in count order,
-//! and `0x04` one taken identifier, repeated oldest first.
+//! `0x04` one taken identifier, repeated oldest first, and `0x05` one receipt, repeated oldest
+//! first.
 //!
 //! A queued message is itself a field list: `0x01` its identifier (16 bytes), `0x02` its
 //! count (8), `0x03` the moment it was composed (8, the caller's), `0x04` the moment it was
-//! queued (8, local, never sent) and `0x05` its body. A taken identifier is `0x01` its
-//! identifier (16) and `0x03` the moment it was taken (8); `0x02` held its count and is
-//! retired — an old one is kept as a field this build does not know.
+//! queued (8, local, never sent) and `0x05` its body. A taken identifier and a receipt have one
+//! shape — `0x01` its identifier (16) and `0x03` the moment (8) — and only the outer tag says
+//! which it is. `0x02` held a taken identifier's count and is retired: an old one is kept as a
+//! field this build does not know.
 //!
 //! A field this build does not know is kept and written back, after the fields it knows:
 //! a rewrite may move it, which changes no meaning. That holds at every level — a queue's
-//! own fields and those of a queued message or a taken identifier. A version above this
-//! build's is read as this version's prefix and its unknown fields are preserved; a
+//! own fields and those of a queued message, a taken identifier or a receipt. A version above
+//! this build's is read as this version's prefix and its unknown fields are preserved; a
 //! version of zero is not a queue. Tags are appended, never inserted: a tag this build
 //! stops writing is retired, not given a new meaning.
 //!
@@ -25,9 +27,13 @@
 //!
 //! - **Atomic publish.** A queue is written beside its own path, flushed, and published
 //!   by one rename, so a reader never sees a half-written file and a crash leaves the
-//!   previous queue in place. A queue that would pass [`MAX_MESSAGES_BYTES`] is refused
-//!   before the temporary file is written, so this build never publishes a file it cannot
-//!   read back.
+//!   previous queue in place. A publish first sheds the oldest receipts while the file would
+//!   pass its cap — a receipt is the one thing here that is safe to forget, and forgetting one
+//!   costs neither a message nor a take — and refuses a file still over the cap before the
+//!   temporary file is written, so this build never publishes a file it cannot read back. The
+//!   worst case this build's own fields produce — every message at its body cap, every taken
+//!   identifier and every receipt — fits under the cap, so the shedding only bites when a newer
+//!   build's unknown fields have grown the file.
 //! - **A queue is private.** The directory and every file are held to the key file's rule,
 //!   and a file reachable by another account is refused rather than read.
 //!
@@ -55,8 +61,8 @@ use crate::hex;
 use crate::identity::{Fingerprint, PEER_ID_LEN, PeerId};
 use crate::peer::messages::{
     Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
-    MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_TAKEN, MESSAGE_RETENTION, Message, MessageError,
-    MessageMalformed, TAKEN_RETENTION,
+    MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_RECEIPTS, MAX_TAKEN, MESSAGE_RETENTION, Message,
+    MessageError, MessageMalformed, Receipt, TAKEN_RETENTION,
 };
 use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Coded, Fault};
@@ -81,6 +87,7 @@ mod tag {
     pub const LAST_COUNT: u8 = 0x02;
     pub const QUEUED: u8 = 0x03;
     pub const TAKEN: u8 = 0x04;
+    pub const RECEIPT: u8 = 0x05;
 }
 
 /// A queued message's field tags.
@@ -92,14 +99,14 @@ mod queued_tag {
     pub const BODY: u8 = 0x05;
 }
 
-/// A taken identifier's field tags.
+/// A taken identifier's and a receipt's field tags.
 ///
-/// `0x02` held the identifier's count and is retired: nothing writes it now, and an old one
+/// `0x02` held a taken identifier's count and is retired: nothing writes it now, and an old one
 /// is kept as a field this build does not know. The moment stays at `0x03` so that a queue
 /// written before the count went still reads its taken moments where they are.
-mod taken_tag {
+mod entry_tag {
     pub const ID: u8 = 0x01;
-    pub const TAKEN_AT: u8 = 0x03;
+    pub const AT: u8 = 0x03;
 }
 
 /// What an acceptance did.
@@ -122,7 +129,10 @@ struct QueueFile {
     next_count: u64,
     last_count: u64,
     queued: Vec<Queued>,
-    taken: Vec<Taken>,
+    /// The identifiers this machine took, oldest first.
+    taken: Vec<Entry>,
+    /// The messages this machine sent that the far side took, oldest first.
+    receipts: Vec<Entry>,
     /// Fields a newer build wrote, kept byte for byte and written back at the end.
     unknown: Vec<(u8, Vec<u8>)>,
 }
@@ -134,6 +144,7 @@ impl Default for QueueFile {
             last_count: 0,
             queued: Vec::new(),
             taken: Vec::new(),
+            receipts: Vec::new(),
             unknown: Vec::new(),
         }
     }
@@ -174,6 +185,27 @@ impl store::Coded for QueueFile {
             Fault::Busy(peer) => MessageError::Busy { peer },
         }
     }
+
+    /// Drop the oldest receipts, enough of them to cover `over` bytes of overflow.
+    ///
+    /// What one receipt costs is measured, not re-derived from the format: the smallest of them is
+    /// a lower bound, so one call frees at least the overflow.
+    fn shed(&mut self, over: u64) -> bool {
+        let Some(smallest) = self
+            .receipts
+            .iter()
+            .filter_map(|entry| entry_bytes(entry).ok())
+            .map(|bytes| bytes.len() as u64)
+            .min()
+        else {
+            return false;
+        };
+        let count = over.div_ceil(smallest);
+        let count = usize::try_from(count.min(self.receipts.len() as u64))
+            .expect("a receipt count is a list's length");
+        self.receipts.drain(..count);
+        true
+    }
 }
 
 impl From<store::Malformed> for MessageMalformed {
@@ -208,11 +240,12 @@ impl Queued {
     }
 }
 
-/// One identifier this machine has delivered.
+/// One remembered identifier: one this machine took, or one it was told the far side took.
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct Taken {
+struct Entry {
     id: EnvelopeId,
-    /// The moment it was taken, which is what its retention is measured from.
+    /// The moment it was taken, or the moment this machine recorded the far side's take: what its
+    /// retention is measured from.
     at: Timestamp,
     /// Fields a newer build wrote inside this record, kept and written back.
     unknown: Vec<(u8, Vec<u8>)>,
@@ -283,7 +316,7 @@ impl MessageStore {
             body: body.to_vec(),
             unknown: Vec::new(),
         });
-        self.write(peer, &file)?;
+        self.write(peer, &mut file)?;
         Ok(Envelope {
             id,
             count,
@@ -301,6 +334,19 @@ impl MessageStore {
             .collect())
     }
 
+    /// The receipts for `peer`, newest last.
+    pub(crate) fn receipts(&self, peer: &PeerId) -> Result<Vec<Receipt>, MessageError> {
+        Ok(self
+            .read(peer)?
+            .receipts
+            .iter()
+            .map(|entry| Receipt {
+                id: entry.id,
+                at: entry.at,
+            })
+            .collect())
+    }
+
     /// The oldest queued message for `peer`, with its body.
     pub(crate) fn head(&self, peer: &PeerId) -> Result<Option<Message>, MessageError> {
         let file = self.read(peer)?;
@@ -312,6 +358,34 @@ impl MessageStore {
 
     /// Remove one message from `peer`'s queue; nothing happens when it is absent.
     pub(crate) fn remove(&self, peer: &PeerId, id: &EnvelopeId) -> Result<(), MessageError> {
+        self.drop_message(peer, id, None)
+    }
+
+    /// Take one message out of `peer`'s queue and write its receipt, in one write.
+    ///
+    /// An identifier that already has a receipt keeps it, so a repeated answer changes nothing.
+    pub(crate) fn take(
+        &self,
+        peer: &PeerId,
+        id: &EnvelopeId,
+        at: Timestamp,
+    ) -> Result<(), MessageError> {
+        self.drop_message(peer, id, Some(at))
+    }
+
+    /// Remove one message from `peer`'s queue, writing `receipt` with the removal when one is
+    /// given.
+    ///
+    /// One publish because a crash between the two would leave either a message that left the
+    /// outbox with no receipt or a receipt for a message still waiting. A message the queue no
+    /// longer holds — because it expired, was dropped with its queue, or left with its receipt —
+    /// writes nothing: a dropped message never gains a receipt, and one that left already has it.
+    fn drop_message(
+        &self,
+        peer: &PeerId,
+        id: &EnvelopeId,
+        receipt: Option<Timestamp>,
+    ) -> Result<(), MessageError> {
         let _held = self.lock(peer)?;
         let mut file = self.read(peer)?;
         let before = file.queued.len();
@@ -319,7 +393,17 @@ impl MessageStore {
         if file.queued.len() == before {
             return Ok(());
         }
-        self.write(peer, &file)
+        if let Some(at) = receipt
+            && !file.receipts.iter().any(|entry| entry.id == *id)
+        {
+            file.receipts.push(Entry {
+                id: *id,
+                at,
+                unknown: Vec::new(),
+            });
+            trim(&mut file.receipts, at, MAX_RECEIPTS);
+        }
+        self.write(peer, &mut file)
     }
 
     /// Take one offered message: hand it to `deliver`, then record it if the caller kept it.
@@ -345,7 +429,7 @@ impl MessageStore {
             // count orders and declares; it never decides whether a message is delivered,
             // because a sender whose queue was lost mints fresh identifiers under counts it
             // used before, and those are new messages.
-            if file.taken.iter().any(|taken| taken.id == id) {
+            if file.taken.iter().any(|entry| entry.id == id) {
                 return Ok(Outcome::AlreadyTaken);
             }
             let Some(claim) = self.claim(sender, id) else {
@@ -396,17 +480,17 @@ impl MessageStore {
     ) -> Result<(), MessageError> {
         let _held = self.lock(sender)?;
         let mut file = self.read(sender)?;
-        if file.taken.iter().any(|taken| taken.id == id) {
+        if file.taken.iter().any(|entry| entry.id == id) {
             return Ok(());
         }
         file.last_count = file.last_count.max(count);
-        file.taken.push(Taken {
+        file.taken.push(Entry {
             id,
             at: now,
             unknown: Vec::new(),
         });
-        trim_taken(&mut file, now);
-        self.write(sender, &file)
+        trim(&mut file.taken, now, MAX_TAKEN);
+        self.write(sender, &mut file)
     }
 
     /// Drop every queued message whose retention passed at `now`.
@@ -471,22 +555,26 @@ impl MessageStore {
         if removed == 0 {
             return Ok(0);
         }
-        self.write(peer, &file)?;
+        self.write(peer, &mut file)?;
         Ok(removed)
     }
 
-    /// Forget taken identifiers whose retention passed, and the oldest beyond
-    /// [`MAX_TAKEN`]; answers whether anything changed.
-    pub(crate) fn expire_taken(&self, peer: &PeerId, now: Timestamp) -> Result<bool, MessageError> {
+    /// Forget taken identifiers and receipts past their retention, and the oldest beyond their
+    /// counts.
+    ///
+    /// The highest count ever delivered is not lowered with them: only an identifier a queue still
+    /// remembers suppresses a message, so past the retention the same message is delivered again
+    /// rather than dropped on its count.
+    pub(crate) fn expire(&self, peer: &PeerId, now: Timestamp) -> Result<(), MessageError> {
         let _held = self.lock(peer)?;
         let mut file = self.read(peer)?;
-        let before = file.taken.len();
-        trim_taken(&mut file, now);
-        if file.taken.len() == before {
-            return Ok(false);
+        let before = (file.taken.len(), file.receipts.len());
+        trim(&mut file.taken, now, MAX_TAKEN);
+        trim(&mut file.receipts, now, MAX_RECEIPTS);
+        if (file.taken.len(), file.receipts.len()) == before {
+            return Ok(());
         }
-        self.write(peer, &file)?;
-        Ok(true)
+        self.write(peer, &mut file)
     }
 
     /// Every peer with a queue file.
@@ -535,7 +623,7 @@ impl MessageStore {
     }
 
     /// Publish one peer's queue.
-    fn write(&self, peer: &PeerId, file: &QueueFile) -> Result<(), MessageError> {
+    fn write(&self, peer: &PeerId, file: &mut QueueFile) -> Result<(), MessageError> {
         self.files.write_coded(peer, file)
     }
 
@@ -573,18 +661,12 @@ impl Drop for Claimed<'_> {
     }
 }
 
-/// Forget taken identifiers past their retention, then the oldest beyond [`MAX_TAKEN`].
-///
-/// The highest count ever delivered is not lowered with them: it is what a jump is measured
-/// from, and a pair that forgot its identifiers has still seen every count up to it. What
-/// the identifiers *still remember* is the only thing that suppresses a message, so past the
-/// retention the same message can be delivered again rather than being dropped on its count.
-fn trim_taken(file: &mut QueueFile, now: Timestamp) {
-    file.taken
-        .retain(|taken| taken.at.plus(TAKEN_RETENTION) > now);
-    if file.taken.len() > MAX_TAKEN {
-        let excess = file.taken.len() - MAX_TAKEN;
-        file.taken.drain(..excess);
+/// Forget entries past their retention, then the oldest beyond `cap`.
+fn trim(entries: &mut Vec<Entry>, now: Timestamp, cap: usize) {
+    entries.retain(|entry| entry.at.plus(TAKEN_RETENTION) > now);
+    if entries.len() > cap {
+        let excess = entries.len() - cap;
+        entries.drain(..excess);
     }
 }
 
@@ -652,23 +734,31 @@ fn encode(file: &QueueFile) -> Result<Vec<u8>, MessageMalformed> {
         }
         put(&mut bytes, tag::QUEUED, &body)?;
     }
-    for taken in &file.taken {
-        let mut body = Vec::with_capacity(32);
-        put(&mut body, taken_tag::ID, taken.id.as_bytes())?;
-        put(
-            &mut body,
-            taken_tag::TAKEN_AT,
-            &taken.at.unix_seconds().to_be_bytes(),
-        )?;
-        for (tag, unknown) in &taken.unknown {
-            put(&mut body, *tag, unknown)?;
-        }
-        put(&mut bytes, tag::TAKEN, &body)?;
+    for entry in &file.taken {
+        put(&mut bytes, tag::TAKEN, &entry_bytes(entry)?)?;
+    }
+    for entry in &file.receipts {
+        put(&mut bytes, tag::RECEIPT, &entry_bytes(entry)?)?;
     }
     for (tag, body) in &file.unknown {
         put(&mut bytes, *tag, body)?;
     }
     Ok(bytes)
+}
+
+/// One remembered identifier's bytes.
+fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, MessageMalformed> {
+    let mut body = Vec::with_capacity(32);
+    put(&mut body, entry_tag::ID, entry.id.as_bytes())?;
+    put(
+        &mut body,
+        entry_tag::AT,
+        &entry.at.unix_seconds().to_be_bytes(),
+    )?;
+    for (tag, unknown) in &entry.unknown {
+        put(&mut body, *tag, unknown)?;
+    }
+    Ok(body)
 }
 
 /// Read a queue from its bytes. A version above [`VERSION`] is read as this version's
@@ -689,7 +779,8 @@ fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
             tag::NEXT_COUNT => next = Some(tlv::u64_of(tag, body).map_err(field_fault)?),
             tag::LAST_COUNT => file.last_count = tlv::u64_of(tag, body).map_err(field_fault)?,
             tag::QUEUED => file.queued.push(read_queued(body)?),
-            tag::TAKEN => file.taken.push(read_taken(body)?),
+            tag::TAKEN => file.taken.push(read_entry(body)?),
+            tag::RECEIPT => file.receipts.push(read_entry(body)?),
             other => file.unknown.push((other, body.to_vec())),
         }
     }
@@ -764,21 +855,21 @@ fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
     })
 }
 
-/// Read one taken identifier.
-fn read_taken(body: &[u8]) -> Result<Taken, MessageMalformed> {
+/// Read one remembered identifier: a taken one, or a receipt.
+fn read_entry(body: &[u8]) -> Result<Entry, MessageMalformed> {
     let mut id = None;
-    let mut taken_at = None;
+    let mut at = None;
     let mut unknown = Vec::new();
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.map_err(field_fault)?;
         match tag {
-            taken_tag::ID => {
+            entry_tag::ID => {
                 id = Some(EnvelopeId::from_bytes(
                     tlv::id_of(tag, body).map_err(field_fault)?,
                 ));
             }
-            taken_tag::TAKEN_AT => {
-                taken_at = Some(Timestamp::from_unix_seconds(
+            entry_tag::AT => {
+                at = Some(Timestamp::from_unix_seconds(
                     tlv::u64_of(tag, body).map_err(field_fault)?,
                 ));
             }
@@ -791,9 +882,9 @@ fn read_taken(body: &[u8]) -> Result<Taken, MessageMalformed> {
             detail: "is missing".to_owned(),
         })
     };
-    Ok(Taken {
-        id: id.ok_or_else(|| missing(taken_tag::ID))?,
-        at: taken_at.ok_or_else(|| missing(taken_tag::TAKEN_AT))?,
+    Ok(Entry {
+        id: id.ok_or_else(|| missing(entry_tag::ID))?,
+        at: at.ok_or_else(|| missing(entry_tag::AT))?,
         unknown,
     })
 }

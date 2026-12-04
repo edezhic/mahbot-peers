@@ -181,7 +181,7 @@ impl ActionStore {
             at: now,
             unknown: Vec::new(),
         });
-        self.write(peer, &file)?;
+        self.write(peer, &mut file)?;
         Ok(Remembered::Inserted)
     }
 
@@ -200,7 +200,7 @@ impl ActionStore {
         if (file.executed.len(), file.unknown.len()) == before {
             return Ok(());
         }
-        self.write(peer, &file)
+        self.write(peer, &mut file)
     }
 
     /// Mark one identifier unknown for this peer.
@@ -232,7 +232,7 @@ impl ActionStore {
             let excess = file.unknown.len() - MAX_UNKNOWN;
             file.unknown.drain(..excess);
         }
-        self.write(peer, &file)
+        self.write(peer, &mut file)
     }
 
     /// Whether `id` is marked unknown for `peer` and still inside its retention.
@@ -290,7 +290,7 @@ impl ActionStore {
         if (file.executed.len(), file.unknown.len()) == before {
             return Ok(());
         }
-        self.write(peer, &file)
+        self.write(peer, &mut file)
     }
 
     /// Read one peer's memory, or an empty one when the file is absent.
@@ -299,7 +299,7 @@ impl ActionStore {
     }
 
     /// Publish one peer's memory.
-    fn write(&self, peer: &PeerId, file: &MemoryFile) -> Result<(), ActionError> {
+    fn write(&self, peer: &PeerId, file: &mut MemoryFile) -> Result<(), ActionError> {
         self.files.write_coded(peer, file)
     }
 

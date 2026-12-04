@@ -60,7 +60,8 @@ One root is one machine. Everything this crate keeps durably of its own is under
 - `peers/<64 hex>.record` — the durable peer records, and the one lock file
   `peers/lock` every record write holds across its read and publish.
 - `audit.log` — the append-only record of what happened (`peer::audit`).
-- `messages/` — the queues one machine keeps for a peer (`peer::messages`).
+- `messages/` — the queues one machine keeps for a peer, and the receipts of what that peer
+  took (`peer::messages`).
 - `actions/` — the executed identifiers and unknown marks (`peer::actions`).
 
 All five are private to the account the product runs as, and the five formats are permanent. A
@@ -337,6 +338,12 @@ attested peer — never from anything in the body. Store durably inside `Deliver
 deduplicate on the identifier. Do not re-send after a restart: the queue is durable.
 `machine.send` is the enqueue, `machine.messages()` the handle, and `peer::messages` the contract.
 
+`machine.send` answers the message's `Envelope`: keep its identifier, because it is the only key a
+receipt can be joined to the body the product keeps, and keep your own copy of anything you must
+show for longer than `MAX_RECEIPTS` and `TAKEN_RETENTION` allow. `machine.messages().receipts(&peer)`
+answers what this machine sent that the far side took, newest last; `peer::messages` states what a
+receipt is, when one is written and what its moment means.
+
 `Deliveries` is optional and the two answers are different. A `deliver` that answers `false` is
 "not now": the crate keeps the message and offers it again. A machine built with no `Deliveries` at
 all cannot take one ever: `peer::messages` states what it answers instead and what a peer then does.
@@ -510,6 +517,11 @@ A catalogue of tools is new in this release: `peer::tools` with `Machine::list_t
 `Capability::WORK`, which now covers acting and enumerating, and it adds `ActionKind::TOOL`,
 `ActionAnswer::NoSuchTool`, `Execution.tool`, `Act::ToolExecuted` and `Act::ListingRefused`. The
 catalogue is declared in `MachineConfig.tools` and is not written to the root.
+
+A receipt of a sent message is new in this release: `peer::messages` with
+`Messages::receipts(&peer)`, `Receipt`, `Receipt::id` and `Receipt::recorded_at`, and
+`MAX_RECEIPTS`. It lives in the queue file, so the root gains no new format and the wire still
+carries no moment; `peer::messages` states what a receipt is and what its moment means.
 
 `Refusal` replaces the layer-specific `NotPaired`, `Withdrawn` and `Closed` spellings and the two
 wrong-key shapes; `Refusal::person_can_help` is the one answer to whether a person can change it.

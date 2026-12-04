@@ -1730,8 +1730,16 @@ const WITNESSES: &[Witness] = &[
         messages::an_unreadable_frame_is_answered
     ),
     witness!(
+        "an_unreadable_answer_leaves_no_receipt",
+        ["library.peer.messages.unreadable_answer_no_receipt"],
+        messages::an_unreadable_answer_leaves_no_receipt
+    ),
+    witness!(
         slow: "a_held_queue_does_not_stop_the_service",
-        ["library.peer.messages.held_queue"],
+        [
+            "library.peer.messages.held_queue",
+            "library.peer.messages.receipt"
+        ],
         messages::a_held_queue_does_not_stop_the_service
     ),
     witness!(
@@ -1766,6 +1774,56 @@ const WITNESSES: &[Witness] = &[
             "library.peer.messages.malformed"
         ],
         messages::a_message_file_is_additive_and_refuses_garbage
+    ),
+    witness!(
+        "a_taken_message_leaves_a_receipt",
+        ["library.peer.messages.receipt"],
+        messages::a_taken_message_leaves_a_receipt
+    ),
+    witness!(
+        "a_refused_or_dropped_message_leaves_no_receipt",
+        ["library.peer.messages.receipt"],
+        messages::a_refused_or_dropped_message_leaves_no_receipt
+    ),
+    witness!(
+        "a_take_for_a_message_already_gone_leaves_no_receipt",
+        ["library.peer.messages.receipt_gone_message"],
+        messages::a_take_for_a_message_already_gone_leaves_no_receipt
+    ),
+    witness!(
+        "a_receipt_survives_a_restart",
+        ["library.peer.messages.receipt_survives_restart"],
+        messages::a_receipt_survives_a_restart
+    ),
+    witness!(
+        "an_already_taken_answer_keeps_the_receipt_it_wrote",
+        ["library.peer.messages.receipt_idempotent"],
+        messages::an_already_taken_answer_keeps_the_receipt_it_wrote
+    ),
+    witness!(
+        "a_receipt_ages_out_after_the_taken_week_even_when_withdrawn",
+        ["library.peer.messages.receipt_bounded"],
+        messages::a_receipt_ages_out_after_the_taken_week_even_when_withdrawn
+    ),
+    witness!(
+        "a_queue_at_its_worst_case_fits_its_cap",
+        ["library.peer.messages.receipt_bounded"],
+        messages::a_queue_at_its_worst_case_fits_its_cap
+    ),
+    witness!(
+        "a_receipt_list_keeps_the_newest_2048",
+        ["library.peer.messages.receipt_bounded"],
+        messages::a_receipt_list_keeps_the_newest_2048
+    ),
+    witness!(
+        "a_full_receipt_list_sheds_the_oldest_rather_than_passing_the_cap",
+        ["library.peer.messages.receipt_bounded"],
+        messages::a_full_receipt_list_sheds_the_oldest_rather_than_passing_the_cap
+    ),
+    witness!(
+        "receipts_are_read_by_peer_newest_last",
+        ["library.peer.messages.receipt_read"],
+        messages::receipts_are_read_by_peer_newest_last
     ),
     witness!(
         "an_action_runs_once_when_the_operation_is_offered_three_times",

@@ -24,9 +24,9 @@ use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
     Act, Answer, Authority, Capability, Decision, DropReason, Dropped, EXCHANGE_BUDGET, Envelope,
     Floor, Gap, InboxError, KEEPER_SETTLE, MAX_BODY_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE,
-    MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, MIN_THROTTLE_WAIT, Message, MessageError,
-    NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Recovery, Refusal, RefusedReason, Speaker,
-    Started, Step, TAKEN_RETENTION, Timestamp,
+    MAX_RECEIPTS, MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, MIN_THROTTLE_WAIT, Message,
+    MessageError, NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Recovery, Refusal,
+    RefusedReason, Speaker, Started, Step, TAKEN_RETENTION, Timestamp,
 };
 use quinn::Connection;
 
@@ -40,8 +40,8 @@ use crate::sim::{Sim, within};
 use super::connection::{Managed, closing_peer};
 use super::rights::{fill_log, label, paired_machines, person};
 use super::support::{
-    binding, counted_dial, field, holds_bytes, io_error, keep_findable, main_binding, offer_frame,
-    pair, ready, single_ending, spawn_keeper, wait_live,
+    Ready, binding, counted_dial, field, holds_bytes, io_error, keep_findable, main_binding,
+    offer_frame, pair, ready, single_ending, spawn_keeper, wait_live,
 };
 
 /// Offer one message by hand, as the sender's own service would.
@@ -62,6 +62,10 @@ async fn offer_bytes(connection: &Connection, bytes: &[u8]) -> Result<Answer, St
 /// does not turn the rig's read into a failure of its own.
 const ANSWER_BYTES: usize = 256;
 
+/// How many bytes of an offer a case reads: the frame this build writes is a body at its cap
+/// plus its envelope, with room to spare.
+const OFFER_BYTES: usize = MAX_BODY_BYTES + 256;
+
 /// How long a service may take to end when the case is showing *which* path met the refusal:
 /// a round is `MESSAGE_POLL` and the service's own sweep is `SWEEP_EVERY`, so a few seconds
 /// cannot be the sweep.
@@ -75,6 +79,18 @@ const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
 /// The bytes a queue file opens with: the offset of its version byte is this length.
 const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
+
+/// The bytes an answer frame opens with.
+const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
+
+/// A queue file's header: the magic, the version, the next count and the high-water count.
+fn queue_head(next: u64, last: u64) -> Vec<u8> {
+    let mut bytes = QUEUE_MAGIC.to_vec();
+    bytes.push(1);
+    bytes.extend_from_slice(&field(0x01, &next.to_be_bytes()));
+    bytes.extend_from_slice(&field(0x02, &last.to_be_bytes()));
+    bytes
+}
 
 /// The frame with the body of its first `tag` field replaced by `with`'s answer, keeping
 /// its magic, its version and every other field as they are.
@@ -477,10 +493,7 @@ pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         const CAP: usize = MAX_MESSAGES_BYTES as usize;
         const ROOM: usize = CAP - 32;
-        let mut planted = QUEUE_MAGIC.to_vec();
-        planted.push(1);
-        planted.extend_from_slice(&field(0x01, &1u64.to_be_bytes()));
-        planted.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
+        let mut planted = queue_head(1, 0);
         // Fields this build does not know, as a newer build leaves them: a body is bounded
         // by the format's two-byte length, so several of them carry the file to the cap.
         let filler = [b'x'; 60_000];
@@ -1471,8 +1484,8 @@ pub(crate) fn a_declined_delivery_is_offered_again() -> Result<(), String> {
 /// A sender's queue can hold a message the receiver already took: a removal that met another
 /// writer leaves it, and a root restored from a backup brings it back. Offered again, it is
 /// answered `already taken` — the receiver's own record says it reached a caller — so the
-/// sender drops its copy and records nothing. A drop entry here would be a record of something
-/// that did not happen, in the one file a person reads to learn what did.
+/// sender drops its copy and writes no drop entry. A drop entry here would be a record of
+/// something that did not happen, in the one file a person reads to learn what did.
 pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1625,8 +1638,8 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
                 delivered[1].gap
             ));
         }
-        // Nothing was lost, so the sender records nothing: a drop entry here would be a record
-        // of a message that reached a caller.
+        // Nothing was lost, so the sender writes no drop entry: one here would be a record of a
+        // message that reached a caller.
         let entries = connected
             .laptop
             .audit()?
@@ -2241,6 +2254,61 @@ pub(crate) fn an_unreadable_frame_is_answered() -> Result<(), String> {
     })
 }
 
+/// An answer this build cannot read drops the message and leaves no receipt.
+///
+/// The far side is the case's own, so it can answer `unreadable` to an offer it read whole — what
+/// a receiver answers a frame it cannot read. The sender drops the message and records the
+/// refusal, and writes no receipt, because nothing took it.
+pub(crate) fn an_unreadable_answer_leaves_no_receipt() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (mut sending, _endpoint) =
+            hand_driven_sender(&sim, &beacon, b"nobody reads this").await?;
+        sending.answer(ANSWER_UNREADABLE).await?;
+        wait_for_state(
+            &sim,
+            &sending.messages.messages,
+            &sending.peer,
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if !sending
+            .messages
+            .messages
+            .receipts(&sending.peer)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err("a message whose answer this build cannot read left a receipt".to_owned());
+        }
+        let refused = sending
+            .laptop
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.act,
+                    Act::MessageRefused {
+                        id,
+                        reason: RefusedReason::Unreadable,
+                        ..
+                    } if *id == *sending.envelope.id().as_bytes()
+                )
+            })
+            .count();
+        if refused != 1 {
+            return Err(format!(
+                "the unreadable answer left {refused} unreadable-refusal entries in the log, not one"
+            ));
+        }
+        Ok(())
+    })
+}
+
 /// A peer that will not take a whole answer does not park the pair.
 ///
 /// The peer's endpoint advertises a one-byte stream window, so this machine's answer blocks
@@ -2262,7 +2330,7 @@ pub(crate) fn a_peer_that_will_not_take_the_answer_does_not_park_the_pair() -> R
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         main_messages.serve(&main_managed.connections, &laptop);
         let (_endpoint, connection) =
-            tiny_window_peer(&sim, &laptop, main.fingerprint(), main.addr()).await?;
+            raw_peer(&sim, &laptop, main.fingerprint(), main.addr(), Some(1)).await?;
         // The binding exchange owns the first stream a kept connection carries. With a
         // one-byte window it cannot finish either, so the case lets its budget pass before
         // the pair's receiving task is attached.
@@ -2349,18 +2417,20 @@ async fn offer_without_reading(
     Ok(recv)
 }
 
-/// A peer whose endpoint will not take a whole answer: a one-byte stream window, which no
-/// transport this crate builds advertises.
+/// A far side the case drives by hand: `peer`'s identity and trust, a fresh socket on the
+/// simulated link, dialing `at`. `window`, when given, is the stream window it advertises — one
+/// no transport this crate builds would, for a case about a peer that will not read.
 ///
 /// The endpoint is handed back beside the connection because dropping it closes the
 /// connection. The identity is `peer`'s, so this machine sees the pair's own peer dialing;
 /// the socket is a fresh address on the simulated link, so nothing is shared with the
 /// machine's own endpoint.
-async fn tiny_window_peer(
+async fn raw_peer(
     sim: &Sim,
     peer: &Machine,
     trusts: Fingerprint,
     at: SocketAddr,
+    window: Option<u32>,
 ) -> Result<(quinn::Endpoint, Connection), String> {
     let policy = TrustSet::default();
     policy.insert(trusts);
@@ -2374,7 +2444,9 @@ async fn tiny_window_peer(
         .map_err(|error| format!("{error:?}"))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
     let mut transport = quinn::TransportConfig::default();
-    transport.stream_receive_window(1u32.into());
+    if let Some(window) = window {
+        transport.stream_receive_window(window.into());
+    }
     config.transport_config(Arc::new(transport));
     let socket = sim.link().attach_next();
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -2390,6 +2462,95 @@ async fn tiny_window_peer(
         .await
         .map_err(|error| error.to_string())?;
     Ok((endpoint, connection))
+}
+
+/// The offer the sender's service makes next over `connection`, read and discarded: the stream
+/// its answer goes back on.
+async fn next_offer(connection: &Connection) -> Result<quinn::SendStream, String> {
+    let (send, mut recv) = connection
+        .accept_bi()
+        .await
+        .map_err(|error| error.to_string())?;
+    recv.read_to_end(OFFER_BYTES)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok(send)
+}
+
+/// The status byte of `taken`: the answer a receiver gives a frame it read and kept.
+const ANSWER_TAKEN: u8 = 1;
+/// The status byte of `unreadable`: the answer a receiver gives a frame it could not read.
+const ANSWER_UNREADABLE: u8 = 4;
+
+/// One answer's bytes, as a receiver that answered `status` writes them.
+fn answer_bytes(status: u8) -> Vec<u8> {
+    let mut bytes = ANSWER_MAGIC.to_vec();
+    bytes.push(1);
+    bytes.extend_from_slice(&field(0x01, &[status]));
+    bytes
+}
+
+/// A laptop serving one queued message to a far side the case drives by hand: paired and bound to
+/// it, its service running, and the offer that message made waiting for its answer.
+struct HandDriven {
+    laptop: Machine,
+    managed: Managed,
+    messages: Messaging,
+    peer: Fingerprint,
+    envelope: Envelope,
+    offer: quinn::SendStream,
+}
+
+impl HandDriven {
+    /// Answer the waiting offer with `status`, as a receiver that read the frame would.
+    async fn answer(&mut self, status: u8) -> Result<(), String> {
+        self.offer
+            .write_all(&answer_bytes(status))
+            .await
+            .map_err(|error| error.to_string())?;
+        self.offer.finish().map_err(|error| error.to_string())
+    }
+}
+
+/// The pieces of [`HandDriven`], set up in the order a product sets them up.
+///
+/// The far side's endpoint is handed back beside them because dropping it closes the connection.
+async fn hand_driven_sender(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    body: &[u8],
+) -> Result<(HandDriven, quinn::Endpoint), String> {
+    let (main, laptop) = paired_machines(sim)?;
+    // The laptop's own binding names the pair: the far side is driven by hand and sends no fact,
+    // so no claim arrives to name it instead.
+    laptop
+        .rights()?
+        .bind(
+            &main.peer_id(),
+            binding("laptop-account", "laptop-instance", &label("admin")?)?,
+            NOW,
+        )
+        .map_err(|error| error.to_string())?;
+    let managed = Managed::start(sim, beacon, &laptop, &laptop.records())?;
+    let messages = Messaging::open(sim, &laptop, Arc::new(NoFloor))?;
+    messages.serve(&managed.connections, &main);
+    let peer = main.peer_id();
+    let envelope =
+        messages::send(&messages.messages, &peer, NOW, body).map_err(|error| error.to_string())?;
+    let (endpoint, connection) =
+        raw_peer(sim, &main, laptop.fingerprint(), laptop.addr(), None).await?;
+    let offer = within(sim, Duration::from_secs(120), next_offer(&connection)).await??;
+    Ok((
+        HandDriven {
+            laptop,
+            managed,
+            messages,
+            peer,
+            envelope,
+            offer,
+        },
+        endpoint,
+    ))
 }
 
 /// Another writer holding a queue is not a fault, and does not make the service spin.
@@ -2440,10 +2601,16 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
                 pending.len()
             ));
         }
+        // The writer holds the queue for three more seconds, so the take can only land on a round
+        // whose clock is past the first answer's arrival.
+        sim.clock().advance(Duration::from_secs(3)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
         held.unlock().map_err(io_error)?;
         // The writer let go: the next round removes the message, and the caller still has it
         // once.
-        sim.clock().advance(Duration::from_secs(3)).await;
+        sim.clock().advance(Duration::from_secs(1)).await;
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
@@ -2462,6 +2629,26 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             return Err(format!(
                 "the caller was handed the message {} times, not once",
                 connected.main_messages.collected.len()
+            ));
+        }
+        // The receipt is stamped at the round that could write it, later than the first answer's
+        // arrival (NOW+5), which the queue it could not write turned away.
+        let receipts = connected
+            .laptop_messages
+            .messages
+            .receipts(&connected.main.peer_id())
+            .map_err(|error| error.to_string())?;
+        if receipts.len() != 1 {
+            return Err(format!(
+                "a take that waited for another writer left {} receipts, not one",
+                receipts.len()
+            ));
+        }
+        let late = NOW.plus(Duration::from_secs(8));
+        if receipts[0].recorded_at() < late {
+            return Err(format!(
+                "the receipt is stamped {}, before the retry that could write it ({late})",
+                receipts[0].recorded_at()
             ));
         }
         // The second half: the receiver refuses, and the queue is held again. The refusal is
@@ -3437,7 +3624,7 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
 /// window.
 pub(crate) fn a_message_throttle_from_the_wire_is_bounded() -> Result<(), String> {
     for (named, want) in [(0u32, MIN_THROTTLE_WAIT), (u32::MAX, MESSAGE_WINDOW)] {
-        let mut bytes = b"mahbot-peer-answer".to_vec();
+        let mut bytes = ANSWER_MAGIC.to_vec();
         bytes.push(1);
         bytes.extend_from_slice(&field(0x01, &[3]));
         bytes.extend_from_slice(&field(0x02, &named.to_be_bytes()));
@@ -4332,126 +4519,65 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
 
 /// A message file's unknown fields are kept and written back, and bytes that are not a
 /// message file are refused rather than believed.
+///
+/// One level per round: the queue's own fields, and one nested inside a queued message, a taken
+/// identifier and a receipt. Each round publishes a file a newer build grew and makes this build
+/// rewrite it by queueing one more message.
 pub(crate) fn a_message_file_is_additive_and_refuses_garbage() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        messages::send(&messaging.messages, &main.peer_id(), NOW, b"the first")
+        let peer = main.peer_id();
+        messages::send(&messaging.messages, &peer, NOW, b"the first")
             .map_err(|error| error.to_string())?;
-        let mut bytes = laptop
-            .storage()
-            .read_message(&main.peer_id())
-            .map_err(io_error)?;
-        // One field of a newer build: tag, length, body, after everything this build
-        // knows.
+        let mut bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
+        // One field of a newer build: tag, length, body, after everything this build knows.
         let top = field(0x7f, b"kept-by-a-newer-build");
         bytes.extend_from_slice(&top);
-        laptop
-            .storage()
-            .write_message(&main.peer_id(), &bytes)
-            .map_err(io_error)?;
-        // A second message forces the whole file to be rewritten.
-        messages::send(&messaging.messages, &main.peer_id(), NOW, b"the second")
-            .map_err(|error| error.to_string())?;
-        let rewritten = laptop
-            .storage()
-            .read_message(&main.peer_id())
-            .map_err(io_error)?;
-        if !holds_bytes(&rewritten, &top) {
-            return Err(
-                "the rewrite dropped a field this build does not know, so the format is not \
-                 additive"
-                    .to_owned(),
-            );
-        }
-        let pending = messaging
-            .messages
-            .pending(&main.peer_id())
-            .map_err(|error| error.to_string())?;
-        if pending.len() != 2 {
-            return Err(format!(
-                "the rewritten queue holds {} messages, not two",
-                pending.len()
-            ));
-        }
-        // A field of a newer build nested inside the queue's own `0x03`: a build that grew
-        // one queued message's body appends there, and the rewrite must keep it too.
+        let rewritten = rewrite_keeps(&laptop, &messaging, &peer, &bytes, &top, b"the second", 2)?;
+        // A field of a newer build nested inside the queue's own `0x03`: a build that grew one
+        // queued message's body appends there, and the rewrite must keep it too.
         let inner = field(0x7e, b"nested-by-a-newer-build");
         let grown = rewrite(&rewritten, QUEUE_MAGIC.len() + 1, 0x03, |body| {
             let mut grown = body.to_vec();
             grown.extend_from_slice(&inner);
             grown
         })?;
-        laptop
-            .storage()
-            .write_message(&main.peer_id(), &grown)
-            .map_err(io_error)?;
-        messages::send(&messaging.messages, &main.peer_id(), NOW, b"the third")
-            .map_err(|error| error.to_string())?;
-        let rewritten = laptop
-            .storage()
-            .read_message(&main.peer_id())
-            .map_err(io_error)?;
-        if !holds_bytes(&rewritten, &inner) {
-            return Err(
-                "the rewrite dropped a field nested inside a queued message, so the format is \
-                 not additive below the top"
-                    .to_owned(),
-            );
-        }
-        let pending = messaging
-            .messages
-            .pending(&main.peer_id())
-            .map_err(|error| error.to_string())?;
-        if pending.len() != 3 {
-            return Err(format!(
-                "the rewritten queue holds {} messages, not three",
-                pending.len()
-            ));
-        }
-        // A field of a newer build nested inside a taken identifier: the module's "at every
-        // level" claim covers that level, and a queue file is a file — no delivery is needed to
-        // put an entry there.
+        let rewritten = rewrite_keeps(&laptop, &messaging, &peer, &grown, &inner, b"the third", 3)?;
+        // The same inside a taken identifier and inside a receipt: the module's "at every level"
+        // claim covers those too, and a queue file is a file — no delivery is needed to put an
+        // entry there.
         let inside = field(0x7d, b"nested-in-a-taken-identifier");
-        let mut taken = field(0x01, &[0x11; 16]);
-        taken.extend_from_slice(&field(0x03, &NOW.unix_seconds().to_be_bytes()));
-        taken.extend_from_slice(&inside);
         let mut with_taken = rewritten.clone();
-        with_taken.extend_from_slice(&field(0x04, &taken));
-        laptop
-            .storage()
-            .write_message(&main.peer_id(), &with_taken)
-            .map_err(io_error)?;
-        messages::send(&messaging.messages, &main.peer_id(), NOW, b"the fourth")
-            .map_err(|error| error.to_string())?;
-        let rewritten = laptop
-            .storage()
-            .read_message(&main.peer_id())
-            .map_err(io_error)?;
-        if !holds_bytes(&rewritten, &inside) {
-            return Err(
-                "the rewrite dropped a field nested inside a taken identifier, so the format is \
-                 not additive below the top"
-                    .to_owned(),
-            );
-        }
-        let pending = messaging
-            .messages
-            .pending(&main.peer_id())
-            .map_err(|error| error.to_string())?;
-        if pending.len() != 4 {
-            return Err(format!(
-                "the rewritten queue holds {} messages, not four",
-                pending.len()
-            ));
-        }
+        with_taken.extend_from_slice(&entry_field(0x04, &[0x11; 16], NOW, &inside));
+        let rewritten = rewrite_keeps(
+            &laptop,
+            &messaging,
+            &peer,
+            &with_taken,
+            &inside,
+            b"the fourth",
+            4,
+        )?;
+        let in_receipt = field(0x7c, b"nested-in-a-receipt");
+        let mut with_receipt = rewritten.clone();
+        with_receipt.extend_from_slice(&entry_field(0x05, &[0x22; 16], NOW, &in_receipt));
+        rewrite_keeps(
+            &laptop,
+            &messaging,
+            &peer,
+            &with_receipt,
+            &in_receipt,
+            b"the fifth",
+            5,
+        )?;
         // Bytes that are not a queue are refused, not read as an empty one.
         laptop
             .storage()
-            .write_message(&main.peer_id(), b"not a queue")
+            .write_message(&peer, b"not a queue")
             .map_err(io_error)?;
-        match messaging.messages.pending(&main.peer_id()) {
+        match messaging.messages.pending(&peer) {
             Err(MessageError::Malformed { .. }) => Ok(()),
             Err(error) => Err(format!(
                 "bytes that are not a queue were refused as `{error}`"
@@ -4461,5 +4587,750 @@ pub(crate) fn a_message_file_is_additive_and_refuses_garbage() -> Result<(), Str
                 pending.len()
             )),
         }
+    })
+}
+
+/// Publish `grown` as `peer`'s queue, make the layer rewrite it by queueing one more message, and
+/// answer the rewritten file once `kept` — the bytes a newer build wrote — came through it.
+///
+/// `holds` is how many messages the rewritten queue must have.
+fn rewrite_keeps(
+    laptop: &Machine,
+    messaging: &Messaging,
+    peer: &Fingerprint,
+    grown: &[u8],
+    kept: &[u8],
+    body: &[u8],
+    holds: usize,
+) -> Result<Vec<u8>, String> {
+    laptop
+        .storage()
+        .write_message(peer, grown)
+        .map_err(io_error)?;
+    messages::send(&messaging.messages, peer, NOW, body).map_err(|error| error.to_string())?;
+    let rewritten = laptop.storage().read_message(peer).map_err(io_error)?;
+    if !holds_bytes(&rewritten, kept) {
+        return Err(format!(
+            "the rewrite dropped a field a newer build wrote (tag {:#04x}), so the format is not \
+             additive",
+            kept.first().copied().unwrap_or_default()
+        ));
+    }
+    let pending = messaging
+        .messages
+        .pending(peer)
+        .map_err(|error| error.to_string())?;
+    if pending.len() != holds {
+        return Err(format!(
+            "the rewritten queue holds {} messages, not {holds}",
+            pending.len()
+        ));
+    }
+    Ok(rewritten)
+}
+
+// ---------------------------------------------------------------------------
+// The receipt
+// ---------------------------------------------------------------------------
+
+/// Both message layers serving over one ready pair, with the far side's identifier.
+async fn serving(sim: &Sim, beacon: &TestBeacon) -> Result<(Ready, Fingerprint), String> {
+    let connected = ready(sim, beacon, false, Arc::new(NoFloor)).await?;
+    connected
+        .laptop_messages
+        .serve(&connected.laptop_managed.connections, &connected.main);
+    connected
+        .main_messages
+        .serve(&connected.main_managed.connections, &connected.laptop);
+    let peer = connected.main.peer_id();
+    Ok((connected, peer))
+}
+
+/// Send one message and wait until the receiver's caller has it and the sender's queue is empty.
+async fn send_and_settle(
+    sim: &Sim,
+    connected: &Ready,
+    peer: &Fingerprint,
+    body: &[u8],
+    delivered: usize,
+) -> Result<Envelope, String> {
+    let envelope = messages::send(&connected.laptop_messages.messages, peer, NOW, body)
+        .map_err(|error| error.to_string())?;
+    wait_for(
+        sim,
+        &connected.main_messages.collected,
+        delivered,
+        Duration::from_secs(60),
+    )
+    .await?;
+    wait_for_state(
+        sim,
+        &connected.laptop_messages.messages,
+        peer,
+        |state| *state == QueueState::Empty,
+        Duration::from_secs(60),
+    )
+    .await?;
+    Ok(envelope)
+}
+
+/// One queued message as the queue file holds it.
+fn queued_field(
+    id: &[u8; 16],
+    count: u64,
+    composed_at: Timestamp,
+    queued_at: Timestamp,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut queued = field(0x01, id);
+    queued.extend_from_slice(&field(0x02, &count.to_be_bytes()));
+    queued.extend_from_slice(&field(0x03, &composed_at.unix_seconds().to_be_bytes()));
+    queued.extend_from_slice(&field(0x04, &queued_at.unix_seconds().to_be_bytes()));
+    queued.extend_from_slice(&field(0x05, body));
+    field(0x03, &queued)
+}
+
+/// One taken identifier (`0x04`) or receipt (`0x05`) as the queue file holds it: the same record
+/// under the tag that says which it is.
+/// One taken identifier's or receipt's outer field, with `unknown` — a newer build's fields — at
+/// the end of its body.
+fn entry_field(tag: u8, id: &[u8; 16], at: Timestamp, unknown: &[u8]) -> Vec<u8> {
+    let mut entry = field(0x01, id);
+    entry.extend_from_slice(&field(0x03, &at.unix_seconds().to_be_bytes()));
+    entry.extend_from_slice(unknown);
+    field(tag, &entry)
+}
+
+/// A receipt is written when the far side takes the message: its identifier, and the moment this
+/// machine recorded the take, in the same write that takes the message off the queue. The log
+/// gains nothing, and a message nobody has answered has no receipt.
+pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (connected, peer) = serving(&sim, &beacon).await?;
+        let log = connected.laptop.audit()?;
+        let before = log.entries().map_err(|error| error.to_string())?.len();
+        let envelope = messages::send(&connected.laptop_messages.messages, &peer, NOW, b"taken")
+            .map_err(|error| error.to_string())?;
+        // A message nobody has answered is the queue's, and no receipt names it.
+        if !connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err("a message that was never answered left a receipt".to_owned());
+        }
+        wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        // Delivery is observed on the receiver; the receipt is written by the sender's own
+        // settle, a scheduler turn later, so the queue's emptiness is what says it landed.
+        wait_for_state(
+            &sim,
+            &connected.laptop_messages.messages,
+            &peer,
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(60),
+        )
+        .await?;
+        let receipts = connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        let [receipt] = <[_; 1]>::try_from(receipts).map_err(|receipts: Vec<_>| {
+            format!("the take left {} receipts, not one", receipts.len())
+        })?;
+        if receipt.id() != envelope.id() {
+            return Err(
+                "the receipt names another identifier than the message was sent under".to_owned(),
+            );
+        }
+        if receipt.recorded_at() < NOW {
+            return Err(format!(
+                "the receipt's moment {} is before the message was composed",
+                receipt.recorded_at()
+            ));
+        }
+        let after = log.entries().map_err(|error| error.to_string())?.len();
+        if after != before {
+            return Err(format!(
+                "the take added {} entries to the log, which is the queue's record and not the \
+                 log's",
+                after - before
+            ));
+        }
+        if connected.main_messages.collected.len() != 1 {
+            return Err("the receiver's caller was not handed the message exactly once".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A message the far side refused, one dropped at the end of its life, and one never answered
+/// leave no receipt: only a take writes one.
+///
+/// An answer this build cannot read takes the same path as a refusal, and has its own case
+/// ([`an_unreadable_answer_leaves_no_receipt`]).
+pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        let peer = connected.main.peer_id();
+        // The receiver's right is withdrawn, so its decision refuses and the sender drops the
+        // message; a refusal is not a take.
+        connected
+            .main
+            .rights()?
+            .withdraw(
+                &pair(&connected.laptop, &label("admin")?),
+                Capability::WRITE,
+                person("owner")?,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            NOW,
+            b"refused, not taken",
+        )
+        .map_err(|error| error.to_string())?;
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        wait_for_state(
+            &sim,
+            &connected.laptop_messages.messages,
+            &peer,
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(120),
+        )
+        .await?;
+        if !connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err("a message the far side refused left a receipt".to_owned());
+        }
+        // A message nobody answered before its retention ran out is dropped, and a drop is not
+        // a take either.
+        let (main, laptop) = paired_machines(&sim)?;
+        let idle = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        messages::send(&idle.messages, &main.peer_id(), NOW, b"never answered")
+            .map_err(|error| error.to_string())?;
+        idle.moment
+            .shift(MESSAGE_RETENTION + Duration::from_secs(1));
+        let sweep = idle.messages.sweep().map_err(|error| error.to_string())?;
+        if sweep.expired != 1 {
+            return Err(format!(
+                "the sweep dropped {} expired messages, not the one that waited out its \
+                 retention",
+                sweep.expired
+            ));
+        }
+        if !idle
+            .messages
+            .receipts(&main.peer_id())
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err("a message dropped at the end of its life left a receipt".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A take for a message this machine no longer holds writes nothing.
+///
+/// The offer is in flight when another writer publishes the queue without the message — the drop
+/// a second process's sweep records — and the answer still arrives `taken`. The receipt belongs to
+/// the removal, and this round removed nothing.
+pub(crate) fn a_take_for_a_message_already_gone_leaves_no_receipt() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (mut sending, _endpoint) =
+            hand_driven_sender(&sim, &beacon, b"gone before the answer").await?;
+        // The queue another writer publishes without the message: one message was minted, so the
+        // next count is one past it and nothing has been delivered.
+        sending
+            .laptop
+            .storage()
+            .write_message(&sending.peer, &queue_head(sending.envelope.count() + 1, 0))
+            .map_err(io_error)?;
+        sending.answer(ANSWER_TAKEN).await?;
+        // The round applied its take once the connection counted it: the count is taken before the
+        // queue is written, so a receipt this case must not find would be there by now.
+        let applied = sim
+            .clock()
+            .advance_until(Duration::from_secs(60), Duration::from_secs(1), || {
+                sending
+                    .managed
+                    .connections
+                    .traffic(&sending.peer)
+                    .is_some_and(|traffic| traffic.taken() == 1)
+            })
+            .await;
+        if !applied {
+            return Err("the take answer never reached the sender's round".to_owned());
+        }
+        if !sending
+            .messages
+            .messages
+            .receipts(&sending.peer)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err("a take for a message the queue no longer held left a receipt".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A receipt survives a restart over the same root: it is the queue file's, not the layer's.
+pub(crate) fn a_receipt_survives_a_restart() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (connected, peer) = serving(&sim, &beacon).await?;
+        send_and_settle(&sim, &connected, &peer, b"taken once", 1).await?;
+        let before = connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if before.len() != 1 {
+            return Err(format!(
+                "the take left {} receipts, not the one the restart is about",
+                before.len()
+            ));
+        }
+        // The restart: the layer that recorded the take goes, and a fresh one reads the root.
+        connected.laptop_messages.stop();
+        let restarted = Messaging::open(&sim, &connected.laptop, Arc::new(NoFloor))?;
+        let after = restarted
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if after != before {
+            return Err(format!(
+                "a restarted layer read {after:?}, not the receipts the take left: {before:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// An identifier that already has a receipt keeps it: a repeated `already taken` changes nothing,
+/// however much later it arrives.
+pub(crate) fn an_already_taken_answer_keeps_the_receipt_it_wrote() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (connected, peer) = serving(&sim, &beacon).await?;
+        let envelope = send_and_settle(&sim, &connected, &peer, b"taken", 1).await?;
+        let before = connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if before.len() != 1 {
+            return Err(format!(
+                "the first take left {} receipts, not the one the repeat is about",
+                before.len()
+            ));
+        }
+        // The sender's queue is put back to the state a restored copy would have: the same
+        // message under the identifier whose receipt exists. The far side answers `already
+        // taken`, and a moment later than the first would show if the receipt moved.
+        sim.clock().advance(Duration::from_secs(30)).await;
+        let mut bytes = connected
+            .laptop
+            .storage()
+            .read_message(&peer)
+            .map_err(io_error)?;
+        bytes.extend_from_slice(&queued_field(
+            envelope.id().as_bytes(),
+            envelope.count(),
+            envelope.composed_at(),
+            NOW,
+            b"taken",
+        ));
+        connected
+            .laptop
+            .storage()
+            .write_message(&peer, &bytes)
+            .map_err(io_error)?;
+        wait_for_state(
+            &sim,
+            &connected.laptop_messages.messages,
+            &peer,
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(120),
+        )
+        .await?;
+        let after = connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if after != before {
+            return Err(format!(
+                "a repeated already-taken answer moved the receipt: {after:?}, not {before:?}"
+            ));
+        }
+        // A refusal would have dropped the message and left its entry in the log; `already
+        // taken` does neither, so an unchanged receipt and a clean log prove the answer's class
+        // as well as its moment.
+        let refused = connected
+            .laptop
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.act,
+                    Act::MessageRefused { id, .. } if *id == *envelope.id().as_bytes()
+                )
+            })
+            .count();
+        if refused != 0 {
+            return Err(format!(
+                "a repeated already-taken answer left {refused} refusal entries in the log"
+            ));
+        }
+        if connected.main_messages.collected.len() != 1 {
+            return Err(
+                "the caller was handed a message whose identifier it had already taken".to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// A receipt is kept for the taken identifiers' seven days and no longer, and a withdrawn peer's
+/// receipts are bounded too: its conversation is the one a product still reads.
+pub(crate) fn a_receipt_ages_out_after_the_taken_week_even_when_withdrawn() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (connected, peer) = serving(&sim, &beacon).await?;
+        send_and_settle(&sim, &connected, &peer, b"taken", 1).await?;
+        connected
+            .laptop
+            .rights()?
+            .withdraw_trust(&peer, person("owner")?, NOW)
+            .map_err(|error| error.to_string())?;
+        connected.laptop_messages.moment.shift(
+            TAKEN_RETENTION
+                .checked_sub(Duration::from_hours(1))
+                .ok_or("the taken retention is shorter than an hour")?,
+        );
+        connected
+            .laptop_messages
+            .messages
+            .sweep()
+            .map_err(|error| error.to_string())?;
+        let receipts = connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if receipts.len() != 1 {
+            return Err(format!(
+                "a withdrawn peer's receipt an hour short of the week was {} entries, not one",
+                receipts.len()
+            ));
+        }
+        connected
+            .laptop_messages
+            .moment
+            .shift(Duration::from_hours(2));
+        connected
+            .laptop_messages
+            .messages
+            .sweep()
+            .map_err(|error| error.to_string())?;
+        if !connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err(
+                "a withdrawn peer's receipt outlived the taken identifiers' week".to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// The worst a queue this build writes — every message at its body cap, every taken identifier
+/// and every receipt — fits the file's cap with room to spare, and a publish of it reads back
+/// whole.
+pub(crate) fn a_queue_at_its_worst_case_fits_its_cap() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.peer_id();
+        // Every count but the last, and both memories at their bound: the last message is
+        // queued through the layer, so the publish the case measures is this build's own
+        // encoder at the worst case and not a file the case wrote.
+        let mut bytes = queue_head(MAX_QUEUE as u64, MAX_QUEUE as u64 - 1);
+        let body = vec![0x5a; MAX_BODY_BYTES];
+        for count in 1..MAX_QUEUE as u64 {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&count.to_be_bytes());
+            bytes.extend_from_slice(&queued_field(&id, count, NOW, NOW, &body));
+        }
+        for index in 0..MAX_RECEIPTS as u64 * 2 {
+            let mut id = [0u8; 16];
+            id[8..].copy_from_slice(&index.to_be_bytes());
+            if index < MAX_RECEIPTS as u64 {
+                bytes.extend_from_slice(&entry_field(0x04, &id, NOW, &[]));
+            } else {
+                bytes.extend_from_slice(&entry_field(0x05, &id, NOW, &[]));
+            }
+        }
+        laptop
+            .storage()
+            .write_message(&peer, &bytes)
+            .map_err(io_error)?;
+        messages::send(&messaging.messages, &peer, NOW, &body)
+            .map_err(|error| error.to_string())?;
+        let written = laptop.storage().read_message(&peer).map_err(io_error)?;
+        if written.len() as u64 > MAX_MESSAGES_BYTES {
+            return Err(format!(
+                "a queue at its worst case is {} bytes, past its {MAX_MESSAGES_BYTES}-byte cap",
+                written.len()
+            ));
+        }
+        let pending = messaging
+            .messages
+            .pending(&peer)
+            .map_err(|error| error.to_string())?;
+        let receipts = messaging
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if pending.len() != MAX_QUEUE || receipts.len() != MAX_RECEIPTS {
+            return Err(format!(
+                "a queue at its worst case read back {} messages and {} receipts, not {MAX_QUEUE} \
+                 and {MAX_RECEIPTS}",
+                pending.len(),
+                receipts.len()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The receipt list keeps the newest [`MAX_RECEIPTS`] and forgets the oldest beyond them.
+pub(crate) fn a_receipt_list_keeps_the_newest_2048() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.peer_id();
+        let mut bytes = queue_head(1, 0);
+        for index in 0..MAX_RECEIPTS as u64 + 1 {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&index.to_be_bytes());
+            bytes.extend_from_slice(&entry_field(0x05, &id, NOW, &[]));
+        }
+        laptop
+            .storage()
+            .write_message(&peer, &bytes)
+            .map_err(io_error)?;
+        messaging
+            .messages
+            .sweep()
+            .map_err(|error| error.to_string())?;
+        let receipts = messaging
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if receipts.len() != MAX_RECEIPTS {
+            return Err(format!(
+                "a queue holding {} receipts kept {} of them, not the newest {MAX_RECEIPTS}",
+                MAX_RECEIPTS + 1,
+                receipts.len()
+            ));
+        }
+        let mut oldest = [0u8; 16];
+        oldest[..8].copy_from_slice(&1u64.to_be_bytes());
+        if receipts.first().map(|receipt| *receipt.id().as_bytes()) != Some(oldest) {
+            return Err("the count bound did not forget the oldest receipt first".to_owned());
+        }
+        let mut newest = [0u8; 16];
+        newest[..8].copy_from_slice(&(MAX_RECEIPTS as u64).to_be_bytes());
+        if receipts.last().map(|receipt| *receipt.id().as_bytes()) != Some(newest) {
+            return Err("the count bound did not keep the newest receipt".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A receipt never pushes the queue file over its cap: when there is no room, the oldest
+/// receipts go first, so a full list never costs a message or ends the pair's service.
+pub(crate) fn a_full_receipt_list_sheds_the_oldest_rather_than_passing_the_cap()
+-> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.peer_id();
+        let mut bytes = queue_head(1, 0);
+        for index in 0..MAX_RECEIPTS as u64 {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&index.to_be_bytes());
+            bytes.extend_from_slice(&entry_field(0x05, &id, NOW, &[]));
+        }
+        // A newer build's field, sized so the file sits just under its cap: the message this
+        // case queues would pass it.
+        let target = MAX_MESSAGES_BYTES as usize - 1;
+        while target - bytes.len() >= 3 {
+            let length = (target - bytes.len() - 3).min(u16::MAX as usize);
+            bytes.extend_from_slice(&field(0x7f, &vec![0xa5; length]));
+        }
+        laptop
+            .storage()
+            .write_message(&peer, &bytes)
+            .map_err(io_error)?;
+        messages::send(&messaging.messages, &peer, NOW, b"shed")
+            .map_err(|error| error.to_string())?;
+        let pending = messaging
+            .messages
+            .pending(&peer)
+            .map_err(|error| error.to_string())?;
+        if pending.len() != 1 {
+            return Err(format!(
+                "a queue at its cap refused the message rather than shedding receipts: {} \
+                 messages were queued",
+                pending.len()
+            ));
+        }
+        let receipts = messaging
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if receipts.len() >= MAX_RECEIPTS {
+            return Err(format!(
+                "the publish kept all {} receipts and still fit, so this case sheds nothing",
+                receipts.len()
+            ));
+        }
+        let mut newest = [0u8; 16];
+        newest[..8].copy_from_slice(&(MAX_RECEIPTS as u64 - 1).to_be_bytes());
+        if receipts.last().map(|receipt| *receipt.id().as_bytes()) != Some(newest) {
+            return Err("the shed took the newest receipt instead of the oldest".to_owned());
+        }
+        let written = laptop.storage().read_message(&peer).map_err(io_error)?;
+        if written.len() as u64 > MAX_MESSAGES_BYTES {
+            return Err(format!(
+                "the publish left a {}-byte queue, past its {MAX_MESSAGES_BYTES}-byte cap",
+                written.len()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The receipts are read by peer: newest last, empty for a peer with no queue, the queue's own
+/// refusal for a file that is not one, and readable for a withdrawn peer with no runner.
+pub(crate) fn receipts_are_read_by_peer_newest_last() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (connected, peer) = serving(&sim, &beacon).await?;
+        let mut sent = Vec::new();
+        for body in [b"first".as_slice(), b"second".as_slice()] {
+            sent.push(send_and_settle(&sim, &connected, &peer, body, sent.len() + 1).await?);
+        }
+        let receipts = connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        let ids: Vec<_> = receipts.iter().map(|receipt| receipt.id()).collect();
+        if ids != sent.iter().map(Envelope::id).collect::<Vec<_>>() {
+            return Err(format!(
+                "the receipts name {ids:?}, not the two messages in the order they were sent"
+            ));
+        }
+        if receipts[0].recorded_at() > receipts[1].recorded_at() {
+            return Err("the receipts are not newest last".to_owned());
+        }
+        // A peer this machine keeps no queue for answers an empty list, not a refusal.
+        let stranger = sim.machine().map_err(io_error)?;
+        if !connected
+            .laptop_messages
+            .messages
+            .receipts(&stranger.peer_id())
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err("a peer with no queue answered receipts".to_owned());
+        }
+        // A file that claims to be a queue and is not one is the queue's refusal.
+        connected
+            .laptop
+            .storage()
+            .write_message(&stranger.peer_id(), b"not a queue")
+            .map_err(io_error)?;
+        match connected
+            .laptop_messages
+            .messages
+            .receipts(&stranger.peer_id())
+        {
+            Err(MessageError::Malformed { .. }) => {}
+            Err(error) => {
+                return Err(format!(
+                    "bytes that are not a queue were refused as `{error}`"
+                ));
+            }
+            Ok(receipts) => {
+                return Err(format!(
+                    "bytes that are not a queue were read as {} receipts",
+                    receipts.len()
+                ));
+            }
+        }
+        // The peer's trust is withdrawn and no service runs: the receipts still read.
+        connected
+            .laptop
+            .rights()?
+            .withdraw_trust(&peer, person("owner")?, NOW)
+            .map_err(|error| error.to_string())?;
+        connected.laptop_messages.stop();
+        let after = connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?;
+        if after != receipts {
+            return Err(format!(
+                "a withdrawn peer's receipts read {after:?}, not {receipts:?}"
+            ));
+        }
+        Ok(())
     })
 }

@@ -131,8 +131,8 @@ const _: () = {
     );
 };
 
-/// How often a service sweeps the durable state it serves: the message queue's retention and
-/// taken identifiers, and the action memory's compaction.
+/// How often a service sweeps the durable state it serves: the message queue's retention, its
+/// taken identifiers and its receipts, and the action memory's compaction.
 pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 pub use access::{
@@ -150,8 +150,9 @@ pub use audit::{
 };
 pub use messages::{
     Answer, Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
-    MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, Message,
-    MessageError, MessageMalformed, Messages, QueueState, Sweep, TAKEN_RETENTION,
+    MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MAX_RECEIPTS, MESSAGE_BUDGET, MESSAGE_RETENTION,
+    MESSAGE_WINDOW, Message, MessageError, MessageMalformed, Messages, QueueState, Receipt, Sweep,
+    TAKEN_RETENTION,
 };
 pub use moment::Moment;
 pub use pair::{COMPARISON_SYMBOLS, Comparison, Opening, Outcome, PairError, Person, Role};
