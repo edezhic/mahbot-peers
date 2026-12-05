@@ -16,9 +16,10 @@
 //! # The coordination payload
 //!
 //! A candidate list travels as a signed, opaque introduction payload — the beacon relays it
-//! without acting on it, and it carries the same signature every introduction does, over both ids
-//! and the payload, so the list is authenticated as coming from the peer. It is signed and not
-//! encrypted: the beacon can read it, and that exposure is named where the payload is sent.
+//! without acting on it, and it carries the same signature every introduction does, over the
+//! sender's public key, the addressee's name and the payload, so the list is authenticated as
+//! coming from the peer. It is signed and not encrypted: the beacon can read it, and that
+//! exposure is named where the payload is sent.
 //!
 //! The payload opens with a magic of its own, so a payload that is not a candidate list cannot
 //! be taken for one: [`classify`] answers [`Payload::Coordination`] only when the magic, the

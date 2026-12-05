@@ -9,7 +9,8 @@ use std::time::Duration;
 
 use mahbot_beacon::core::REGISTRATION_TTL;
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::beacon::{BeaconError, Introduction, Request};
+use mahbot_peers::internals::beacon::{BeaconError, Request};
+use mahbot_peers::internals::identity::SIGNATURE_LEN;
 use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, PAIR_FLIGHT_TIMEOUT};
 use mahbot_peers::internals::peer::{MAX_HELD, MAX_PENDING, RECOVERY_DIALS, Registration};
 
@@ -20,7 +21,7 @@ use crate::raw::RawClient;
 use crate::sim::{Sim, within};
 
 use super::peer::{Pairing, Shown, now, pair_together, pair_with_delay, paired};
-use super::support::{Woken, io_error, keep_findable, poll_once};
+use super::support::{Woken, io_error, keep_findable, poll_once, signed_introduction};
 
 /// Push one opaque introduction from `sender` to `target` over `beacon`.
 async fn push(
@@ -36,7 +37,7 @@ async fn push(
             .connect()
             .await
             .map_err(|error| error.to_string())?
-            .introduce(target.peer_id(), payload)
+            .introduce(target.fingerprint(), payload)
             .await
             .map_err(|error| error.to_string())
     })
@@ -52,8 +53,13 @@ pub(super) async fn push_opening(
     sender: &Machine,
     target: &Machine,
 ) -> Result<Vec<u8>, String> {
-    let (_, opening) = Ceremony::initiate(sender.peer_id(), target.fingerprint(), None, false)
-        .map_err(|error| error.to_string())?;
+    let (_, opening) = Ceremony::initiate(
+        sender.identity.public_key(),
+        target.fingerprint(),
+        None,
+        false,
+    )
+    .map_err(|error| error.to_string())?;
     push(sim, beacon, sender, target, &opening).await?;
     Ok(opening)
 }
@@ -61,19 +67,28 @@ pub(super) async fn push_opening(
 /// The confirmation a ceremony's second side sends in one attempt, once it has seen the reveal.
 /// It is a real ceremony payload, so a case that pushes it is pushing what a peer would.
 fn confirmation(sender: &Machine, target: &Machine) -> Result<Vec<u8>, String> {
-    let (mut initiator, opening) =
-        Ceremony::initiate(sender.peer_id(), target.fingerprint(), None, false)
+    let (mut initiator, opening) = Ceremony::initiate(
+        sender.identity.public_key(),
+        target.fingerprint(),
+        None,
+        false,
+    )
+    .map_err(|error| error.to_string())?;
+    let opening = signed_introduction(sender, target, opening)?;
+    let (mut responder, answer) =
+        Ceremony::respond(target.identity.public_key(), &opening, None, false)
             .map_err(|error| error.to_string())?;
-    let introduction = Introduction::signed(&sender.identity, target.peer_id(), opening)
-        .map_err(|error| error.to_string())?;
-    let (mut responder, answer) = Ceremony::respond(target.peer_id(), &introduction, None, false)
-        .map_err(|error| error.to_string())?;
-    let answer = answer.send.ok_or("the responder sent no answer")?;
+    let answer = signed_introduction(
+        target,
+        sender,
+        answer.send.ok_or("the responder sent no answer")?,
+    )?;
     let reveal = initiator
         .receive(&answer)
         .map_err(|error| error.to_string())?
         .send
         .ok_or("the initiator revealed nothing")?;
+    let reveal = signed_introduction(sender, target, reveal)?;
     responder
         .receive(&reveal)
         .map_err(|error| error.to_string())?;
@@ -89,20 +104,30 @@ fn confirmation(sender: &Machine, target: &Machine) -> Result<Vec<u8>, String> {
 /// reveal, and its confirmation. The responder's side is built and never delivered anything, so a
 /// case that pushes these is pushing exactly what a peer in that position would.
 fn initiator_flights(sender: &Machine, target: &Machine) -> Result<Vec<Vec<u8>>, String> {
-    let (mut initiator, opening) =
-        Ceremony::initiate(sender.peer_id(), target.fingerprint(), None, false)
+    let (mut initiator, opening) = Ceremony::initiate(
+        sender.identity.public_key(),
+        target.fingerprint(),
+        None,
+        false,
+    )
+    .map_err(|error| error.to_string())?;
+    let introduction = signed_introduction(sender, target, opening.clone())?;
+    let (mut responder, answer) =
+        Ceremony::respond(target.identity.public_key(), &introduction, None, false)
             .map_err(|error| error.to_string())?;
-    let introduction = Introduction::signed(&sender.identity, target.peer_id(), opening.clone())
-        .map_err(|error| error.to_string())?;
-    let (mut responder, answer) = Ceremony::respond(target.peer_id(), &introduction, None, false)
-        .map_err(|error| error.to_string())?;
+    let answer = signed_introduction(
+        target,
+        sender,
+        answer.send.ok_or("the responder sent no answer")?,
+    )?;
     let reveal = initiator
-        .receive(&answer.send.ok_or("the responder sent no answer")?)
+        .receive(&answer)
         .map_err(|error| error.to_string())?
         .send
         .ok_or("the initiator revealed nothing")?;
+    let to_responder = signed_introduction(sender, target, reveal.clone())?;
     responder
-        .receive(&reveal)
+        .receive(&to_responder)
         .map_err(|error| error.to_string())?;
     let confirmation = initiator
         .confirm(true)
@@ -132,8 +157,8 @@ pub(crate) fn a_ceremony_leaves_the_registration_where_it_was() -> Result<(), St
         let watcher = sim.machine().map_err(io_error)?;
         let watcher_presence = keep_findable(&sim, &beacon, &watcher).await?;
         for (peer, address) in [
-            (left.peer_id(), left.addr()),
-            (right.peer_id(), right.addr()),
+            (left.fingerprint(), left.addr()),
+            (right.fingerprint(), right.addr()),
         ] {
             match watcher_presence.lookup(&peer).await {
                 Ok(Some(found)) if found == address => {}
@@ -319,7 +344,7 @@ pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), 
         // The beacon's own answer about one delivery, through the presence: it says what became
         // of the payload and nothing about the peer.
         match left_presence
-            .introduce(absent.peer_id(), b"an opaque payload")
+            .introduce(absent.fingerprint(), b"an opaque payload")
             .await
         {
             Err(error) => {
@@ -348,7 +373,7 @@ pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), 
         let missed = within(
             &sim,
             Duration::from_secs(120),
-            absent_session.lookup(&absent.peer_id()),
+            absent_session.lookup(&absent.fingerprint()),
         )
         .await?
         .map_err(|error| error.to_string())?;
@@ -364,7 +389,7 @@ pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), 
         let found = within(
             &sim,
             Duration::from_secs(120),
-            absent_session.lookup(&pathless.peer_id()),
+            absent_session.lookup(&pathless.fingerprint()),
         )
         .await?
         .map_err(|error| error.to_string())?;
@@ -469,7 +494,9 @@ pub(crate) fn two_peers_pair_with_one_machine_at_once() -> Result<(), String> {
                 return Err(format!("{what} did not pair: {outcome:?}"));
             }
         }
-        if !left_store.is_paired(&first.peer_id()) || !left_store.is_paired(&second.peer_id()) {
+        if !left_store.is_paired(&first.fingerprint())
+            || !left_store.is_paired(&second.fingerprint())
+        {
             return Err("the pairing machine kept no record of both peers".to_owned());
         }
         let seen = [left_first.seen(), left_second.seen()];
@@ -504,7 +531,7 @@ pub(crate) fn a_cancelled_ceremony_takes_its_waiting_slot() -> Result<(), String
         // A ceremony that started on this machine and was dropped: it took a claim on the peer
         // and nothing arrived for it.
         {
-            let flights = left_presence.flights(right.peer_id());
+            let flights = left_presence.flights(right.fingerprint());
             if within(&sim, Duration::from_millis(200), flights.next())
                 .await
                 .is_ok()
@@ -558,7 +585,7 @@ pub(crate) fn a_hold_is_bounded_and_keeps_the_newest() -> Result<(), String> {
             push_opening(&sim, &beacon, &sender, &target).await?;
             senders.push(sender);
         }
-        let sent: Vec<PeerId> = senders.iter().map(Machine::peer_id).collect();
+        let sent: Vec<PeerId> = senders.iter().map(Machine::fingerprint).collect();
         let openings = target_presence.openings();
         let taken = within(&sim, Duration::from_secs(120), async {
             let mut taken = Vec::new();
@@ -652,7 +679,7 @@ pub(crate) fn a_claim_takes_in_the_opening_held_for_its_peer() -> Result<(), Str
         let opening = push_opening(&sim, &beacon, &sender, &target).await?;
         sim.clock().advance(Duration::from_secs(2)).await;
         // The person starts with that peer by fingerprint after the other machine did.
-        let flights = presence.flights(sender.peer_id());
+        let flights = presence.flights(sender.fingerprint());
         let Ok(first) = within(&sim, Duration::from_secs(120), flights.next()).await else {
             return Err(
                 "the claim on the peer was never handed the opening held for it".to_owned(),
@@ -696,7 +723,7 @@ pub(crate) fn a_peers_flights_reach_its_ceremony_in_the_order_they_were_sent() -
         let presence = keep_findable(&sim, &beacon, &target).await?;
         let sender = sim.machine().map_err(io_error)?;
         let sent = initiator_flights(&sender, &target)?;
-        let flights = presence.flights(sender.peer_id());
+        let flights = presence.flights(sender.fingerprint());
         for payload in &sent {
             push(&sim, &beacon, &sender, &target, payload).await?;
         }
@@ -727,13 +754,18 @@ pub(crate) fn a_peers_pending_flights_are_bounded() -> Result<(), String> {
         let target = sim.machine().map_err(io_error)?;
         let presence = keep_findable(&sim, &beacon, &target).await?;
         let sender = sim.machine().map_err(io_error)?;
-        let flights = presence.flights(sender.peer_id());
+        let flights = presence.flights(sender.fingerprint());
         // One more than the bound, each a real opening: a peer that gave up and started again.
         let sent = (0..=MAX_PENDING)
             .map(|_| {
-                Ceremony::initiate(sender.peer_id(), target.fingerprint(), None, false)
-                    .map(|(_, opening)| opening)
-                    .map_err(|error| error.to_string())
+                Ceremony::initiate(
+                    sender.identity.public_key(),
+                    target.fingerprint(),
+                    None,
+                    false,
+                )
+                .map(|(_, opening)| opening)
+                .map_err(|error| error.to_string())
             })
             .collect::<Result<Vec<_>, _>>()?;
         for payload in &sent {
@@ -811,7 +843,7 @@ pub(crate) fn a_dropped_handle_takes_its_waiting_with_it() -> Result<(), String>
         // The same for a handle on one peer: the slot goes with its last waiter, so a flight for
         // that peer afterwards wakes nobody and is not filed under a waker nobody holds.
         let other = sim.machine().map_err(io_error)?;
-        let peer = other.peer_id();
+        let peer = other.fingerprint();
         let slot_gone = Woken::default();
         {
             let claimed = presence.flights(peer);
@@ -832,7 +864,7 @@ pub(crate) fn a_dropped_handle_takes_its_waiting_with_it() -> Result<(), String>
         // the second one and would be handed over before anything was pushed.
         let third = sim.machine().map_err(io_error)?;
         let slot_stays = Woken::default();
-        let claimed = presence.flights(third.peer_id());
+        let claimed = presence.flights(third.fingerprint());
         if poll_once(claimed.next(), &slot_stays).is_ready() {
             return Err("a claim was handed a flight before anything was pushed".to_owned());
         }
@@ -858,8 +890,8 @@ pub(crate) fn a_flight_wakes_every_handle_waiting_on_the_peer() -> Result<(), St
         // and a single-waker slot is visible.
         let first = Woken::default();
         let second = Woken::default();
-        let one = presence.flights(sender.peer_id());
-        let two = presence.flights(sender.peer_id());
+        let one = presence.flights(sender.fingerprint());
+        let two = presence.flights(sender.fingerprint());
         if poll_once(one.next(), &first).is_ready() || poll_once(two.next(), &second).is_ready() {
             return Err("a claim was handed a flight before anything was pushed".to_owned());
         }
@@ -887,7 +919,7 @@ pub(crate) fn one_session_releases_every_waiting_request() -> Result<(), String>
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?.peer_id();
+        let peer = sim.machine().map_err(io_error)?.fingerprint();
         let presence = mahbot_peers::internals::peer::presence::open(beacon.client(&machine)?);
         let first = Woken::default();
         let second = Woken::default();
@@ -942,8 +974,8 @@ pub(crate) fn a_second_handle_keeps_the_flight_when_the_first_is_dropped() -> Re
         let sender = sim.machine().map_err(io_error)?;
         // The claim is reference-counted, so the first handle can go while the second keeps
         // waiting for the same peer.
-        let first = target_presence.flights(sender.peer_id());
-        let second = target_presence.flights(sender.peer_id());
+        let first = target_presence.flights(sender.fingerprint());
+        let second = target_presence.flights(sender.fingerprint());
         let opening = push_opening(&sim, &beacon, &sender, &target).await?;
         sim.clock().advance(Duration::from_secs(2)).await;
         // The first ceremony is cancelled after the flight arrived; the other still takes it.
@@ -989,7 +1021,7 @@ pub(crate) fn a_held_opening_older_than_the_flight_timeout_is_not_delivered() ->
         }
         // The slot: a ceremony claims another peer before the flight arrives, and the flight sits
         // there while the machine's person is busy.
-        let claimed = presence.flights(other.peer_id());
+        let claimed = presence.flights(other.fingerprint());
         push_opening(&sim, &beacon, &other, &target).await?;
         sim.clock().advance(Duration::from_secs(2)).await;
         sim.clock()
@@ -1026,7 +1058,7 @@ pub(crate) fn a_confirmation_is_not_held_for_a_later_ceremony() -> Result<(), St
         // than held, and a ceremony that later claims this peer is not handed it.
         push(&sim, &beacon, &sender, &target, &confirmation).await?;
         sim.clock().advance(Duration::from_secs(2)).await;
-        let claimed = presence.flights(sender.peer_id());
+        let claimed = presence.flights(sender.fingerprint());
         if within(&sim, Duration::from_millis(200), claimed.next())
             .await
             .is_ok()
@@ -1053,7 +1085,7 @@ pub(crate) fn a_request_never_dials_the_beacon() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
         let presence = keep_findable(&sim, &beacon, &machine).await?;
-        let peer = sim.machine().map_err(io_error)?.peer_id();
+        let peer = sim.machine().map_err(io_error)?.fingerprint();
         beacon.stop();
         // Let the registration loop fail its dials until the episode is used up, so nothing of its
         // own is due while the request waits.
@@ -1106,28 +1138,11 @@ pub(crate) fn a_stale_confirmation_is_not_obeyed_in_a_claimed_slot() -> Result<(
         let sender_store = sender.records();
         let target_presence = keep_findable(&sim, &beacon, &target).await?;
         let sender_presence = keep_findable(&sim, &beacon, &sender).await?;
-        // The sender's confirmation from an attempt that ended before this case's ceremony.
-        let (mut initiator, opening) =
-            Ceremony::initiate(sender.peer_id(), target.fingerprint(), None, false)
-                .map_err(|error| error.to_string())?;
-        let introduction = Introduction::signed(&sender.identity, target.peer_id(), opening)
-            .map_err(|error| error.to_string())?;
-        let (mut responder, answer) =
-            Ceremony::respond(target.peer_id(), &introduction, None, false)
-                .map_err(|error| error.to_string())?;
-        let reveal = initiator
-            .receive(&answer.send.ok_or("the responder sent no answer")?)
-            .map_err(|error| error.to_string())?
-            .send
-            .ok_or("the initiator revealed nothing")?;
-        responder
-            .receive(&reveal)
-            .map_err(|error| error.to_string())?;
-        let stale = initiator
-            .confirm(true)
-            .map_err(|error| error.to_string())?
-            .send
-            .ok_or("the initiator confirmed nothing")?;
+        // The sender's confirmation from an attempt that ended before this case's ceremony: a
+        // real one.
+        let stale = initiator_flights(&sender, &target)?
+            .pop()
+            .ok_or("the sender's ceremony sent no confirmation")?;
         // The target's person answers at once; the sender's takes long enough that the stale
         // confirmation is the first one the target's ceremony sees.
         let target_shown = Shown::accepting();
@@ -1168,7 +1183,7 @@ pub(crate) fn a_stale_confirmation_is_not_obeyed_in_a_claimed_slot() -> Result<(
                  {target_outcome:?}"
             ));
         }
-        if target_store.is_paired(&sender.peer_id()) {
+        if target_store.is_paired(&sender.fingerprint()) {
             return Err(
                 "the target wrote the pair on a confirmation from another attempt".to_owned(),
             );
@@ -1242,8 +1257,8 @@ pub(crate) fn a_refused_frame_does_not_stall_the_reader() -> Result<(), String> 
         let raw = RawClient::connect(&attacker, &beacon).await?;
         for _ in 0..5 {
             let forged = Request::Introduce {
-                to: right.peer_id(),
-                signature: [0; 64],
+                to: right.fingerprint(),
+                signature: [0; SIGNATURE_LEN],
                 payload: b"not signed by anybody".to_vec(),
             };
             raw.send(&forged.encode()).await?;

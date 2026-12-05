@@ -1369,7 +1369,7 @@ macro_rules! unix_scratch_root {
 }
 macro_rules! first_run {
     () => {
-        "(2) With no key there yet, run `target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `\"$key\"` now exists, 83 bytes, mode 0600. Stop it with Ctrl-C before the next step. "
+        "(2) With no key there yet, run `target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `\"$key\"` now exists, 1387 bytes, mode 0600. Stop it with Ctrl-C before the next step. "
     };
 }
 macro_rules! protected_list {
@@ -1438,12 +1438,12 @@ const UNIX_OWNER_HOW: &str = concat!(
 );
 
 const WINDOWS_DACL_HOW: &str = concat!(
-    "On a Windows host, in a command prompt of the account the product runs as and with the checkout's root as the working directory; the host needs a C toolchain for `ring` (the MSVC build tools with the Windows SDK, or a MinGW `x86_64-w64-mingw32-gcc`), because `ring` compiles C for its target. ",
+    "On a Windows host, in a command prompt of the account the product runs as and with the checkout's root as the working directory; the host needs a C toolchain for `aws-lc-rs` (the MSVC build tools with the Windows SDK, or a MinGW `x86_64-w64-mingw32-gcc`), because `aws-lc-rs` compiles its C for the target. `aws-lc-sys` builds with that compiler alone, but falls back to its CMake builder when its own dependency check fails, so a host without CMake can fail the build in a way that installing CMake fixes; the provider's prebuilt NASM is what an x86-64 host assembles with. ",
     "Every step below changes the key file's access list or owner, so every step is on a scratch root and none may be aimed at the product's own root; a run that prints `identity …` then serves until Ctrl-C, so stop each one with Ctrl-C before the next step. ",
     "(1) `cargo build -p mahbot-beacon-server`, the binary that loads its key from the root through the key file's own writer — the same one a machine uses; it is `target\\debug\\mahbot-beacon-server.exe`. ",
     loopback_port!(),
     "(2) `set root=%TEMP%\\peers-scratch`, `rmdir /s /q \"%root%\" 2>nul` in case an earlier run left it, `mkdir \"%root%\"`, then `set key=%root%\\identity.key` — a fixed name, so every shell this procedure opens can define the same two paths. ",
-    "(3) With no key there yet, run `target\\debug\\mahbot-beacon-server.exe --listen 127.0.0.1:0 --root \"%root%\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `%key%` now exists, 83 bytes. ",
+    "(3) With no key there yet, run `target\\debug\\mahbot-beacon-server.exe --listen 127.0.0.1:0 --root \"%root%\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `%key%` now exists, 1387 bytes. ",
     "`dir /q \"%key%\"` names the account you ran as in the owner column, and `icacls \"%key%\"` lists that account and the two built-in accounts — the ones `S-1-5-18` and `S-1-5-32-544` name, spelled as this machine spells them — with full control and no (I) inherited mark: a protected list written by the create. ",
     "(4) `cargo test -p mahbot-peers-harness` — this harness's first Windows build — runs the rule and every all-host key-file case against the real reader and writer. The rest produces, one at a time, the states no case can: a command creates a state, the next clears it, and the run after the clearing prints the same `identity …` line again. ",
     "(5) With the key from (3), a fourth account: `icacls \"%key%\" /grant \"*S-1-1-0\":R` grants Everyone by its SID, so the command reads the same whatever the display language. ",
@@ -1472,12 +1472,16 @@ const CAPABILITIES: &[Capability] = &[
     // The library: identity, the pinned handshake, the transport seam, the
     // beacon.
     Capability::witnessed(
-        "library.identity.spki_fingerprint",
-        "a generated identity is a 44-byte Ed25519 SubjectPublicKeyInfo, its peer id is the key inside it, and the parser accepts exactly that shape",
+        "library.identity.digest_fingerprint",
+        "a generated identity is a 1334-byte ML-DSA-44 SubjectPublicKeyInfo, its name is the SHA-256 digest of exactly those bytes and not the bytes themselves, and the parser accepts that shape and no other",
+    ),
+    Capability::witnessed(
+        "library.identity.post_quantum_key",
+        "an identity signs 2420 bytes, its signature verifies against its own 1334-byte public key and against no other, a message it was not made over does not verify, and a signature with one byte changed does not either",
     ),
     Capability::witnessed(
         "library.identity.distinct",
-        "two generated identities differ in fingerprint and in peer id",
+        "two generated identities differ in fingerprint",
     ),
     Capability::witnessed(
         "library.tls.pinned_handshake",
@@ -1513,7 +1517,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.introduction_authenticated",
-        "an introduction is signed by its sender over both ids and the payload; a beacon holding the pinned key cannot pass one off under a false sender id or with an altered payload",
+        "an introduction is signed by its sender over its public key, the addressee's name and the payload; a beacon holding the pinned key cannot pass one off with an altered payload, and what arrives is the sender's key, the addressee and the payload that were sent",
+    ),
+    Capability::witnessed(
+        "library.beacon.introduction_carries_the_key",
+        "an introduction carries the sender's full public key, and the receiving side verifies it from exactly the bytes the beacon relays — the push encoded and decoded back into an introduction — while a relay that swaps in another machine's key or changes one byte of the signature is refused as an unauthenticated introduction, and one that forwards a genuine introduction addressed to a third machine is refused as addressed elsewhere rather than as malformed",
     ),
     Capability::witnessed(
         "library.beacon.introduction_live_only",
@@ -1565,7 +1573,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.wire_tunnel",
-        "the tunnel's request and its answer round-trip through the wire unchanged, the four tunnel refusals do too, and the whole set travels under protocol version 2 — the version the tunnel was added in",
+        "the tunnel's request and its answer round-trip through the wire unchanged, the four tunnel refusals do too, and the whole set travels under protocol version 3 — the post-quantum wire, where a signature is 2420 bytes",
     ),
     Capability::witnessed(
         "library.beacon.tunnel_pairing",
@@ -1650,11 +1658,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.round_trip",
-        "a peer record is written beside the identity, read back by a second open of the same root with its key, pairing moment, address and failure count intact, an IPv4 address and both an IPv6 address and a link-local one with its scope and flow info survive, and the fingerprint is derived from the stored key rather than stored beside it",
+        "a peer record is written beside the identity, read back by a second open of the same root with its pairing moment, address and failure count intact, an IPv4 address and both an IPv6 address and a link-local one with its scope and flow info survive, the record stores the peer's full 1334-byte public key whose digest is the name the record is filed under, and a record file whose key field is replaced with another machine's valid key is refused as a digest mismatch rather than trusted",
     ),
     Capability::witnessed(
         "library.peer.record.malformed",
-        "an empty file, a foreign magic, version zero and a body with no key are each refused as `Malformed`, distinct from an unreadable file and from an insecure one, none is read as a record, and the refusal names the file so a person can act on it",
+        "an empty file, a foreign magic, version zero, the classical build's version one, a body with no name, a name that is not the file's, and a pairing with no public key are each refused as `Malformed`, distinct from an unreadable file and from an insecure one, none is read as a record, and the refusal names the file so a person can act on it",
     ),
     Capability::witnessed(
         "library.peer.record.additive",
@@ -1757,6 +1765,10 @@ const CAPABILITIES: &[Capability] = &[
         "every ceremony flight is parsed by the side that receives it — the case fails if any does not — and the message schema has no field for the comparison, so none of the bytes the ceremony sends carries the string; that the beacon stores no part of the ceremony is the claim of `library.beacon.introduction_opaque`, which this case does not inspect",
     ),
     Capability::witnessed(
+        "library.peer.pairing.comparison_covers_keys",
+        "the six symbols name the pair: the same machine comparing with two peers that hold different keys shows two different strings, and the two sides of one ceremony always derive the same one, so two people who compare against different machines see different symbols",
+    ),
+    Capability::witnessed(
         "library.peer.pairing.foreign_opening",
         "an opening flight from a machine that is not the one this ceremony is with is dropped: a third machine cannot end a pairing or have an attempt booked against it, and the pair still completes with one comparison each",
     ),
@@ -1782,7 +1794,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.pairing.reordered_opening",
-        "the loser's opening flight delivered after the winner revealed changes nothing — it sends no flight, shows no comparison and records no outcome — and the ceremony still completes with the one comparison both people saw",
+        "the loser's opening flight delivered after the winner revealed changes nothing — it produces no flight, no comparison and no outcome, the ceremony still completes, and both people see the one comparison it produced — so a reordered flight does not cost the pair its comparison or make it compare twice; a flight from a third machine is refused as the wrong sender, an opening addressed to another machine as the wrong addressee, and one that carries the peer's key without being signed by it as malformed",
     ),
     Capability::witnessed(
         "library.peer.connect.direct",
@@ -3118,7 +3130,7 @@ const CAPABILITIES: &[Capability] = &[
     // accounts the rule allows, and never replaced.
     Capability::witnessed(
         "library.identity.key_file.one_identity_per_root",
-        "one root is one identity: two loads agree, a copy of the root gives the same identity back, and deleting the key file is the only way to become a new machine",
+        "one root is one identity: two loads agree, a copy of the root gives the same identity back, and deleting the root is the only deliberate way to become a new machine",
     ),
     Capability::witnessed(
         "library.identity.key_file.created_once",
@@ -3126,7 +3138,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.identity.key_file.malformed",
-        "a zero-length key file, a real PKCS#8 v1 key of the older 48-byte form and a file that is not a key at all are refused as malformed, and no new key is written in their place",
+        "a zero-length key file, a file that is not a key at all, a container with bytes after it, a container under a version this build does not read — refused as that version, not as a file that is not a key — a container cut short of its length, and the container's own bytes damaged one at a time — the seed flipped so it no longer expands to the public key beside it, and the public key flipped so it is not the one the seed makes — are each refused as malformed, a container whose public-key header no longer parses is refused as a damaged key of this build's own format, and no new key is written in their place, while the intact bytes are the same machine again",
+    ),
+    Capability::witnessed(
+        "library.identity.key_file.superseded",
+        "a storage root holding a key file of the classical build is refused and nothing is written in its place: both the 48-byte v1 form and the 83-byte v2 form — the file the classical build actually wrote — are named as superseded keys, recognised by their length and algorithm rather than the version byte beside it, each with the file named, and deleting the root — the operator's act, since no key is re-keyed in place — mints a new identity in this build's own container",
     ),
     Capability::witnessed(
         "library.identity.access.unix_rule",
@@ -3142,7 +3158,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.identity.one_rendering",
-        "an identity has one rendering — the 88 lowercase hex characters of the 44 pinned bytes — which reads back to the same bytes, and a peer id renders as that same string",
+        "an identity has one rendering — the 64 lowercase hex characters of its 32-byte digest — which reads back to the same bytes, and `Debug` prints that same string",
     ),
     Capability::unproducible(
         "library.identity.key_file.foreign_owner",
@@ -3162,7 +3178,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.tls.pinned_value",
-        "the 44 bytes the handshake pins on each side are the peer's fingerprint and what the trusting policy was asked about, and they read back from the 88 characters a human is shown",
+        "the 1334 bytes the handshake pins on each side are the peer's public key, the name the trusting policy is asked about is their SHA-256 digest, and that name reads back from the 64 characters a human is shown",
+    ),
+    Capability::witnessed(
+        "library.tls.hybrid_only",
+        "the provider every configuration is built from offers exactly one key-exchange group — the hybrid X25519MLKEM768 — so a peer that offers only classical groups has no group in common and nothing to fall back to; and a peer's key is ML-DSA-44 or nothing, because the parser admits exactly that SubjectPublicKeyInfo, so ML-DSA-44 is the one signature scheme a connection can verify",
     ),
     Capability::witnessed(
         "harness.invariant.no_key_rotation",
@@ -3816,7 +3836,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.seam.one_vocabulary",
-        "the seam presents one reason per fact in one vocabulary — a send to a peer this machine has no record of, to a pair three rejected comparisons closed and to a pair whose trust was withdrawn are each answered with that reason and nothing else — says for every reason whether a person's act can help, and names a peer with the one 88-character rendering of its key",
+        "the seam presents one reason per fact in one vocabulary — a send to a peer this machine has no record of, to a pair three rejected comparisons closed and to a pair whose trust was withdrawn are each answered with that reason and nothing else — says for every reason whether a person's act can help, and names a peer with the one 64-character rendering of its key",
     ),
     Capability::witnessed(
         "library.peer.seam.paths",

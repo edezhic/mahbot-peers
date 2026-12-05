@@ -145,7 +145,7 @@ pub(super) fn bind_and_grant(ready: &Ready) -> Result<Pair, String> {
     ready
         .main
         .rights()?
-        .bind(&ready.laptop.peer_id(), main_binding(&admin)?, NOW)
+        .bind(&ready.laptop.fingerprint(), main_binding(&admin)?, NOW)
         .map_err(|error| error.to_string())?;
     ready
         .main
@@ -178,7 +178,7 @@ pub(super) async fn request(
         &ready.laptop_messages.actions,
         &ready.laptop_managed.connections,
         &ready.laptop_managed.endpoint,
-        &ready.main.peer_id(),
+        &ready.main.fingerprint(),
         id,
         ActionKind::COMMAND,
         body,

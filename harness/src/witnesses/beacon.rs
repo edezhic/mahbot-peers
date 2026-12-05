@@ -25,6 +25,7 @@ use mahbot_peers::internals::beacon::{
     Introduction, MAX_CONCURRENT_STREAMS, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
     Push, Refusal, Request, Response, Session, TUNNEL_LIMIT_CODE, tunnel_signature,
 };
+use mahbot_peers::internals::identity::{PublicKey, SIGNATURE_LEN};
 use mahbot_peers::internals::net::{self, Transport};
 use quinn::AsyncUdpSocket;
 use rustls::SignatureScheme;
@@ -39,7 +40,7 @@ use crate::raw::{RawClient, Rogue, RogueBeacon};
 use crate::root::detached_identity;
 use crate::sim::{Sim, within};
 
-use super::support::{BUDGET, io_error};
+use super::support::{BUDGET, io_error, signed_introduction};
 
 pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
     block_on(async {
@@ -58,10 +59,10 @@ pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
         }
         register(&sim, &second_session).await?;
 
-        if lookup(&sim, &first_session, &second.peer_id()).await? != Some(second.addr()) {
+        if lookup(&sim, &first_session, &second.fingerprint()).await? != Some(second.addr()) {
             return Err("the first client did not find the second".to_owned());
         }
-        if lookup(&sim, &second_session, &first.peer_id()).await? != Some(first.addr()) {
+        if lookup(&sim, &second_session, &first.fingerprint()).await? != Some(first.addr()) {
             return Err("the second client did not find the first".to_owned());
         }
         Ok(())
@@ -138,7 +139,7 @@ pub(crate) fn beacon_restart_forgets_and_recovers() -> Result<(), String> {
         let second_session = session(&sim, &beacon, &second).await?;
         register(&sim, &first_session).await?;
         register(&sim, &second_session).await?;
-        if lookup(&sim, &first_session, &second.peer_id()).await? != Some(second.addr()) {
+        if lookup(&sim, &first_session, &second.fingerprint()).await? != Some(second.addr()) {
             return Err("the pair did not find each other before the restart".to_owned());
         }
 
@@ -146,7 +147,7 @@ pub(crate) fn beacon_restart_forgets_and_recovers() -> Result<(), String> {
 
         // The old sessions are dead: nothing answers on them, and the failure is
         // the connection's, not a malformed frame.
-        match within(&sim, BUDGET, first_session.lookup(&second.peer_id())).await? {
+        match within(&sim, BUDGET, first_session.lookup(&second.fingerprint())).await? {
             Err(BeaconError::Unavailable) => {}
             other => {
                 return Err(format!(
@@ -157,7 +158,7 @@ pub(crate) fn beacon_restart_forgets_and_recovers() -> Result<(), String> {
 
         // A fresh session knows nothing: there is no disk and no recovery.
         let fresh = session(&sim, &beacon, &first).await?;
-        if lookup(&sim, &fresh, &second.peer_id()).await?.is_some() {
+        if lookup(&sim, &fresh, &second.fingerprint()).await?.is_some() {
             return Err("the restarted beacon remembered a registration".to_owned());
         }
 
@@ -165,7 +166,7 @@ pub(crate) fn beacon_restart_forgets_and_recovers() -> Result<(), String> {
         register(&sim, &fresh).await?;
         let second_fresh = session(&sim, &beacon, &second).await?;
         register(&sim, &second_fresh).await?;
-        if lookup(&sim, &fresh, &second.peer_id()).await? != Some(second.addr()) {
+        if lookup(&sim, &fresh, &second.fingerprint()).await? != Some(second.addr()) {
             return Err("the clients did not recover after the restart".to_owned());
         }
         Ok(())
@@ -179,12 +180,12 @@ pub(crate) fn beacon_starts_and_stops() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let session = session(&sim, &beacon, &machine).await?;
         register(&sim, &session).await?;
-        if lookup(&sim, &session, &machine.peer_id()).await? != Some(machine.addr()) {
+        if lookup(&sim, &session, &machine.fingerprint()).await? != Some(machine.addr()) {
             return Err("a running beacon did not answer its own registration".to_owned());
         }
 
         beacon.stop();
-        if within(&sim, BUDGET, session.lookup(&machine.peer_id()))
+        if within(&sim, BUDGET, session.lookup(&machine.fingerprint()))
             .await?
             .is_ok()
         {
@@ -228,10 +229,10 @@ pub(crate) fn registration_is_bound_to_the_caller_key() -> Result<(), String> {
                 ));
             }
         }
-        if lookup(&sim, &victim_session, &victim.peer_id()).await? != Some(victim.addr()) {
+        if lookup(&sim, &victim_session, &victim.fingerprint()).await? != Some(victim.addr()) {
             return Err("the attacker moved the victim's id".to_owned());
         }
-        if lookup(&sim, &victim_session, &attacker.peer_id()).await? != Some(attacker.addr()) {
+        if lookup(&sim, &victim_session, &attacker.fingerprint()).await? != Some(attacker.addr()) {
             return Err("the attacker was not registered at its own path".to_owned());
         }
 
@@ -247,7 +248,7 @@ pub(crate) fn registration_is_bound_to_the_caller_key() -> Result<(), String> {
                 ));
             }
         }
-        if lookup(&sim, &victim_session, &victim.peer_id()).await? != Some(victim.addr()) {
+        if lookup(&sim, &victim_session, &victim.fingerprint()).await? != Some(victim.addr()) {
             return Err("an address claim changed the victim's registration".to_owned());
         }
 
@@ -258,8 +259,8 @@ pub(crate) fn registration_is_bound_to_the_caller_key() -> Result<(), String> {
             .expect("beacon registry is not poisoned")
             .snapshot();
         let mut expected = vec![
-            (victim.peer_id(), victim.addr()),
-            (attacker.peer_id(), attacker.addr()),
+            (victim.fingerprint(), victim.addr()),
+            (attacker.fingerprint(), attacker.addr()),
         ];
         expected.sort_by_key(|(id, _)| *id);
         if snapshot != expected {
@@ -287,7 +288,7 @@ pub(crate) fn registration_ttl_is_the_beacons_housekeeping() -> Result<(), Strin
         }
         let session = session(&sim, &beacon, &machine).await?;
         register(&sim, &session).await?;
-        if lookup(&sim, &session, &machine.peer_id()).await? != Some(machine.addr()) {
+        if lookup(&sim, &session, &machine.fingerprint()).await? != Some(machine.addr()) {
             return Err("a fresh registration was not answered".to_owned());
         }
 
@@ -296,7 +297,7 @@ pub(crate) fn registration_ttl_is_the_beacons_housekeeping() -> Result<(), Strin
         const STEP: Duration = Duration::from_secs(20);
         for _ in 0..5 {
             sim.clock().advance(STEP).await;
-            if lookup(&sim, &session, &machine.peer_id()).await? != Some(machine.addr()) {
+            if lookup(&sim, &session, &machine.fingerprint()).await? != Some(machine.addr()) {
                 return Err("a registration expired before its lifetime".to_owned());
             }
         }
@@ -304,16 +305,19 @@ pub(crate) fn registration_ttl_is_the_beacons_housekeeping() -> Result<(), Strin
         sim.clock()
             .advance(REGISTRATION_TTL - 5 * STEP - Duration::from_secs(1))
             .await;
-        if lookup(&sim, &session, &machine.peer_id()).await? != Some(machine.addr()) {
+        if lookup(&sim, &session, &machine.fingerprint()).await? != Some(machine.addr()) {
             return Err("a registration expired before its lifetime".to_owned());
         }
         sim.clock().advance(Duration::from_secs(2)).await;
-        if lookup(&sim, &session, &machine.peer_id()).await?.is_some() {
+        if lookup(&sim, &session, &machine.fingerprint())
+            .await?
+            .is_some()
+        {
             return Err("an expired registration was still answered".to_owned());
         }
 
         register(&sim, &session).await?;
-        if lookup(&sim, &session, &machine.peer_id()).await? != Some(machine.addr()) {
+        if lookup(&sim, &session, &machine.fingerprint()).await? != Some(machine.addr()) {
             return Err("a refreshed registration was not answered".to_owned());
         }
         Ok(())
@@ -332,12 +336,13 @@ pub(crate) fn introduction_is_signed_by_its_sender() -> Result<(), String> {
         register(&sim, &recipient_session).await?;
 
         let payload = b"an opaque key exchange".to_vec();
-        introduce(&sim, &sender_session, recipient.peer_id(), &payload)
+        introduce(&sim, &sender_session, recipient.fingerprint(), &payload)
             .await
             .map_err(|error| error.to_string())?;
         let introduction = next_introduction(&sim, &recipient_session).await?;
-        if introduction.from() != sender.peer_id()
-            || introduction.to() != recipient.peer_id()
+        if introduction.from() != sender.fingerprint()
+            || introduction.to() != recipient.fingerprint()
+            || introduction.public_key() != sender.identity.public_key()
             || introduction.payload() != payload
         {
             return Err("the introduction did not arrive as it was sent".to_owned());
@@ -347,50 +352,129 @@ pub(crate) fn introduction_is_signed_by_its_sender() -> Result<(), String> {
         }
 
         // A compromised beacon holds the beacon's key, so it passes the pin, and
-        // still cannot speak for a machine: the recipient checks the signature.
-        let impostor = crate::root::detached_identity().map_err(io_error)?;
-        let signed = Introduction::signed(&impostor, recipient.peer_id(), payload.clone())
-            .map_err(|error| error.to_string())?;
-        let forged = Push::Introduction {
-            from: sender.peer_id(),
-            to: recipient.peer_id(),
-            signature: *signed.signature(),
-            payload: payload.clone(),
-        }
-        .encode();
-        let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Push(forged))
-            .map_err(|error| error.to_string())?;
-        match pushed(&sim, &rogue, &recipient, beacon.key()).await? {
-            Err(BeaconError::UnauthenticatedIntroduction { from }) if from == sender.peer_id() => {}
-            other => {
-                return Err(format!(
-                    "an introduction under a false sender id was not refused: {other:?}"
-                ));
-            }
-        }
-
-        // An altered payload is refused the same way: the code never passes
-        // through the beacon, and an alteration cannot influence what the two
-        // humans compare.
-        let authentic =
-            Introduction::signed(&sender.identity, recipient.peer_id(), payload.clone())
-                .map_err(|error| error.to_string())?;
+        // still cannot speak for a machine: an altered payload is refused, and the
+        // code never passes through the beacon, so an alteration cannot influence
+        // what the two humans compare.
+        let authentic = signed_introduction(&sender, &recipient, payload.clone())?;
         let mut altered_payload = payload;
         altered_payload[0] ^= 0xff;
-        let altered = Push::Introduction {
-            from: sender.peer_id(),
-            to: recipient.peer_id(),
-            signature: *authentic.signature(),
-            payload: altered_payload,
-        }
-        .encode();
+        let altered = push(
+            authentic.public_key(),
+            authentic.to(),
+            authentic.signature(),
+            altered_payload,
+        );
         let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Push(altered))
             .map_err(|error| error.to_string())?;
         match pushed(&sim, &rogue, &recipient, beacon.key()).await? {
-            Err(BeaconError::UnauthenticatedIntroduction { from }) if from == sender.peer_id() => {}
+            Err(BeaconError::UnauthenticatedIntroduction { from })
+                if from == sender.fingerprint() => {}
             other => {
                 return Err(format!(
                     "an altered introduction was not refused: {other:?}"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// An introduction carries the sender's key, and the receiving side verifies it from exactly the
+/// bytes the beacon relays.
+///
+/// A push is `[key][addressee][signature][payload]`: the key is the one the signature is checked
+/// against, so a relay that swaps it in beside another machine's signature — or changes one byte
+/// of the signature — leaves nothing that verifies, and the recipient refuses it as
+/// unauthenticated instead of handing it to a ceremony. A genuine introduction forwarded to the
+/// wrong machine still verifies, and is refused as addressed elsewhere rather than as malformed.
+pub(crate) fn an_introduction_carries_the_key_it_is_checked_against() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let sender = sim.machine().map_err(io_error)?;
+        let recipient = sim.machine().map_err(io_error)?;
+        let original = b"an opaque key exchange".to_vec();
+        let signed = signed_introduction(&sender, &recipient, original.clone())?;
+        if signed.public_key() != sender.identity.public_key() {
+            return Err("the introduction does not carry the sender's key".to_owned());
+        }
+        if signed.from() != sender.fingerprint() {
+            return Err("the introduction's sender is not the key's digest".to_owned());
+        }
+        // Exactly the bytes the beacon relays: the push as the sender's own request makes it,
+        // encoded, decoded, and rebuilt into an introduction.
+        let relayed = push(
+            signed.public_key(),
+            signed.to(),
+            signed.signature(),
+            signed.payload().to_vec(),
+        );
+        let frame = Frame::parse(&relayed).map_err(|error| error.to_string())?;
+        let Push::Introduction {
+            public,
+            to,
+            signature,
+            payload,
+        } = Push::decode(&frame).map_err(|error| error.to_string())?;
+        let rebuilt = Introduction::new(public, to, &signature, payload)
+            .map_err(|error| error.to_string())?;
+        if !rebuilt.is_authentic() {
+            return Err("an introduction rebuilt from the relayed bytes did not verify".to_owned());
+        }
+        if rebuilt.from() != sender.fingerprint()
+            || rebuilt.public_key() != sender.identity.public_key()
+        {
+            return Err("the rebuilt introduction carries another machine's key".to_owned());
+        }
+        // A relay that swaps the key for another machine's, and one that changes a byte of the
+        // signature: neither verifies, and both are refused as unauthenticated.
+        let impostor = detached_identity().map_err(io_error)?;
+        let mut flipped = *signed.signature();
+        flipped[SIGNATURE_LEN - 1] ^= 0xff;
+        for (what, public, signature) in [
+            (
+                "another machine's key",
+                impostor.public_key().clone(),
+                *signed.signature(),
+            ),
+            ("a changed signature", signed.public_key().clone(), flipped),
+        ] {
+            let forged = push(
+                &public,
+                recipient.fingerprint(),
+                &signature,
+                original.clone(),
+            );
+            let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Push(forged))
+                .map_err(|error| error.to_string())?;
+            match pushed(&sim, &rogue, &recipient, beacon.key()).await? {
+                Err(BeaconError::UnauthenticatedIntroduction { .. }) => {}
+                other => {
+                    return Err(format!(
+                        "an introduction relaying {what} was not refused as unauthenticated: \
+                         {other:?}"
+                    ));
+                }
+            }
+        }
+        // An introduction that verifies but names another machine is refused as itself, not as a
+        // malformed frame: the recipient can tell a misdelivered push from a mangled one.
+        let third = sim.machine().map_err(io_error)?;
+        let misaddressed = signed_introduction(&sender, &third, original.clone())?;
+        let forwarded = push(
+            misaddressed.public_key(),
+            misaddressed.to(),
+            misaddressed.signature(),
+            misaddressed.payload().to_vec(),
+        );
+        let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Push(forwarded))
+            .map_err(|error| error.to_string())?;
+        match pushed(&sim, &rogue, &recipient, beacon.key()).await? {
+            Err(BeaconError::NotForThisMachine { intended, me })
+                if intended == third.fingerprint() && me == recipient.fingerprint() => {}
+            other => {
+                return Err(format!(
+                    "an introduction addressed to another machine was answered {other:?}"
                 ));
             }
         }
@@ -408,8 +492,8 @@ pub(crate) fn beacon_relays_introductions_live_only() -> Result<(), String> {
         register(&sim, &sender_session).await?;
 
         // The addressee is not registered: the sender is told, and nothing waits.
-        match introduce(&sim, &sender_session, recipient.peer_id(), b"early").await {
-            Err(BeaconError::UnknownPeer(id)) if id == recipient.peer_id() => {}
+        match introduce(&sim, &sender_session, recipient.fingerprint(), b"early").await {
+            Err(BeaconError::UnknownPeer(id)) if id == recipient.fingerprint() => {}
             other => {
                 return Err(format!(
                     "an introduction to an unregistered id was answered {other:?}"
@@ -437,7 +521,7 @@ pub(crate) fn beacon_relays_introductions_live_only() -> Result<(), String> {
         }
 
         // While it is registered, delivery is live.
-        introduce(&sim, &sender_session, recipient.peer_id(), b"live")
+        introduce(&sim, &sender_session, recipient.fingerprint(), b"live")
             .await
             .map_err(|error| error.to_string())?;
         let introduction = next_introduction(&sim, &recipient_session).await?;
@@ -448,7 +532,7 @@ pub(crate) fn beacon_relays_introductions_live_only() -> Result<(), String> {
         // A session that closes is not registered any more: the beacon drops the
         // registration with the connection, before any lifetime runs out.
         recipient_session.close(b"gone");
-        let recipient_id = recipient.peer_id();
+        let recipient_id = recipient.fingerprint();
         let registry = beacon.registry();
         within(&sim, BUDGET, async {
             while registry
@@ -476,8 +560,8 @@ pub(crate) fn beacon_relays_introductions_live_only() -> Result<(), String> {
         sim.clock()
             .advance(REGISTRATION_TTL + Duration::from_secs(1))
             .await;
-        match introduce(&sim, &sender_session, recipient.peer_id(), b"late").await {
-            Err(BeaconError::UnknownPeer(id)) if id == recipient.peer_id() => {}
+        match introduce(&sim, &sender_session, recipient.fingerprint(), b"late").await {
+            Err(BeaconError::UnknownPeer(id)) if id == recipient.fingerprint() => {}
             other => {
                 return Err(format!(
                     "an introduction to an expired registration was answered {other:?}"
@@ -502,7 +586,7 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
         // Every byte value, so a relay that rewrites, normalises or truncates
         // anything is visible.
         let payload: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
-        introduce(&sim, &sender_session, recipient.peer_id(), &payload)
+        introduce(&sim, &sender_session, recipient.fingerprint(), &payload)
             .await
             .map_err(|error| error.to_string())?;
         let introduction = next_introduction(&sim, &recipient_session).await?;
@@ -518,12 +602,12 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
         let mut expected = [
             format!(
                 "{:?} at {} on ConnectionId(0) live",
-                sender.peer_id(),
+                sender.fingerprint(),
                 sender.addr()
             ),
             format!(
                 "{:?} at {} on ConnectionId(1) live",
-                recipient.peer_id(),
+                recipient.fingerprint(),
                 recipient.addr()
             ),
         ];
@@ -555,7 +639,7 @@ pub(crate) fn introduction_size_limit() -> Result<(), String> {
         register(&sim, &recipient_session).await?;
 
         let largest = vec![0u8; MAX_PAYLOAD_BYTES];
-        introduce(&sim, &sender_session, recipient.peer_id(), &largest)
+        introduce(&sim, &sender_session, recipient.fingerprint(), &largest)
             .await
             .map_err(|error| error.to_string())?;
         let introduction = next_introduction(&sim, &recipient_session).await?;
@@ -564,11 +648,16 @@ pub(crate) fn introduction_size_limit() -> Result<(), String> {
         }
 
         let over = vec![0u8; MAX_PAYLOAD_BYTES + 1];
-        match introduce(&sim, &sender_session, recipient.peer_id(), &over).await {
+        match introduce(&sim, &sender_session, recipient.fingerprint(), &over).await {
             Err(BeaconError::PayloadTooLarge(len)) if len == MAX_PAYLOAD_BYTES + 1 => {}
             other => return Err(format!("an oversized payload was accepted: {other:?}")),
         }
-        match Introduction::new(sender.peer_id(), recipient.peer_id(), [0; 64], over.clone()) {
+        match Introduction::new(
+            sender.identity.public_key().clone(),
+            recipient.fingerprint(),
+            &[0; SIGNATURE_LEN],
+            over.clone(),
+        ) {
             Err(BeaconError::PayloadTooLarge(len)) if len == MAX_PAYLOAD_BYTES + 1 => {}
             other => return Err(format!("an oversized introduction was built: {other:?}")),
         }
@@ -576,8 +665,8 @@ pub(crate) fn introduction_size_limit() -> Result<(), String> {
         // And the server refuses a raw frame that carries one.
         let raw = RawClient::connect(&sender, &beacon).await?;
         let frame = Request::Introduce {
-            to: recipient.peer_id(),
-            signature: [0; 64],
+            to: recipient.fingerprint(),
+            signature: [0; SIGNATURE_LEN],
             payload: over,
         }
         .encode();
@@ -633,8 +722,12 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let raw = RawClient::connect(&machine, &beacon).await?;
 
-        // The server answers under its own version and names the mismatch.
-        let frame = raw.send(&Frame::new(3, 0x01, Vec::new()).encode()).await?;
+        // The server answers under its own version and names the mismatch. The frame is written
+        // under the next version, which is one this build does not speak.
+        let other = PROTOCOL_VERSION + 1;
+        let frame = raw
+            .send(&Frame::new(other, 0x01, Vec::new()).encode())
+            .await?;
         if frame.version() != PROTOCOL_VERSION {
             return Err(format!(
                 "the refusal came under version {}, not {PROTOCOL_VERSION}",
@@ -643,11 +736,15 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         }
         match Response::decode(&frame).map_err(|error| error.to_string())? {
             Response::Refused(Refusal::VersionMismatch) => {}
-            other => return Err(format!("a version-3 request was answered {other:?}")),
+            answered => {
+                return Err(format!(
+                    "a version-{other} request was answered {answered:?}"
+                ));
+            }
         }
 
         // The client names both versions instead of misreading a body.
-        let reply = Frame::new(3, 0x81, Vec::new()).encode();
+        let reply = Frame::new(other, 0x81, Vec::new()).encode();
         let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Reply(reply))
             .map_err(|error| error.to_string())?;
         let client = Beacon::new(
@@ -662,11 +759,11 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         match within(&sim, BUDGET, session.register()).await? {
             Err(BeaconError::VersionMismatch {
-                beacon: 3,
-                client: 2,
-            }) => Ok(()),
-            other => Err(format!(
-                "a version-3 answer was not reported as a mismatch: {other:?}"
+                beacon: found,
+                client: spoken,
+            }) if found == other && spoken == PROTOCOL_VERSION => Ok(()),
+            answered => Err(format!(
+                "a version-{other} answer was not reported as a mismatch: {answered:?}"
             )),
         }
     })
@@ -794,7 +891,7 @@ pub(crate) fn a_dead_beacon_is_noticed() -> Result<(), String> {
         match within(
             &sim,
             BEACON_REQUEST_TIMEOUT + Duration::from_secs(5),
-            before.lookup(&machine.peer_id()),
+            before.lookup(&machine.fingerprint()),
         )
         .await?
         {
@@ -810,7 +907,7 @@ pub(crate) fn a_dead_beacon_is_noticed() -> Result<(), String> {
         beacon.restart().await?;
         let recovered = session(&sim, &beacon, &machine).await?;
         register(&sim, &recovered).await?;
-        if lookup(&sim, &recovered, &machine.peer_id()).await? != Some(machine.addr()) {
+        if lookup(&sim, &recovered, &machine.fingerprint()).await? != Some(machine.addr()) {
             return Err("a client did not recover after the beacon was killed".to_owned());
         }
         Ok(())
@@ -906,7 +1003,7 @@ pub(crate) fn a_stalled_handshake_gives_its_place_back() -> Result<(), String> {
 
         let session = session(&sim, &beacon, &later).await?;
         register(&sim, &session).await?;
-        if lookup(&sim, &session, &later.peer_id()).await? != Some(later.addr()) {
+        if lookup(&sim, &session, &later.fingerprint()).await? != Some(later.addr()) {
             return Err("the beacon did not serve a client after a stalled handshake".to_owned());
         }
         Ok(())
@@ -937,14 +1034,14 @@ pub(crate) fn a_recipient_that_never_reads_does_not_stall_the_sender() -> Result
         }
 
         for _ in 0..MAX_CONCURRENT_STREAMS {
-            introduce(&sim, &sender_session, recipient.peer_id(), b"unread")
+            introduce(&sim, &sender_session, recipient.fingerprint(), b"unread")
                 .await
                 .map_err(|error| error.to_string())?;
         }
         // The budget is spent: the next push cannot be written, and the beacon
         // answers within its own bound instead of parking the sender's loop.
-        match introduce(&sim, &sender_session, recipient.peer_id(), b"unread").await {
-            Err(BeaconError::UnknownPeer(id)) if id == recipient.peer_id() => {}
+        match introduce(&sim, &sender_session, recipient.fingerprint(), b"unread").await {
+            Err(BeaconError::UnknownPeer(id)) if id == recipient.fingerprint() => {}
             other => {
                 return Err(format!(
                     "a push to a recipient that never reads was answered {other:?}"
@@ -955,14 +1052,15 @@ pub(crate) fn a_recipient_that_never_reads_does_not_stall_the_sender() -> Result
         // The sender's own requests were never starved: it can refresh its
         // registration and be found.
         register(&sim, &sender_session).await?;
-        if lookup(&sim, &sender_session, &sender.peer_id()).await? != Some(sender.addr()) {
+        if lookup(&sim, &sender_session, &sender.fingerprint()).await? != Some(sender.addr()) {
             return Err("the sender's registration was starved by a third party".to_owned());
         }
 
         // And the recipient is still registered: a push that could not be written
         // says nothing about whether the machine is there, so a third party cannot
         // use the beacon to evict it from discovery.
-        if lookup(&sim, &sender_session, &recipient.peer_id()).await? != Some(recipient.addr()) {
+        if lookup(&sim, &sender_session, &recipient.fingerprint()).await? != Some(recipient.addr())
+        {
             return Err("a failed push de-registered a live third party".to_owned());
         }
         Ok(())
@@ -1012,8 +1110,8 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
         let second_session = session(&sim, &beacon, &second).await?;
         let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
             tokio::join!(
-                first_session.tunnel(second.peer_id()),
-                second_session.tunnel(first.peer_id()),
+                first_session.tunnel(second.fingerprint()),
+                second_session.tunnel(first.fingerprint()),
             )
         })
         .await?;
@@ -1103,7 +1201,7 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
         let second = sim.machine().map_err(io_error)?;
         let first_session = session(&sim, &beacon, &first).await?;
         let started = sim.clock().elapsed();
-        let answer = within(&sim, BUDGET, first_session.tunnel(second.peer_id())).await?;
+        let answer = within(&sim, BUDGET, first_session.tunnel(second.fingerprint())).await?;
         let spent = sim.clock().elapsed() - started;
         match answer {
             Err(BeaconError::Refused(Refusal::TunnelNotAsked)) => {}
@@ -1139,10 +1237,10 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
         let elsewhere = detached_identity().map_err(io_error)?;
         let raw = RawClient::connect(&first, &beacon).await?;
         let wrong = Request::Tunnel {
-            to: second.peer_id(),
+            to: second.fingerprint(),
             signature: mahbot_peers::internals::beacon::tunnel_signature(
                 &first.identity,
-                elsewhere.peer_id(),
+                elsewhere.fingerprint(),
             ),
         };
         let frame = within(&sim, BUDGET, raw.send(&wrong.encode())).await??;
@@ -1179,11 +1277,11 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         for index in 0..MAX_TUNNELS {
             let peer = detached_identity().map_err(io_error)?;
             let asking = Request::Tunnel {
-                to: peer.peer_id(),
-                signature: tunnel_signature(&caller, peer.peer_id()),
+                to: peer.fingerprint(),
+                signature: tunnel_signature(&caller, peer.fingerprint()),
             };
             match registry.handle(
-                caller.peer_id(),
+                caller.public_key(),
                 ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64")),
                 observed,
                 now,
@@ -1197,11 +1295,11 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 }
             }
             let answering = Request::Tunnel {
-                to: caller.peer_id(),
-                signature: tunnel_signature(&peer, caller.peer_id()),
+                to: caller.fingerprint(),
+                signature: tunnel_signature(&peer, caller.fingerprint()),
             };
             match registry.handle(
-                peer.peer_id(),
+                peer.public_key(),
                 ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64") + 1),
                 observed,
                 now,
@@ -1225,11 +1323,11 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         // One more pair, both sides asking: the first is held and the second is refused as full.
         let extra = detached_identity().map_err(io_error)?;
         let asking = Request::Tunnel {
-            to: extra.peer_id(),
-            signature: tunnel_signature(&caller, extra.peer_id()),
+            to: extra.fingerprint(),
+            signature: tunnel_signature(&caller, extra.fingerprint()),
         };
         match registry.handle(
-            caller.peer_id(),
+            caller.public_key(),
             ConnectionId(u64::MAX - 1),
             observed,
             now,
@@ -1243,11 +1341,11 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
             }
         }
         let answering = Request::Tunnel {
-            to: caller.peer_id(),
-            signature: tunnel_signature(&extra, caller.peer_id()),
+            to: caller.fingerprint(),
+            signature: tunnel_signature(&extra, caller.fingerprint()),
         };
         match registry.handle(
-            extra.peer_id(),
+            extra.public_key(),
             ConnectionId(u64::MAX),
             observed,
             now,
@@ -1289,10 +1387,10 @@ pub(crate) fn tunnel_self_pair() -> Result<(), String> {
         // A machine asking for itself has nobody to ask, so the request is refused and the
         // registry keeps nothing.
         let itself = Request::Tunnel {
-            to: caller.peer_id(),
-            signature: tunnel_signature(&caller, caller.peer_id()),
+            to: caller.fingerprint(),
+            signature: tunnel_signature(&caller, caller.fingerprint()),
         };
-        match registry.handle(caller.peer_id(), ConnectionId(1), observed, now, itself) {
+        match registry.handle(caller.public_key(), ConnectionId(1), observed, now, itself) {
             Action::Reply(Response::Refused(Refusal::TunnelNotAsked)) => {}
             other => {
                 return Err(format!(
@@ -1309,10 +1407,10 @@ pub(crate) fn tunnel_self_pair() -> Result<(), String> {
         // The first request for a peer is held for that peer.
         let peer = detached_identity().map_err(io_error)?;
         let asking = Request::Tunnel {
-            to: peer.peer_id(),
-            signature: tunnel_signature(&caller, peer.peer_id()),
+            to: peer.fingerprint(),
+            signature: tunnel_signature(&caller, peer.fingerprint()),
         };
-        match registry.handle(caller.peer_id(), ConnectionId(2), observed, now, asking) {
+        match registry.handle(caller.public_key(), ConnectionId(2), observed, now, asking) {
             Action::Wait { .. } => {}
             other => {
                 return Err(format!(
@@ -1323,10 +1421,10 @@ pub(crate) fn tunnel_self_pair() -> Result<(), String> {
         // The same machine asking again is not the peer asking: the request is refused, and the
         // one already waiting keeps its place.
         let again = Request::Tunnel {
-            to: peer.peer_id(),
-            signature: tunnel_signature(&caller, peer.peer_id()),
+            to: peer.fingerprint(),
+            signature: tunnel_signature(&caller, peer.fingerprint()),
         };
-        match registry.handle(caller.peer_id(), ConnectionId(3), observed, now, again) {
+        match registry.handle(caller.public_key(), ConnectionId(3), observed, now, again) {
             Action::Reply(Response::Refused(Refusal::TunnelNotAsked)) => {}
             other => {
                 return Err(format!(
@@ -1367,11 +1465,11 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
             signature: tunnel_signature(me, to),
         };
         match registry.handle(
-            first.peer_id(),
+            first.public_key(),
             ConnectionId(1),
             observed,
             now,
-            request(&first, second.peer_id()),
+            request(&first, second.fingerprint()),
         ) {
             Action::Wait { .. } => {}
             other => {
@@ -1381,11 +1479,11 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
             }
         }
         match registry.handle(
-            second.peer_id(),
+            second.public_key(),
             ConnectionId(2),
             observed,
             now,
-            request(&second, first.peer_id()),
+            request(&second, first.fingerprint()),
         ) {
             Action::Pair { .. } => {}
             other => {
@@ -1397,10 +1495,10 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
         // The pair has its tunnel: a second request for it, from either side and in either
         // direction, is that fact and not the beacon's capacity.
         for (me, to, id) in [
-            (&first, second.peer_id(), ConnectionId(3)),
-            (&second, first.peer_id(), ConnectionId(4)),
+            (&first, second.fingerprint(), ConnectionId(3)),
+            (&second, first.fingerprint(), ConnectionId(4)),
         ] {
-            match registry.handle(me.peer_id(), id, observed, now, request(me, to)) {
+            match registry.handle(me.public_key(), id, observed, now, request(me, to)) {
                 Action::Reply(Response::Refused(Refusal::TunnelCarried)) => {}
                 other => {
                     return Err(format!(
@@ -1420,7 +1518,7 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
         // The removal is exact: a pair the registry never carried — the same two ids the other
         // way round — leaves the place taken, so a task whose tunnel ended late cannot free a
         // newer one's.
-        let key = tunnel_key(first.peer_id(), second.peer_id());
+        let key = tunnel_key(first.fingerprint(), second.fingerprint());
         registry.tunnel_ended(
             key,
             Carried {
@@ -1440,11 +1538,11 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
             },
         );
         match registry.handle(
-            first.peer_id(),
+            first.public_key(),
             ConnectionId(5),
             observed,
             now,
-            request(&first, second.peer_id()),
+            request(&first, second.fingerprint()),
         ) {
             Action::Wait { .. } => {}
             other => {
@@ -1471,11 +1569,11 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
             signature: tunnel_signature(me, to),
         };
         match registry.handle(
-            first.peer_id(),
+            first.public_key(),
             ConnectionId(1),
             observed,
             now,
-            request(&first, second.peer_id()),
+            request(&first, second.fingerprint()),
         ) {
             Action::Wait { .. } => {}
             other => {
@@ -1488,11 +1586,11 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
         // what takes the request with it.
         registry.disconnect(ConnectionId(1));
         match registry.handle(
-            second.peer_id(),
+            second.public_key(),
             ConnectionId(2),
             observed,
             now,
-            request(&second, first.peer_id()),
+            request(&second, first.fingerprint()),
         ) {
             Action::Wait { .. } => {}
             other => {
@@ -1510,11 +1608,11 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
         // The place is not spent: the machine that came back asks, and the peer that is still
         // asking pairs with it.
         match registry.handle(
-            first.peer_id(),
+            first.public_key(),
             ConnectionId(3),
             observed,
             now,
-            request(&first, second.peer_id()),
+            request(&first, second.fingerprint()),
         ) {
             Action::Pair { .. } => {}
             other => {
@@ -1592,8 +1690,8 @@ pub(crate) fn tunnel_pending_cap() -> Result<(), String> {
 /// The peer is a name and not a machine: the beacon compares ids and never verifies a peer's own
 /// signature — only the asker signs — so a case about how many requests may wait needs a distinct
 /// id, and minting a key for each would cost the run a key file per request. The rendering's first
-/// 24 hex characters are the pinned prefix, so the invented id has the shape the registry files and
-/// only the 32 key bytes after it vary.
+/// 32 hex characters are the pinned prefix, so the invented id has the shape the registry files and
+/// only the 16 digest bytes after it vary.
 fn ask(
     registry: &mut Registry,
     caller: &Identity,
@@ -1602,10 +1700,10 @@ fn ask(
     now: Duration,
 ) -> Result<Action, String> {
     let shown = caller.fingerprint().to_string();
-    let peer = PeerId::from_hex(&format!("{}{asked:064x}", &shown[..24]))
+    let peer = PeerId::from_hex(&format!("{}{asked:032x}", &shown[..32]))
         .ok_or_else(|| format!("the invented peer id {asked} is not a fingerprint"))?;
     Ok(registry.handle(
-        caller.peer_id(),
+        caller.public_key(),
         ConnectionId(u64::try_from(asked).expect("a request index fits a u64")),
         observed,
         now,
@@ -1637,8 +1735,8 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         let second_session = session(&sim, &paced, &second).await?;
         let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
             tokio::join!(
-                first_session.tunnel(second.peer_id()),
-                second_session.tunnel(first.peer_id()),
+                first_session.tunnel(second.fingerprint()),
+                second_session.tunnel(first.fingerprint()),
             )
         })
         .await?;
@@ -1678,8 +1776,8 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         let fourth_session = session(&sim, &bounded, &fourth).await?;
         let (third_tunnel, fourth_tunnel) = within(&sim, BUDGET, async {
             tokio::join!(
-                third_session.tunnel(fourth.peer_id()),
-                fourth_session.tunnel(third.peer_id()),
+                third_session.tunnel(fourth.fingerprint()),
+                fourth_session.tunnel(third.fingerprint()),
             )
         })
         .await?;
@@ -1728,8 +1826,8 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
         let second_session = session(&sim, &beacon, &second).await?;
         let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
             tokio::join!(
-                first_session.tunnel(second.peer_id()),
-                second_session.tunnel(first.peer_id()),
+                first_session.tunnel(second.fingerprint()),
+                second_session.tunnel(first.fingerprint()),
             )
         })
         .await?;
@@ -1775,15 +1873,15 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
 /// The tunnel's wire types round-trip: the request and its answer, the refusal set, and the
 /// protocol version the whole set travels under.
 pub(crate) fn wire_tunnel() -> Result<(), String> {
-    if PROTOCOL_VERSION != 2 {
+    if PROTOCOL_VERSION != 3 {
         return Err(format!(
-            "the protocol speaks version {PROTOCOL_VERSION}, not the tunnel's 2"
+            "the protocol speaks version {PROTOCOL_VERSION}, not the post-quantum 3"
         ));
     }
     let machine = detached_identity().map_err(io_error)?;
     let request = Request::Tunnel {
-        to: machine.peer_id(),
-        signature: [7u8; 64],
+        to: machine.fingerprint(),
+        signature: [7u8; SIGNATURE_LEN],
     };
     let frame = Frame::parse(&request.encode()).map_err(|error| error.to_string())?;
     if frame.version() != PROTOCOL_VERSION {
@@ -1867,6 +1965,22 @@ async fn next_introduction(sim: &Sim, session: &Session) -> Result<Introduction,
     within(sim, BUDGET, session.next_introduction())
         .await?
         .map_err(|error| error.to_string())
+}
+
+/// The push frame that carries an introduction's four fields.
+fn push(
+    public: &PublicKey,
+    to: PeerId,
+    signature: &[u8; SIGNATURE_LEN],
+    payload: Vec<u8>,
+) -> Vec<u8> {
+    Push::Introduction {
+        public: public.clone(),
+        to,
+        signature: *signature,
+        payload,
+    }
+    .encode()
 }
 
 /// Connect to a rogue beacon at `rogue` and read the introduction it pushes.

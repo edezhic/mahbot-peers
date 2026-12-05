@@ -649,7 +649,7 @@ impl Machine {
         for peer in listed {
             match self.inner.store.reread(&peer) {
                 Ok(Some(record)) if record.is_paired() => peers.push(PairedPeer {
-                    peer: peer.fingerprint(),
+                    peer,
                     assistant: record
                         .binding()
                         .map(|binding| binding.fact().assistant().clone()),
@@ -657,7 +657,7 @@ impl Machine {
                 }),
                 Ok(_) => {}
                 Err(error) => peers.push(PairedPeer {
-                    peer: peer.fingerprint(),
+                    peer,
                     assistant: None,
                     trouble: Some(Refusal::from(error)),
                 }),
@@ -688,7 +688,7 @@ impl Machine {
     /// runner: a record fault the layer calls momentary is retryable, and the same call answers
     /// the runner once it passes.
     pub fn peer(&self, peer: &Fingerprint) -> Result<Arc<Peer>, Refusal> {
-        let id = peer.peer_id();
+        let id = *peer;
         // One lock for the check and the insert: two callers cannot build two runners for one
         // peer, which would be two keepers and two readers on one connection.
         let mut peers = self
@@ -893,7 +893,7 @@ impl Machine {
             // assistant, and `bind` issues the default for it. A fault of the moment is retried
             // here, and the question "is there a binding already" is asked of the record the
             // ceremony produced, which this handle holds.
-            let peer_id = peer.peer_id();
+            let peer_id = *peer;
             if self.inner.store.binding(&peer_id).is_none() {
                 crate::peer::pair::retry_record(
                     &*self.inner.runtime,
@@ -923,7 +923,7 @@ impl Machine {
     ///
     /// [`Refusal`] when the peer's record cannot be read at this instant.
     pub fn claim(&self, peer: &Fingerprint) -> Result<Option<Claim>, Refusal> {
-        match self.inner.store.reread(&peer.peer_id()) {
+        match self.inner.store.reread(peer) {
             Ok(record) => Ok(record.and_then(|record| record.claim())),
             Err(error) => Err(Refusal::from(error)),
         }
@@ -940,7 +940,7 @@ impl Machine {
         composed_at: Timestamp,
         body: &[u8],
     ) -> Result<Envelope, MessageError> {
-        self.inner.messages.send(&peer.peer_id(), composed_at, body)
+        self.inner.messages.send(peer, composed_at, body)
     }
 
     /// Ask `peer` to run one action — one opaque command.
@@ -963,7 +963,7 @@ impl Machine {
             .request(
                 &self.inner.connections,
                 &self.inner.endpoint,
-                &peer.peer_id(),
+                peer,
                 id,
                 kind,
                 body,
@@ -994,11 +994,7 @@ impl Machine {
     pub async fn list_tools(&self, peer: &Fingerprint) -> Result<Listing, Refusal> {
         self.inner
             .tools
-            .list(
-                &self.inner.connections,
-                &self.inner.endpoint,
-                &peer.peer_id(),
-            )
+            .list(&self.inner.connections, &self.inner.endpoint, peer)
             .await
     }
 
@@ -1026,7 +1022,7 @@ impl Machine {
             .invoke(
                 &self.inner.connections,
                 &self.inner.endpoint,
-                &peer.peer_id(),
+                peer,
                 id,
                 name,
                 body,
@@ -1052,7 +1048,7 @@ impl Machine {
         self.inner.transfers.send(
             &self.inner.connections,
             &self.inner.endpoint,
-            &peer.peer_id(),
+            peer,
             Offering {
                 name,
                 length,
@@ -1167,7 +1163,7 @@ impl Peer {
             public = Recovery::Idle;
         }
         PeerState {
-            peer: peer.fingerprint(),
+            peer: *peer,
             link: if route.is_some() {
                 Link::Up
             } else {
@@ -1208,7 +1204,7 @@ impl Peer {
                 return None;
             }
             let _running = Running(Arc::clone(&self));
-            let peer = self.id.fingerprint();
+            let peer = self.id;
             let decision = match self.machine.upgrade() {
                 Some(machine) => {
                     let keeper_machine = Arc::clone(&machine);
@@ -1227,7 +1223,7 @@ impl Peer {
                             .serve(
                                 Arc::clone(&reader_machine.connections),
                                 reader_machine.endpoint.clone(),
-                                peer.peer_id(),
+                                peer,
                             )
                             .await;
                         Some(match served {
@@ -1290,7 +1286,7 @@ impl Drop for Running {
         if let Some(machine) = peer.machine.upgrade()
             && !machine.stopped.load(Ordering::SeqCst)
         {
-            machine.connections.disconnect(&peer.id.peer_id());
+            machine.connections.disconnect(&peer.id);
         }
         peer.claimed.store(false, Ordering::SeqCst);
     }

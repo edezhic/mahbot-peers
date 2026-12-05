@@ -79,7 +79,7 @@ impl Beacon {
     /// it.
     #[must_use]
     pub(crate) fn me(&self) -> PeerId {
-        self.me.peer_id()
+        self.me.fingerprint()
     }
 
     /// Open a session, pinning the beacon's key.
@@ -396,17 +396,22 @@ impl Session {
         };
         frame.require_version()?;
         let Push::Introduction {
-            from,
+            public,
             to,
             signature,
             payload,
         } = Push::decode(&frame)?;
-        let introduction = Introduction::new(from, to, signature, payload)?;
+        let introduction = Introduction::new(public, to, &signature, payload)?;
         if !introduction.is_authentic() {
-            return Err(BeaconError::UnauthenticatedIntroduction { from });
+            return Err(BeaconError::UnauthenticatedIntroduction {
+                from: introduction.from(),
+            });
         }
-        if to != self.me.peer_id() {
-            return Err(BeaconError::Malformed);
+        if to != self.me.fingerprint() {
+            return Err(BeaconError::NotForThisMachine {
+                intended: to,
+                me: self.me.fingerprint(),
+            });
         }
         Ok(introduction)
     }

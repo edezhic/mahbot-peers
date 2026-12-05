@@ -76,19 +76,18 @@ impl Mediator {
         self.identity.fingerprint()
     }
 
-    /// The mediator's own id.
-    #[must_use]
-    pub fn peer_id(&self) -> PeerId {
-        self.identity.peer_id()
-    }
-
     /// Sit between `left` and `right`: answer `left`'s ceremony and start one with
     /// `right`, confirming both.
+    ///
+    /// `left` is given the mediator's fingerprint instead of `right`'s and opens a ceremony
+    /// toward it, while the mediator opens one toward `right`, which waits as the responder. The
+    /// mediator learns `right`'s key from the answer to its own opening, and that key is what its
+    /// comparison attests.
     ///
     /// Returns both comparisons, so a case can show they differ. The mediator
     /// decides nothing about trust; it is the two machines' people who do.
     pub async fn interpose(&self, left: PeerId, right: PeerId) -> Result<Interposed, String> {
-        let me = self.identity.peer_id();
+        let me = self.identity.public_key();
         let address = self
             .session
             .observed_address()
@@ -123,7 +122,7 @@ impl Mediator {
                         turn
                     }
                     Some(ceremony) => ceremony
-                        .receive(introduction.payload())
+                        .receive(&introduction)
                         .map_err(|error| error.to_string())?,
                 };
                 let ceremony = left_ceremony
@@ -137,7 +136,7 @@ impl Mediator {
                 }
             } else if from == right {
                 let turn = right_ceremony
-                    .receive(introduction.payload())
+                    .receive(&introduction)
                     .map_err(|error| error.to_string())?;
                 if let Some(outcome) = self
                     .answer(right, turn, &mut right_ceremony, &mut right_comparison)

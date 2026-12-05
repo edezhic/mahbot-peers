@@ -19,12 +19,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use aws_lc_rs::digest::{Context, SHA256};
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::peer::{
     Digest, Directory, Held, Offering, Read, Settled, Sink, Source, Stored, Transfer, TransferName,
     TransferOutcome, TransferState, UNFINISHED_DIR, Unfinished,
 };
-use ring::digest::{Context, SHA256};
 
 use crate::clock::DRIVE_STEP;
 use crate::sim::Sim;

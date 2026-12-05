@@ -1681,13 +1681,13 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
     let sim = Sim::new().map_err(io_error)?;
     let machine = sim.machine().map_err(io_error)?;
     let rendered = machine.fingerprint().to_string();
-    if rendered.len() != 88
+    if rendered.len() != mahbot_peers::identity::FINGERPRINT_LEN * 2
         || rendered
             .chars()
             .any(|character| !character.is_ascii_hexdigit() || character.is_ascii_uppercase())
     {
         return Err(format!(
-            "the one rendering is not 88 lowercase hex characters: {rendered}"
+            "the one rendering is not the 64 lowercase hex characters of a digest: {rendered}"
         ));
     }
     if mahbot_peers::identity::Fingerprint::from_hex(&rendered) != Some(machine.fingerprint()) {
@@ -2292,7 +2292,7 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
             }
         })
         .await??;
-        if sink.bytes(&pair.left.peer_id(), &name).len() != 4096 {
+        if sink.bytes(&pair.left.fingerprint(), &name).len() != 4096 {
             return Err("the receiver does not hold the whole file".to_owned());
         }
         Ok(())
@@ -2376,17 +2376,17 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
             .sim
             .clock()
             .advance_until(budget, Duration::from_secs(5), || {
-                sink.outcome_count(&pair.left.peer_id(), &name) == 1
+                sink.outcome_count(&pair.left.fingerprint(), &name) == 1
             })
             .await;
         if !ended {
             return Err(format!(
                 "the machine's own cadence did not end the transfer within {budget:?} of virtual \
                  time: the sink was told {} time(s)",
-                sink.outcome_count(&pair.left.peer_id(), &name)
+                sink.outcome_count(&pair.left.fingerprint(), &name)
             ));
         }
-        let outcome = sink.outcome(&pair.left.peer_id(), &name);
+        let outcome = sink.outcome(&pair.left.fingerprint(), &name);
         if outcome != Some(TransferOutcome::Unfinished) {
             return Err(format!(
                 "the sink was told `{outcome:?}` of a transfer whose pair never came back, not \
@@ -2402,10 +2402,10 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
                  transfer waits for its pair: something other than the wait bound ended it"
             ));
         }
-        if sink.outcome_count(&pair.left.peer_id(), &name) != 1 {
+        if sink.outcome_count(&pair.left.fingerprint(), &name) != 1 {
             return Err(format!(
                 "the sink was told how the transfer ended {} times, not once",
-                sink.outcome_count(&pair.left.peer_id(), &name)
+                sink.outcome_count(&pair.left.fingerprint(), &name)
             ));
         }
         Ok(())
@@ -2534,7 +2534,7 @@ pub(crate) fn a_record_that_went_away_ends_the_runner() -> Result<(), String> {
         pair.connected().await?;
         pair.right
             .storage()
-            .remove_record(&pair.left.peer_id())
+            .remove_record(&pair.left.fingerprint())
             .map_err(io_error)?;
         let reason = within(&pair.sim, SEAM_BUDGET, pair.right_runner.wait_end())
             .await?
@@ -2573,7 +2573,7 @@ pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
             .expect("the beacon registry is not poisoned")
             .snapshot()
             .iter()
-            .any(|(id, _)| *id == machine.peer_id());
+            .any(|(id, _)| *id == machine.fingerprint());
         if held {
             return Err("the beacon still holds a dropped machine's registration".to_owned());
         }
@@ -2611,7 +2611,7 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
             .expect("the beacon registry is not poisoned")
             .snapshot()
             .iter()
-            .any(|(id, _)| *id == machine.peer_id());
+            .any(|(id, _)| *id == machine.fingerprint());
         if held {
             return Err("the beacon still holds a stopped machine's registration".to_owned());
         }
@@ -2849,7 +2849,10 @@ pub(crate) fn network_changed_re_registers() -> Result<(), String> {
                 runner.state().registration
             ));
         }
-        if beacon.registration_connection(&machine.peer_id()).is_some() {
+        if beacon
+            .registration_connection(machine.identity.public_key())
+            .is_some()
+        {
             return Err(
                 "the beacon holds a registration for a machine whose dial is out".to_owned(),
             );
@@ -2867,7 +2870,7 @@ pub(crate) fn network_changed_re_registers() -> Result<(), String> {
         // connection 0.
         sim.link().resume(beacon.address());
         wait_registered(&sim, &runner).await?;
-        match beacon.registration_connection(&machine.peer_id()) {
+        match beacon.registration_connection(machine.identity.public_key()) {
             Some(0) => Err(
                 "the machine registered on the connection its pre-change dial opened".to_owned(),
             ),
@@ -2902,7 +2905,7 @@ pub(crate) fn a_machine_runner_starts_once() -> Result<(), String> {
 pub(crate) fn a_cadence_fault_is_reported() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
-        let peer = pair.right.peer_id();
+        let peer = pair.right.fingerprint();
         let storage = pair.left.storage();
         let good = storage.read_record(&peer).map_err(io_error)?;
         storage

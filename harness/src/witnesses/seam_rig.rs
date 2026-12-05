@@ -36,7 +36,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
         store
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let limits = mahbot_peers::peer::Limits {
             max_failures: 3,
@@ -46,7 +46,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
             .records_with(limits)
             .map_err(|error| error.to_string())?;
         store
-            .begin_attempt(&peer.peer_id(), NOW)
+            .begin_attempt(&peer.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
         sim.clock().advance(Duration::from_secs(10)).await;
         let _runner = Runner::start(
@@ -60,7 +60,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
         let store = mahbot_peers::internals::peer::RecordStore::open(machine.root.path(), limits)
             .map_err(|error| error.to_string())?;
         let record = store
-            .reread(&peer.peer_id())
+            .reread(&peer.fingerprint())
             .map_err(|error| error.to_string())?
             .ok_or("the record went away")?;
         if record.attempt().is_some() {
@@ -160,7 +160,7 @@ pub(crate) fn a_disproved_pair_keeps_trying() -> Result<(), String> {
         // This machine's record admits the impostor's key, so the handshake completes: without
         // that, the endpoint would refuse the certificate and no key would be proved at all.
         left.records()
-            .record_pairing(&impostor.peer_id(), NOW)
+            .record_pairing(impostor.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let (_closer, accepted) = closing_peer(&sim, &impostor, |_, _| Duration::from_secs(60))?;
         // The peer goes away, and its beacon registration with it: the registration belongs to
@@ -234,17 +234,17 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
         let two = sim.machine().map_err(io_error)?;
         // The sweep visits the records in key order, so the corrupt record is the one that sorts
         // first: with the defect present the sweep stops there and the peer after it never ends.
-        let (corrupt, expiring) = if one.peer_id() < two.peer_id() {
+        let (corrupt, expiring) = if one.fingerprint() < two.fingerprint() {
             (one, two)
         } else {
             (two, one)
         };
         let store = machine.records();
         store
-            .record_pairing(&expiring.peer_id(), NOW)
+            .record_pairing(expiring.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         store
-            .record_pairing(&corrupt.peer_id(), NOW)
+            .record_pairing(corrupt.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let assistant = Label::new(LEFT_ASSISTANT).map_err(|error| error.to_string())?;
         let pair = Pair::new(expiring.fingerprint(), &assistant);
@@ -274,7 +274,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
         // Written after the machine opened, so the open is clean and the cadence meets it.
         machine
             .storage()
-            .write_record(&corrupt.peer_id(), b"not a record")
+            .write_record(&corrupt.fingerprint(), b"not a record")
             .map_err(io_error)?;
         // Past the one-second term and the cadence's first thirty-second round.
         sim.clock().advance(Duration::from_secs(35)).await;
@@ -307,7 +307,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
         let store = machine.records();
         for peer in [&before, &corrupt, &after] {
             store
-                .record_pairing(&peer.peer_id(), NOW)
+                .record_pairing(peer.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
         }
         let runner = Runner::start(
@@ -322,7 +322,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
         // Written after the machine opened, so the open is clean and the read meets it.
         machine
             .storage()
-            .write_record(&corrupt.peer_id(), b"not a record")
+            .write_record(&corrupt.fingerprint(), b"not a record")
             .map_err(io_error)?;
         let state = runner.state();
         let shown = |peer: &crate::machine::Machine| {
@@ -421,7 +421,7 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
         // The record can no longer be read, which says nothing about whether the person's
         // withdrawal still holds.
         left.storage()
-            .write_record(&right.peer_id(), b"not a record")
+            .write_record(&right.fingerprint(), b"not a record")
             .map_err(io_error)?;
         let state = runner.state().ok_or("the machine is gone")?;
         if !matches!(
@@ -457,10 +457,10 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
             .records_with(limits)
             .map_err(|error| error.to_string())?;
         store
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         store
-            .begin_attempt(&peer.peer_id(), NOW)
+            .begin_attempt(&peer.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
         sim.clock().advance(Duration::from_secs(10)).await;
         // Hold the records' lock across the open, so the start-up prune answers a fault of the

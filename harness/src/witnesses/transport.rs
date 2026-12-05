@@ -5,6 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::identity::Fingerprint;
+use mahbot_peers::internals::identity::PublicKey;
 use mahbot_peers::internals::net::{self, DEFAULT_IDLE_TIMEOUT, Transport, TransportError};
 use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
 use quinn::AsyncUdpSocket;
@@ -13,7 +14,7 @@ use crate::clock::{DRIVE_YIELDS, block_on};
 use crate::connect::{
     ConnectError, Pair, SERVER_NAME, TrustSet, connect, connect_by, connect_over,
 };
-use crate::link::{AddressTaken, Fault, FaultPlan, Rates};
+use crate::link::{AddressTaken, FaultPlan, Rates};
 use crate::machine::Machine;
 use crate::sim::{Sim, within};
 
@@ -327,13 +328,11 @@ pub(crate) fn retry_after_a_timeout() -> Result<(), String> {
                 server.unclaimed.len()
             ));
         }
-        // The client's first datagram gets through, so the server holds a
-        // half-finished connection; the server's answer is late, so the client
-        // gives up with that half still on the server's side.
-        sim.link().set_plan(FaultPlan::Scripted(vec![
-            Vec::new(),
-            vec![Fault::Delay(Duration::from_millis(50))],
-        ]));
+        // Every datagram is late, so the dial spends its budget before the server's answer can
+        // reach it; the datagrams still arrive afterwards, so the server is left holding a
+        // half-finished connection of the client's.
+        sim.link()
+            .set_plan(FaultPlan::Latency(Duration::from_millis(50)));
         match connect_by(&client, &server, Duration::from_millis(10)).await {
             Err(ConnectError::TimedOut { .. }) => {}
             other => {
@@ -506,7 +505,7 @@ pub(crate) fn own_identity_is_refused() -> Result<(), String> {
     })
 }
 
-/// The 44 bytes the handshake pins, the 88 characters a human reads and the bytes
+/// The 32 bytes the handshake pins, the 64 characters a human reads and the bytes
 /// the other machine computes are one value.
 pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
     block_on(async {
@@ -529,8 +528,9 @@ pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
                     presented.len()
                 ));
             }
-            let pinned = Fingerprint::from_spki(presented[0].as_ref())
-                .ok_or_else(|| format!("what the {side} received is not an ed25519 SPKI"))?;
+            let key = PublicKey::from_spki(presented[0].as_ref())
+                .ok_or_else(|| format!("what the {side} received is not an ML-DSA-44 SPKI"))?;
+            let pinned = key.fingerprint();
             if pinned != expected {
                 return Err(format!(
                     "the {side} pinned {pinned}, but the peer calls itself {expected}"
@@ -538,7 +538,7 @@ pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
             }
             if Fingerprint::from_hex(&pinned.to_string()) != Some(pinned) {
                 return Err(format!(
-                    "the {side}'s 44 bytes do not read back from the 88 characters shown"
+                    "the {side}'s 32 bytes do not read back from the 64 characters shown"
                 ));
             }
         }
@@ -648,4 +648,49 @@ pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String>
         }
         Ok(())
     })
+}
+
+/// The provider every configuration here is built from offers one key exchange, and a peer's key
+/// is ML-DSA-44 or nothing.
+///
+/// The key exchange list is the whole mechanism of "mandatory": a peer that does not offer
+/// X25519MLKEM768 has no group in common, so the handshake ends instead of settling on a classical
+/// exchange. The signature scheme is settled one layer down: a peer's key is parsed as an
+/// ML-DSA-44 SubjectPublicKeyInfo or refused, so no other scheme can be the one a connection
+/// verifies.
+pub(crate) fn the_provider_offers_one_exchange_and_one_signature() -> Result<(), String> {
+    let provider = mahbot_peers::internals::tls::provider();
+    if provider.kx_groups.len() != 1 {
+        return Err(format!(
+            "the provider offers {} key-exchange groups, not the one hybrid group",
+            provider.kx_groups.len()
+        ));
+    }
+    let group = provider.kx_groups[0].name();
+    if group != rustls::NamedGroup::X25519MLKEM768 {
+        return Err(format!(
+            "the one key exchange is {group:?}, not the hybrid X25519MLKEM768"
+        ));
+    }
+    let schemes = provider
+        .signature_verification_algorithms
+        .supported_schemes();
+    if !schemes.contains(&rustls::SignatureScheme::ML_DSA_44) {
+        return Err(format!(
+            "the verifier cannot check an ML-DSA-44 signature: it supports {schemes:?}"
+        ));
+    }
+    // The scheme a connection settles on is the one a peer's key parses as, and that is exactly
+    // ML-DSA-44: another scheme's SubjectPublicKeyInfo is refused before the handshake can use it.
+    let classical = {
+        let mut spki = vec![
+            0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
+        ];
+        spki.extend_from_slice(&[0x22u8; 32]);
+        spki
+    };
+    if PublicKey::from_spki(&classical).is_some() {
+        return Err("an ed25519 SubjectPublicKeyInfo parsed as a peer's key".to_owned());
+    }
+    Ok(())
 }

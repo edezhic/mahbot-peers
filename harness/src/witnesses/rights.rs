@@ -9,7 +9,6 @@
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::identity::key_bytes;
 use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
 use mahbot_peers::internals::peer::rights;
 use mahbot_peers::internals::peer::{
@@ -38,7 +37,7 @@ pub(super) fn person(name: &str) -> Result<PersonName, String> {
 /// A question asked by a connection the handshake proved.
 fn question(peer: &Machine, assistant: &Label, capability: Capability) -> Question {
     Question {
-        speaker: Speaker::Authenticated(peer.peer_id()),
+        speaker: Speaker::Authenticated(peer.fingerprint()),
         pair: pair(peer, assistant),
         capability,
     }
@@ -82,10 +81,10 @@ pub(super) fn paired_machines(sim: &Sim) -> Result<(Machine, Machine), String> {
     for (machine, peer) in [(&left, &right), (&right, &left)] {
         let store = machine.records();
         store
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         store
-            .record_address(&peer.peer_id(), peer.addr(), NOW)
+            .record_address(&peer.fingerprint(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
     }
     Ok((left, right))
@@ -135,7 +134,7 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
         let rights = main.rights()?;
         // The main binds, and the default acts for the pair it makes.
         let issued = rights
-            .bind(&laptop.peer_id(), main_binding(&admin)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&admin)?, NOW)
             .map_err(|error| error.to_string())?;
         let Some(issued) = issued else {
             return Err("the default did not issue for the new pair".to_owned());
@@ -150,7 +149,7 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
         // The binding is durable on the machine that decided it: a fresh open reads it.
         let reopened = main.reopen_records()?;
         let record = reopened
-            .get(&laptop.peer_id())
+            .get(&laptop.fingerprint())
             .ok_or("the record did not survive the store")?;
         let stored = record
             .binding()
@@ -173,7 +172,7 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
             .connect(&managed_laptop.endpoint, &main.fingerprint())
             .await
             .map_err(|error| error.to_string())?;
-        let claim = wait_claim(&sim, &laptop.records(), &main.peer_id(), None).await?;
+        let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), None).await?;
         if claim.fact().assistant() != &admin {
             return Err(format!(
                 "the claim names `{}`, not `{}`",
@@ -194,17 +193,17 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
         let laptop_rights = laptop.rights()?;
         let claim_pair = Pair::of_claim(&claim);
         if laptop_rights
-            .bound_pair(&main.peer_id())
+            .bound_pair(&main.fingerprint())
             .map_err(|error| error.to_string())?
             .is_some()
         {
             return Err("the laptop reports a binding it never decided".to_owned());
         }
         if rights
-            .bound_pair(&laptop.peer_id())
+            .bound_pair(&laptop.fingerprint())
             .map_err(|error| error.to_string())?
             .as_ref()
-            != Some(&Pair::new(laptop.peer_id(), &admin))
+            != Some(&Pair::new(laptop.fingerprint(), &admin))
         {
             return Err(
                 "the machine that bound reports a pair that is not its binding's".to_owned(),
@@ -214,7 +213,7 @@ pub(crate) fn connection_binding_is_decided_by_one_machine() -> Result<(), Strin
             mahbot_peers::internals::peer::rights::decide(
                 &laptop_rights,
                 &Question {
-                    speaker: Speaker::Authenticated(main.peer_id()),
+                    speaker: Speaker::Authenticated(main.fingerprint()),
                     pair: claim_pair,
                     capability: Capability::WORK,
                 },
@@ -381,12 +380,12 @@ pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let guest = label("guest")?;
         main.records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let pair = pair(&peer, &guest);
         mahbot_peers::internals::peer::rights::on_acquaintance(&main.rights()?, &pair, NOW)
             .map_err(|error| error.to_string())?;
-        let crafted = craft_unknown_capability(&main, &peer.peer_id(), &guest)?;
+        let crafted = craft_unknown_capability(&main, &peer.fingerprint(), &guest)?;
         let reopened =
             mahbot_peers::internals::peer::rights::new(main.reopen_records()?, main.audit()?);
         let file = rights_on_file(&reopened, &pair)?;
@@ -407,7 +406,7 @@ pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         let rewritten = main
             .storage()
-            .read_record(&peer.peer_id())
+            .read_record(&peer.fingerprint())
             .map_err(io_error)?;
         if !rewritten
             .windows(crafted.len())
@@ -472,7 +471,7 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
         // The other way a right stops: a person gives the default's right a term, and
         // the default does not re-create it when the term passes.
         let other = label("other")?;
-        let other_pair = Pair::new(laptop.peer_id(), &other);
+        let other_pair = Pair::new(laptop.fingerprint(), &other);
         mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &other_pair, NOW)
             .map_err(|error| error.to_string())?
             .ok_or("the default did not act for a second new pair")?;
@@ -512,13 +511,13 @@ pub(crate) fn a_guest_assistant_gets_the_default_and_a_person_may_widen_it() -> 
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         rights
-            .bind(&laptop.peer_id(), main_binding(&guest)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&guest)?, NOW)
             .map_err(|error| error.to_string())?;
         // The binding names the assistant the product called a guest, and the
         // default it issued is the same single right every assistant gets.
         let record = main
             .records()
-            .get(&laptop.peer_id())
+            .get(&laptop.fingerprint())
             .ok_or("the binding left no record")?;
         if !record
             .binding()
@@ -924,12 +923,12 @@ pub(crate) fn a_peer_attributed_write_is_refused_and_recorded() -> Result<(), St
         match rights.grant(
             &pair,
             Capability::WORK,
-            Authority::Peer(other.peer_id()),
+            Authority::Peer(other.fingerprint()),
             None,
             NOW,
         ) {
             Err(RightsError::Write(WriteRefusal::RemoteAuthority { peer }))
-                if peer == other.peer_id() => {}
+                if peer == other.fingerprint() => {}
             Err(error) => return Err(format!("the peer's write was refused as `{error}`")),
             Ok(_) => return Err("a peer's word created a right".to_owned()),
         }
@@ -946,7 +945,7 @@ pub(crate) fn a_peer_attributed_write_is_refused_and_recorded() -> Result<(), St
                 reason: WriteRefusal::RemoteAuthority { peer },
                 capability,
                 ..
-            } if *peer == other.peer_id() && *capability == Capability::WORK => {}
+            } if *peer == other.fingerprint() && *capability == Capability::WORK => {}
             other_act => {
                 return Err(format!(
                     "the log's last entry is {other_act:?}, not the refused write"
@@ -985,7 +984,7 @@ pub(crate) fn an_untrusted_machine_is_refused_before_any_right() -> Result<(), S
             ));
         }
         rights
-            .withdraw_trust(&laptop.peer_id(), person("egor")?, NOW)
+            .withdraw_trust(&laptop.fingerprint(), person("egor")?, NOW)
             .map_err(|error| error.to_string())?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
@@ -1009,7 +1008,7 @@ pub(crate) fn an_untrusted_machine_is_refused_before_any_right() -> Result<(), S
         }
         let record = main
             .records()
-            .get(&laptop.peer_id())
+            .get(&laptop.fingerprint())
             .ok_or("the paired machine's record vanished")?;
         if !record.is_withdrawn() {
             return Err("the untrusted pair's record is not withdrawn".to_owned());
@@ -1047,7 +1046,7 @@ pub(crate) fn an_unauthenticated_question_is_refused() -> Result<(), String> {
             ));
         }
         let impostor = Question {
-            speaker: Speaker::Authenticated(stranger.peer_id()),
+            speaker: Speaker::Authenticated(stranger.fingerprint()),
             pair,
             capability: Capability::WORK,
         };
@@ -1164,7 +1163,7 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
             )
             .map_err(|error| error.to_string())?;
         let removed = rights
-            .withdraw_trust(&laptop.peer_id(), egor.clone(), NOW)
+            .withdraw_trust(&laptop.fingerprint(), egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
         if removed != 2 {
             return Err(format!(
@@ -1185,7 +1184,7 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
         }
         let record = main
             .records()
-            .get(&laptop.peer_id())
+            .get(&laptop.fingerprint())
             .ok_or("the withdrawn machine's record vanished")?;
         if !record.is_withdrawn() {
             return Err("the record does not say the trust was withdrawn".to_owned());
@@ -1232,7 +1231,7 @@ pub(crate) fn restoring_trust_reissues_only_the_default() -> Result<(), String> 
             )
             .map_err(|error| error.to_string())?;
         rights
-            .withdraw_trust(&laptop.peer_id(), egor.clone(), NOW)
+            .withdraw_trust(&laptop.fingerprint(), egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
         let at = NOW.plus(Duration::from_secs(1));
         let returned = rights
@@ -1332,7 +1331,7 @@ pub(crate) fn a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_
             ));
         }
         let removed = rights
-            .withdraw_trust(&laptop.peer_id(), egor.clone(), NOW)
+            .withdraw_trust(&laptop.fingerprint(), egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
         if removed != 2 {
             return Err(format!(
@@ -1368,7 +1367,7 @@ pub(crate) fn a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_
         }
         // A second return has nothing to do: the trust is back and the default is not owed.
         match rights.restore_trust(&pair, egor.clone(), at) {
-            Err(RightsError::NotWithdrawn { peer }) if peer == laptop.peer_id() => {}
+            Err(RightsError::NotWithdrawn { peer }) if peer == laptop.fingerprint() => {}
             other => {
                 return Err(format!(
                     "a second return answered `{other:?}`, not that the trust was not withdrawn"
@@ -1423,7 +1422,7 @@ pub(crate) fn a_moved_machine_starts_from_the_new_pairs_default() -> Result<(), 
         let pair_alpha = pair(&laptop, &alpha);
         let pair_beta = pair(&laptop, &beta);
         rights
-            .bind(&laptop.peer_id(), main_binding(&alpha)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&alpha)?, NOW)
             .map_err(|error| error.to_string())?
             .ok_or("the first binding did not issue the default")?;
         rights
@@ -1437,7 +1436,7 @@ pub(crate) fn a_moved_machine_starts_from_the_new_pairs_default() -> Result<(), 
             .map_err(|error| error.to_string())?;
         let at = NOW.plus(Duration::from_secs(1));
         let issued = rights
-            .bind(&laptop.peer_id(), main_binding(&beta)?, at)
+            .bind(&laptop.fingerprint(), main_binding(&beta)?, at)
             .map_err(|error| error.to_string())?
             .ok_or("the new binding did not issue the default")?;
         if issued.capability() != Capability::WRITE {
@@ -1489,18 +1488,18 @@ pub(crate) fn clearing_the_attempt_lock_is_recorded() -> Result<(), String> {
         let store = main.records();
         for _ in 0..3 {
             store
-                .record_failure(&laptop.peer_id())
+                .record_failure(&laptop.fingerprint())
                 .map_err(|error| error.to_string())?;
         }
-        if !store.is_closed(&laptop.peer_id()) {
+        if !store.is_closed(&laptop.fingerprint()) {
             return Err("three failures did not close the pair".to_owned());
         }
         let rights = main.rights()?;
         let egor = person("egor")?;
         rights
-            .clear_attempt_lock(&laptop.peer_id(), egor.clone(), NOW)
+            .clear_attempt_lock(&laptop.fingerprint(), egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
-        if store.is_closed(&laptop.peer_id()) {
+        if store.is_closed(&laptop.fingerprint()) {
             return Err("the clearing left the pair closed".to_owned());
         }
         let entries = acts(&rights)?;
@@ -1524,7 +1523,7 @@ pub(crate) fn the_audit_discards_a_torn_tail() -> Result<(), String> {
         let guest = label("guest")?;
         machine
             .records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         mahbot_peers::internals::peer::rights::on_acquaintance(
             &machine.rights()?,
@@ -1809,7 +1808,7 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
             .withdraw(&pair, Capability::SEE_SCREEN, egor.clone(), withdrawn_at)
             .map_err(|error| error.to_string())?;
         rights
-            .withdraw_trust(&laptop.peer_id(), egor.clone(), trust_gone)
+            .withdraw_trust(&laptop.fingerprint(), egor.clone(), trust_gone)
             .map_err(|error| error.to_string())?;
         rights
             .restore_trust(&pair, egor.clone(), returned_at)
@@ -1817,11 +1816,11 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
         let store = main.records();
         for _ in 0..3 {
             store
-                .record_failure(&laptop.peer_id())
+                .record_failure(&laptop.fingerprint())
                 .map_err(|error| error.to_string())?;
         }
         rights
-            .clear_attempt_lock(&laptop.peer_id(), egor.clone(), cleared_at)
+            .clear_attempt_lock(&laptop.fingerprint(), egor.clone(), cleared_at)
             .map_err(|error| error.to_string())?;
         let entries = acts(&rights)?;
         holds(&entries, granted, "a grant by egor", |act| {
@@ -1912,14 +1911,14 @@ pub(crate) fn a_right_for_an_unknown_capability_is_never_satisfied() -> Result<(
         let guest = label("guest")?;
         let store = main.records();
         store
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let pair = pair(&peer, &guest);
         let rights = main.rights()?;
         mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
             .map_err(|error| error.to_string())?;
         // A newer build's right, which this build cannot write itself.
-        let crafted = craft_unknown_capability(&main, &peer.peer_id(), &guest)?;
+        let crafted = craft_unknown_capability(&main, &peer.fingerprint(), &guest)?;
         drop(rights);
         drop(store);
 
@@ -1960,7 +1959,7 @@ pub(crate) fn a_right_for_an_unknown_capability_is_never_satisfied() -> Result<(
                 NOW.plus(Duration::from_secs(1)),
             )
             .map_err(|error| error.to_string())?;
-        let rewritten = storage.read_record(&peer.peer_id()).map_err(io_error)?;
+        let rewritten = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
         if !rewritten
             .windows(crafted.len())
             .any(|window| window == crafted.as_slice())
@@ -2114,7 +2113,7 @@ pub(crate) fn a_question_for_a_pair_the_machine_left_is_refused() -> Result<(), 
         let egor = person("egor")?;
         let pair_alpha = pair(&laptop, &alpha);
         rights
-            .bind(&laptop.peer_id(), main_binding(&alpha)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&alpha)?, NOW)
             .map_err(|error| error.to_string())?
             .ok_or("the first binding did not issue the default")?;
         rights
@@ -2128,7 +2127,7 @@ pub(crate) fn a_question_for_a_pair_the_machine_left_is_refused() -> Result<(), 
             .map_err(|error| error.to_string())?;
         let at = NOW.plus(Duration::from_secs(1));
         rights
-            .bind(&laptop.peer_id(), main_binding(&beta)?, at)
+            .bind(&laptop.fingerprint(), main_binding(&beta)?, at)
             .map_err(|error| error.to_string())?
             .ok_or("the new binding did not issue the default")?;
         let refusal = refused(
@@ -2203,7 +2202,7 @@ pub(crate) fn restoring_trust_issues_the_default_for_the_binding_pair() -> Resul
         let pair_alpha = pair(&laptop, &alpha);
         let pair_beta = pair(&laptop, &beta);
         rights
-            .bind(&laptop.peer_id(), main_binding(&alpha)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&alpha)?, NOW)
             .map_err(|error| error.to_string())?
             .ok_or("the binding did not issue the default")?;
         rights
@@ -2216,7 +2215,7 @@ pub(crate) fn restoring_trust_issues_the_default_for_the_binding_pair() -> Resul
             )
             .map_err(|error| error.to_string())?;
         rights
-            .withdraw_trust(&laptop.peer_id(), egor.clone(), NOW)
+            .withdraw_trust(&laptop.fingerprint(), egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
         let at = NOW.plus(Duration::from_secs(1));
         let returned = rights
@@ -2253,7 +2252,7 @@ pub(crate) fn restoring_trust_issues_the_default_for_the_binding_pair() -> Resul
         let restored = &entries[entries.len() - 2];
         let granted = &entries[entries.len() - 1];
         match &restored.act {
-            Act::TrustRestored { peer, by } if *peer == laptop.peer_id() && *by == egor => {}
+            Act::TrustRestored { peer, by } if *peer == laptop.fingerprint() && *by == egor => {}
             other => {
                 return Err(format!(
                     "the second-to-last entry is {other:?}, not the trust return"
@@ -2385,7 +2384,7 @@ pub(crate) fn the_audit_rechecks_privacy_on_every_append() -> Result<(), String>
         let egor = person("egor")?;
         machine
             .records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let log = machine.audit()?;
         let rights = mahbot_peers::internals::peer::rights::new(machine.records(), log.clone());
@@ -2460,7 +2459,7 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
         }
         machine
             .records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let at = NOW;
         mahbot_peers::internals::peer::rights::new(machine.records(), reopened.clone())
@@ -2512,7 +2511,7 @@ pub(crate) fn an_audit_field_with_bytes_after_its_label_keeps_its_code() -> Resu
         label_body.push(0); // one byte after the value
         let mut act = vec![1u8]; // a grant
         for (tag, body) in [
-            (0x01u8, key_bytes(&peer.peer_id()).to_vec()),
+            (0x01u8, peer.fingerprint().as_bytes().to_vec()),
             (0x02, label_body),
             (0x03, vec![1u8]), // the capability
             (0x04, vec![1u8]), // the default issuer
@@ -2765,7 +2764,7 @@ pub(crate) fn a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged() -> Resu
         let peer = sim.machine().map_err(io_error)?;
         machine
             .records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let rights = machine.rights()?;
         rights
@@ -2819,7 +2818,7 @@ pub(crate) fn an_append_cuts_a_torn_tail_left_by_another_process() -> Result<(),
         let egor = person("egor")?;
         machine
             .records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let pair = pair(&peer, &label("admin")?);
         // The second handle is opened before the first writes: its own view of the
@@ -2900,7 +2899,7 @@ pub(crate) fn a_return_finishes_what_it_started() -> Result<(), String> {
         // acquaintance is the same state, so it is the one the case can build.
         let record = main
             .records()
-            .get(&laptop.peer_id())
+            .get(&laptop.fingerprint())
             .ok_or("the paired machine has no record")?;
         if record.is_withdrawn() || record.default_spent(&pair).is_some() {
             return Err("the case did not start from a trust with its default owed".to_owned());
@@ -2946,14 +2945,14 @@ pub(crate) fn a_return_reports_a_still_closed_pair() -> Result<(), String> {
         let store = main.records();
         for _ in 0..3 {
             store
-                .record_failure(&laptop.peer_id())
+                .record_failure(&laptop.fingerprint())
                 .map_err(|error| error.to_string())?;
         }
         let rights = main.rights()?;
         mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
             .map_err(|error| error.to_string())?;
         rights
-            .withdraw_trust(&laptop.peer_id(), egor.clone(), NOW)
+            .withdraw_trust(&laptop.fingerprint(), egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
         let at = NOW.plus(Duration::from_secs(1));
         let returned = rights
@@ -2986,7 +2985,7 @@ pub(crate) fn a_return_reports_a_still_closed_pair() -> Result<(), String> {
             return Err(format!("the still-closed pair answered {refusal}"));
         }
         rights
-            .clear_attempt_lock(&laptop.peer_id(), egor, at)
+            .clear_attempt_lock(&laptop.fingerprint(), egor, at)
             .map_err(|error| error.to_string())?;
         if mahbot_peers::internals::peer::rights::decide(
             &rights,
@@ -3024,7 +3023,7 @@ pub(crate) fn clearing_an_open_lock_records_nothing() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         let before = acts(&rights)?.len();
         rights
-            .clear_attempt_lock(&laptop.peer_id(), egor.clone(), NOW)
+            .clear_attempt_lock(&laptop.fingerprint(), egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
         let after = acts(&rights)?;
         if after.len() != before {
@@ -3033,7 +3032,7 @@ pub(crate) fn clearing_an_open_lock_records_nothing() -> Result<(), String> {
                 after.len()
             ));
         }
-        match rights.clear_attempt_lock(&stranger.peer_id(), egor, NOW) {
+        match rights.clear_attempt_lock(&stranger.fingerprint(), egor, NOW) {
             Err(RightsError::Refused(Refusal::NotPaired)) => {}
             other => {
                 return Err(format!(

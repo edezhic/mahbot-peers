@@ -373,8 +373,8 @@ async fn reader(
     fault: Fault,
 ) {
     let connection = traffic.connection().clone();
-    let presented = presented(&connection);
-    if presented != Some(peer.fingerprint()) {
+    let presented = presented(&connection).map(|key| key.fingerprint());
+    if presented != Some(peer) {
         // Nothing read on this connection could be attributed to the pair, so the service ends
         // with that refusal rather than receiving nothing for the connection's life. A tunnelled
         // connection has no address a product may act on — the one it reports is a placeholder —
@@ -533,8 +533,7 @@ impl fmt::Display for InboxError {
                 let at = address.map_or_else(String::new, |address| format!(" at {address}"));
                 write!(
                     f,
-                    "the connection for {}{at} presents {presented}, not the peer",
-                    peer.fingerprint()
+                    "the connection for {peer}{at} presents {presented}, not the peer"
                 )
             }
         }

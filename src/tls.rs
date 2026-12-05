@@ -1,9 +1,14 @@
 //! TLS 1.3 with raw public keys (RFC 7250) and a pin, not a certificate chain.
 //!
-//! Both sides present their Ed25519 SubjectPublicKeyInfo and both check the
+//! Both sides present their ML-DSA-44 SubjectPublicKeyInfo and both check the
 //! peer's bytes against the policy they were given. There is no PKI here: the
-//! only trust decision is "is this the fingerprint I remember", which is why the
+//! only trust decision is "is this the name I remember", which is why the
 //! policy is a trait the caller supplies rather than a certificate store.
+//!
+//! The provider is fixed here too, and it is closed: one key exchange — the hybrid
+//! X25519MLKEM768 — and one signature scheme, ML-DSA-44. A peer that offers only classical
+//! ones has no path through this configuration, which is the point: there is nothing to
+//! fall back to.
 
 // The server half of the pinning is used by the beacon crate through `internals`.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
@@ -17,11 +22,14 @@ use rustls::pki_types::{CertificateDer, ServerName, SubjectPublicKeyInfoDer, Uni
 use rustls::server::danger::{ClientCertVerified, ClientCertVerifier};
 use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
-use crate::identity::{Fingerprint, Identity};
+use crate::identity::{Fingerprint, Identity, PublicKey};
 
 /// The protocol the peer layer speaks. Fixed here so a mismatch fails the
 /// handshake instead of reaching application code. The beacon has its own.
-pub const ALPN: &[u8] = b"mahbot-peers/1";
+///
+/// Version 2 is the post-quantum protocol: the identity is an ML-DSA-44 key, the exchange
+/// is hybrid, and the beacon introduction carries the sender's public key.
+pub const ALPN: &[u8] = b"mahbot-peers/2";
 
 /// Why a handshake refused the key a peer presented.
 ///
@@ -61,18 +69,31 @@ impl Refusal {
     }
 }
 
+/// The provider every configuration here is built from: the hybrid exchange, ML-DSA-44,
+/// and nothing else to fall back to.
+///
+/// The key exchange list is the whole mechanism of "mandatory": a peer that does not offer
+/// X25519MLKEM768 has no group in common, so the handshake ends instead of settling on a
+/// classical exchange.
+#[must_use]
+pub fn provider() -> CryptoProvider {
+    let mut provider = rustls::crypto::aws_lc_rs::default_provider();
+    provider.kx_groups = vec![rustls::crypto::aws_lc_rs::kx_group::X25519MLKEM768];
+    provider
+}
+
 /// Whether a presented key is refused, and why.
 ///
-/// The machine's own key is decided first: a restored backup is a copy of a
-/// machine that is still running, and no policy entry can make it a peer.
+/// The machine's own key is decided first, and on the key's own bytes: a restored backup is a
+/// copy of a machine that is still running, and no policy entry can make it a peer.
 pub(crate) fn refusal(
-    me: &Fingerprint,
-    presented: &Fingerprint,
+    me: &PublicKey,
+    presented: &PublicKey,
     policy: &dyn PeerPolicy,
 ) -> Option<Refusal> {
     if presented == me {
         Some(Refusal::OwnIdentity)
-    } else if policy.trusts(presented) {
+    } else if policy.trusts(&presented.fingerprint()) {
         None
     } else {
         Some(Refusal::Untrusted)
@@ -125,12 +146,12 @@ pub fn client_config_with_resolver(
     policy: Arc<dyn PeerPolicy>,
     alpn: &[u8],
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(provider());
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
         .with_custom_certificate_verifier(Arc::new(PinnedServer {
-            me: me.fingerprint(),
+            me: me.public_key().clone(),
             policy,
             provider,
         }))
@@ -150,11 +171,11 @@ pub fn server_config(
     policy: Arc<dyn PeerPolicy>,
     alpn: &[u8],
 ) -> Result<rustls::ServerConfig, rustls::Error> {
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(provider());
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .with_client_cert_verifier(Arc::new(PinnedClient {
-            me: me.fingerprint(),
+            me: me.public_key().clone(),
             policy,
             provider,
         }))
@@ -168,7 +189,7 @@ pub fn server_config(
 
 #[derive(Debug)]
 struct PinnedServer {
-    me: Fingerprint,
+    me: PublicKey,
     policy: Arc<dyn PeerPolicy>,
     provider: Arc<CryptoProvider>,
 }
@@ -182,7 +203,7 @@ impl ServerCertVerifier for PinnedServer {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        pin(self.me, &self.policy, end_entity)?;
+        pin(&self.me, &self.policy, end_entity)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -210,9 +231,7 @@ impl ServerCertVerifier for PinnedServer {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ML_DSA_44]
     }
 
     fn requires_raw_public_keys(&self) -> bool {
@@ -222,7 +241,7 @@ impl ServerCertVerifier for PinnedServer {
 
 #[derive(Debug)]
 struct PinnedClient {
-    me: Fingerprint,
+    me: PublicKey,
     policy: Arc<dyn PeerPolicy>,
     provider: Arc<CryptoProvider>,
 }
@@ -238,7 +257,7 @@ impl ClientCertVerifier for PinnedClient {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        pin(self.me, &self.policy, end_entity)?;
+        pin(&self.me, &self.policy, end_entity)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -266,9 +285,7 @@ impl ClientCertVerifier for PinnedClient {
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        self.provider
-            .signature_verification_algorithms
-            .supported_schemes()
+        vec![SignatureScheme::ML_DSA_44]
     }
 
     fn requires_raw_public_keys(&self) -> bool {
@@ -276,21 +293,22 @@ impl ClientCertVerifier for PinnedClient {
     }
 }
 
-/// The pin itself: exactly 44 bytes of Ed25519 SubjectPublicKeyInfo, trusted by
-/// policy and never this machine's own key. Anything else is refused before its
-/// signature is even looked at.
+/// The pin itself: exactly an ML-DSA-44 SubjectPublicKeyInfo, trusted by policy and
+/// never this machine's own key. Anything else is refused before its signature is even
+/// looked at.
 fn pin(
-    me: Fingerprint,
+    me: &PublicKey,
     policy: &Arc<dyn PeerPolicy>,
     presented: &CertificateDer<'_>,
 ) -> Result<(), rustls::Error> {
-    let fingerprint = Fingerprint::from_spki(presented.as_ref()).ok_or_else(|| {
-        rustls::Error::General("peer presented a key that is not an ed25519 SPKI".into())
+    let presented = PublicKey::from_spki(presented.as_ref()).ok_or_else(|| {
+        rustls::Error::General("peer presented a key that is not an ML-DSA-44 SPKI".into())
     })?;
-    match refusal(&me, &fingerprint, policy.as_ref()) {
+    match refusal(me, &presented, policy.as_ref()) {
         None => Ok(()),
         Some(refusal) => Err(rustls::Error::General(format!(
-            "peer {fingerprint} {}",
+            "peer {} {}",
+            presented.fingerprint(),
             refusal.phrase()
         ))),
     }

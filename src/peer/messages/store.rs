@@ -55,10 +55,10 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use ring::rand::{SecureRandom, SystemRandom};
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
 use crate::hex;
-use crate::identity::{Fingerprint, PEER_ID_LEN, PeerId};
+use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId};
 use crate::peer::messages::{
     Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
     MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_RECEIPTS, MAX_TAKEN, MESSAGE_RETENTION, Message,
@@ -688,9 +688,9 @@ pub(super) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
 /// The peer a queue file's stem names, or `None` when it names none.
 fn peer_of_name(name: &str) -> Option<PeerId> {
     hex::decode(name).and_then(|bytes| {
-        <[u8; PEER_ID_LEN]>::try_from(bytes.as_slice())
+        <[u8; FINGERPRINT_LEN]>::try_from(bytes.as_slice())
             .ok()
-            .map(Fingerprint::from_key_bytes)
+            .map(Fingerprint::from_digest)
     })
 }
 

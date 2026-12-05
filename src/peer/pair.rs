@@ -62,7 +62,7 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use crate::beacon::{BeaconError, Introduction, sleep, timeout};
-use crate::identity::{Fingerprint, Identity};
+use crate::identity::{Fingerprint, Identity, PublicKey};
 use crate::peer::address;
 use crate::peer::presence::{Flights, Presence};
 use crate::peer::record::{RecordError, Timestamp};
@@ -104,8 +104,9 @@ pub(crate) const PAIR_RECORD_TRIES: u32 = 3;
 pub const PAIR_RECORD_PAUSE: Duration = Duration::from_millis(100);
 
 /// The domain separator of the transcript, so the six symbols cannot be confused
-/// with any other hash of the same keys.
-const TRANSCRIPT_DOMAIN: &[u8] = b"mahbot-peers pairing transcript v1";
+/// with any other hash of the same keys. Version 2 hashes both full keys; version 1 hashed
+/// their names.
+const TRANSCRIPT_DOMAIN: &[u8] = b"mahbot-peers pairing transcript v2";
 
 /// The domain separator of a commitment.
 const COMMIT_DOMAIN: &[u8] = b"mahbot-peers pairing commitment v1";
@@ -383,9 +384,9 @@ pub struct Turn {
 /// How a ceremony ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Outcome {
-    /// Both people confirmed: write the pair. `address` is the peer's own address
-    /// from its flight — a hint the caller may dial. `role` is the side this machine
-    /// played, which tells a simultaneous start which attempt survived.
+    /// Both people confirmed: write the pair. `address` is the peer's own address from its
+    /// flight — a hint the caller may dial. `role` is the side this machine played, which tells
+    /// a simultaneous start which attempt survived.
     Paired {
         peer: Fingerprint,
         address: Option<SocketAddr>,
@@ -401,10 +402,11 @@ pub enum Outcome {
 
 /// One side of one ceremony, as a state machine.
 ///
-/// It holds no I/O: a caller feeds it the peer's payloads and sends what it asks for.
+/// It holds no I/O: a caller feeds it the peer's flights and sends what it asks for.
 pub struct Ceremony {
-    me: Fingerprint,
+    own_key: PublicKey,
     peer: Fingerprint,
+    peer_key: Option<PublicKey>,
     role: Role,
     own_address: Option<SocketAddr>,
     nonce: [u8; NONCE_LEN],
@@ -435,7 +437,7 @@ impl fmt::Debug for Ceremony {
     /// has no place in a log either: this prints the shape and not the values.
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Ceremony")
-            .field("me", &self.me)
+            .field("me", &self.me())
             .field("peer", &self.peer)
             .field("role", &self.role)
             .field("state", &self.state)
@@ -450,20 +452,20 @@ impl Ceremony {
     ///
     /// Returns the ceremony and the first flight's bytes.
     pub fn initiate(
-        me: Fingerprint,
+        me: &PublicKey,
         peer: Fingerprint,
         own_address: Option<SocketAddr>,
         already: bool,
     ) -> Result<(Self, Vec<u8>), PairError> {
-        let peer = peer.peer_id();
-        if peer == me {
+        if peer == me.fingerprint() {
             return Err(PairError::OwnIdentity);
         }
         let nonce = random_nonce()?;
         let own_commitment = commitment_of(&nonce);
         let ceremony = Self {
-            me,
+            own_key: me.clone(),
             peer,
+            peer_key: None,
             role: Role::Initiator,
             own_address,
             nonce,
@@ -490,7 +492,7 @@ impl Ceremony {
     /// shown; otherwise it is this machine's fresh value, bound to the initiator's
     /// commitment.
     pub fn respond(
-        me: Fingerprint,
+        me: &PublicKey,
         introduction: &Introduction,
         own_address: Option<SocketAddr>,
         already: bool,
@@ -506,20 +508,27 @@ impl Ceremony {
 
     /// Answer an opening flight whose bytes the caller already parsed.
     fn answer(
-        me: Fingerprint,
+        me: &PublicKey,
         introduction: &Introduction,
         message: &Message,
         own_address: Option<SocketAddr>,
         already: bool,
     ) -> Result<(Self, Turn), PairError> {
-        if introduction.to() != me {
-            return Err(PairError::WrongPeer {
-                expected: me,
+        if introduction.to() != me.fingerprint() {
+            return Err(PairError::WrongAddressee {
+                expected: me.fingerprint(),
                 got: introduction.to(),
             });
         }
-        if introduction.from() == me {
+        if introduction.from() == me.fingerprint() {
             return Err(PairError::OwnIdentity);
+        }
+        // The responder takes the peer's key from the flight, so the flight must be the one that
+        // key signed; see `receive_message`.
+        if !introduction.is_authentic() {
+            return Err(PairError::Malformed(
+                "the opening flight is not signed by the key it carries",
+            ));
         }
         let Body::Commitment(peer_commitment) = &message.body else {
             return Err(PairError::Malformed(
@@ -529,8 +538,9 @@ impl Ceremony {
         let peer_commitment = *peer_commitment;
         let nonce = random_nonce()?;
         let mut ceremony = Self {
-            me,
+            own_key: me.clone(),
             peer: introduction.from(),
+            peer_key: Some(introduction.public_key().clone()),
             role: Role::Responder,
             own_address,
             nonce,
@@ -579,13 +589,36 @@ impl Ceremony {
         ))
     }
 
-    /// Feed one payload from the peer.
-    pub fn receive(&mut self, payload: &[u8]) -> Result<Turn, PairError> {
-        self.receive_message(Message::parse(payload)?)
+    /// Feed one flight from the peer.
+    ///
+    /// The flight is the introduction the beacon relayed: its sender's key is authenticated by
+    /// the signature it carries, and it is the key the six symbols attest. A flight from another
+    /// machine, or one the key it carries did not sign, is refused.
+    pub fn receive(&mut self, introduction: &Introduction) -> Result<Turn, PairError> {
+        self.receive_message(introduction, Message::parse(introduction.payload())?)
     }
 
     /// Feed one flight whose bytes the caller already parsed.
-    fn receive_message(&mut self, message: Message) -> Result<Turn, PairError> {
+    fn receive_message(
+        &mut self,
+        introduction: &Introduction,
+        message: Message,
+    ) -> Result<Turn, PairError> {
+        if introduction.from() != self.peer {
+            return Err(PairError::WrongSender {
+                expected: self.peer,
+                got: introduction.from(),
+            });
+        }
+        // The ceremony takes the peer's key from the flight, so the flight must be the one that
+        // key signed. The beacon client refuses an unauthentic push before it reaches here; this
+        // check is what makes the ceremony's own contract independent of that path.
+        if !introduction.is_authentic() {
+            return Err(PairError::Malformed(
+                "the flight is not signed by the key it carries",
+            ));
+        }
+        self.peer_key = Some(introduction.public_key().clone());
         match (self.state, message.body) {
             (State::AwaitAnswer, Body::Paired { binding }) => {
                 if !self.already_here {
@@ -686,20 +719,8 @@ impl Ceremony {
 
     /// This machine's id.
     #[must_use]
-    const fn me(&self) -> Fingerprint {
-        self.me
-    }
-
-    /// The peer's id.
-    #[must_use]
-    const fn peer(&self) -> Fingerprint {
-        self.peer
-    }
-
-    /// This machine's own address, as it sent it.
-    #[must_use]
-    const fn own_address(&self) -> Option<SocketAddr> {
-        self.own_address
+    fn me(&self) -> Fingerprint {
+        self.own_key.fingerprint()
     }
 
     /// Whether this machine started the ceremony.
@@ -726,24 +747,29 @@ impl Ceremony {
         matches!(self.state, State::Done)
     }
 
-    /// The transcript digest: both keys and both fresh values, in fingerprint
-    /// order, so both machines hash the same bytes whatever side they play.
+    /// The transcript digest: both full public keys and both fresh values, ordered by
+    /// name, so both machines hash the same bytes whatever side they play.
     ///
-    /// The order is the key order: an ed25519 SPKI is a fixed prefix followed by
-    /// the 32-byte key, so ordering the keys orders the fingerprints.
+    /// The keys are hashed whole, not by their digests: the six symbols are what attests
+    /// the keys a person is about to trust, and a digest would attest less than the key the
+    /// connection will verify.
     fn transcript_digest(&self) -> Result<[u8; COMMITMENT_LEN], PairError> {
         let peer_nonce = self
             .peer_nonce
             .ok_or(PairError::Malformed("the peer's fresh value is not known"))?;
-        let (low, high, low_nonce, high_nonce) = if self.me < self.peer {
-            (self.me, self.peer, &self.nonce, &peer_nonce)
+        let peer_key = self
+            .peer_key
+            .as_ref()
+            .ok_or(PairError::Malformed("the peer's key is not known"))?;
+        let (low, high, low_nonce, high_nonce) = if self.me() < self.peer {
+            (&self.own_key, peer_key, &self.nonce, &peer_nonce)
         } else {
-            (self.peer, self.me, &peer_nonce, &self.nonce)
+            (peer_key, &self.own_key, &peer_nonce, &self.nonce)
         };
         Ok(digest_of(&[
             TRANSCRIPT_DOMAIN,
-            low.fingerprint().as_bytes(),
-            high.fingerprint().as_bytes(),
+            low.as_bytes(),
+            high.as_bytes(),
             low_nonce,
             high_nonce,
         ]))
@@ -838,30 +864,29 @@ where
     P: Person,
 {
     let mut person = person;
-    let me_id = me.peer_id();
+    let me_id = me.fingerprint();
     // The attempt is written once the opening flight is decided: a ceremony that
     // cannot start at all — this machine's own identity, a closed pair — is not an
     // attempt. A flight that then fails ends the attempt, so it blocks no retry.
     let (peer, mut ceremony, first, flights) = match opening {
         Opening::Initiate(peer) => {
-            let peer_id = peer.peer_id();
-            if peer_id == me_id {
+            if peer == me_id {
                 return Err(PairError::OwnIdentity);
             }
-            if store.is_closed(&peer_id) {
-                return Err(PairError::Closed { peer: peer_id });
+            if store.is_closed(&peer) {
+                return Err(PairError::Closed { peer });
             }
-            let already = store.is_paired(&peer_id);
+            let already = store.is_paired(&peer);
             // The address is a hint the peer may dial, not identity: a beacon that
             // cannot answer it does not stop the ceremony, which fails with a beacon
             // error at its first flight if the beacon is really gone.
             let address = presence.observed_address().await.ok();
             // The claim is taken before the first flight is sent, so the answer cannot arrive
             // before anyone waits for it.
-            let flights = presence.flights(peer_id);
-            let (ceremony, first) = Ceremony::initiate(me_id, peer, address, already)?;
+            let flights = presence.flights(peer);
+            let (ceremony, first) = Ceremony::initiate(me.public_key(), peer, address, already)?;
             (
-                peer_id,
+                peer,
                 ceremony,
                 Turn {
                     send: Some(first),
@@ -890,7 +915,8 @@ where
                 // Best effort, like the initiator's: the answer is a hint, and a beacon
                 // that cannot give it has not ended this machine's wait.
                 let address = presence.observed_address().await.ok();
-                let (ceremony, turn) = Ceremony::respond(me_id, &introduction, address, already)?;
+                let (ceremony, turn) =
+                    Ceremony::respond(me.public_key(), &introduction, address, already)?;
                 // From here the ceremony is this peer's: every later flight of it arrives on
                 // this handle, and no other peer's does. A flight that arrived while the
                 // opening was being answered is in the peer's slot only if a ceremony had
@@ -907,7 +933,7 @@ where
         if let Some(bytes) = first.send {
             send(presence, peer, &bytes).await?;
         }
-        return finish(presence, store, &now, outcome).await;
+        return finish(presence, store, &now, &ceremony, outcome).await;
     }
     let attempt = store
         .begin_attempt(&peer, now())
@@ -918,7 +944,18 @@ where
         now: &now,
         expires_at: attempt.expires_at,
     };
-    let outcome = drive(&mut ceremony, first, peer, &mut person, &flight, &flights).await;
+    // Boxed: `drive` is a 16.7 KiB future that `clippy::large_futures` refuses inline, and the rig
+    // overflows its 8 MiB case stack without the box (measured). It also halves what a product
+    // awaits here — 19.9 KiB instead of 36.6 KiB — for one allocation per ceremony.
+    let outcome = Box::pin(drive(
+        &mut ceremony,
+        first,
+        peer,
+        &mut person,
+        &flight,
+        &flights,
+    ))
+    .await;
     if outcome.is_err() {
         // The ceremony ended without a comparison: it counts against nobody and
         // must not block a retry. A crash is the case the attempt's expiry is for.
@@ -994,7 +1031,7 @@ where
         let message = Message::parse(introduction.payload())?;
         // Both sides started at once: the smaller fingerprint's attempt wins.
         if ceremony.started() && ceremony.awaits_reply() && message.kind() == Kind::Commit {
-            if ceremony.me() > ceremony.peer() {
+            if ceremony.me() > ceremony.peer {
                 // Ours yields, counting nothing, and answers theirs: the attempt is
                 // restarted in one write.
                 flight
@@ -1003,10 +1040,10 @@ where
                     .map_err(PairError::Record)?;
                 let already = flight.store.is_paired(&peer);
                 let (responder, turn) = Ceremony::answer(
-                    ceremony.me(),
+                    &ceremony.own_key,
                     &introduction,
                     &message,
-                    ceremony.own_address(),
+                    ceremony.own_address,
                     already,
                 )?;
                 *ceremony = responder;
@@ -1018,7 +1055,7 @@ where
             // without counting against anybody, and ours keeps waiting.
             continue;
         }
-        let turn = ceremony.receive_message(message)?;
+        let turn = ceremony.receive_message(&introduction, message)?;
         if let Some(outcome) = apply(turn, ceremony, peer, person, flight).await? {
             return Ok(outcome);
         }
@@ -1062,13 +1099,13 @@ where
             send(flight.presence, peer, &bytes).await?;
         }
         if let Some(outcome) = answer.outcome {
-            return finish(flight.presence, flight.store, flight.now, outcome)
+            return finish(flight.presence, flight.store, flight.now, ceremony, outcome)
                 .await
                 .map(Some);
         }
     }
     match turn.outcome {
-        Some(outcome) => finish(flight.presence, flight.store, flight.now, outcome)
+        Some(outcome) => finish(flight.presence, flight.store, flight.now, ceremony, outcome)
             .await
             .map(Some),
         None => Ok(None),
@@ -1080,21 +1117,29 @@ async fn finish<N: Fn() -> Timestamp>(
     presence: &Presence,
     store: &crate::peer::record::RecordStore,
     now: &N,
+    ceremony: &Ceremony,
     outcome: Outcome,
 ) -> Result<Outcome, PairError> {
-    retry_record(
-        &**presence.runtime(),
-        || match &outcome {
-            Outcome::Paired { peer, .. } => store.record_pairing(peer, now()),
-            Outcome::Rejected { peer } => store.record_failure(peer),
-            Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => {
-                store.end_attempt(peer)
-            }
-        },
-        crate::peer::record::RecordError::deferrable,
-    )
-    .await
-    .map_err(PairError::Record)?;
+    let runtime = &**presence.runtime();
+    let deferrable = crate::peer::record::RecordError::deferrable;
+    let written = match &outcome {
+        Outcome::Paired { .. } => {
+            // `settle` pairs only after a flight from the peer has arrived, and every flight
+            // carries the key the comparison attests.
+            let key = ceremony
+                .peer_key
+                .as_ref()
+                .expect("a paired ceremony received the peer's key");
+            retry_record(runtime, || store.record_pairing(key, now()), deferrable).await
+        }
+        Outcome::Rejected { peer } => {
+            retry_record(runtime, || store.record_failure(peer), deferrable).await
+        }
+        Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => {
+            retry_record(runtime, || store.end_attempt(peer), deferrable).await
+        }
+    };
+    written.map_err(PairError::Record)?;
     Ok(outcome)
 }
 
@@ -1125,7 +1170,7 @@ pub(crate) async fn retry_record<T, E>(
 /// A fresh exchange value.
 fn random_nonce() -> Result<[u8; NONCE_LEN], PairError> {
     let mut nonce = [0u8; NONCE_LEN];
-    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut nonce)
+    aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce)
         .map_err(|_| PairError::Entropy)?;
     Ok(nonce)
 }
@@ -1155,7 +1200,7 @@ fn paired_binding(commitment: &[u8; COMMITMENT_LEN]) -> [u8; COMMITMENT_LEN] {
 
 /// SHA-256 over the domain and the parts, as a fixed-size value.
 fn digest_of(parts: &[&[u8]]) -> [u8; COMMITMENT_LEN] {
-    let mut context = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut context = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA256);
     for part in parts {
         context.update(part);
     }
@@ -1174,7 +1219,8 @@ pub enum PairError {
     /// Failed comparisons have closed the pair on this machine. A person must
     /// clear it here; a restart does not.
     Closed { peer: Fingerprint },
-    /// A payload is not a ceremony message this version reads.
+    /// A payload is not a ceremony message this version reads, or a flight is not the authentic
+    /// flight it claims to be.
     Malformed(&'static str),
     /// A revealed value does not match the commitment the peer made.
     CommitmentMismatch,
@@ -1194,9 +1240,18 @@ pub enum PairError {
     /// The attempt's lifetime passed before the ceremony reached an outcome: a person did not
     /// answer the comparison in time, or a flight did not arrive in what was left of the attempt.
     AttemptExpired { peer: Fingerprint },
-    /// The introduction was addressed to, or came from, the wrong machine.
-    WrongPeer {
+    /// The introduction was addressed to another machine.
+    WrongAddressee {
+        /// This machine, which the introduction had to name.
         expected: Fingerprint,
+        /// The machine the introduction names.
+        got: Fingerprint,
+    },
+    /// The flight came from another machine.
+    WrongSender {
+        /// The peer this ceremony is with.
+        expected: Fingerprint,
+        /// The machine the flight came from.
         got: Fingerprint,
     },
     /// The system's randomness source is unavailable, so no fresh value could be
@@ -1220,8 +1275,7 @@ impl fmt::Display for PairError {
             }
             Self::Closed { peer } => write!(
                 f,
-                "the pair with {} is closed on this machine until a person clears it",
-                peer.fingerprint()
+                "the pair with {peer} is closed on this machine until a person clears it"
             ),
             Self::Malformed(detail) => write!(f, "the ceremony message is malformed: {detail}"),
             Self::CommitmentMismatch => {
@@ -1234,21 +1288,20 @@ impl fmt::Display for PairError {
                 "the peer answered that it holds the pair, but this machine holds no record of it",
             ),
             Self::OutOfOrder => f.write_str("the ceremony message arrived out of order"),
-            Self::FlightTimeout { peer, after } => write!(
-                f,
-                "no ceremony flight from {} arrived within {after:?}",
-                peer.fingerprint()
-            ),
+            Self::FlightTimeout { peer, after } => {
+                write!(f, "no ceremony flight from {peer} arrived within {after:?}")
+            }
             Self::AttemptExpired { peer } => write!(
                 f,
-                "the attempt with {} expired before the ceremony reached an outcome",
-                peer.fingerprint()
+                "the attempt with {peer} expired before the ceremony reached an outcome"
             ),
-            Self::WrongPeer { expected, got } => write!(
+            Self::WrongAddressee { expected, got } => write!(
                 f,
-                "the ceremony expected {} and the introduction named {}",
-                expected.fingerprint(),
-                got.fingerprint()
+                "the introduction was addressed to {got}, not to this machine ({expected})"
+            ),
+            Self::WrongSender { expected, got } => write!(
+                f,
+                "the flight came from {got}, not from the peer this ceremony is with ({expected})"
             ),
             Self::Entropy => f.write_str("the system randomness source is unavailable"),
             Self::Beacon(error) => write!(f, "{error}"),

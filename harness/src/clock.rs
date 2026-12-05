@@ -621,6 +621,18 @@ pub(crate) enum Bounded<T> {
     Lost,
 }
 
+/// How much stack a case's own thread is given.
+///
+/// A case holds a whole simulation in one future — two machines, a beacon, a ceremony and a
+/// connection awaited one after another — and polls every task the runtime spawns on the same
+/// thread. The deepest case's future is about half a mebibyte, and the poll path costs roughly a
+/// dozen times a future's size, so a spawned thread's two-mebibyte default is not enough; seven
+/// mebibytes were measured to be, and this is the process's main-thread size besides. It is the
+/// rig's composition that costs this, not the library's: a product awaits one operation per task,
+/// and the crate's own entry futures are small — `Machine::pair` is 20 KiB and `Machine::run`
+/// 1 KiB.
+pub(crate) const CASE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
 /// Run `work` on a thread of its own and answer what it returned, or why it did not.
 ///
 /// This is the harness's one real-time wait, and it exists because a case can wait on something no
@@ -640,6 +652,7 @@ pub(crate) fn bounded<T: Send + 'static>(
     let started = Instant::now();
     std::thread::Builder::new()
         .name(name.to_owned())
+        .stack_size(CASE_STACK_BYTES)
         .spawn(move || {
             let _ = sender.send(work());
         })

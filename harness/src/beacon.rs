@@ -19,8 +19,9 @@ use std::time::Duration;
 use mahbot_beacon::config::server_config;
 use mahbot_beacon::core::{Action, ConnectionId, Registry};
 use mahbot_beacon::server::{BeaconServer, DEFAULT_MAX_CONNECTIONS};
-use mahbot_peers::identity::{Fingerprint, Identity, PeerId};
+use mahbot_peers::identity::{Fingerprint, Identity, PublicKey};
 use mahbot_peers::internals::beacon::{Beacon, Request};
+use mahbot_peers::internals::identity::SIGNATURE_LEN;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig};
 use rustls::client::ResolvesClientCert;
 
@@ -166,19 +167,19 @@ impl TestBeacon {
     /// on. `now` is zero, so the lazy expiry sweep drops nothing; nothing is registered, pushed
     /// or sent, and a probe for an unknown peer answers `None`.
     #[must_use]
-    pub fn registration_connection(&self, peer: &PeerId) -> Option<u64> {
+    pub fn registration_connection(&self, peer: &PublicKey) -> Option<u64> {
         let registry = self.registry();
         let mut registry = registry
             .lock()
             .expect("the beacon registry is not poisoned");
         match registry.handle(
-            *peer,
+            peer,
             ConnectionId(u64::MAX),
             SocketAddr::from(([192, 0, 2, 1], 1)),
             Duration::ZERO,
             Request::Introduce {
-                to: *peer,
-                signature: [0u8; 64],
+                to: peer.fingerprint(),
+                signature: [0u8; SIGNATURE_LEN],
                 payload: Vec::new(),
             },
         ) {

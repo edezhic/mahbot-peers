@@ -1,6 +1,6 @@
-//! Identity cases: the fingerprint is the SPKI, two roots are two identities, the
-//! key file is created once and never replaced, and only the accounts the rule
-//! allows can read it.
+//! Identity cases: the fingerprint is the digest of the SPKI, two roots are two
+//! identities, the key file is created once and never replaced, and only the
+//! accounts the rule allows can read it.
 
 use std::fs;
 use std::io;
@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use mahbot_peers::identity::access::{
     Account, Dacl, DaclEntry, Entry, Insecurity, Object, acl_refusal, dacl_refusal, unix_refusal,
 };
-use mahbot_peers::identity::{FINGERPRINT_LEN, Fingerprint, Identity};
+use mahbot_peers::identity::{FINGERPRINT_LEN, Fingerprint};
+use mahbot_peers::internals::identity::SIGNATURE_LEN;
+use mahbot_peers::internals::identity::{Identity, PUBLIC_KEY_LEN, PublicKey};
 use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::peer::paths;
 
@@ -50,21 +52,57 @@ fn root_clause(reason: Insecurity, clause: &str) -> Result<(), String> {
     Ok(())
 }
 
-pub(crate) fn identity_fingerprint_is_spki() -> Result<(), String> {
+/// The key file's own length: the container's magic, one version byte, the 32-byte seed and
+/// the 1334-byte public key. The format is permanent, so the number is spelled here.
+const KEY_FILE_BYTES: usize = KEY_FILE_MAGIC.len() + 1 + 32 + PUBLIC_KEY_LEN;
+
+/// The container's magic, which is what tells a key file from anything else.
+const KEY_FILE_MAGIC: &[u8] = b"mahbot-peer-identity";
+
+/// The name a key file's bytes hold, or `None` for anything that is not this crate's
+/// container.
+///
+/// The digest is recomputed from the public key the file carries, which is what makes the
+/// name a fact about the key rather than a value stored beside it.
+fn key_file_name(bytes: &[u8]) -> Option<Fingerprint> {
+    let rest = bytes.strip_prefix(KEY_FILE_MAGIC)?;
+    let (version, rest) = rest.split_first()?;
+    if *version != 1 || rest.len() != 32 + PUBLIC_KEY_LEN {
+        return None;
+    }
+    PublicKey::from_spki(&rest[32..]).map(|key| key.fingerprint())
+}
+
+/// The name is the digest of the key: the 1334-byte ML-DSA-44 SubjectPublicKeyInfo parses
+/// back, its SHA-256 digest is the fingerprint, and the parser accepts exactly that shape.
+pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
     let identity = root::detached_identity().map_err(|error| error.to_string())?;
     let fingerprint = identity.fingerprint();
-    if Fingerprint::from_spki(fingerprint.as_bytes()) != Some(fingerprint) {
-        return Err("the fingerprint does not parse back to itself".to_owned());
+    let key = identity.public_key();
+    if key.as_bytes().len() != PUBLIC_KEY_LEN {
+        return Err(format!(
+            "the public key is {} bytes, not the {PUBLIC_KEY_LEN} of an ML-DSA-44 SPKI",
+            key.as_bytes().len()
+        ));
     }
-    if fingerprint != identity.peer_id() {
-        return Err("the peer id is not the key inside the fingerprint".to_owned());
+    let parsed = PublicKey::from_spki(key.as_bytes())
+        .ok_or("the machine's own public key does not parse as an ML-DSA-44 SPKI")?;
+    if parsed.fingerprint() != fingerprint {
+        return Err("the key's digest is not the machine's name".to_owned());
     }
-    if Fingerprint::from_spki(&fingerprint.as_bytes()[..43]).is_some() {
-        return Err("a 43-byte key was accepted as an SPKI".to_owned());
+    if parsed.as_bytes() != key.as_bytes() {
+        return Err("the key did not survive its own parse".to_owned());
     }
-    let mut tampered = *fingerprint.as_bytes();
+    let digest = aws_lc_rs::digest::digest(&aws_lc_rs::digest::SHA256, key.as_bytes());
+    if digest.as_ref() != &fingerprint.as_bytes()[..] {
+        return Err("the machine's name is not the SHA-256 of the key it presents".to_owned());
+    }
+    if PublicKey::from_spki(&key.as_bytes()[..PUBLIC_KEY_LEN - 1]).is_some() {
+        return Err("a truncated key was accepted as an SPKI".to_owned());
+    }
+    let mut tampered = key.as_bytes().to_vec();
     tampered[0] ^= 0xff;
-    if Fingerprint::from_spki(&tampered).is_some() {
+    if PublicKey::from_spki(&tampered).is_some() {
         return Err("a key with a broken SPKI prefix was accepted".to_owned());
     }
     Ok(())
@@ -76,8 +114,56 @@ pub(crate) fn identities_are_distinct() -> Result<(), String> {
     if first.fingerprint() == second.fingerprint() {
         return Err("two generated identities share a fingerprint".to_owned());
     }
-    if first.peer_id() == second.peer_id() {
-        return Err("two generated identities share a peer id".to_owned());
+    Ok(())
+}
+
+/// Whether `signature` is `message` signed by `key`, asked of the provider directly.
+///
+/// The library's own verification is crate-visible, so a case that proves a signature verifies
+/// asks the provider that made it rather than the crate that wraps it.
+fn verifies(key: &PublicKey, message: &[u8], signature: &[u8]) -> bool {
+    aws_lc_rs::signature::ParsedPublicKey::new(&aws_lc_rs::signature::ML_DSA_44, key.as_bytes())
+        .is_ok_and(|parsed| parsed.verify_sig(message, signature).is_ok())
+}
+
+/// An identity signs, and only its own key over its own message verifies.
+///
+/// The signature is the whole of what a peer checks: 2420 bytes, good only whole, and good only
+/// against the key whose digest names the machine.
+pub(crate) fn a_key_signs_and_only_its_own_key_verifies() -> Result<(), String> {
+    let identity = root::detached_identity().map_err(|error| error.to_string())?;
+    let other = root::detached_identity().map_err(|error| error.to_string())?;
+    if SIGNATURE_LEN != 2420 {
+        return Err(format!(
+            "a signature is {SIGNATURE_LEN} bytes, not the 2420 of ML-DSA-44"
+        ));
+    }
+    let message = b"a transcript this machine signed";
+    let signature = identity.sign(message);
+    if signature.len() != SIGNATURE_LEN {
+        return Err(format!(
+            "the signature is {} bytes, not {SIGNATURE_LEN}",
+            signature.len()
+        ));
+    }
+    if !verifies(identity.public_key(), message, &signature) {
+        return Err("the signature does not verify against the key that made it".to_owned());
+    }
+    if verifies(
+        identity.public_key(),
+        b"a message the signature was not made over",
+        &signature,
+    ) {
+        return Err("the signature verified a message it was not made over".to_owned());
+    }
+    if verifies(other.public_key(), message, &signature) {
+        return Err("another machine's key verified this machine's signature".to_owned());
+    }
+    // A signature is good only whole: the last byte is part of what verifies.
+    let mut altered = signature;
+    altered[SIGNATURE_LEN - 1] ^= 0xff;
+    if verifies(identity.public_key(), message, &altered) {
+        return Err("a signature with one byte changed verified".to_owned());
     }
     Ok(())
 }
@@ -99,25 +185,24 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     if load(second_root.path())?.fingerprint() != first.fingerprint() {
         return Err("a copy of a root did not give back the same identity".to_owned());
     }
-    // Losing the key is the one way to become a new machine, and it is the
-    // operator's act: nothing the library does deletes or rewrites the file.
-    fs::remove_file(paths::identity(first_root.path())).map_err(|error| error.to_string())?;
+    // Deleting the root is the one deliberate way to become a new machine, and it is the
+    // operator's act: nothing the library does deletes or rewrites the key.
+    fs::remove_dir_all(first_root.path()).map_err(|error| error.to_string())?;
+    fs::create_dir(first_root.path()).map_err(|error| error.to_string())?;
     let replaced = load(first_root.path())?;
     if replaced.fingerprint() == first.fingerprint() {
-        return Err("a root whose key file was deleted kept its identity".to_owned());
+        return Err("a re-created root kept its identity".to_owned());
     }
     let bytes = fs::read(paths::identity(first_root.path())).map_err(|error| error.to_string())?;
-    // The format is the permanent contract: PKCS#8 v2, which for ed25519 is 83
-    // bytes and carries the public key beside the seed.
-    if bytes.len() != 83 {
+    // The format is the permanent contract: this crate's own container — the 20-byte magic,
+    // one version byte, the 32-byte seed and the 1334-byte public key — and nothing else.
+    if bytes.len() != KEY_FILE_BYTES {
         return Err(format!(
-            "the key file is {} bytes, not the 83 of a PKCS#8 v2 ed25519 key",
+            "the key file is {} bytes, not the {KEY_FILE_BYTES} of the container",
             bytes.len()
         ));
     }
-    if Identity::from_pkcs8(&bytes).map(|identity| identity.fingerprint())
-        != Some(replaced.fingerprint())
-    {
+    if key_file_name(&bytes) != Some(replaced.fingerprint()) {
         return Err("the file written for a new identity is not that identity's key".to_owned());
     }
     // The root is the caller's: a missing one is refused as a failed create, never
@@ -210,9 +295,7 @@ pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
                 "round {round}: the published key is not the one the creators hold"
             ));
         }
-        if Identity::from_pkcs8(&observed).map(|identity| identity.fingerprint())
-            != Some(fingerprints[0])
-        {
+        if key_file_name(&observed) != Some(fingerprints[0]) {
             return Err(format!(
                 "round {round}: a reader observed something that is not the published key ({} bytes)",
                 observed.len()
@@ -674,14 +757,10 @@ pub(crate) fn windows_dacl_rule_is_exact() -> Result<(), String> {
 pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
     let root = temp_root()?;
     let path = paths::identity(root.path());
-    load(root.path())?;
-    // A real document of the older form, not bytes that merely happen to be 48: the
-    // documented refusal of PKCS#8 v1 is the one thing here that would otherwise rest
-    // on what a library does with a shape this crate never writes.
-    let v1 = pkcs8_v1([7u8; 32]);
+    let identity = load(root.path())?;
+    let intact = fs::read(&path).map_err(|error| error.to_string())?;
     for (bytes, expected) in [
         (Vec::new(), Malformed::Empty),
-        (v1, Malformed::NotAKey { bytes: 48 }),
         (vec![0u8; 48], Malformed::NotAKey { bytes: 48 }),
         (b"not a key".to_vec(), Malformed::NotAKey { bytes: 9 }),
     ] {
@@ -699,13 +778,123 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
             return Err("refusing a broken key file rewrote it".to_owned());
         }
     }
+    if intact.len() != KEY_FILE_BYTES {
+        return Err(format!(
+            "the key file is {} bytes, not the {KEY_FILE_BYTES} of the container",
+            intact.len()
+        ));
+    }
+    // Bytes after the container: not a key file this build reads, and not read as a prefix.
+    let mut trailing = intact.clone();
+    trailing.extend_from_slice(b"and then some");
+    fs::write(&path, &trailing).map_err(|error| error.to_string())?;
+    match keyfile::load_or_create(root.path()) {
+        Err(KeyFileError::Malformed {
+            reason: Malformed::NotAKey { bytes },
+            ..
+        }) if bytes == trailing.len() => {}
+        other => {
+            return Err(format!(
+                "a key file with bytes after the container was answered {other:?}, not as a file \
+                 that is not this machine's key"
+            ));
+        }
+    }
+    // A version this build does not read: a key file of a build this one does not follow, named
+    // as its version rather than as "not a key".
+    let mut newer = intact.clone();
+    newer[KEY_FILE_MAGIC.len()] = 2;
+    fs::write(&path, &newer).map_err(|error| error.to_string())?;
+    match keyfile::load_or_create(root.path()) {
+        Err(KeyFileError::Malformed {
+            reason: Malformed::Unsupported { version: 2 },
+            ..
+        }) => {}
+        other => {
+            return Err(format!(
+                "a key file of version 2 was answered {other:?}, not as a version this build \
+                 does not read"
+            ));
+        }
+    }
+    if fs::read(&path).map_err(|error| error.to_string())? != newer {
+        return Err("refusing a key file of another version rewrote it".to_owned());
+    }
+    // A container cut short of its length: a write that did not finish, named as such rather
+    // than as a file that is not a key.
+    let short = intact[..intact.len() - 1].to_vec();
+    fs::write(&path, &short).map_err(|error| error.to_string())?;
+    match keyfile::load_or_create(root.path()) {
+        Err(KeyFileError::Malformed {
+            reason: Malformed::Truncated { bytes },
+            ..
+        }) if bytes == short.len() => {}
+        other => {
+            return Err(format!(
+                "a truncated key file was answered {other:?}, not as a container short of its \
+                 length"
+            ));
+        }
+    }
+    if fs::read(&path).map_err(|error| error.to_string())? != short {
+        return Err("refusing a truncated key file rewrote it".to_owned());
+    }
+    // The container's own halves, damaged one byte at a time: a seed that no longer expands to
+    // the public key beside it, and a public key that is not the one the seed makes. Either
+    // would be a different machine if it were believed, so either is refused as the two halves
+    // disagreeing.
+    let seed_at = KEY_FILE_MAGIC.len() + 1;
+    for at in [seed_at, intact.len() - 1] {
+        let mut damaged = intact.clone();
+        damaged[at] ^= 0x01;
+        fs::write(&path, &damaged).map_err(|error| error.to_string())?;
+        match keyfile::load_or_create(root.path()) {
+            Err(KeyFileError::Malformed {
+                reason: Malformed::Mismatched,
+                ..
+            }) => {}
+            other => {
+                return Err(format!(
+                    "a key file damaged at byte {at} was answered {other:?}, not as a file whose \
+                     seed and public key disagree"
+                ));
+            }
+        }
+        if fs::read(&path).map_err(|error| error.to_string())? != damaged {
+            return Err("refusing a damaged key file rewrote it".to_owned());
+        }
+    }
+    // A public key whose own header is damaged does not parse at all: this build's container, and
+    // a key this build cannot read, which is a different refusal from the halves disagreeing.
+    let key_at = seed_at + 32;
+    let mut damaged = intact.clone();
+    damaged[key_at] ^= 0x01;
+    fs::write(&path, &damaged).map_err(|error| error.to_string())?;
+    match keyfile::load_or_create(root.path()) {
+        Err(KeyFileError::Malformed {
+            reason: Malformed::DamagedKey,
+            ..
+        }) => {}
+        other => {
+            return Err(format!(
+                "a key file whose public key does not parse was answered {other:?}, not as a \
+                 container with an unreadable key"
+            ));
+        }
+    }
+    // The refusal cost nothing: the intact bytes are the same machine again.
+    fs::write(&path, &intact).map_err(|error| error.to_string())?;
+    if load(root.path())?.fingerprint() != identity.fingerprint() {
+        return Err("a restored key file is not the machine it was".to_owned());
+    }
     Ok(())
 }
 
 /// A PKCS#8 v1 Ed25519 key: 48 bytes, the seed alone and no public key beside it.
 ///
-/// The crate writes and accepts v2 (83 bytes, seed and public key), because a file
-/// whose public key cannot be checked is a file it will not use.
+/// The classical build's key file. This build reads its own container instead — the magic,
+/// one version byte, the seed and the public key — and refuses an ed25519 document as
+/// superseded, because a key is never re-keyed in place.
 fn pkcs8_v1(seed: [u8; 32]) -> Vec<u8> {
     let mut der = vec![
         0x30, 0x2e, // SEQUENCE of 46 bytes
@@ -715,6 +904,91 @@ fn pkcs8_v1(seed: [u8; 32]) -> Vec<u8> {
     ];
     der.extend_from_slice(&seed);
     der
+}
+
+/// A PKCS#8 v2 Ed25519 key: 83 bytes, the seed and the public key it expands to beside it.
+///
+/// The classical build's current key file, and the one its installations hold. It is a
+/// well-formed key of another format, which is why this build names it as superseded rather than
+/// as "not a key".
+fn pkcs8_v2(seed: [u8; 32], public: [u8; 32]) -> Vec<u8> {
+    let mut der = vec![
+        0x30, 0x51, // SEQUENCE of 81 bytes
+        0x02, 0x01, 0x01, // version 1, which is what makes it v2
+        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, // the Ed25519 algorithm
+        0x04, 0x22, 0x04, 0x20, // privateKey: an OCTET STRING of 32 bytes
+    ];
+    der.extend_from_slice(&seed);
+    der.extend_from_slice(&[0x81, 0x21, 0x00]); // the public key, in [1]
+    der.extend_from_slice(&public);
+    der
+}
+
+/// A key file of the classical build is refused, nothing is rewritten, and the root becomes a new
+/// machine only when the operator deletes it.
+///
+/// Both files are real ed25519 PKCS#8 documents: the 48-byte v1 form, and the 83-byte v2 form the
+/// classical build actually wrote. Both are named as superseded — the length and the algorithm are
+/// what say what the file is, not the version byte beside it — and the step the refusal asks for is
+/// the operator's: a key is never re-keyed in place, and deleting the root is how a storage root
+/// becomes a new machine.
+pub(crate) fn key_file_refuses_a_superseded_key() -> Result<(), String> {
+    let root = temp_root()?;
+    let path = paths::identity(root.path());
+    load(root.path())?;
+    let classical_public = [0x11u8; 32];
+    let v1 = pkcs8_v1([7u8; 32]);
+    let v2 = pkcs8_v2([9u8; 32], classical_public);
+    if v1.len() != 48 || v2.len() != 83 {
+        return Err(format!(
+            "the classical documents are {} and {} bytes, not the 48 and 83 of the v1 and v2 forms",
+            v1.len(),
+            v2.len()
+        ));
+    }
+    for (what, classical, expected) in [
+        ("the v1 form", &v1, Malformed::Superseded { bytes: 48 }),
+        ("the v2 form", &v2, Malformed::Superseded { bytes: 83 }),
+    ] {
+        fs::write(&path, classical).map_err(|error| error.to_string())?;
+        let refusal = match keyfile::load_or_create(root.path()) {
+            Err(error @ KeyFileError::Malformed { .. }) => error,
+            other => {
+                return Err(format!(
+                    "a key file of the classical build was answered {other:?}"
+                ));
+            }
+        };
+        match &refusal {
+            KeyFileError::Malformed { reason, .. } if *reason == expected => {}
+            other => {
+                return Err(format!(
+                    "{what} of the classical build was refused as {other:?}, not as {expected:?}"
+                ));
+            }
+        }
+        // The refusal is the operator's to act on, so it names the file.
+        if !refusal.to_string().contains(&path.display().to_string()) {
+            return Err(format!(
+                "{what} was refused without naming the file: {refusal}"
+            ));
+        }
+        if fs::read(&path).map_err(|error| error.to_string())? != *classical {
+            return Err(format!("refusing {what} of the classical build rewrote it"));
+        }
+    }
+    // Deleting the root is the operator's one deliberate way to a new machine: the root mints a
+    // key of this build's own, and its name is that key's digest rather than anything the
+    // classical file left behind.
+    fs::remove_dir_all(root.path()).map_err(|error| error.to_string())?;
+    fs::create_dir(root.path()).map_err(|error| error.to_string())?;
+    let fresh = load(root.path())?;
+    if key_file_name(&fs::read(&path).map_err(|error| error.to_string())?)
+        != Some(fresh.fingerprint())
+    {
+        return Err("the root did not mint its own container".to_owned());
+    }
+    Ok(())
 }
 
 /// The macOS check reads the extended access list, not only the mode: a 0600 file
@@ -838,7 +1112,7 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
     Ok(())
 }
 
-/// One rendering of an identity, and the same 44 bytes however they were reached.
+/// One rendering of an identity, and the same 32 bytes however they were reached.
 pub(crate) fn one_rendering_round_trips() -> Result<(), String> {
     let identity = root::detached_identity().map_err(|error| error.to_string())?;
     let fingerprint = identity.fingerprint();
@@ -853,7 +1127,7 @@ pub(crate) fn one_rendering_round_trips() -> Result<(), String> {
         return Err(format!("the rendering `{shown}` is not lowercase hex"));
     }
     if Fingerprint::from_hex(&shown) != Some(fingerprint) {
-        return Err("the rendering does not read back to the same 44 bytes".to_owned());
+        return Err("the rendering does not read back to the same 32 bytes".to_owned());
     }
     if Fingerprint::from_hex(&shown[..shown.len() - 2]).is_some()
         || Fingerprint::from_hex(&shown.to_uppercase()).is_some()
@@ -861,11 +1135,10 @@ pub(crate) fn one_rendering_round_trips() -> Result<(), String> {
     {
         return Err("a shortened, uppercase or overlong rendering was accepted".to_owned());
     }
-    // A peer id is the key inside the fingerprint, so its one rendering is the same
-    // string: a machine has one spelling.
+    // One value, one spelling: `Debug` prints the same rendering `Display` does.
     if format!("{:?}", fingerprint) != shown {
         return Err(format!(
-            "the peer id renders as `{:?}`, the fingerprint as `{shown}`",
+            "`Debug` prints `{:?}`, the rendering is `{shown}`",
             fingerprint
         ));
     }

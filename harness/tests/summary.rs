@@ -70,7 +70,7 @@ fn the_split_is_the_one_argued_here() {
         standard + slow
     );
     assert!(
-        standard <= 540,
+        standard <= 546,
         "the standard run holds {standard} cases: growth past this is a decision about the run's cost, not a side effect of adding a case"
     );
     assert!(
@@ -333,12 +333,12 @@ fn the_rig_mechanism_is_one() {
         (
             "src/identity.rs".to_owned(),
             "#[cfg(feature = \"internals\")]".to_owned(),
-            "pub use key::{Identity, PeerId};".to_owned(),
+            "pub use key::{Identity, PeerId, PublicKey};".to_owned(),
         ),
         (
             "src/identity.rs".to_owned(),
             "#[cfg(not(feature = \"internals\"))]".to_owned(),
-            "pub(crate) use key::{Identity, PeerId};".to_owned(),
+            "pub(crate) use key::{Identity, PeerId, PublicKey};".to_owned(),
         ),
     ];
     internals.sort();

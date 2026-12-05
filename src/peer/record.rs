@@ -2,14 +2,17 @@
 //!
 //! # What a record is
 //!
-//! One file per peer in a `peers/` directory beside the key file. The key is the
-//! whole identity: the fingerprint is derived from it, never stored beside it as a
-//! second fact, so a record cannot claim a key and a fingerprint that disagree.
+//! One file per peer in a `peers/` directory beside the key file. The peer's name is the
+//! digest of its public key, and the key is a fact of the record: a record that names a pair
+//! keeps the key the comparison attested, so the name on file is provably the digest of a key
+//! this machine saw rather than a bare string. The two are never trusted apart — every read
+//! recomputes the digest of the key and refuses a record that claims a name its key does not
+//! answer to.
 //!
 //! # The bytes
 //!
 //! `mahbot-peer-record`, one version byte, then fields: `[tag][len u16 big-endian]
-//! [body]`. Version 1's tags are `0x01` the key (32 bytes), `0x02` the pairing
+//! [body]`. Version 2's tags are `0x01` the name (the 32-byte digest), `0x02` the pairing
 //! moment (8, seconds), `0x03` the newest address (family, address, port, and for IPv6
 //! the flow info and scope id), `0x04` the failures (1), `0x05` the attempt (8 expiry,
 //! 4 lifetime seconds), `0x06` the trust withdrawal's moment (8), `0x07` the binding
@@ -19,12 +22,13 @@
 //! (8), kept after a return so the action memory knows what to forget, `0x0c` the
 //! addresses (a count and that many addresses, newest first), `0x0d` the moment each
 //! remembered address last answered where the record knows one (a count, then an address
-//! and 8 seconds per entry), and `0x0e` the addresses a handshake disproved (a count and
-//! that many addresses, newest first). A field this build does not know is
+//! and 8 seconds per entry), `0x0e` the addresses a handshake disproved (a count and
+//! that many addresses, newest first), and `0x0f` the peer's public key (1334 bytes, the digest
+//! of which is `0x01`). A field this build does not know is
 //! kept and written back, after the fields it knows: a rewrite may move it, which changes no
 //! meaning. A right naming a capability this build does not know is kept the same way
 //! and satisfies nothing. The file is named by the 64 lowercase hex characters of the
-//! key.
+//! name.
 //!
 //! `0x03` and `0x0c` say the same thing at two widths, and that is deliberate: `0x03`
 //! is what an older build reads, `0x0c` is the list this build keeps, and both are
@@ -41,13 +45,14 @@
 //! # The format is a compatibility surface
 //!
 //! A change to it silently un-pairs every machine, so it is versioned and
-//! **additive**: a reader ignores fields it does not know and writes them back
-//! untouched, so a record written by a newer build is read by an older one and
-//! survives being rewritten by it. The only refusals are a record that cannot be
-//! parsed and a record reachable by accounts other than the product's. In
-//! particular a version this build does not know is not a refusal: the fields it
-//! knows are read from the prefix, and the rest is preserved. A version of zero is
-//! not a record.
+//! **additive** within a version: a reader ignores fields it does not know and writes them
+//! back untouched, so a record written by a newer build is read by this one and survives
+//! being rewritten by it — a version above this build's is read as this version's prefix. A
+//! version below it is refused, and that is the one deliberate break: version 1 named a peer
+//! by its ed25519 key, which this build would read as a digest of a key it does not have.
+//! Nothing has been deployed, so a root of the classical build is a new machine — its key
+//! file is refused first — and never a migration. The other refusals are a record that cannot
+//! be parsed and a record reachable by accounts other than the product's.
 //!
 //! # What it guarantees
 //!
@@ -177,7 +182,7 @@ use std::time::Duration;
 
 use crate::hex;
 use crate::identity::access::Insecurity;
-use crate::identity::{Fingerprint, PEER_ID_LEN, PeerId};
+use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{Binding, Capability, Claim, Fact, Label, Pair, Right, Standing};
 use crate::peer::address;
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
@@ -199,7 +204,13 @@ const RECORD_EXTENSION: &str = "record";
 const MAGIC: &[u8] = b"mahbot-peer-record";
 
 /// The record format this build writes.
-const VERSION: u8 = 1;
+///
+/// Version 2 is the post-quantum record: a name is a digest rather than a key, and the peer's
+/// public key is a fact of its own (tag `0x0f`). A version-1 record holds an ed25519 key where
+/// this build reads a digest and no key at all, so it is refused rather than read as this
+/// version's prefix — nothing has been deployed, and a root of the classical build is a new
+/// machine, never a migration.
+const VERSION: u8 = 2;
 
 /// The most addresses the peer record keeps for one peer; newest first.
 ///
@@ -248,22 +259,25 @@ struct AddressFact {
     proved: bool,
 }
 
-/// The most bytes a record may have. The machine level alone is about 400 bytes — the key, the
-/// moments, the single address an older build reads, up to four more at the widest an address
-/// encoding goes, a moment beside each remembered address, and up to four disproved addresses;
-/// the connection level adds a binding, a claim, one default marker per pair
-/// and five rights per pair, and a machine moved between assistants keeps the pairs
-/// it left. Nine pairs with every right a person can grant, every label at its own cap,
-/// still fit beside the binding and the claim — about 13.6 KiB — and a product's
-/// ordinary labels cost a fifth of that per pair, so a machine that has moved between a
-/// few dozen assistants still fits. The cap keeps a hostile file from being read into
-/// memory, and a write that would pass it is refused rather than producing a file the
-/// next open cannot read.
-pub const MAX_RECORD_BYTES: u64 = 16 * 1024;
+/// The most bytes a record may have. The machine level alone is about 2.7 KiB — the name, the
+/// peer's 1334-byte public key, the moments, the single address an older build reads, up to four
+/// more at the widest an address encoding goes, a moment beside each remembered address, and up
+/// to four disproved addresses; the connection level adds a binding, a claim, one default marker
+/// per pair and five rights per pair, and a machine moved between assistants keeps the pairs it
+/// left. Nine pairs with every right a person can grant, every label at its own cap, still fit
+/// beside the binding and the claim — about 16.7 KiB — and a product's ordinary labels cost a
+/// fifth of that per pair, so a machine that has moved between a few dozen assistants still fits.
+/// The cap grew with the key rather than the pair count shrinking with it: a post-quantum key is
+/// 1302 bytes larger than a classical one, and the number of pairs a machine can hold is a
+/// product decision that a format change does not get to make. The cap keeps a hostile file from
+/// being read into memory, and a write that would pass it is refused rather than producing a file
+/// the next open cannot read.
+pub const MAX_RECORD_BYTES: u64 = 20 * 1024;
 
-/// The field tags of version 1.
+/// The field tags of version 2.
 mod tag {
-    pub const KEY: u8 = 0x01;
+    /// The peer's name: the 32-byte digest of its public key, and the file's name.
+    pub const NAME: u8 = 0x01;
     pub const PAIRED_AT: u8 = 0x02;
     pub const LAST_ADDRESS: u8 = 0x03;
     pub const FAILURES: u8 = 0x04;
@@ -286,6 +300,11 @@ mod tag {
     /// The addresses a handshake proved another machine's key at, newest first. Tag 0x0e,
     /// appended.
     pub const DISPROVED: u8 = 0x0e;
+    /// The peer's public key: the 1334 bytes its name is the digest of. Tag 0x0f, appended.
+    ///
+    /// Stored beside the name and checked against it on every read, so the name on file is
+    /// provably the digest of a key this machine saw rather than a bare string.
+    pub const PUBLIC_KEY: u8 = 0x0f;
 }
 
 /// A moment the caller supplies. The library never reads a clock.
@@ -385,7 +404,8 @@ pub(crate) enum Untrusted {
 /// store is the one place that reads and writes one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerRecord {
-    key: PeerId,
+    name: PeerId,
+    public: Option<PublicKey>,
     /// The version the file was written under. A rewrite keeps it, so a record a
     /// newer build wrote is still that build's after an older one touched it.
     version: u8,
@@ -427,7 +447,7 @@ pub struct PeerRecord {
     /// what makes "the default never acts again" structural: a right a person
     /// withdrew stays on file and its marker with it, so no default re-creates it.
     defaults: Vec<(Label, Timestamp)>,
-    /// One right per pair and capability, the pair being the record's key and the
+    /// One right per pair and capability, the pair being the record's name and the
     /// right's assistant.
     rights: Vec<Right>,
     /// Fields this build does not know, kept in file order and written back
@@ -436,10 +456,11 @@ pub struct PeerRecord {
 }
 
 impl PeerRecord {
-    /// A record for `key` with nothing remembered yet.
-    fn empty(key: PeerId) -> Self {
+    /// A record for `name` with nothing remembered yet.
+    fn empty(name: PeerId) -> Self {
         Self {
-            key,
+            name,
+            public: None,
             version: VERSION,
             paired_at: None,
             addresses: Vec::new(),
@@ -457,10 +478,22 @@ impl PeerRecord {
         }
     }
 
-    /// The peer's fingerprint, derived from the key and never stored.
+    /// The peer's fingerprint: the name the record is filed under, and the digest of
+    /// [`Self::public_key`].
     #[must_use]
-    pub fn fingerprint(&self) -> Fingerprint {
-        self.key.fingerprint()
+    pub const fn fingerprint(&self) -> Fingerprint {
+        self.name
+    }
+
+    /// The peer's public key, once this machine has seen it.
+    ///
+    /// A record a person paired always has one — the comparison attests it — and a record an
+    /// address fact created for a stranger has none, because nothing has proved one yet. A key
+    /// on file is checked against the name on every read, so this cannot be a key that disagrees
+    /// with the peer it is filed under.
+    #[must_use]
+    pub fn public_key(&self) -> Option<&PublicKey> {
+        self.public.as_ref()
     }
 
     /// When a person made the comparison, if they did.
@@ -704,7 +737,7 @@ impl PeerRecord {
     #[must_use]
     pub fn claim(&self) -> Option<Claim> {
         let bytes = self.claim.as_deref()?;
-        Fact::decode(bytes).ok().map(|fact| fact.claim(self.key))
+        Fact::decode(bytes).ok().map(|fact| fact.claim(self.name))
     }
 
     /// The pair this record names: its own binding when it has one, and the other side's
@@ -712,7 +745,7 @@ impl PeerRecord {
     #[must_use]
     pub fn pair(&self) -> Option<Pair> {
         self.binding()
-            .map(|binding| Pair::of_binding(self.key, binding))
+            .map(|binding| Pair::of_binding(self.name, binding))
             .or_else(|| self.claim().map(|claim| Pair::of_claim(&claim)))
     }
 
@@ -767,13 +800,13 @@ impl PeerRecord {
     #[must_use]
     pub(crate) const fn untrusted(&self, limits: &Limits) -> Option<Untrusted> {
         if self.is_withdrawn() {
-            Some(Untrusted::Withdrawn(self.key))
+            Some(Untrusted::Withdrawn(self.name))
         } else if self.is_closed(limits) {
-            Some(Untrusted::Closed(self.key))
+            Some(Untrusted::Closed(self.name))
         } else if self.is_paired() {
             None
         } else {
-            Some(Untrusted::NotPaired(self.key))
+            Some(Untrusted::NotPaired(self.name))
         }
     }
 
@@ -1011,23 +1044,28 @@ impl RecordStore {
         Ok(())
     }
 
-    /// Record that a person paired this machine with `peer` at `at`.
+    /// Record that a person paired this machine with the machine whose key is `key`, at `at`.
     ///
-    /// An existing pairing keeps the moment it was made: a re-comparison repairs a
-    /// one-sided pair, it does not re-date the acquaintance. A closed pair is
+    /// The peer is the key's own digest, so a caller cannot file a pairing under a name the key
+    /// does not answer to. An existing pairing keeps the moment it was made: a re-comparison
+    /// repairs a one-sided pair, it does not re-date the acquaintance. A closed pair is
     /// refused; a person must clear it first, through
     /// [`crate::peer::rights::Rights::clear_attempt_lock`]. A pairing does not
     /// restore a withdrawn trust either: the key never changed, and returning is the
     /// separate act [`crate::peer::rights::Rights::restore_trust`] records.
-    pub fn record_pairing(&self, peer: &PeerId, at: Timestamp) -> Result<(), RecordError> {
-        self.update(peer, Locking::Bounded, |record, limits| {
+    pub fn record_pairing(&self, key: &PublicKey, at: Timestamp) -> Result<(), RecordError> {
+        let peer = key.fingerprint();
+        self.update(&peer, Locking::Bounded, |record, limits| {
             if record.failures >= limits.max_failures {
-                return Err(RecordError::Closed { peer: *peer });
+                return Err(RecordError::Closed { peer });
             }
             let changed = record.paired_at.is_none() || record.attempt.is_some();
             if record.paired_at.is_none() {
                 record.paired_at = Some(at);
             }
+            // The key the comparison attested: a re-comparison of a pair this machine already
+            // holds keeps the moment it was made and rewrites nothing else.
+            record.public = Some(key.clone());
             record.attempt = None;
             Ok(if changed {
                 Change::Write
@@ -1850,7 +1888,7 @@ impl PeerPolicy for RecordStore {
     /// makes the refusal the far side sees the same one the decision gives. A record that cannot
     /// be read is not trusted: the handshake fails closed.
     fn trusts(&self, peer: &Fingerprint) -> bool {
-        self.trusted(&peer.peer_id())
+        self.trusted(peer)
     }
 }
 
@@ -1914,17 +1952,21 @@ pub enum Malformed {
     TooLarge { bytes: u64 },
     /// The file does not open with the record magic.
     Magic,
-    /// The version is zero, which is not a record. A version this build does not
-    /// know is read, not refused: see the module docs.
+    /// The version is below this build's, so the file predates it. A higher version is read
+    /// as this version's prefix: see the module docs.
     Version { found: u8 },
     /// A known field has the wrong shape or length.
     Field { tag: u8, detail: String },
     /// A known field appears twice.
     Duplicate { tag: u8 },
-    /// There is no key field, so the record names no peer.
-    NoKey,
-    /// The key in the file is not the key the file name names.
-    KeyMismatch { named: PeerId, found: PeerId },
+    /// There is no name field, so the record names no peer.
+    NoName,
+    /// The record names a pair but carries no public key. A record that names a pair must keep
+    /// the key the comparison attested, because the name on file has to be provably that key's
+    /// digest.
+    NoPublicKey,
+    /// The name field is not the name the file is filed under.
+    NameMismatch { named: PeerId, found: PeerId },
     /// The file name is not a record name.
     Name { name: String },
 }
@@ -1983,9 +2025,8 @@ impl fmt::Display for RecordError {
             ),
             Self::Busy { peer } => write!(
                 f,
-                "{}'s record was not written: another writer holds this machine's records at \
-                 this instant, and the call is worth making again",
-                peer.fingerprint()
+                "{peer}'s record was not written: another writer holds this machine's records at \
+                 this instant, and the call is worth making again"
             ),
             Self::Insecure { path, reason } => {
                 write!(f, "{} is not private: {reason}", path.display())?;
@@ -2005,18 +2046,15 @@ impl fmt::Display for RecordError {
             ),
             Self::AttemptInProgress { peer, expires_at } => write!(
                 f,
-                "an unfinished acquaintance with {} is recorded until {expires_at}",
-                peer.fingerprint()
+                "an unfinished acquaintance with {peer} is recorded until {expires_at}"
             ),
             Self::Closed { peer } => write!(
                 f,
-                "the pair with {} is closed on this machine until a person clears it",
-                peer.fingerprint()
+                "the pair with {peer} is closed on this machine until a person clears it"
             ),
             Self::Claim { peer, detail } => write!(
                 f,
-                "the connection fact {} sent cannot be read: {detail}",
-                peer.fingerprint()
+                "the connection fact {peer} sent cannot be read: {detail}"
             ),
             Self::Binding { detail } => write!(
                 f,
@@ -2060,13 +2098,11 @@ impl fmt::Display for Malformed {
             }
             Self::Field { tag, detail } => write!(f, "field {tag:#04x} {detail}"),
             Self::Duplicate { tag } => write!(f, "field {tag:#04x} appears twice"),
-            Self::NoKey => f.write_str("the record names no key"),
-            Self::KeyMismatch { named, found } => write!(
-                f,
-                "the file is named for {} but holds {}",
-                named.fingerprint(),
-                found.fingerprint()
-            ),
+            Self::NoName => f.write_str("the record carries no name"),
+            Self::NoPublicKey => f.write_str("the record names a pair but carries no public key"),
+            Self::NameMismatch { named, found } => {
+                write!(f, "the file is named for {named} but holds {found}")
+            }
             Self::Name { name } => {
                 write!(
                     f,
@@ -2115,9 +2151,9 @@ fn list(dir: &Path) -> Result<Vec<PeerId>, RecordError> {
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
         let key = hex::decode(&name).and_then(|bytes| {
-            <[u8; PEER_ID_LEN]>::try_from(bytes.as_slice())
+            <[u8; FINGERPRINT_LEN]>::try_from(bytes.as_slice())
                 .ok()
-                .map(Fingerprint::from_key_bytes)
+                .map(Fingerprint::from_digest)
         });
         let Some(key) = key else {
             return Err(RecordError::Malformed {
@@ -2136,7 +2172,7 @@ fn list(dir: &Path) -> Result<Vec<PeerId>, RecordError> {
 fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
     dir.join(format!(
         "{}.{RECORD_EXTENSION}",
-        hex::encode(peer.key_bytes())
+        hex::encode(peer.as_bytes())
     ))
 }
 
@@ -2207,7 +2243,7 @@ fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, Recor
 /// Publish `record` atomically: a private temporary file beside the destination,
 /// flushed, and published by one rename.
 fn publish(dir: &Path, record: &PeerRecord) -> Result<(), RecordError> {
-    let path = path_in(dir, &record.key);
+    let path = path_in(dir, &record.name);
     let bytes = encode(record, &path)?;
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(RecordError::TooLarge {
@@ -2313,7 +2349,10 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
     let mut bytes = Vec::with_capacity(128);
     bytes.extend_from_slice(MAGIC);
     bytes.push(record.version);
-    field(&mut bytes, tag::KEY, record.key.key_bytes(), path)?;
+    field(&mut bytes, tag::NAME, record.name.as_bytes(), path)?;
+    if let Some(public) = &record.public {
+        field(&mut bytes, tag::PUBLIC_KEY, public.as_bytes(), path)?;
+    }
     if let Some(at) = record.paired_at {
         field(
             &mut bytes,
@@ -2390,7 +2429,7 @@ fn field(bytes: &mut Vec<u8>, tag: u8, body: &[u8], path: &Path) -> Result<(), R
 fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
     let rest = bytes.strip_prefix(MAGIC).ok_or(Malformed::Magic)?;
     let (&version, rest) = rest.split_first().ok_or(Malformed::Magic)?;
-    if version == 0 {
+    if version < VERSION {
         return Err(Malformed::Version { found: version });
     }
     let mut record = PeerRecord::empty(*expected);
@@ -2404,7 +2443,8 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
         let (tag, body) = field.map_err(|error| malformed(error.tag, error.detail))?;
         if matches!(
             tag,
-            tag::KEY
+            tag::NAME
+                | tag::PUBLIC_KEY
                 | tag::PAIRED_AT
                 | tag::LAST_ADDRESS
                 | tag::ADDRESSES
@@ -2423,11 +2463,17 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
             seen.push(tag);
         }
         match tag {
-            tag::KEY => {
-                let key: [u8; PEER_ID_LEN] = body
+            tag::NAME => {
+                let key: [u8; FINGERPRINT_LEN] = body
                     .try_into()
-                    .map_err(|_| malformed(tag, "is not a 32-byte key"))?;
-                record.key = Fingerprint::from_key_bytes(key);
+                    .map_err(|_| malformed(tag, "is not a 32-byte name"))?;
+                record.name = Fingerprint::from_digest(key);
+            }
+            tag::PUBLIC_KEY => {
+                record.public = Some(
+                    PublicKey::from_spki(body)
+                        .ok_or_else(|| malformed(tag, "is not an ML-DSA-44 public key"))?,
+                );
             }
             tag::PAIRED_AT => {
                 record.paired_at = Some(Timestamp::from_unix_seconds(read_u64(tag, body)?));
@@ -2472,14 +2518,41 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
             other => record.unknown.push((other, body.to_vec())),
         }
     }
-    if !seen.contains(&tag::KEY) {
-        return Err(Malformed::NoKey);
+    compose(record, &seen, expected, single, listed)
+}
+
+/// Finish a decoded record: the name it must carry, the key that must answer to it, and the
+/// address list composed from the two fields that can carry one.
+fn compose(
+    mut record: PeerRecord,
+    seen: &[u8],
+    expected: &PeerId,
+    single: Option<SocketAddr>,
+    listed: Vec<SocketAddr>,
+) -> Result<PeerRecord, Malformed> {
+    if !seen.contains(&tag::NAME) {
+        return Err(Malformed::NoName);
     }
-    if record.key != *expected {
-        return Err(Malformed::KeyMismatch {
+    if record.name != *expected {
+        return Err(Malformed::NameMismatch {
             named: *expected,
-            found: record.key,
+            found: record.name,
         });
+    }
+    // A key on file is the peer's only if its digest is the name the record is filed under:
+    // one record, one name, one key, and no way to write a record that claims two.
+    if let Some(public) = &record.public
+        && public.fingerprint() != record.name
+    {
+        return Err(malformed(
+            tag::PUBLIC_KEY,
+            "is not the key its digest names",
+        ));
+    }
+    // A record that names a pair must carry the key the comparison attested: the name is the
+    // key's digest, and a pairing with no key on file is a name nothing answers to.
+    if record.public.is_none() && (record.paired_at.is_some() || record.pair().is_some()) {
+        return Err(Malformed::NoPublicKey);
     }
     // The addresses a record carries, composed from the two fields that can carry them: the
     // single-address field goes in front of the list, so a newer build's list and an older build's

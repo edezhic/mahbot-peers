@@ -31,7 +31,7 @@ use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use mahbot_peers::identity::PeerId;
+use mahbot_peers::identity::{PeerId, PublicKey};
 use mahbot_peers::internals::beacon::{Push, Refusal, Request, Response, tunnel_consent};
 
 /// How long a registration lasts without a refresh. It is housekeeping, not an
@@ -144,21 +144,23 @@ impl Registry {
     /// Answer one request from `caller`, whose connection is `connection` and
     /// whose path the beacon observes as `observed`.
     ///
-    /// The caller's id and address are never taken from the request: there is no
-    /// field for either. They come from the handshake and the path.
+    /// The caller's key and address are never taken from the request: there is no field for
+    /// either. They come from the handshake and the path, and every name the registry files
+    /// something under is the digest of that key.
     pub fn handle(
         &mut self,
-        caller: PeerId,
+        caller: &PublicKey,
         connection: ConnectionId,
         observed: SocketAddr,
         now: Duration,
         request: Request,
     ) -> Action {
         self.expire(now);
+        let caller_id = caller.fingerprint();
         match request {
             Request::Register => {
                 self.entries.insert(
-                    caller,
+                    caller_id,
                     Entry {
                         address: observed,
                         connection,
@@ -185,7 +187,7 @@ impl Registry {
                     connection: entry.connection,
                     peer: to,
                     frame: Push::Introduction {
-                        from: caller,
+                        public: caller.clone(),
                         to,
                         signature,
                         payload,
@@ -200,14 +202,14 @@ impl Registry {
                 // A machine cannot ask for itself: a tunnel joins two machines, and a request
                 // whose two ends are one machine has nobody to ask. Refusing it is what keeps a
                 // single machine from taking carried slots for a loop it cannot use.
-                if caller == to {
+                if caller_id == to {
                     return Action::Reply(Response::Refused(Refusal::TunnelNotAsked));
                 }
-                let key = tunnel_key(caller, to);
+                let key = tunnel_key(caller_id, to);
                 match self.waiting.get(&key) {
                     // The peer asked first: the two become one tunnel, and the entry it
                     // was waiting under is gone.
-                    Some(waiting) if waiting.peer != caller => {
+                    Some(waiting) if waiting.peer != caller_id => {
                         if self.carried.len() >= MAX_TUNNELS {
                             return Action::Reply(Response::Refused(Refusal::TunnelFull));
                         }
@@ -229,7 +231,7 @@ impl Registry {
                         Action::Reply(Response::Refused(Refusal::TunnelCarried))
                     }
                     None if self.waiting.len() >= MAX_PENDING_TUNNELS
-                        || self.asking(caller) >= MAX_PENDING_PER_CALLER =>
+                        || self.asking(caller_id) >= MAX_PENDING_PER_CALLER =>
                     {
                         Action::Reply(Response::Refused(Refusal::TunnelFull))
                     }
@@ -237,7 +239,7 @@ impl Registry {
                         self.waiting.insert(
                             key,
                             Waiting {
-                                peer: caller,
+                                peer: caller_id,
                                 connection,
                             },
                         );

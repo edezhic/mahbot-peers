@@ -1,4 +1,4 @@
-//! The key file: one ed25519 identity under one storage root.
+//! The key file: one ML-DSA-44 identity under one storage root.
 //!
 //! # The contract
 //!
@@ -9,12 +9,21 @@
 //!   [`file_in`] builds. Reaching the key takes
 //!   that function, or the literal name in a file no crate but this one ships; both
 //!   are source-scan invariants.
-//! - **The format**: the key's PKCS#8 DER, v2, 83 bytes — the private key and its
-//!   public key in one structure, which is what `ring` writes and what `ring`
-//!   checks before it hands back a key. The older v1 form (48 bytes, no public key)
-//!   is refused rather than accepted with the public key unchecked: this crate has
-//!   never written one, and a key file it cannot verify is a key file it must not
-//!   use.
+//! - **The format**: this crate's own container, not a key encoding borrowed from a
+//!   provider: the magic `mahbot-peer-identity`, one version byte, the 32-byte seed the
+//!   key is minted from, and the 1334-byte public key it must expand to. The seed alone
+//!   would be a whole key — and a bit flip in it would be a different machine — so the
+//!   public key is stored beside it and checked on every load: a file whose halves
+//!   disagree is refused, and so is one whose public key no longer parses. The
+//!   container holds key material and no cryptography: the expansion of a seed into a
+//!   key is the provider's. Its length is fixed, so a file with bytes after it is
+//!   refused too, and any version but this one is refused: the file is never rewritten,
+//!   so a newer build's container is not this build's to read.
+//!
+//! A key file of the classical build this one replaces is a well-formed ed25519 PKCS#8
+//! structure, not a damaged file. It is refused as [`Malformed::Superseded`] — named as
+//! itself, because the step it asks for is the operator's: deleting the root is how a
+//! storage root becomes a new machine, and this build never re-keys one in place.
 //!
 //! # What it guarantees
 //!
@@ -24,9 +33,9 @@
 //!   never visible at the key's path. A creator that loses reads the winner's key.
 //! - The key is never replaced. There is no rotation, no renewal and no timer
 //!   anywhere in the crate; an existing file is read or refused, never rewritten,
-//!   and a zero-length or unparsable file is a refusal rather than a silent
+//!   and a zero-length, truncated or unparsable file is a refusal rather than a silent
 //!   re-key. Becoming a new machine is therefore always a deliberate act: deleting
-//!   the file. That is the whole cost of losing the key: a new identity, unknown
+//!   the root. That is the whole cost of losing the key: a new identity, unknown
 //!   to every other machine, and a fresh acquaintance with each of them.
 //! - No account but the owner can reach it, and on Windows the two system accounts a
 //!   backup needs: on unix the mode and the owning account, on macOS also the extended
@@ -61,10 +70,9 @@ use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
-use ring::rand::SystemRandom;
-
 use super::Identity;
 use super::access::Insecurity;
+use super::key::{PUBLIC_KEY_LEN, PublicKey, SEED_LEN};
 use crate::private;
 
 /// The key file's name inside a storage root. Permanent: see the module docs.
@@ -75,9 +83,28 @@ use crate::private;
 /// naming `identity.key`.
 const FILE_NAME: &str = "identity.key";
 
-/// The most bytes a key file may have: a key is tens of bytes, and the cap is what
-/// keeps a hostile file from being read into memory.
-const MAX_BYTES: u64 = 1024;
+/// The container's magic, which is also what tells a key file from anything else.
+const MAGIC: &[u8] = b"mahbot-peer-identity";
+
+/// The container's version. Any other value is refused: the file is never rewritten, so a
+/// newer build's container is not this build's to read.
+const VERSION: u8 = 1;
+
+/// The key file's length: the magic, the version, the seed and the public key.
+const KEY_FILE_BYTES: usize = MAGIC.len() + 1 + SEED_LEN + PUBLIC_KEY_LEN;
+
+/// The reader's cap: one byte past the container, so a file with bytes after it is refused
+/// instead of being read as a prefix.
+const MAX_BYTES: u64 = KEY_FILE_BYTES as u64 + 1;
+
+/// The AlgorithmIdentifier of an ed25519 PKCS#8 key: `SEQUENCE { OID 1.3.101.112 }`.
+const ED25519_ALGORITHM: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
+
+/// The two lengths the classical build wrote: the v1 form is the seed alone, the v2 form the
+/// seed and the public key beside it.
+const ED25519_V1_BYTES: usize = 48;
+/// See [`ED25519_V1_BYTES`].
+const ED25519_V2_BYTES: usize = 83;
 
 /// The key file's path inside `root`.
 ///
@@ -148,8 +175,40 @@ pub enum KeyFileError {
 pub enum Malformed {
     /// The file is empty: a write that never landed, not a key.
     Empty,
-    /// The file has bytes and they are not a PKCS#8 ed25519 key.
+    /// The file has bytes and they are not this crate's key container: a foreign format, or this
+    /// build's container with bytes after it.
     NotAKey {
+        /// How many bytes were found.
+        bytes: usize,
+    },
+    /// The file is this crate's container under a version this build does not read. Named as a
+    /// version rather than as "not a key", because the file is one — of a build this one does
+    /// not follow — and the file is never rewritten, so the way forward is the operator's.
+    Unsupported {
+        /// The version byte the file carries.
+        version: u8,
+    },
+    /// The file opens this crate's container and stops before its end: a write that did not
+    /// finish, refused rather than read as some other machine.
+    Truncated {
+        /// How many bytes were found.
+        bytes: usize,
+    },
+    /// The file is this crate's container, and the public key it carries does not parse: a
+    /// damaged file of this build's own format, refused rather than read as some other machine.
+    DamagedKey,
+    /// The file is this crate's container, and its seed does not expand to the public key
+    /// stored beside it. Either half could be the damaged one, so neither is believed: the
+    /// machine is refused rather than becoming the one the other half names.
+    Mismatched,
+    /// The file is a well-formed ed25519 PKCS#8 key: the identity format of the classical
+    /// build this one replaces.
+    ///
+    /// Named as itself rather than as "not a key", because the step it asks for is the
+    /// operator's and it is a different one: this build does not read the classical key and
+    /// never re-keys a root in place, so the way forward is deleting the root — the same
+    /// deliberate act that makes any new machine.
+    Superseded {
         /// How many bytes were found.
         bytes: usize,
     },
@@ -210,8 +269,41 @@ impl fmt::Display for KeyFileError {
                 ),
                 Malformed::NotAKey { bytes } => write!(
                     f,
-                    "{} holds {bytes} bytes that are not a PKCS#8 ed25519 key; \
+                    "{} holds {bytes} bytes that this build does not read as a \
+                     {KEY_FILE_BYTES}-byte mahbot-peer-identity key file; refusing rather than \
+                     replacing this machine's identity",
+                    path.display()
+                ),
+                Malformed::Unsupported { version } => write!(
+                    f,
+                    "{} holds a mahbot-peer-identity key file of version {version}; this build \
+                     reads version {VERSION} and never rewrites the file",
+                    path.display()
+                ),
+                Malformed::Truncated { bytes } => write!(
+                    f,
+                    "{} holds {bytes} bytes of a mahbot-peer-identity key file, short of the \
+                     {KEY_FILE_BYTES}-byte container; refusing rather than replacing this \
+                     machine's identity",
+                    path.display()
+                ),
+                Malformed::DamagedKey => write!(
+                    f,
+                    "{} holds a mahbot-peer-identity key file whose public key does not parse; \
                      refusing rather than replacing this machine's identity",
+                    path.display()
+                ),
+                Malformed::Mismatched => write!(
+                    f,
+                    "{} holds a key file whose seed and public key do not agree; refusing rather \
+                     than becoming a different machine",
+                    path.display()
+                ),
+                Malformed::Superseded { bytes } => write!(
+                    f,
+                    "{} holds an ed25519 key of the classical build ({bytes} bytes); this build \
+                     does not read it and never replaces a key in place — deleting the storage \
+                     root is how this machine becomes a new one",
                     path.display()
                 ),
             },
@@ -261,18 +353,109 @@ fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
             reason: Malformed::Empty,
         });
     }
-    match Identity::from_pkcs8(&bytes) {
-        Some(identity) => Ok(Some(identity)),
-        // The file's own length, which is more than was read when it is past the cap.
-        None => Err(KeyFileError::Malformed {
+    // The file's own length, which is more than was read when it is past the cap.
+    let found = length.map_or(bytes.len(), |length| {
+        usize::try_from(length).unwrap_or(usize::MAX)
+    });
+    match decode(&bytes) {
+        Decoded::Key(identity) => Ok(Some(identity)),
+        Decoded::Mismatched => Err(KeyFileError::Malformed {
             path: path.to_owned(),
-            reason: Malformed::NotAKey {
-                bytes: length.map_or(bytes.len(), |length| {
-                    usize::try_from(length).unwrap_or(usize::MAX)
-                }),
-            },
+            reason: Malformed::Mismatched,
+        }),
+        Decoded::Truncated => Err(KeyFileError::Malformed {
+            path: path.to_owned(),
+            reason: Malformed::Truncated { bytes: found },
+        }),
+        Decoded::DamagedKey => Err(KeyFileError::Malformed {
+            path: path.to_owned(),
+            reason: Malformed::DamagedKey,
+        }),
+        Decoded::Version(version) => Err(KeyFileError::Malformed {
+            path: path.to_owned(),
+            reason: Malformed::Unsupported { version },
+        }),
+        Decoded::Foreign if is_superseded(&bytes) => Err(KeyFileError::Malformed {
+            path: path.to_owned(),
+            reason: Malformed::Superseded { bytes: found },
+        }),
+        Decoded::Foreign => Err(KeyFileError::Malformed {
+            path: path.to_owned(),
+            reason: Malformed::NotAKey { bytes: found },
         }),
     }
+}
+
+/// The container's bytes: magic, version, seed, public key. The one place a key file is
+/// spelled, so the reader and the writer cannot disagree about it.
+fn encode(identity: &Identity) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(KEY_FILE_BYTES);
+    bytes.extend_from_slice(MAGIC);
+    bytes.push(VERSION);
+    bytes.extend_from_slice(identity.seed());
+    bytes.extend_from_slice(identity.public_key().as_bytes());
+    bytes
+}
+
+/// What a key file's bytes hold.
+enum Decoded {
+    /// The container, with a seed and a public key that agree.
+    Key(Identity),
+    /// The container, with a seed and a public key that do not agree.
+    Mismatched,
+    /// This build's container, cut short of its length.
+    Truncated,
+    /// This build's container, and the public key it carries does not parse.
+    DamagedKey,
+    /// This build's container under a version this build does not read.
+    Version(u8),
+    /// Anything else: a foreign format, or a length that is not the container's.
+    Foreign,
+}
+
+/// The identity a key file's bytes hold, or why they hold none.
+fn decode(bytes: &[u8]) -> Decoded {
+    let Some(rest) = bytes.strip_prefix(MAGIC) else {
+        return Decoded::Foreign;
+    };
+    let Some((version, rest)) = rest.split_first() else {
+        return Decoded::Foreign;
+    };
+    if *version != VERSION {
+        return Decoded::Version(*version);
+    }
+    if rest.len() < SEED_LEN + PUBLIC_KEY_LEN {
+        return Decoded::Truncated;
+    }
+    if rest.len() > SEED_LEN + PUBLIC_KEY_LEN {
+        return Decoded::Foreign;
+    }
+    let Ok(seed) = <[u8; SEED_LEN]>::try_from(&rest[..SEED_LEN]) else {
+        return Decoded::Foreign;
+    };
+    let Some(public) = PublicKey::from_spki(&rest[SEED_LEN..]) else {
+        return Decoded::DamagedKey;
+    };
+    match Identity::from_seed(seed, &public) {
+        Some(identity) => Decoded::Key(identity),
+        None => Decoded::Mismatched,
+    }
+}
+
+/// Whether these bytes are the classical build's key file: a PKCS#8 structure of one of its two
+/// lengths whose algorithm is ed25519.
+///
+/// Both forms that build wrote — the 48-byte v1 and the 83-byte v2 — are identified by their
+/// length, the `02 01` header of the PKCS#8 version field they both carry, and the ed25519
+/// algorithm identifier. The version value differs between the two forms, so it is the algorithm,
+/// not the value, that says what the file is. A file of any other length is not one of them,
+/// whatever its first bytes look like: naming it as the classical build's would ask an operator
+/// to delete a root for a file that build never wrote.
+fn is_superseded(bytes: &[u8]) -> bool {
+    matches!(bytes.len(), ED25519_V1_BYTES | ED25519_V2_BYTES)
+        && bytes.first() == Some(&0x30)
+        && bytes.get(2..4) == Some([0x02, 0x01].as_slice())
+        && bytes.get(5..12) == Some(ED25519_ALGORITHM.as_slice())
 }
 
 /// Mint a key and publish it under `root` unless another creator already did.
@@ -295,7 +478,7 @@ fn create(root: &Path) -> Result<Identity, KeyFileError> {
     // private exists, even in memory, until the file it would live in is known to
     // be one only the accounts the rule allows can read.
     let identity = mint(&path)?;
-    temp.write_all(identity.pkcs8()).map_err(io_error)?;
+    temp.write_all(&encode(&identity)).map_err(io_error)?;
     temp.as_file().sync_all().map_err(io_error)?;
     match temp.persist_noclobber(&path) {
         Ok(_) => Ok(identity),
@@ -308,19 +491,15 @@ fn create(root: &Path) -> Result<Identity, KeyFileError> {
     }
 }
 
-/// A fresh ed25519 key. The only place in the crate a key is minted, and it runs
+/// A fresh ML-DSA-44 key. The only place in the crate a key is minted, and it runs
 /// only when the key file is absent.
 ///
 /// An unavailable entropy source or an unparsable generated key is a typed
 /// [`KeyFileError::Io`]: the caller cannot mint its way around it, and it must not
 /// be a panic inside library code.
 fn mint(path: &Path) -> Result<Identity, KeyFileError> {
-    let failure = |detail: &str| KeyFileError::Io {
+    Identity::mint().ok_or_else(|| KeyFileError::Io {
         path: path.to_owned(),
-        source: io::Error::other(detail.to_owned()),
-    };
-    let pkcs8 = ring::signature::Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
-        .map_err(|_| failure("the system randomness source is unavailable"))?;
-    Identity::from_pkcs8(pkcs8.as_ref())
-        .ok_or_else(|| failure("the generated key does not parse as PKCS#8"))
+        source: io::Error::other("the system randomness source is unavailable"),
+    })
 }

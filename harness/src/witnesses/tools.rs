@@ -40,7 +40,6 @@ use mahbot_peers::internals::peer::{actions, messages};
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
-use crate::link::{Fault, FaultPlan};
 use crate::machine::Machine;
 use crate::messages::{NOW, wait_for};
 use crate::sim::{Sim, within};
@@ -85,7 +84,7 @@ async fn ask(ready: &Ready) -> Result<Listing, Refusal> {
         .list(
             &ready.laptop_managed.connections,
             &ready.laptop_managed.endpoint,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
         )
         .await
 }
@@ -116,7 +115,7 @@ async fn invoke(
         &ready.laptop_messages.actions,
         &ready.laptop_managed.connections,
         &ready.laptop_managed.endpoint,
-        &ready.main.peer_id(),
+        &ready.main.fingerprint(),
         id,
         name,
         body,
@@ -364,17 +363,17 @@ pub(crate) fn a_listing_dials_a_pair_that_is_not_connected() -> Result<(), Strin
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
-        // The next three datagrams are dropped, so the handshake is still pending when the case
-        // looks: the listing waits for the dial rather than being answered from nowhere.
-        sim.link()
-            .set_plan(FaultPlan::Scripted(vec![vec![Fault::Drop]; 3]));
+        // The peer's address answers nothing, so the handshake is still pending when the case
+        // looks: the listing waits for the dial rather than being answered from nowhere. The
+        // address is reachable again below, so the dial then completes.
+        sim.link().silence(ready.main.addr());
         let tools = ready.laptop_messages.tools.clone();
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.peer_id();
+        let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
             tools
                 .list(&connections, &endpoint, &peer)
@@ -385,6 +384,7 @@ pub(crate) fn a_listing_dials_a_pair_that_is_not_connected() -> Result<(), Strin
         if asked.is_finished() {
             return Err("the listing finished while the dial could not reach the peer".to_owned());
         }
+        sim.link().resume(ready.main.addr());
         let answer = within(&sim, LONG, asked)
             .await?
             .map_err(|error| format!("the listing's task did not finish: {error}"))??;
@@ -425,7 +425,7 @@ pub(crate) fn a_listing_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
         // Nothing addressed to the peer arrives, and no registration names it either.
@@ -448,7 +448,7 @@ pub(crate) fn a_listing_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         match ready
             .laptop_managed
             .connections
-            .recovery(&ready.main.peer_id())
+            .recovery(&ready.main.fingerprint())
         {
             Recovery::Waiting { dial: 1, .. } => {}
             other => {
@@ -522,7 +522,7 @@ pub(crate) fn a_listing_whose_answer_is_not_one_this_build_reads_answers_not_rea
         let connection = ready
             .main_managed
             .connections
-            .traffic(&ready.laptop.peer_id())
+            .traffic(&ready.laptop.fingerprint())
             .ok_or("the pair lost its connection")?
             .connection()
             .clone();
@@ -602,7 +602,10 @@ pub(crate) fn a_listing_the_receiver_cannot_read_its_record_answers_not_reached(
         ready
             .main
             .storage()
-            .write_record(&ready.laptop.peer_id(), b"not a record this build reads")
+            .write_record(
+                &ready.laptop.fingerprint(),
+                b"not a record this build reads",
+            )
             .map_err(io_error)?;
         let answer = within(&sim, LISTING_BUDGET + Duration::from_secs(10), list(&ready)).await??;
         if answer != Listing::NotReached {
@@ -635,7 +638,7 @@ pub(crate) fn a_listing_for_a_pair_whose_record_is_gone_is_refused_without_a_row
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        let peer = ready.laptop.peer_id();
+        let peer = ready.laptop.fingerprint();
         let saved = ready.main.storage().read_record(&peer).map_err(io_error)?;
         let before = recorded(&ready.main)?;
         // The record goes away under the live connection: the request still arrives, but there is
@@ -696,7 +699,7 @@ pub(crate) fn a_listing_the_record_refuses_fails_locally() -> Result<(), String>
         ready
             .laptop
             .rights()?
-            .withdraw_trust(&ready.main.peer_id(), egor.clone(), NOW)
+            .withdraw_trust(&ready.main.fingerprint(), egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
         let refused = list_refusal(&sim, &ready).await?;
         if refused != Refusal::TrustWithdrawn {
@@ -721,7 +724,7 @@ pub(crate) fn a_listing_the_record_refuses_fails_locally() -> Result<(), String>
         let store = ready.laptop.records();
         for _ in 0..Limits::default().max_failures {
             store
-                .record_failure(&ready.main.peer_id())
+                .record_failure(&ready.main.fingerprint())
                 .map_err(|error| error.to_string())?;
         }
         let refused = list_refusal(&sim, &ready).await?;
@@ -739,7 +742,7 @@ pub(crate) fn a_listing_the_record_refuses_fails_locally() -> Result<(), String>
         ready
             .laptop
             .storage()
-            .write_record(&ready.main.peer_id(), b"not a record")
+            .write_record(&ready.main.fingerprint(), b"not a record")
             .map_err(io_error)?;
         let refused = list_refusal(&sim, &ready).await?;
         if !matches!(refused, Refusal::Unreadable { .. }) {
@@ -885,7 +888,7 @@ pub(crate) fn a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffec
             .serve(&ready.laptop_managed.connections, &ready.main);
         messages::send(
             &ready.laptop_messages.messages,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
             NOW,
             b"a message beside the flood",
         )
@@ -908,7 +911,7 @@ pub(crate) fn a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffec
                     &ready.laptop_messages.actions,
                     &ready.laptop_managed.connections,
                     &ready.laptop_managed.endpoint,
-                    &ready.main.peer_id(),
+                    &ready.main.fingerprint(),
                     id(u64::from(n)),
                     ActionKind::COMMAND,
                     b"a command beside the flood",
@@ -950,7 +953,7 @@ pub(crate) fn a_listing_delay_from_the_wire_is_bounded() -> Result<(), String> {
         let connection = ready
             .main_managed
             .connections
-            .traffic(&ready.laptop.peer_id())
+            .traffic(&ready.laptop.fingerprint())
             .ok_or("the pair lost its connection")?
             .connection()
             .clone();
@@ -1001,7 +1004,7 @@ pub(crate) fn a_catalogue_answer_is_the_pairs_traffic() -> Result<(), String> {
         let before = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair has no live connection before the listing")?
             .taken();
         let answer = within(&sim, LONG, list(&ready)).await??;
@@ -1013,7 +1016,7 @@ pub(crate) fn a_catalogue_answer_is_the_pairs_traffic() -> Result<(), String> {
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair lost its connection after the listing")?;
         if traffic.taken() != before + 1 {
             return Err(format!(
@@ -1034,7 +1037,7 @@ pub(crate) fn a_catalogue_answer_is_the_pairs_traffic() -> Result<(), String> {
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair lost its connection after the refusal")?;
         if traffic.taken() != served {
             return Err(format!(
@@ -1065,7 +1068,7 @@ pub(crate) fn a_malformed_listing_request_is_answered_nothing() -> Result<(), St
         let connection = wait_live(
             &sim,
             &ready.laptop_managed.connections,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
         )
         .await?;
         // The request magic with a version byte of zero, which is not a frame this build reads.
@@ -1189,7 +1192,7 @@ pub(crate) fn a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_no
             .serve(&ready.main_managed.connections, &ready.laptop);
         // The receiver's own code outlives the execution budget, so its answer is unknown.
         ready.main_messages.executions.hold_for(
-            &ready.laptop.peer_id(),
+            &ready.laptop.fingerprint(),
             EXECUTION_BUDGET * 2,
             b"slow",
         );
@@ -1208,7 +1211,7 @@ pub(crate) fn a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_no
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if !marks.iter().any(|mark| mark.id == id(1)) {
             return Err(format!(
@@ -1402,7 +1405,7 @@ pub(crate) fn a_tool_call_without_a_name_is_unreadable() -> Result<(), String> {
         let connection = wait_live(
             &sim,
             &ready.laptop_managed.connections,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
         )
         .await?;
         // The identifier, the tool kind and a body, and no `0x04` field naming the tool.
@@ -1430,7 +1433,7 @@ async fn refuse_name(ready: &Ready, name: &str) -> Result<ToolNameError, String>
         &ready.laptop_messages.actions,
         &ready.laptop_managed.connections,
         &ready.laptop_managed.endpoint,
-        &ready.main.peer_id(),
+        &ready.main.fingerprint(),
         id(1),
         name,
         b"",
@@ -1486,7 +1489,7 @@ pub(crate) fn a_name_that_cannot_name_a_tool_is_refused_locally() -> Result<(), 
             &ready.laptop_messages.actions,
             &ready.laptop_managed.connections,
             &ready.laptop_managed.endpoint,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
             id(9),
             ActionKind::TOOL,
             b"body",

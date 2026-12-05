@@ -14,7 +14,7 @@
 mod beacon;
 // Lowercase hex, shared by the identity's rendering and the record's file name.
 mod hex;
-// The per-instance ed25519 identity, its byte-exact fingerprint and its key file.
+// The per-instance post-quantum identity, the digest that names it and its key file.
 pub mod identity;
 // Endpoint construction over a datagram socket and a clock, both injected.
 mod net;

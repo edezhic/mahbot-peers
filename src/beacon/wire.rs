@@ -24,18 +24,22 @@ use std::time::Duration;
 use quinn::{RecvStream, SendStream};
 
 use super::{BeaconError, Introduction};
-use crate::identity::{Fingerprint, PEER_ID_LEN, PeerId, SIGNATURE_LEN};
+use crate::identity::{
+    FINGERPRINT_LEN, Fingerprint, PUBLIC_KEY_LEN, PeerId, PublicKey, SIGNATURE_LEN,
+};
 
 /// The protocol version every frame carries. The ALPN does not carry it: a change
 /// to the message set bumps this number only, so a peer that predates the change
 /// still completes the handshake and is then named in a refusal — "the beacon
-/// speaks 2, this client speaks 1" — instead of failing TLS with a generic
+/// speaks 3, this client speaks 2" — instead of failing TLS with a generic
 /// transport error.
 ///
 /// Version 2 added the tunnel: a pair that cannot meet directly asks the beacon to
-/// carry their already-encrypted bytes between them. Nothing has been deployed, so
-/// no version-1 beacon has to be spoken to.
-pub const PROTOCOL_VERSION: u8 = 2;
+/// carry their already-encrypted bytes between them. Version 3 is the post-quantum
+/// wire: a signature is 2420 bytes, and a pushed introduction carries the sender's
+/// 1334-byte public key. Nothing has been deployed, so no earlier beacon has to be
+/// spoken to.
+pub const PROTOCOL_VERSION: u8 = 3;
 
 /// The largest frame this protocol reads or writes, header included. A peer that
 /// announces more is refused before a byte of its body is buffered.
@@ -43,6 +47,15 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024;
 
 /// `[version][kind][body_len u32 big-endian]`.
 const HEADER_BYTES: usize = 6;
+
+/// The largest frame this set can produce is an introduction push: the sender's public key, the
+/// addressee, the signature and a payload at its own cap. It fits, with room to spare, and this
+/// assertion is what keeps a wider key or a longer signature from silently outgrowing the frame
+/// limit the beacon refuses by.
+const _: () = assert!(
+    HEADER_BYTES + PUBLIC_KEY_LEN + FINGERPRINT_LEN + SIGNATURE_LEN + 4 + super::MAX_PAYLOAD_BYTES
+        <= MAX_FRAME_BYTES
+);
 
 /// The QUIC application error a tunnel's stream is reset with when the beacon's byte
 /// limit for that tunnel is reached. It is one of only two things the beacon says inside a
@@ -260,23 +273,28 @@ pub enum Request {
     /// How the caller appears from outside, on this connection's path.
     ObservedAddress,
     /// Hand an opaque signed payload to `to`, live.
+    ///
+    /// The frame carries no key: the beacon knows the caller's from the handshake on this
+    /// connection and puts it on the push, so the sender's public key reaches the addressee
+    /// without the sender naming it. The signature covers that key, the addressee's name and
+    /// the payload, so the receiver can check everything the beacon relays.
     Introduce {
         to: PeerId,
-        /// The sender's ed25519 signature: 64 bytes.
-        signature: [u8; 64],
+        /// The sender's ML-DSA-44 signature: 2420 bytes.
+        signature: [u8; SIGNATURE_LEN],
         payload: Vec<u8>,
     },
     /// Ask the beacon to carry this machine's bytes to and from `to` until the
     /// stream ends.
     ///
-    /// `signature` is this machine's consent, over both ids: the beacon pairs two
+    /// `signature` is this machine's consent, over both names: the beacon pairs two
     /// machines only when each has signed a request naming the other, and verifies
-    /// both signatures before it carries a byte. The pair is live for as long as
-    /// the stream is; nothing is stored.
+    /// both signatures — against the key each connection presented — before it carries a
+    /// byte. The pair is live for as long as the stream is; nothing is stored.
     Tunnel {
         to: PeerId,
-        /// The sender's ed25519 signature over both ids: 64 bytes.
-        signature: [u8; 64],
+        /// The sender's ML-DSA-44 signature over both names: 2420 bytes.
+        signature: [u8; SIGNATURE_LEN],
     },
 }
 
@@ -286,15 +304,16 @@ impl Request {
     pub fn encode(&self) -> Vec<u8> {
         let (kind, body) = match self {
             Self::Register => (kind::REGISTER, Vec::new()),
-            Self::Lookup(id) => (kind::LOOKUP, id.key_bytes().to_vec()),
+            Self::Lookup(id) => (kind::LOOKUP, id.as_bytes().to_vec()),
             Self::ObservedAddress => (kind::OBSERVED_ADDRESS, Vec::new()),
             Self::Introduce {
                 to,
                 signature,
                 payload,
             } => {
-                let mut body = Vec::with_capacity(PEER_ID_LEN + SIGNATURE_LEN + 4 + payload.len());
-                body.extend_from_slice(to.key_bytes());
+                let mut body =
+                    Vec::with_capacity(FINGERPRINT_LEN + SIGNATURE_LEN + 4 + payload.len());
+                body.extend_from_slice(to.as_bytes());
                 body.extend_from_slice(signature);
                 body.extend_from_slice(
                     &u32::try_from(payload.len())
@@ -305,8 +324,8 @@ impl Request {
                 (kind::INTRODUCE, body)
             }
             Self::Tunnel { to, signature } => {
-                let mut body = Vec::with_capacity(PEER_ID_LEN + SIGNATURE_LEN);
-                body.extend_from_slice(to.key_bytes());
+                let mut body = Vec::with_capacity(FINGERPRINT_LEN + SIGNATURE_LEN);
+                body.extend_from_slice(to.as_bytes());
                 body.extend_from_slice(signature);
                 (kind::TUNNEL, body)
             }
@@ -420,7 +439,7 @@ impl Response {
             Self::Address(address) => (kind::ADDRESS, encode_optional_address(*address)),
             Self::Observed(address) => (kind::OBSERVED, encode_address(*address)),
             Self::Delivered => (kind::DELIVERED, Vec::new()),
-            Self::UnknownPeer(id) => (kind::UNKNOWN_PEER, id.key_bytes().to_vec()),
+            Self::UnknownPeer(id) => (kind::UNKNOWN_PEER, id.as_bytes().to_vec()),
             Self::Tunneled => (kind::TUNNELED, Vec::new()),
             Self::Refused(refusal) => (kind::REFUSED, vec![refusal.code()]),
         };
@@ -475,12 +494,16 @@ impl Response {
 /// One message the beacon pushes to a client, unprompted.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Push {
-    /// An opaque payload a peer asked the beacon to hand over.
+    /// An opaque payload a peer asked the beacon to hand over, with the key of the machine
+    /// that asked.
+    ///
+    /// The key is the caller's as its own connection presented it, so a beacon cannot put
+    /// another machine's key here without the addressee's signature check failing.
     Introduction {
-        from: PeerId,
+        public: PublicKey,
         to: PeerId,
-        /// The sender's ed25519 signature: 64 bytes.
-        signature: [u8; 64],
+        /// The sender's ML-DSA-44 signature: 2420 bytes.
+        signature: [u8; SIGNATURE_LEN],
         payload: Vec<u8>,
     },
 }
@@ -490,14 +513,16 @@ impl Push {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let Self::Introduction {
-            from,
+            public,
             to,
             signature,
             payload,
         } = self;
-        let mut body = Vec::with_capacity(2 * PEER_ID_LEN + SIGNATURE_LEN + 4 + payload.len());
-        body.extend_from_slice(from.key_bytes());
-        body.extend_from_slice(to.key_bytes());
+        let mut body = Vec::with_capacity(
+            PUBLIC_KEY_LEN + FINGERPRINT_LEN + SIGNATURE_LEN + 4 + payload.len(),
+        );
+        body.extend_from_slice(public.as_bytes());
+        body.extend_from_slice(to.as_bytes());
         body.extend_from_slice(signature);
         body.extend_from_slice(
             &u32::try_from(payload.len())
@@ -514,13 +539,13 @@ impl Push {
             return Err(BeaconError::UnknownMessage(frame.kind()));
         }
         let mut body = Reader::new(frame.body());
-        let from = body.peer_id()?;
+        let public = body.public_key()?;
         let to = body.peer_id()?;
         let signature = body.signature()?;
         let payload = body.payload()?;
         body.finish()?;
         Ok(Self::Introduction {
-            from,
+            public,
             to,
             signature,
             payload,
@@ -618,10 +643,14 @@ impl<'a> Reader<'a> {
     }
 
     fn peer_id(&mut self) -> Result<PeerId, BeaconError> {
-        let bytes = self.take(PEER_ID_LEN)?;
-        let mut id = [0u8; PEER_ID_LEN];
+        let bytes = self.take(FINGERPRINT_LEN)?;
+        let mut id = [0u8; FINGERPRINT_LEN];
         id.copy_from_slice(bytes);
-        Ok(Fingerprint::from_key_bytes(id))
+        Ok(Fingerprint::from_digest(id))
+    }
+
+    fn public_key(&mut self) -> Result<PublicKey, BeaconError> {
+        PublicKey::from_spki(self.take(PUBLIC_KEY_LEN)?).ok_or(BeaconError::Malformed)
     }
 
     fn signature(&mut self) -> Result<[u8; SIGNATURE_LEN], BeaconError> {

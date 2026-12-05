@@ -14,9 +14,11 @@
 //! Two properties are structural rather than promised. Registration is bound to
 //! the caller's key as the TLS handshake proved it — no frame carries an id — and
 //! the address recorded is the one the beacon observes on the caller's path, not
-//! one the caller names. An introduction is signed by its sender over both ids
-//! and the payload, so a relay that rewrites any of them is refused by the
-//! recipient; the beacon cannot make a payload arrive under another id.
+//! one the caller names. An introduction is signed by its sender over its public
+//! key, the addressee's name and the payload, and the key travels with it: the
+//! recipient checks all of that from what the beacon relays, so a relay that
+//! rewrites any of them is refused, and the beacon cannot make a payload arrive
+//! under another id.
 //!
 //! A tunnel is the same kind of fact. Each side signs a request naming the other,
 //! the beacon verifies both signatures, and it pairs them only while both are
@@ -40,7 +42,9 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::identity::{Fingerprint, Identity, PEER_ID_LEN, PeerId, SIGNATURE_LEN};
+use crate::identity::{
+    FINGERPRINT_LEN, Fingerprint, Identity, PUBLIC_KEY_LEN, PeerId, PublicKey, SIGNATURE_LEN,
+};
 use crate::tls::{self, PeerPolicy};
 
 pub mod client;
@@ -116,8 +120,9 @@ pub const MAX_CONCURRENT_STREAMS: u32 = 16;
 /// beside a tunnel that is using all of its window.
 pub const TUNNEL_STREAM_WINDOW: u64 = 1024 * 1024;
 
-/// The domain separator of an introduction's signature.
-const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v1";
+/// The domain separator of an introduction's signature. Version 2 is this build's transcript:
+/// the sender's key, the addressee's name and the payload.
+const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v2";
 
 /// The domain separator of a tunnel request's signature: one machine's consent to
 /// have the beacon carry its bytes to and from one peer.
@@ -126,7 +131,7 @@ const TUNNEL_DOMAIN: &[u8] = b"mahbot-peers beacon tunnel v1";
 /// This machine's consent to a tunnel with `to`, for a beacon to verify.
 #[must_use]
 pub fn tunnel_signature(me: &Identity, to: PeerId) -> [u8; SIGNATURE_LEN] {
-    me.sign(&tunnel_transcript(&me.peer_id(), &to))
+    me.sign(&tunnel_transcript(&me.fingerprint(), &to))
 }
 
 /// Whether `signature` is `from`'s consent to a tunnel with `to`.
@@ -134,19 +139,21 @@ pub fn tunnel_signature(me: &Identity, to: PeerId) -> [u8; SIGNATURE_LEN] {
 /// The beacon verifies both sides' signatures before it carries a byte, so a
 /// machine that did not ask for a peer is never carried to or from it — as long as
 /// the beacon is honest, which is the only thing a signature checked by the beacon
-/// can promise.
+/// can promise. `from` is the key the tunnel request's own connection presented, so the
+/// signature is checked against the machine that is actually asking, not against a name
+/// the frame claims.
 #[must_use]
-pub fn tunnel_consent(from: PeerId, to: PeerId, signature: &[u8; SIGNATURE_LEN]) -> bool {
-    from.verify(&tunnel_transcript(&from, &to), signature)
+pub fn tunnel_consent(from: &PublicKey, to: PeerId, signature: &[u8; SIGNATURE_LEN]) -> bool {
+    from.verify(&tunnel_transcript(&from.fingerprint(), &to), signature)
 }
 
-/// What a tunnel request's signature covers: both ids, so consent for one peer
+/// What a tunnel request's signature covers: both names, so consent for one peer
 /// cannot be replayed as consent for another.
 fn tunnel_transcript(from: &PeerId, to: &PeerId) -> Vec<u8> {
-    let mut message = Vec::with_capacity(TUNNEL_DOMAIN.len() + 2 * PEER_ID_LEN);
+    let mut message = Vec::with_capacity(TUNNEL_DOMAIN.len() + 2 * FINGERPRINT_LEN);
     message.extend_from_slice(TUNNEL_DOMAIN);
-    message.extend_from_slice(from.key_bytes());
-    message.extend_from_slice(to.key_bytes());
+    message.extend_from_slice(from.as_bytes());
+    message.extend_from_slice(to.as_bytes());
     message
 }
 
@@ -175,6 +182,10 @@ pub enum BeaconError {
     /// An introduction arrived under an id whose key did not sign it. The
     /// recipient refuses it; the beacon cannot repair it.
     UnauthenticatedIntroduction { from: PeerId },
+    /// The introduction is authentic but names another machine as its addressee: the beacon
+    /// relayed it to the wrong recipient. The frame itself is intact, so this is not
+    /// [`Self::Malformed`].
+    NotForThisMachine { intended: PeerId, me: PeerId },
     /// The beacon answered with a message this request does not expect. The name
     /// is the answer's, so a caller can see what it got instead.
     Unexpected(&'static str),
@@ -187,11 +198,7 @@ impl fmt::Display for BeaconError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => f.write_str("the beacon is unavailable"),
-            Self::UnknownPeer(id) => write!(
-                f,
-                "the beacon did not hand the payload to {}",
-                id.fingerprint()
-            ),
+            Self::UnknownPeer(id) => write!(f, "the beacon did not hand the payload to {id}"),
             Self::PayloadTooLarge(len) => write!(
                 f,
                 "an introduction of {len} bytes exceeds {MAX_PAYLOAD_BYTES}"
@@ -206,9 +213,11 @@ impl fmt::Display for BeaconError {
             Self::UnauthenticatedIntroduction { from } => {
                 write!(
                     f,
-                    "an introduction claiming to be from {} is not signed by it",
-                    from.fingerprint()
+                    "an introduction claiming to be from {from} is not signed by it"
                 )
+            }
+            Self::NotForThisMachine { intended, me } => {
+                write!(f, "an introduction is addressed to {intended}, not to {me}")
             }
             Self::Unexpected(answer) => {
                 write!(
@@ -223,20 +232,22 @@ impl fmt::Display for BeaconError {
 
 impl std::error::Error for BeaconError {}
 
-/// One opaque blob handed to a peer, with the ids that frame it and the sender's
-/// signature over all three.
+/// One opaque blob handed to a peer, with the sender's public key and its signature over
+/// everything the introduction says.
 ///
-/// The payload is never read here. [`Introduction::is_authentic`] is what makes
-/// the `from` field believable: the signature covers both ids and the payload, so
-/// neither the beacon nor anyone else on the path can re-attribute or alter it.
+/// The payload is never read here. [`Introduction::is_authentic`] is what makes the sender
+/// believable, and it is what makes the sender's name believable too: the name is the digest
+/// of the key carried here, and the signature covers that key, the addressee's name and the
+/// payload. A relay can therefore neither re-attribute nor alter an introduction — and the
+/// receiving machine needs nothing but what the beacon hands it to check both.
 ///
-/// The signature proves who sent it and that it was not altered; it does not
-/// prove freshness. A relay can replay an old introduction, and the ceremony must
+/// The signature proves who sent it and that it was not altered; it does not prove
+/// freshness. A relay can replay an old introduction, and the ceremony must
 /// tolerate that — its fresh values are what make a replayed transcript fail to
 /// match, not this signature.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Introduction {
-    from: PeerId,
+    public: PublicKey,
     to: PeerId,
     signature: [u8; SIGNATURE_LEN],
     payload: Vec<u8>,
@@ -245,22 +256,23 @@ pub struct Introduction {
 impl Introduction {
     /// Build an introduction from its wire parts, refusing an oversized payload.
     ///
-    /// `signature` is the sender's ed25519 signature: 64 bytes.
+    /// The sender is the key's own digest, so no caller can build one whose name and key
+    /// disagree.
     ///
     /// # Errors
     ///
     /// [`BeaconError::PayloadTooLarge`] with the payload's length.
     pub fn new(
-        from: PeerId,
+        public: PublicKey,
         to: PeerId,
-        signature: [u8; 64],
+        signature: &[u8; SIGNATURE_LEN],
         payload: Vec<u8>,
     ) -> Result<Self, BeaconError> {
         check_payload_len(payload.len())?;
         Ok(Self {
-            from,
+            public,
             to,
-            signature,
+            signature: *signature,
             payload,
         })
     }
@@ -271,15 +283,15 @@ impl Introduction {
     ///
     /// [`BeaconError::PayloadTooLarge`] with the payload's length.
     pub fn signed(signer: &Identity, to: PeerId, payload: Vec<u8>) -> Result<Self, BeaconError> {
-        let from = signer.peer_id();
-        let signature = signer.sign(&transcript(&from, &to, &payload));
-        Self::new(from, to, signature, payload)
+        let public = signer.public_key().clone();
+        let signature = signer.sign(&transcript(&public, &to, &payload));
+        Self::new(public, to, &signature, payload)
     }
 
-    /// Who sent it.
+    /// Who sent it: the digest of the key it carries.
     #[must_use]
-    pub const fn from(&self) -> PeerId {
-        self.from
+    pub fn from(&self) -> PeerId {
+        self.public.fingerprint()
     }
 
     /// Who it is for.
@@ -288,9 +300,15 @@ impl Introduction {
         self.to
     }
 
-    /// The sender's signature over `from`, `to` and the payload: 64 bytes.
+    /// The sender's public key: what the signature is checked against.
     #[must_use]
-    pub const fn signature(&self) -> &[u8; 64] {
+    pub const fn public_key(&self) -> &PublicKey {
+        &self.public
+    }
+
+    /// The sender's signature over the key, the addressee's name and the payload: 2420 bytes.
+    #[must_use]
+    pub const fn signature(&self) -> &[u8; SIGNATURE_LEN] {
         &self.signature
     }
 
@@ -300,11 +318,11 @@ impl Introduction {
         &self.payload
     }
 
-    /// Whether `from`'s key signed this exact introduction.
+    /// Whether the key this introduction carries signed this exact introduction.
     #[must_use]
     pub fn is_authentic(&self) -> bool {
-        self.from.verify(
-            &transcript(&self.from, &self.to, &self.payload),
+        self.public.verify(
+            &transcript(&self.public, &self.to, &self.payload),
             &self.signature,
         )
     }
@@ -313,22 +331,27 @@ impl Introduction {
 impl fmt::Debug for Introduction {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Introduction")
-            .field("from", &self.from)
+            .field("from", &self.from())
             .field("to", &self.to)
             .field("payload_len", &self.payload.len())
             .finish_non_exhaustive()
     }
 }
 
-/// What an introduction's signature covers. Both ids are in the transcript: with
-/// only the payload, a relay could re-attribute an introduction or forward one
-/// meant for another machine.
-fn transcript(from: &PeerId, to: &PeerId, payload: &[u8]) -> Vec<u8> {
-    let mut message =
-        Vec::with_capacity(INTRODUCTION_DOMAIN.len() + 2 * PEER_ID_LEN + 4 + payload.len());
+/// What an introduction's signature covers: the sender's key, the addressee's name, and the
+/// payload.
+///
+/// The key is the one thing that must be here — a signature that merely travelled beside a
+/// key would authenticate nothing about it — and it binds the sender's own name, which is that
+/// key's digest. The addressee's name is here so a relay cannot re-attribute an introduction or
+/// forward one meant for another machine.
+fn transcript(public: &PublicKey, to: &PeerId, payload: &[u8]) -> Vec<u8> {
+    let mut message = Vec::with_capacity(
+        INTRODUCTION_DOMAIN.len() + PUBLIC_KEY_LEN + FINGERPRINT_LEN + 4 + payload.len(),
+    );
     message.extend_from_slice(INTRODUCTION_DOMAIN);
-    message.extend_from_slice(from.key_bytes());
-    message.extend_from_slice(to.key_bytes());
+    message.extend_from_slice(to.as_bytes());
+    message.extend_from_slice(public.as_bytes());
     message.extend_from_slice(
         &u32::try_from(payload.len())
             .unwrap_or(u32::MAX)

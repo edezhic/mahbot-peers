@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-use ring::digest::{Context, SHA256};
+use aws_lc_rs::digest::{Context, SHA256};
 
 use crate::hex;
 use crate::identity::Fingerprint;
@@ -537,7 +537,7 @@ const DEVICE_NAMES: &[&str] = &[
 /// The key an unfinished file is named after: the peer's key and the transfer's name, hashed.
 fn key(peer: &Fingerprint, name: &TransferName) -> String {
     let mut context = Context::new(&SHA256);
-    context.update(peer.key_bytes());
+    context.update(peer.as_bytes());
     context.update(name.as_str().as_bytes());
     hex::encode(context.finish().as_ref())
 }

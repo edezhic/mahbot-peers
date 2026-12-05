@@ -500,14 +500,19 @@ const WITNESSES: &[Witness] = &[
         seam_rig::a_startup_prune_fault_is_reported
     ),
     witness!(
-        "identity_fingerprint_is_spki",
-        ["library.identity.spki_fingerprint"],
-        identity::identity_fingerprint_is_spki
+        "identity_fingerprint_is_the_digest",
+        ["library.identity.digest_fingerprint"],
+        identity::identity_fingerprint_is_the_digest
     ),
     witness!(
         "identities_are_distinct",
         ["library.identity.distinct"],
         identity::identities_are_distinct
+    ),
+    witness!(
+        "a_key_signs_and_only_its_own_key_verifies",
+        ["library.identity.post_quantum_key"],
+        identity::a_key_signs_and_only_its_own_key_verifies
     ),
     witness!(
         "pinned_handshake",
@@ -553,6 +558,11 @@ const WITNESSES: &[Witness] = &[
         "introduction_is_signed_by_its_sender",
         ["library.beacon.introduction_authenticated"],
         beacon::introduction_is_signed_by_its_sender
+    ),
+    witness!(
+        "an_introduction_carries_the_key_it_is_checked_against",
+        ["library.beacon.introduction_carries_the_key"],
+        beacon::an_introduction_carries_the_key_it_is_checked_against
     ),
     witness!(
         "beacon_relays_introductions_live_only",
@@ -888,6 +898,11 @@ const WITNESSES: &[Witness] = &[
         identity::key_file_refuses_a_broken_key
     ),
     witness!(
+        "key_file_refuses_a_superseded_key",
+        ["library.identity.key_file.superseded"],
+        identity::key_file_refuses_a_superseded_key
+    ),
+    witness!(
         "unix_rule_is_exact",
         ["library.identity.access.unix_rule"],
         identity::unix_rule_is_exact
@@ -921,6 +936,11 @@ const WITNESSES: &[Witness] = &[
         "handshake_value_is_the_pinned_bytes",
         ["library.tls.pinned_value"],
         transport::handshake_value_is_the_pinned_bytes
+    ),
+    witness!(
+        "the_provider_offers_one_exchange_and_one_signature",
+        ["library.tls.hybrid_only"],
+        transport::the_provider_offers_one_exchange_and_one_signature
     ),
     witness!(
         "peer_record_round_trips",
@@ -1008,7 +1028,7 @@ const WITNESSES: &[Witness] = &[
         peer::peer_record_refuses_an_oversized_write
     ),
     witness!(
-        slow: "the_record_holds_many_pairs_at_their_largest",
+        "the_record_holds_many_pairs_at_their_largest",
         ["library.peer.record.cap"],
         peer::the_record_holds_many_pairs_at_their_largest
     ),
@@ -1056,6 +1076,11 @@ const WITNESSES: &[Witness] = &[
         "pairing_payload_never_carries_the_string",
         ["library.peer.pairing.string_not_carried"],
         peer::pairing_payload_never_carries_the_string
+    ),
+    witness!(
+        "pairing_comparison_covers_the_keys",
+        ["library.peer.pairing.comparison_covers_keys"],
+        peer::pairing_comparison_covers_the_keys
     ),
     witness!(
         "pairing_ignores_a_foreign_opening",

@@ -799,7 +799,7 @@ impl Messages {
                             connections.hurry(&peer);
                             kept.asked = true;
                         }
-                        let (_, refused) = connections.ensure(endpoint, &peer.fingerprint()).await;
+                        let (_, refused) = connections.ensure(endpoint, &peer).await;
                         if matches!(refused, Some(ConnectFailure::NotTrusted { .. })) {
                             // A record that refuses trust is a decision, not a network state:
                             // asking again every round would only re-read the same file. One
@@ -1322,27 +1322,23 @@ impl fmt::Display for MessageError {
                 "{}: the queue would be {bytes} bytes, more than {MAX_MESSAGES_BYTES}; it was not written",
                 path.display()
             ),
-            Self::Full { peer, limit } => write!(
-                f,
-                "the queue for {} already holds {limit} messages",
-                peer.fingerprint()
-            ),
+            Self::Full { peer, limit } => {
+                write!(f, "the queue for {peer} already holds {limit} messages")
+            }
             Self::Refused(refusal) => refusal.fmt(f),
             Self::Body { bytes, limit } => {
                 write!(f, "the body is {bytes} bytes, more than {limit}")
             }
             Self::Busy { peer } => write!(
                 f,
-                "another writer holds the queue for {} this instant; try again",
-                peer.fingerprint()
+                "another writer holds the queue for {peer} this instant; try again"
             ),
             Self::Frame { reason } => {
                 write!(f, "the bytes are not what this layer writes: {reason}")
             }
             Self::Delivery { peer } => write!(
                 f,
-                "the caller's delivery panicked, so the service stopped taking messages from {}",
-                peer.fingerprint()
+                "the caller's delivery panicked, so the service stopped taking messages from {peer}"
             ),
             Self::Record(error) => write!(f, "the peer's record: {error}"),
             Self::Audit(error) => write!(f, "the log: {error}"),

@@ -260,7 +260,7 @@ fn wired(
     };
     let inbox = Arc::new(inbox);
     let managed = Managed::start(sim, beacon, machine, &machine.records())?;
-    let peer_id = peer.peer_id();
+    let peer_id = peer.fingerprint();
     let connections = Arc::clone(&managed.connections);
     let endpoint = managed.endpoint.clone();
     let service = tokio::spawn(async move {
@@ -336,7 +336,7 @@ fn wire_pair(
     sender
         .rights()?
         .bind(
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             binding("first-account", "first-instance", &receiving_assistant)?,
             NOW,
         )
@@ -344,7 +344,7 @@ fn wire_pair(
     receiver
         .rights()?
         .bind(
-            &sender.peer_id(),
+            &sender.fingerprint(),
             binding("second-account", "second-instance", &assistant)?,
             NOW,
         )
@@ -377,7 +377,7 @@ fn paired_without_addresses(sim: &Sim) -> Result<(Machine, Machine), String> {
     for (machine, peer) in [(&sender, &receiver), (&receiver, &sender)] {
         machine
             .records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
     }
     Ok((sender, receiver))
@@ -398,13 +398,13 @@ async fn connect(sim: &Sim, duo: &Duo) -> Result<(), String> {
     wait_live(
         sim,
         &duo.sending.managed.connections,
-        &duo.receiver.peer_id(),
+        &duo.receiver.fingerprint(),
     )
     .await?;
     wait_live(
         sim,
         &duo.arriving.managed.connections,
-        &duo.sender.peer_id(),
+        &duo.sender.fingerprint(),
     )
     .await?;
     Ok(())
@@ -443,7 +443,7 @@ fn offer(duo: &Duo, file: &Arc<Generated>) -> Result<Transfer, String> {
         duo.sending.transfers()?,
         &duo.sending.managed.connections,
         &duo.sending.managed.endpoint,
-        &duo.receiver.peer_id(),
+        &duo.receiver.fingerprint(),
         file.offering(),
     )
     .map_err(|error| error.to_string())
@@ -564,7 +564,10 @@ async fn drive_in(
 
 /// The receiving machine's view of the transfer under `name` from `peer`.
 fn incoming_state(duo: &Duo, name: &TransferName) -> Result<Option<TransferState>, String> {
-    let incoming = duo.arriving.transfers()?.incoming(&duo.sender.peer_id());
+    let incoming = duo
+        .arriving
+        .transfers()?
+        .incoming(&duo.sender.fingerprint());
     Ok(incoming
         .into_iter()
         .find(|each| &each.name == name)
@@ -593,7 +596,7 @@ pub(crate) fn a_file_arrives_byte_exact() -> Result<(), String> {
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
         let name = file.name();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         if !hashing.finished(&from, name) {
             return Err("the sink was never asked what it assembled".to_owned());
         }
@@ -634,7 +637,7 @@ pub(crate) fn a_transfer_is_not_a_message() -> Result<(), String> {
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        let (from, to) = (duo.sender.peer_id(), duo.receiver.peer_id());
+        let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
         let queued = duo
             .arriving
             .messages
@@ -707,7 +710,7 @@ pub(crate) fn an_older_peer_answers_in_the_message_vocabulary() -> Result<(), St
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         for _ in 0..MAX_OFFERS_PER_WINDOW {
@@ -784,7 +787,7 @@ pub(crate) fn a_transfer_resumes_after_a_reconnect() -> Result<(), String> {
             .sending
             .managed
             .connections
-            .disconnect(&duo.receiver.peer_id())
+            .disconnect(&duo.receiver.fingerprint())
         {
             return Err("the pair had no live connection to close".to_owned());
         }
@@ -869,7 +872,7 @@ pub(crate) fn a_restart_forgets_the_transfer_and_the_product_offers_again() -> R
         )
         .await?;
         allow_files(&duo)?;
-        let (from, to) = (duo.sender.peer_id(), duo.receiver.peer_id());
+        let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
         let transfer = offer(&duo, &file)?;
         advance_until(&sim, BUDGET, Duration::from_millis(10), || {
             holding.held_bytes(&from, &name) > 0
@@ -1034,7 +1037,7 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
     )
     .await?;
     allow_files(&duo)?;
-    let (from, to) = (duo.sender.peer_id(), duo.receiver.peer_id());
+    let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
     let transfer = offer(&duo, &file)?;
     advance_until(&sim, BUDGET, Duration::from_millis(100), || {
         !received.unfinished().is_empty()
@@ -1251,12 +1254,12 @@ pub(crate) fn a_stalled_transfer_over_the_tunnel_is_abandoned() -> Result<(), St
             (
                 "sending",
                 &duo.sending.managed.connections,
-                duo.receiver.peer_id(),
+                duo.receiver.fingerprint(),
             ),
             (
                 "receiving",
                 &duo.arriving.managed.connections,
-                duo.sender.peer_id(),
+                duo.sender.fingerprint(),
             ),
         ] {
             if manager.route(&peer) != Some(Route::Beacon) {
@@ -1344,7 +1347,7 @@ pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), 
             .arriving
             .managed
             .connections
-            .disconnect(&duo.sender.peer_id())
+            .disconnect(&duo.sender.fingerprint())
         {
             return Err("the pair had no live connection to close".to_owned());
         }
@@ -1395,7 +1398,7 @@ pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), 
         if duo
             .arriving
             .transfers()?
-            .stop_incoming(&duo.sender.peer_id(), &name)
+            .stop_incoming(&duo.sender.fingerprint(), &name)
         {
             return Err("the receiving machine let a dead transfer be stopped".to_owned());
         }
@@ -1420,7 +1423,7 @@ pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         // The source sends nothing yet, so the receiver is authorised with no byte stored and
@@ -1491,7 +1494,7 @@ pub(crate) fn a_stop_is_visible_from_the_stop() -> Result<(), String> {
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         file.stall_reads(usize::MAX);
@@ -1613,7 +1616,7 @@ pub(crate) fn a_name_held_with_different_content_is_a_conflict() -> Result<(), S
         let sink: Arc<dyn Sink + Send + Sync> = holding.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let held = Generated::new(FILE_NAME, FILE_BYTES);
         let name = held.name().clone();
         let first = offer(&duo, &held)?;
@@ -1656,7 +1659,7 @@ pub(crate) fn a_partial_name_with_no_digest_is_a_conflict() -> Result<(), String
         let sink: Arc<dyn Sink + Send + Sync> = holding.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         // One chunk lands, and then the sink refuses: the transfer ends on the receiving side's
@@ -1751,7 +1754,7 @@ pub(crate) fn a_second_offer_of_a_running_name_is_answered_running() -> Result<(
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         let writes = hashing.writes();
@@ -1779,7 +1782,10 @@ pub(crate) fn a_second_offer_of_a_running_name_is_answered_running() -> Result<(
                 hashing.writes() - writes
             ));
         }
-        let incoming = duo.arriving.transfers()?.incoming(&duo.sender.peer_id());
+        let incoming = duo
+            .arriving
+            .transfers()?
+            .incoming(&duo.sender.fingerprint());
         let held = incoming.iter().filter(|each| each.name == name).count();
         if held != 1 {
             return Err(format!(
@@ -1808,7 +1814,7 @@ pub(crate) fn a_digest_mismatch_is_never_complete() -> Result<(), String> {
         let sink: Arc<dyn Sink + Send + Sync> = holding.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         let first = offer(&duo, &file)?;
@@ -1852,7 +1858,7 @@ pub(crate) fn a_finished_transfer_tells_the_sink_matched() -> Result<(), String>
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         let first = offer(&duo, &file)?;
@@ -1898,7 +1904,7 @@ pub(crate) fn a_finished_transfer_tells_the_sink_matched() -> Result<(), String>
             duo.sending.transfers()?,
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
             offering,
         )
         .map_err(|error| error.to_string())?;
@@ -1939,7 +1945,7 @@ pub(crate) fn an_unfinished_transfer_tells_the_sink_unfinished() -> Result<(), S
         hashing.accept_burst(1);
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         let transfer = offer(&duo, &file)?;
@@ -2057,7 +2063,7 @@ pub(crate) fn a_failed_publish_is_a_failed_transfer() -> Result<(), String> {
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         let transfer = offer(&duo, &file)?;
@@ -2109,7 +2115,7 @@ pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> R
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         // One chunk a second, so the pair can go away in the middle of the file with the
@@ -2171,7 +2177,7 @@ pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> R
             duo.sending.transfers()?,
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
             offering,
         )
         .map_err(|error| error.to_string())?;
@@ -2288,7 +2294,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         hashing.accept_burst(1);
         let transfer = offer(&duo, &file)?;
         advance_until(&sim, BUDGET, Duration::from_millis(10), || {
@@ -2306,7 +2312,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
             .sending
             .managed
             .connections
-            .disconnect(&duo.receiver.peer_id())
+            .disconnect(&duo.receiver.fingerprint())
         {
             return Err("the pair had no live connection to close".to_owned());
         }
@@ -2317,7 +2323,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
         duo.receiver
             .rights()?
             .bind(
-                &duo.sender.peer_id(),
+                &duo.sender.fingerprint(),
                 binding("second-account", "second-instance", &moved)?,
                 NOW,
             )
@@ -2388,12 +2394,12 @@ pub(crate) fn a_withdrawn_trust_ends_the_transfer() -> Result<(), String> {
         .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
         duo.sender
             .rights()?
-            .withdraw_trust(&duo.receiver.peer_id(), person("the operator")?, NOW)
+            .withdraw_trust(&duo.receiver.fingerprint(), person("the operator")?, NOW)
             .map_err(|error| error.to_string())?;
         duo.sending
             .managed
             .connections
-            .disconnect(&duo.receiver.peer_id());
+            .disconnect(&duo.receiver.fingerprint());
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         failed(state, TransferFailure::TrustWithdrawn)
     })
@@ -2465,7 +2471,7 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
         if !duo
             .arriving
             .transfers()?
-            .stop_incoming(&duo.sender.peer_id(), &second_name)
+            .stop_incoming(&duo.sender.fingerprint(), &second_name)
         {
             return Err("the receiving machine had no running transfer to stop".to_owned());
         }
@@ -2486,7 +2492,7 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
         if !duo
             .arriving
             .transfers()?
-            .stop_incoming(&duo.sender.peer_id(), &third_name)
+            .stop_incoming(&duo.sender.fingerprint(), &third_name)
         {
             return Err("the receiving machine had no running transfer to stop".to_owned());
         }
@@ -2581,7 +2587,7 @@ pub(crate) fn a_receiver_learns_the_senders_stop_while_its_sink_says_not_now() -
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         // One chunk in, then nothing: the sink never takes a second write.
         hashing.accept_burst(1);
         // A "not now" before every chunk, so the sender writes one chunk a second and the case
@@ -2648,7 +2654,7 @@ pub(crate) fn a_zero_length_file_and_an_empty_name_are_refused_locally() -> Resu
             duo.sending.transfers()?,
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
             empty.offering(),
         );
         match refused {
@@ -2681,7 +2687,7 @@ pub(crate) fn a_zero_length_file_and_an_empty_name_are_refused_locally() -> Resu
         if !duo
             .arriving
             .transfers()?
-            .incoming(&duo.sender.peer_id())
+            .incoming(&duo.sender.fingerprint())
             .is_empty()
         {
             return Err(
@@ -2717,7 +2723,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let name = file.name().clone();
         let writes = holding.writes();
         let held = holding.held_bytes(&from, &name);
@@ -2729,7 +2735,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         // The same name with other content: a longer file, so it is the digest and not the
@@ -2799,7 +2805,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
             duo.sending.transfers()?,
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
             offering,
         )
         .map_err(|error| error.to_string())?;
@@ -2829,7 +2835,7 @@ pub(crate) fn a_dribbled_frame_does_not_hold_a_stream() -> Result<(), String> {
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         let opened = within(&sim, BUDGET, connection.open_bi())
@@ -2921,7 +2927,7 @@ pub(crate) fn a_terminal_limit_carries_no_delay() -> Result<(), String> {
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -2970,7 +2976,7 @@ pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String>
                 transfers,
                 &managed.connections,
                 &managed.endpoint,
-                &receiver.peer_id(),
+                &receiver.fingerprint(),
                 file.offering(),
             )
             .map_err(|error| error.to_string())?;
@@ -3007,7 +3013,7 @@ pub(crate) fn a_peer_that_answers_resume_and_resets_is_abandoned() -> Result<(),
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -3049,7 +3055,7 @@ pub(crate) fn a_resume_past_the_end_is_not_understood() -> Result<(), String> {
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -3089,7 +3095,7 @@ pub(crate) fn a_throttle_from_the_wire_is_bounded() -> Result<(), String> {
                 transfers,
                 &managed.connections,
                 &managed.endpoint,
-                &receiver.peer_id(),
+                &receiver.fingerprint(),
                 file.offering(),
             )
             .map_err(|error| error.to_string())?;
@@ -3160,7 +3166,7 @@ pub(crate) fn a_peer_that_keeps_throttling_ends_the_transfer() -> Result<(), Str
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -3223,7 +3229,7 @@ pub(crate) fn a_growing_offset_ends_a_throttle_streak() -> Result<(), String> {
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -3274,7 +3280,7 @@ pub(crate) fn a_bound_pair_with_no_room_is_the_limit_it_met() -> Result<(), Stri
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -3315,7 +3321,7 @@ pub(crate) fn a_pair_that_comes_back_and_moves_nothing_spends_the_wait() -> Resu
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -3323,7 +3329,7 @@ pub(crate) fn a_pair_that_comes_back_and_moves_nothing_spends_the_wait() -> Resu
         // The pair goes away: nothing reaches the receiving machine, so no connection can be
         // made and the transfer waits.
         sim.link().silence(receiver.addr());
-        if !managed.connections.disconnect(&receiver.peer_id()) {
+        if !managed.connections.disconnect(&receiver.fingerprint()) {
             return Err("the pair had no live connection to close".to_owned());
         }
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
@@ -3382,7 +3388,7 @@ pub(crate) fn a_clean_stream_end_at_a_slow_sink_is_a_store_failure() -> Result<(
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         // The sink refuses the write that would finish the file, so the receiver reads the whole
         // stream and holds its last bytes unstored for the whole stall bound: the sending side
         // has finished its stream, and there is no byte left for the receiver's last look to
@@ -3524,7 +3530,7 @@ pub(crate) fn a_product_that_only_wants_messages_still_works() -> Result<(), Str
             )
             .map_err(|error| error.to_string())?;
         duo.arriving.executions.run(b"done");
-        let to = duo.receiver.peer_id();
+        let to = duo.receiver.fingerprint();
         // The first word: a round trip with no file in sight.
         let started = sim.clock().elapsed();
         messages::send(&duo.sending.messages, &to, NOW, b"a word")
@@ -3661,7 +3667,7 @@ pub(crate) fn a_slow_sink_slows_the_sender() -> Result<(), String> {
         // The pair's other services are not held behind the file.
         messages::send(
             &duo.sending.messages,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
             NOW,
             b"a word beside the file",
         )
@@ -3694,7 +3700,7 @@ pub(crate) fn a_transfer_that_makes_progress_is_never_abandoned() -> Result<(), 
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         // Two seconds of "not now" before every chunk of a two-mebibyte file: the transfer
         // lasts about a minute, which is the stall bound, and moves throughout.
         let length = 2 * 1024 * 1024;
@@ -3753,7 +3759,7 @@ pub(crate) fn a_slow_sink_never_makes_the_sender_abandon_the_file() -> Result<()
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, PAST_A_WINDOW);
         let name = file.name().clone();
         hashing.slow(10);
@@ -3876,7 +3882,7 @@ pub(crate) fn a_transfer_frame_is_not_an_action() -> Result<(), String> {
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
@@ -3933,12 +3939,12 @@ pub(crate) fn a_hundred_mebibytes_arrive_within_thirty_round_trips() -> Result<(
         wait_live(
             &sim,
             &duo.arriving.managed.connections,
-            &duo.sender.peer_id(),
+            &duo.sender.fingerprint(),
         )
         .await?;
         let file = Generated::new(FILE_NAME, HUNDRED_MEBIBYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let transfer = offer(&duo, &file)?;
         // A step of one round trip, and only once the transfer has moved nothing for a while: a
         // rig that moves the clock while the sender is still runnable would count its own turns
@@ -4000,7 +4006,7 @@ pub(crate) fn a_file_beyond_every_window_arrives_in_one_transfer() -> Result<(),
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, ONE_GO_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let transfer = offer(&duo, &file)?;
         let state = drive_in(&sim, BUDGET, STEP, &transfer).await?;
         ended(
@@ -4166,7 +4172,7 @@ pub(crate) fn a_third_transfer_to_one_peer_is_refused() -> Result<(), String> {
             Files::sending(),
             Files::taking(Store::hashing()),
         )?;
-        let peer = waiting.receiver.peer_id();
+        let peer = waiting.receiver.fingerprint();
         let transfers = waiting.sending.transfers()?;
         let mut held = Vec::new();
         for name in ["first.bin", "second.bin"] {
@@ -4210,14 +4216,14 @@ pub(crate) fn a_third_transfer_to_one_peer_is_refused() -> Result<(), String> {
         advance_until(&sim, BUDGET, Duration::from_millis(10), || {
             duo.arriving
                 .transfers()
-                .is_ok_and(|transfers| transfers.incoming(&duo.sender.peer_id()).len() >= 2)
+                .is_ok_and(|transfers| transfers.incoming(&duo.sender.fingerprint()).len() >= 2)
         })
         .await
         .map_err(|why| format!("{why}: the receiving machine authorised no second transfer"))?;
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         let third = Generated::new("third-held.bin", FILE_BYTES);
@@ -4238,7 +4244,10 @@ pub(crate) fn a_third_transfer_to_one_peer_is_refused() -> Result<(), String> {
             ));
         }
         // Neither of the two held transfers was disturbed, and the third never started.
-        let incoming = duo.arriving.transfers()?.incoming(&duo.sender.peer_id());
+        let incoming = duo
+            .arriving
+            .transfers()?
+            .incoming(&duo.sender.fingerprint());
         if incoming.len() != 2 {
             return Err(format!(
                 "the receiving machine holds {} transfers after refusing a third",
@@ -4268,7 +4277,7 @@ pub(crate) fn the_start_limit_is_checked_before_the_decision() -> Result<(), Str
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         for start in 1..=MAX_TRANSFER_STARTS {
@@ -4338,7 +4347,7 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
         let holding = Store::holding();
         let sink: Arc<dyn Sink + Send + Sync> = holding.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         // One start is spent on a refusal: the first offer is made before the grant.
         let refused_file = Generated::new("a-refused-first.bin", FILE_BYTES);
         let refused = offer(&duo, &refused_file)?;
@@ -4373,7 +4382,7 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
             .sending
             .managed
             .connections
-            .disconnect(&duo.receiver.peer_id())
+            .disconnect(&duo.receiver.fingerprint())
         {
             return Err("the pair had no live connection to close".to_owned());
         }
@@ -4590,7 +4599,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let refusing = wired_pair(&sim, &beacon, Files::sending(), Files::taking(sink))?;
-        let peer = refusing.receiver.peer_id();
+        let peer = refusing.receiver.fingerprint();
         let keeper = spawn_keeper(&refusing.sending.managed, &refusing.receiver);
         let mut previous = None;
         for round in 1..=RECOVERY_DIALS {
@@ -4637,7 +4646,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
         let sink: Arc<dyn Sink + Send + Sync> = carrying.clone();
         let second = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&second)?;
-        let peer = second.receiver.peer_id();
+        let peer = second.receiver.fingerprint();
         let keeper = spawn_keeper(&second.sending.managed, &second.receiver);
         let first =
             connection::wait_connected(&sim, &second.sending.managed.connections, &peer, None)
@@ -4656,7 +4665,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
         let sink: Arc<dyn Sink + Send + Sync> = failing.clone();
         let third = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&third)?;
-        let peer = third.receiver.peer_id();
+        let peer = third.receiver.fingerprint();
         let keeper = spawn_keeper(&third.sending.managed, &third.receiver);
         let first =
             connection::wait_connected(&sim, &third.sending.managed.connections, &peer, None)
@@ -4668,10 +4677,10 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
         let transfer = offer(&third, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         failed(state, TransferFailure::SourceUnreadable)?;
-        if failing.held_bytes(&third.sender.peer_id(), file.name()) != CHUNK {
+        if failing.held_bytes(&third.sender.fingerprint(), file.name()) != CHUNK {
             return Err(format!(
                 "the sink holds {} bytes of a transfer whose source failed at {CHUNK}",
-                failing.held_bytes(&third.sender.peer_id(), file.name())
+                failing.held_bytes(&third.sender.fingerprint(), file.name())
             ));
         }
         if !third.sending.managed.connections.disconnect(&peer) {
@@ -4688,7 +4697,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
         let sink: Arc<dyn Sink + Send + Sync> = moving.clone();
         let fourth = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&fourth)?;
-        let peer = fourth.receiver.peer_id();
+        let peer = fourth.receiver.fingerprint();
         let keeper = spawn_keeper(&fourth.sending.managed, &fourth.receiver);
         let first =
             connection::wait_connected(&sim, &fourth.sending.managed.connections, &peer, None)
@@ -4752,7 +4761,7 @@ async fn redialled_without_a_strike(
     carried: &str,
 ) -> Result<(), String> {
     let connections = &duo.sending.managed.connections;
-    let peer = duo.receiver.peer_id();
+    let peer = duo.receiver.fingerprint();
     let mut struck = None;
     advance_until(sim, BUDGET, Duration::from_millis(100), || {
         if struck.is_none() {
@@ -4805,7 +4814,7 @@ pub(crate) fn a_transfer_causes_a_dial() -> Result<(), String> {
             Arc::new(NoFloor),
         )?;
         allow_files(&duo)?;
-        let peer = duo.receiver.peer_id();
+        let peer = duo.receiver.fingerprint();
         // Nothing has dialled for the pair, and the state says exactly that.
         if duo.sending.managed.connections.recovery(&peer) != Recovery::Unwatched {
             return Err(format!(
@@ -4929,7 +4938,7 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let (from, to) = (duo.sender.peer_id(), duo.receiver.peer_id());
+        let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
         let allowed = allowed_transfers(&duo.receiver)?;
         let file = Generated::new("too-large.bin", 1);
         let name = file.name().clone();
@@ -5836,11 +5845,11 @@ async fn raw_pair_with(
     for (machine, peer) in [(&sender, &receiver), (&receiver, &sender)] {
         machine
             .records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         machine
             .records()
-            .record_address(&peer.peer_id(), peer.addr(), NOW)
+            .record_address(&peer.fingerprint(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
     }
     let moment: Arc<dyn Moment + Send + Sync> = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
@@ -5859,7 +5868,7 @@ async fn raw_pair_with(
     )
     .await?
     .map_err(|error| error.to_string())?;
-    wait_live(sim, &managed.connections, &receiver.peer_id()).await?;
+    wait_live(sim, &managed.connections, &receiver.fingerprint()).await?;
     Ok(Raw {
         _sender: sender,
         receiver,
@@ -5999,7 +6008,7 @@ pub(crate) fn the_hosts_floor_can_allow_messages_and_refuse_files() -> Result<()
         // "Write to me" passes the same floor: a message arrives.
         messages::send(
             &duo.sending.messages,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
             NOW,
             b"a word the floor allows",
         )
@@ -6059,7 +6068,7 @@ pub(crate) fn a_sink_that_refuses_is_its_own_answer() -> Result<(), String> {
         hashing.refuse();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_millis(100), &transfer).await?;
         ended(
@@ -6222,7 +6231,7 @@ pub(crate) fn a_full_unfinished_file_is_published_by_the_next_offer() -> Result<
         )
         .await?;
         allow_files(&duo)?;
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         // What a crash leaves: the sink took the whole file, and nothing ended the transfer.
         if received
             .sink()
@@ -6243,7 +6252,7 @@ pub(crate) fn a_full_unfinished_file_is_published_by_the_next_offer() -> Result<
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         let answer = within(
@@ -6409,7 +6418,7 @@ pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result
         )
         .await?;
         allow_files(&duo)?;
-        let peer = duo.sender.peer_id();
+        let peer = duo.sender.fingerprint();
         // One file more than the sink remembers, each under its own name.
         let mut published = Vec::with_capacity(MAX_PUBLISHED_NAMES + 1);
         for at in 0..=MAX_PUBLISHED_NAMES {
@@ -6504,7 +6513,7 @@ pub(crate) fn a_mismatched_digest_discards_the_file() -> Result<(), String> {
             duo.sending.transfers()?,
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
             offering,
         )
         .map_err(|error| error.to_string())?;
@@ -6696,7 +6705,7 @@ pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<
         let length = 2 * 1024 * 1024;
         let file = Generated::new(FILE_NAME, length);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         // One chunk stored every twenty-one seconds: thirty-two chunks, so the transfer lasts
         // longer than the wait bound while the receiving machine's offset keeps growing inside
         // the stall bound.
@@ -6733,7 +6742,7 @@ pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<
             .sending
             .managed
             .connections
-            .disconnect(&duo.receiver.peer_id())
+            .disconnect(&duo.receiver.fingerprint())
         {
             return Err("the pair had no live connection to close".to_owned());
         }
@@ -6787,7 +6796,7 @@ pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String>
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         // Two seconds of "not now" before every chunk, so the sender is between two of them
         // when the connection goes away and the receiving machine is waiting for the next one —
         // both sides then wait for the pair rather than for their own sink or source.
@@ -6812,7 +6821,7 @@ pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String>
             .sending
             .managed
             .connections
-            .disconnect(&duo.receiver.peer_id())
+            .disconnect(&duo.receiver.fingerprint())
         {
             return Err("the pair had no live connection to close".to_owned());
         }
@@ -6870,7 +6879,7 @@ pub(crate) fn a_record_that_cannot_be_read_ends_the_transfer() -> Result<(), Str
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         // One write and no more, so the transfer is held in the middle of the file.
         hashing.accept_burst(1);
         let transfer = offer(&duo, &file)?;
@@ -6888,7 +6897,7 @@ pub(crate) fn a_record_that_cannot_be_read_ends_the_transfer() -> Result<(), Str
         // The sending machine's record for the peer is no longer a record at all.
         duo.sender
             .root
-            .write_record(&duo.receiver.peer_id(), b"not a record at all")
+            .write_record(&duo.receiver.fingerprint(), b"not a record at all")
             .map_err(io_error)?;
         // Nothing else can reach the receiving machine either, so the record is the only thing
         // in the transfer's way.
@@ -6936,7 +6945,7 @@ pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), 
         let length = 9 * 1024 * 1024;
         let file = Generated::new(FILE_NAME, length);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let transfer = offer(&duo, &file)?;
         advance_until(&sim, BUDGET, Duration::from_millis(10), || {
             moved(&transfer) > 0 && hashing.writes() >= 1
@@ -6957,7 +6966,7 @@ pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), 
             .sending
             .managed
             .connections
-            .disconnect(&duo.receiver.peer_id())
+            .disconnect(&duo.receiver.fingerprint())
         {
             return Err("the pair had no live connection to close".to_owned());
         }
@@ -6973,7 +6982,7 @@ pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), 
         wait_live(
             &sim,
             &duo.sending.managed.connections,
-            &duo.receiver.peer_id(),
+            &duo.receiver.fingerprint(),
         )
         .await?;
         let asked = hashing.held_asks();
@@ -7034,7 +7043,7 @@ pub(crate) fn a_sink_that_cannot_answer_the_digest_is_a_store_failure() -> Resul
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         hashing.cannot_answer();
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
@@ -7080,16 +7089,16 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
         // nothing else in the record.
         duo.receiver
             .root
-            .remove_record(&duo.sender.peer_id())
+            .remove_record(&duo.sender.fingerprint())
             .map_err(io_error)?;
         duo.receiver
             .records()
-            .record_pairing(&duo.sender.peer_id(), NOW)
+            .record_pairing(duo.sender.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
-        let from = duo.sender.peer_id();
+        let from = duo.sender.fingerprint();
         let transfer = offer(&duo, &file)?;
         let start = sim.clock().elapsed();
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
@@ -7156,7 +7165,7 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
         duo.receiver
             .rights()?
             .bind(
-                &duo.sender.peer_id(),
+                &duo.sender.fingerprint(),
                 binding("second-account", "second-instance", &duo.assistant)?,
                 NOW,
             )
@@ -7193,11 +7202,11 @@ pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
         // nothing else in the record.
         duo.receiver
             .root
-            .remove_record(&duo.sender.peer_id())
+            .remove_record(&duo.sender.fingerprint())
             .map_err(io_error)?;
         duo.receiver
             .records()
-            .record_pairing(&duo.sender.peer_id(), NOW)
+            .record_pairing(duo.sender.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
@@ -7225,10 +7234,10 @@ pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
         )
         .await?;
         failed(state, TransferFailure::NoPair)?;
-        if hashing.held_bytes(&duo.sender.peer_id(), &name) != 0 {
+        if hashing.held_bytes(&duo.sender.fingerprint(), &name) != 0 {
             return Err(format!(
                 "the sink holds {} bytes for a pair that never bound",
-                hashing.held_bytes(&duo.sender.peer_id(), &name)
+                hashing.held_bytes(&duo.sender.fingerprint(), &name)
             ));
         }
         Ok(())
@@ -7263,7 +7272,7 @@ pub(crate) fn a_stop_during_the_tail_is_stopped() -> Result<(), String> {
         .await
         .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
         // Every byte is written and the receiving side is still storing: this is the tail.
-        if hashing.held_bytes(&duo.sender.peer_id(), &name) >= FILE_BYTES {
+        if hashing.held_bytes(&duo.sender.fingerprint(), &name) >= FILE_BYTES {
             return Err("the sink stored the whole file before the tail began".to_owned());
         }
         transfer.stop();
@@ -7286,7 +7295,7 @@ pub(crate) fn a_stop_during_the_tail_is_stopped() -> Result<(), String> {
                     transfers,
                     &duo.sending.managed.connections,
                     &duo.sending.managed.endpoint,
-                    &duo.receiver.peer_id(),
+                    &duo.receiver.fingerprint(),
                     file.offering(),
                 )
                 .map_err(|error| {
@@ -7323,7 +7332,7 @@ pub(crate) fn a_growing_offset_in_answers_keeps_the_transfer_alive() -> Result<(
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7362,7 +7371,7 @@ pub(crate) fn a_verdict_past_the_receivers_stall_bound_is_heard() -> Result<(), 
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7399,7 +7408,7 @@ pub(crate) fn a_stop_during_a_throttle_is_stopped() -> Result<(), String> {
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7425,7 +7434,7 @@ pub(crate) fn a_stop_during_a_throttle_is_stopped() -> Result<(), String> {
                     transfers,
                     &managed.connections,
                     &managed.endpoint,
-                    &receiver.peer_id(),
+                    &receiver.fingerprint(),
                     file.offering(),
                 )
                 .map_err(|error| {
@@ -7465,7 +7474,7 @@ pub(crate) fn a_stop_while_waiting_for_the_answer_is_stopped() -> Result<(), Str
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7496,7 +7505,7 @@ pub(crate) fn a_stop_while_waiting_for_the_answer_is_stopped() -> Result<(), Str
                     transfers,
                     &managed.connections,
                     &managed.endpoint,
-                    &receiver.peer_id(),
+                    &receiver.fingerprint(),
                     file.offering(),
                 )
                 .map_err(|error| {
@@ -7537,7 +7546,7 @@ pub(crate) fn a_stop_during_a_dial_is_stopped() -> Result<(), String> {
             Arc::new(NoFloor),
         )?;
         allow_files(&duo)?;
-        let peer = duo.receiver.peer_id();
+        let peer = duo.receiver.fingerprint();
         // The pair has no live connection, so the first thing the transfer does is dial. Nothing
         // reaches the receiving machine's address while it is silenced, so the dial is still in
         // flight when the stop is made.
@@ -7619,7 +7628,7 @@ pub(crate) fn a_truncated_answer_is_a_lost_attempt() -> Result<(), String> {
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7661,7 +7670,7 @@ pub(crate) fn a_peer_that_repeats_one_offset_is_abandoned() -> Result<(), String
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7708,7 +7717,7 @@ pub(crate) fn an_offer_answered_with_nothing_new_is_abandoned() -> Result<(), St
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7763,7 +7772,7 @@ pub(crate) fn a_hanging_offer_spends_the_wait_bound() -> Result<(), String> {
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7821,7 +7830,7 @@ pub(crate) fn a_silent_pair_is_asked_again_at_a_doubling_gap() -> Result<(), Str
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7895,7 +7904,7 @@ pub(crate) fn an_answer_without_pacing_restarts_the_retry_gap() -> Result<(), St
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -7955,7 +7964,7 @@ pub(crate) fn an_answer_cut_by_a_poll_is_continued() -> Result<(), String> {
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -8001,7 +8010,7 @@ pub(crate) fn a_pair_that_answered_is_not_a_pair_that_was_not_there() -> Result<
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -8068,7 +8077,7 @@ pub(crate) fn a_pair_that_answered_and_then_went_silent_ends_as_the_pair() -> Re
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -8132,12 +8141,12 @@ pub(crate) fn an_attempt_that_never_left_is_still_the_first_offer() -> Result<()
         let traffic = raw
             .managed
             .connections
-            .traffic(&raw.receiver.peer_id())
+            .traffic(&raw.receiver.fingerprint())
             .ok_or("the pair has no live connection")?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             raw.managed
                 .connections
-                .traffic(&raw.receiver.peer_id())
+                .traffic(&raw.receiver.fingerprint())
                 .is_some_and(|each| each.exchange_done())
         })
         .await?;
@@ -8159,7 +8168,7 @@ pub(crate) fn an_attempt_that_never_left_is_still_the_first_offer() -> Result<()
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -8212,7 +8221,7 @@ pub(crate) fn a_store_that_spends_its_whole_bound_is_heard() -> Result<(), Strin
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -8285,7 +8294,7 @@ pub(crate) fn an_offset_stated_before_a_throttle_is_not_growth() -> Result<(), S
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -8361,7 +8370,7 @@ pub(crate) fn an_offset_stated_while_parked_is_not_growth() -> Result<(), String
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -8416,7 +8425,7 @@ pub(crate) fn a_write_the_stream_accepts_is_not_progress() -> Result<(), String>
             transfers,
             &managed.connections,
             &managed.endpoint,
-            &receiver.peer_id(),
+            &receiver.fingerprint(),
             file.offering(),
         )
         .map_err(|error| error.to_string())?;
@@ -8470,14 +8479,14 @@ pub(crate) fn a_decision_outlives_its_round() -> Result<(), String> {
         // an absent queue: one message the receiving machine will never offer is enough.
         messages::send(
             &duo.arriving.messages,
-            &duo.sender.peer_id(),
+            &duo.sender.fingerprint(),
             NOW,
             b"queued behind a queue that cannot be read",
         )
         .map_err(|error| error.to_string())?;
         duo.receiver
             .storage()
-            .set_message_mode(&duo.sender.peer_id(), 0o000)
+            .set_message_mode(&duo.sender.fingerprint(), 0o000)
             .map_err(io_error)?;
         // Several rounds: the first spawned the reader, and the rounds that follow end on the
         // queue's `Io`, so the service is asleep in `INBOX_POLL` when the transfers arrive.

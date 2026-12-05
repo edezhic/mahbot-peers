@@ -1,9 +1,9 @@
 //! Type-check of the Windows key-file reader and writer, on a host that is not
 //! Windows.
 //!
-//! The library itself cannot be checked for a Windows target here: `ring` compiles C
-//! for its target, and a host without the Windows headers stops in that compiler
-//! before it reaches this crate's own code. This crate compiles the same
+//! The library itself cannot be checked for a Windows target here: its crypto provider,
+//! `aws-lc-rs`, compiles C for its target, and a host without the Windows headers stops in
+//! that compiler before it reaches this crate's own code. This crate compiles the same
 //! `src/identity/access/` sources with only the dependencies the access-list code
 //! uses, so both Windows targets type-check without a Windows host.
 //!
@@ -46,7 +46,7 @@
 //! queue's and an action memory's privacy on Windows is therefore decided by the code checked
 //! here, reached through `private::create_private_dir`, `private::create_private` (one lock
 //! file per peer's queue or memory) and `private::open_private`, and no second include is
-//! added: the layers depend on `quinn`, `ring` and `rustls`, so their own sources cannot be
+//! added: the layers depend on `quinn`, `rustls` and `aws-lc-rs`, so their own sources cannot be
 //! checked for a Windows target on a host without the Windows headers. What that leaves
 //! unchecked is the layers' own logic — a queue's framing, an action memory's journal, the
 //! offer, the decision and the inbox's dispatch — which is not platform-specific, and the one

@@ -14,7 +14,7 @@ use std::io;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use ring::rand::SecureRandom;
+use aws_lc_rs::rand::SecureRandom;
 use tempfile::TempDir;
 
 use crate::clock::MockClock;
@@ -37,7 +37,7 @@ impl Sim {
         let clock = MockClock::new();
         let link = Link::new(clock.clone());
         let mut nonce = [0u8; 8];
-        ring::rand::SystemRandom::new()
+        aws_lc_rs::rand::SystemRandom::new()
             .fill(&mut nonce)
             .expect("system randomness is available");
         Ok(Self {

@@ -11,15 +11,15 @@ description = "Test harness for mahbot-peers: machines, a scripted link, an inje
 [dependencies]
 mahbot-beacon = { path = "../beacon" }
 mahbot-peers = { path = "..", version = "0.1.0", features = ["internals"] }
-quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring"] }
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
 # The cases build the server's TLS configuration themselves when they have to
 # change something about it, so the type is named here too.
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 # No `time` here, and no runtime feature on quinn: both crates are handed a
 # `quinn::Runtime` by their caller, and the runtime the harness builds has no
 # timer driver. The beacon server's binary enables quinn's tokio runtime, which
 # is why it is not a default member: building it in the same invocation would
 # give this tokio a `time` feature, and a timer sleep would compile here.
 tokio = { version = "1.54", default-features = false, features = ["rt", "macros"] }
-ring = "0.17.14"
+aws-lc-rs.workspace = true
 tempfile = "3"

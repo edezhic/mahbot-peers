@@ -777,7 +777,7 @@ pub(crate) fn an_untrusted_pair_is_refused_at_the_authenticate_step() -> Result<
         duo.grant_screen(duo.right(), duo.left(), None)?;
         duo.right()
             .storage()
-            .remove_record(&duo.left().peer_id())
+            .remove_record(&duo.left().fingerprint())
             .map_err(|error| error.to_string())?;
         // The watched machine's keeper closes a pair it no longer holds within one round of
         // `TRUST_POLL`, so the start is asked inside that window: the answer is then the
@@ -2183,7 +2183,7 @@ pub(crate) fn a_slow_viewer_never_starves_the_pair() -> Result<(), String> {
             }
         })
         .await??;
-        if stored.bytes(&duo.left().peer_id(), &name).len() != 4096 {
+        if stored.bytes(&duo.left().fingerprint(), &name).len() != 4096 {
             return Err("the receiver does not hold the whole file".to_owned());
         }
         if view.state().is_over() {
@@ -2606,11 +2606,11 @@ impl Bare {
         for (machine, peer) in [(&viewer, &watched), (&watched, &viewer)] {
             machine
                 .records()
-                .record_pairing(&peer.peer_id(), NOW)
+                .record_pairing(peer.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
             machine
                 .records()
-                .record_address(&peer.peer_id(), peer.addr(), NOW)
+                .record_address(&peer.fingerprint(), peer.addr(), NOW)
                 .map_err(|error| error.to_string())?;
         }
         let managed = Managed::start(&sim, &beacon, &viewer, &viewer.records())?;
@@ -2654,7 +2654,7 @@ impl Bare {
         )
         .await?
         .map_err(|error| error.to_string())?;
-        wait_live(&sim, &managed.connections, &watched.peer_id()).await?;
+        wait_live(&sim, &managed.connections, &watched.fingerprint()).await?;
         Ok(Self {
             sim,
             _beacon: beacon,
@@ -3447,11 +3447,11 @@ impl BareViewer {
         for (machine, peer) in [(&viewer, &watched), (&watched, &viewer)] {
             machine
                 .records()
-                .record_pairing(&peer.peer_id(), NOW)
+                .record_pairing(peer.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
             machine
                 .records()
-                .record_address(&peer.peer_id(), peer.addr(), NOW)
+                .record_address(&peer.fingerprint(), peer.addr(), NOW)
                 .map_err(|error| error.to_string())?;
         }
         let executions = Executions::new(sim.clock().runtime());
@@ -3483,7 +3483,7 @@ impl BareViewer {
         wait_live(
             &self.sim,
             &self.managed.connections,
-            &self.watched.peer_id(),
+            &self.watched.fingerprint(),
         )
         .await
     }

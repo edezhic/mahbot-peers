@@ -335,12 +335,24 @@ pub const UNSHIPPED_SCOPE: &[&str] = &[
 /// spell it, for the invariant that only one file does.
 pub const KEY_FILE_NAME: &str = r#""identity.key""#;
 
-/// The call that mints a key, for the invariant that only one place does.
-pub const KEY_MINT: &str = "generate_pkcs8";
+/// The module that owns the key itself: the one place an ML-DSA-44 key pair is built, and the
+/// one place a key is minted from fresh randomness.
+pub const KEY_MINT_SOURCE: &str = "src/identity/key.rs";
 
-/// Every other way to build a key pair, so a second minting path cannot be added
-/// under a different name.
-pub const MINT_FORMS: &[&str] = &[KEY_MINT, "from_seed", "maybe_unchecked"];
+/// The call that builds an ML-DSA-44 key pair from a seed: the only constructor this crate
+/// uses, for the rebuild of a stored key and for a mint alike.
+pub const KEY_PAIR: &str = "PqdsaKeyPair::from_seed";
+
+/// The call that reaches the mint: `Identity::mint`, which the key file's create path makes.
+pub const KEY_MINT: &str = "Identity::mint";
+
+/// Every way to build a key pair, so a second minting path cannot be added under another name.
+pub const MINT_FORMS: &[&str] = &[KEY_PAIR, KEY_MINT];
+
+/// The crate's one draw of fresh key material: the system randomness a mint fills its seed from.
+/// The needle is the constructor, not the call's argument, so renaming the seed or splitting the
+/// statement does not read as "no mint".
+pub const MINT_RANDOM: &str = "SystemRandom::new()";
 
 /// Every form of ambient read the configuration scanner must catch, and the
 /// look-alikes it must leave alone. They live in this file because it is the one
@@ -448,9 +460,9 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "identity.key_is_minted_in_one_place",
-        claim: "a key is minted in exactly one place — the create path of the key file's module — and no other source, the test rig included, can generate an identity at all",
+        claim: "a key is minted in exactly one place — `Identity::mint`, in the module that owns the key, from one draw of the system's randomness — and reached from exactly one place, the key file's create path, which runs only when no key file is there; no other source, the test rig included, builds a key pair or names the mint at all",
         scope: &[],
-        control: "let pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng)?;",
+        control: "let pair = PqdsaKeyPair::from_seed(&signature::ML_DSA_44_SIGNING, &seed)?;",
         check: key_is_minted_in_one_place,
     },
     Invariant {
@@ -798,38 +810,96 @@ fn names_file_in(text: &str) -> bool {
     })
 }
 
-fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
-    if source.path != KEY_FILE_SOURCE {
-        return forbidden(source, MINT_FORMS);
-    }
-    // The key file's own module must mint, and mint once: a second call would be a
-    // second way to become a new machine. Occurrences are counted, not lines, so two
-    // mints written on one line are two.
-    let mints: Vec<usize> = code_lines(&source.text)
+/// Every line of `source` that names one of `forms`, one entry per occurrence, so two
+/// occurrences written on one line are two.
+fn occurrences(source: &Source, forms: &[&str]) -> Vec<usize> {
+    code_lines(&source.text)
         .flat_map(|(line, text)| {
-            let count: usize = MINT_FORMS
+            let count: usize = forms
                 .iter()
                 .map(|form| text.match_indices(form).count())
                 .sum();
             std::iter::repeat_n(line, count)
         })
+        .collect()
+}
+
+fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
+    // The mint is defined in the key's own module and reached by name from the key file's
+    // create path. Every other source, the test rig included, may name neither the pair
+    // constructor nor the mint: either would be a second way to become a new machine.
+    let allowed: &[&str] = if source.path == KEY_MINT_SOURCE {
+        &[KEY_PAIR]
+    } else if source.path == KEY_FILE_SOURCE {
+        &[KEY_MINT]
+    } else {
+        return forbidden(source, MINT_FORMS);
+    };
+    let elsewhere: Vec<&str> = MINT_FORMS
+        .iter()
+        .copied()
+        .filter(|form| !allowed.contains(form))
         .collect();
-    match mints.as_slice() {
-        [_] => Vec::new(),
-        [] => vec![Finding {
-            path: KEY_FILE_SOURCE.to_owned(),
-            line: 1,
-            detail: "the key file's module mints no key at all".to_owned(),
-        }],
-        [_, second, ..] => vec![Finding {
-            path: KEY_FILE_SOURCE.to_owned(),
-            line: *second,
-            detail: format!(
-                "the key file's module mints a key {} times; there must be one",
-                mints.len()
-            ),
-        }],
+    let mut findings = forbidden(source, &elsewhere);
+    let found = occurrences(source, allowed);
+    if source.path == KEY_MINT_SOURCE {
+        // A stored key is rebuilt from its seed and a new one is minted from fresh material:
+        // exactly two pair constructions, and exactly one draw of randomness.
+        match found.as_slice() {
+            [_, _] => {}
+            [] => findings.push(Finding {
+                path: KEY_MINT_SOURCE.to_owned(),
+                line: 1,
+                detail: "the key's module builds no key pair at all".to_owned(),
+            }),
+            [second, ..] => findings.push(Finding {
+                path: KEY_MINT_SOURCE.to_owned(),
+                line: *second,
+                detail: format!(
+                    "the key's module builds a key pair {} times; a rebuild and a mint are two",
+                    found.len()
+                ),
+            }),
+        }
+        let draws = occurrences(source, &[MINT_RANDOM]);
+        match draws.as_slice() {
+            [_] => {}
+            [] => findings.push(Finding {
+                path: KEY_MINT_SOURCE.to_owned(),
+                line: 1,
+                detail: "the key's module draws no fresh key material, so no key is minted"
+                    .to_owned(),
+            }),
+            [_, second, ..] => findings.push(Finding {
+                path: KEY_MINT_SOURCE.to_owned(),
+                line: *second,
+                detail: format!(
+                    "the key's module draws fresh key material {} times; a key is minted once",
+                    draws.len()
+                ),
+            }),
+        }
+    } else {
+        // The key file's module reaches the mint once: the create path, which runs only when
+        // no key file is there. A second call would be a second way to mint.
+        match found.as_slice() {
+            [_] => {}
+            [] => findings.push(Finding {
+                path: KEY_FILE_SOURCE.to_owned(),
+                line: 1,
+                detail: "the key file's module never reaches the mint".to_owned(),
+            }),
+            [_, second, ..] => findings.push(Finding {
+                path: KEY_FILE_SOURCE.to_owned(),
+                line: *second,
+                detail: format!(
+                    "the key file's module mints a key {} times; there must be one",
+                    found.len()
+                ),
+            }),
+        }
     }
+    findings
 }
 
 fn no_persistent_state(source: &Source) -> Vec<Finding> {

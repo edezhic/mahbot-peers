@@ -153,7 +153,7 @@ async fn tunnelled(
     policy: Arc<dyn PeerPolicy>,
     transport: &Transport,
 ) -> Result<Tunnelled, Unavailable> {
-    let peer_id = peer.peer_id();
+    let peer_id = *peer;
     let deadline = runtime.now() + PAIR_BUDGET;
     let mut refused = None;
     let tunnel = loop {
@@ -211,7 +211,7 @@ async fn tunnelled(
     // The machine with the smaller id dials and the other accepts: both sides compute
     // the same answer from facts they already have, so the tunnel needs no exchange to
     // decide who speaks first.
-    let connection = if me.peer_id() < peer_id {
+    let connection = if me.fingerprint() < peer_id {
         let connecting = endpoint
             .connect(TUNNEL_PEER, SERVER_NAME)
             .map_err(|error| Unavailable::Beacon(error.to_string()))?;

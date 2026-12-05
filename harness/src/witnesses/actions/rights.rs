@@ -38,7 +38,7 @@ use super::{
 const AUDIT_MAGIC: &[u8] = b"mahbot-peer-audit";
 
 /// The log version this build writes.
-const AUDIT_VERSION: u8 = 1;
+const AUDIT_VERSION: u8 = 2;
 
 /// A refusal names the step that refused it and is not remembered: the same operation, under the
 /// same identifier, runs once the right is back.
@@ -162,7 +162,7 @@ pub(crate) fn a_decline_is_answered_before_a_memory_fault_ends_the_service() -> 
         // The fault lands in the window between the remember and the release: the machine's own
         // code turns the memory into a directory, so the release cannot read it.
         let root = ready.main.root.clone();
-        let peer = ready.laptop.peer_id();
+        let peer = ready.laptop.fingerprint();
         ready.main_messages.executions.before_answer(move || {
             let _ = root.replace_action_with_a_directory(&peer);
         });
@@ -185,7 +185,7 @@ pub(crate) fn a_decline_is_answered_before_a_memory_fault_ends_the_service() -> 
         let name = ready
             .main
             .root
-            .action_name(&ready.laptop.peer_id())
+            .action_name(&ready.laptop.fingerprint())
             .map_err(io_error)?;
         let ending = single_ending(&sim, &ready.main_messages, PROMPT).await?;
         if !ending.as_ref().is_err_and(|error| error.contains(&name)) {
@@ -253,19 +253,19 @@ pub(crate) fn a_closed_pair_is_refused_before_the_dial() -> Result<(), String> {
         let store = ready.laptop.records();
         for _ in 0..Limits::default().max_failures {
             store
-                .record_failure(&ready.main.peer_id())
+                .record_failure(&ready.main.fingerprint())
                 .map_err(|error| error.to_string())?;
         }
         ready.keeper.abort();
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         let refused = actions::request(
             &ready.laptop_messages.actions,
             &ready.laptop_managed.connections,
             &ready.laptop_managed.endpoint,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
             id(1),
             ActionKind::COMMAND,
             b"echo",
@@ -293,7 +293,7 @@ pub(crate) fn a_closed_pair_is_refused_before_the_dial() -> Result<(), String> {
         if ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .is_some()
         {
             return Err("the refusal dialled: the pair holds a connection after it".to_owned());
@@ -420,7 +420,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
         let connection = wait_live(
             &sim,
             &ready.laptop_managed.connections,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
         )
         .await?;
         // A request of a kind this build does not know, with the identifier the case names.
@@ -635,7 +635,7 @@ pub(crate) fn a_sweep_of_a_held_memory_is_busy() -> Result<(), String> {
             .main
             .rights()?
             .withdraw_trust(
-                &ready.laptop.peer_id(),
+                &ready.laptop.fingerprint(),
                 egor,
                 NOW.plus(Duration::from_secs(1)),
             )
@@ -643,9 +643,12 @@ pub(crate) fn a_sweep_of_a_held_memory_is_busy() -> Result<(), String> {
         let held = ready
             .main
             .root
-            .lock_action(&ready.laptop.peer_id())
+            .lock_action(&ready.laptop.fingerprint())
             .map_err(io_error)?;
-        let busy = ready.main_messages.actions.sweep(&ready.laptop.peer_id());
+        let busy = ready
+            .main_messages
+            .actions
+            .sweep(&ready.laptop.fingerprint());
         if !matches!(busy, Err(ActionError::Busy { .. })) {
             return Err(format!(
                 "a sweep of a held memory answered `{busy:?}`, not busy"
@@ -655,7 +658,7 @@ pub(crate) fn a_sweep_of_a_held_memory_is_busy() -> Result<(), String> {
         let before = ready
             .main
             .root
-            .read_action(&ready.laptop.peer_id())
+            .read_action(&ready.laptop.fingerprint())
             .map_err(io_error)?;
         if !holds_bytes(&before, id(1).as_bytes()) {
             return Err("the memory did not hold the identifier the sweep was to drop".to_owned());
@@ -663,12 +666,12 @@ pub(crate) fn a_sweep_of_a_held_memory_is_busy() -> Result<(), String> {
         ready
             .main_messages
             .actions
-            .sweep(&ready.laptop.peer_id())
+            .sweep(&ready.laptop.fingerprint())
             .map_err(|error| error.to_string())?;
         let after = ready
             .main
             .root
-            .read_action(&ready.laptop.peer_id())
+            .read_action(&ready.laptop.fingerprint())
             .map_err(io_error)?;
         if holds_bytes(&after, id(1).as_bytes()) {
             return Err("the sweep left the identifier it was to drop".to_owned());
@@ -750,7 +753,7 @@ pub(crate) fn a_second_process_on_the_root_is_busy() -> Result<(), String> {
         let held = ready
             .main
             .root
-            .lock_action(&ready.laptop.peer_id())
+            .lock_action(&ready.laptop.fingerprint())
             .map_err(io_error)?;
         let busy = request(&ready, id(1), b"echo").await?;
         if busy != ActionAnswer::Busy {

@@ -133,13 +133,8 @@ impl Machine {
         }
     }
 
-    /// The machine's public identity: what a peer remembers and pins.
-    #[must_use]
-    pub fn peer_id(&self) -> PeerId {
-        self.identity.peer_id()
-    }
-
-    /// The 44-byte fingerprint of the machine's key.
+    /// The machine's public identity: the 32-byte fingerprint of its key, which is what a peer
+    /// remembers and pins.
     #[must_use]
     pub fn fingerprint(&self) -> Fingerprint {
         self.identity.fingerprint()
@@ -466,7 +461,7 @@ impl Machine {
 impl fmt::Debug for Machine {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Machine")
-            .field("peer", &self.peer_id())
+            .field("peer", &self.fingerprint())
             .field("root", &self.root_id())
             .field("addr", &self.addr())
             .finish_non_exhaustive()

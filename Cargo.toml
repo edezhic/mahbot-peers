@@ -55,19 +55,28 @@ windows-sys = { version = "0.61", features = [
     "Win32_System_SystemServices",
     "Win32_System_Threading",
 ] }
+# The crypto provider: the library and the rig must ask for one version.
+aws-lc-rs = "1.19"
 
 [dependencies]
 # QUIC over rustls with raw public keys (RFC 7250). No runtime feature: the
 # library is handed a `quinn::Runtime` and a socket by its caller, and must not
-# pull a runtime (or a timer driver) into a consumer's graph.
-quinn = { version = "0.11.12", default-features = false, features = ["rustls-ring"] }
+# pull a runtime (or a timer driver) into a consumer's graph. The crypto provider
+# is aws-lc-rs, the one rustls ships that has both halves of what this crate needs:
+# the hybrid X25519MLKEM768 exchange and the ML-DSA signature scheme.
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
 # Not an API: a floor. 0.11.19 is the lowest `quinn-proto` release with no open
 # RustSec advisory, and naming it here keeps a lock update from settling below
 # it. Default features are off so the pin does not turn on the `bloom`/`log` set
 # that `quinn` deliberately leaves off.
 quinn-proto = { version = "0.11.19", default-features = false }
-rustls = { version = "0.23.46", default-features = false, features = ["ring", "std"] }
-ring = "0.17.14"
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
+# The identity's signature scheme, the digests that name a machine, and the randomness
+# the key file, a pairing nonce and a message id come from: one provider, which
+# `rustls` and `quinn` build on too, so the crate has one C crypto library in a
+# consumer's graph and not two. It compiles C for its target, which is why the
+# Windows gate is a crate that does not depend on the library.
+aws-lc-rs.workspace = true
 # Creating the key file: a temporary file beside it, flushed, published by an
 # operation that fails when the name exists. `tempfile` is the crate that does
 # that portably — `renameatx_np` with `RENAME_EXCL` on macOS, `renameat2` with

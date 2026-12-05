@@ -1777,7 +1777,7 @@ impl Transfers {
                     connections.hurry(&peer);
                     hurried = true;
                 }
-                let _ = connections.ensure(endpoint, &peer.fingerprint()).await;
+                let _ = connections.ensure(endpoint, &peer).await;
                 if let Some(state) = self
                     .wait_out(shared, &mut bounds, TRANSFER_POLL, TransferFailure::NoPair)
                     .await

@@ -1042,7 +1042,7 @@ impl Views {
     /// fault.
     #[must_use]
     pub fn stop(&self, peer: &Fingerprint, by: PersonName) -> bool {
-        let Some((shared, pair)) = self.watched(peer.peer_id()) else {
+        let Some((shared, pair)) = self.watched(*peer) else {
             return false;
         };
         let first = shared.stop();
@@ -1078,10 +1078,10 @@ impl Views {
         let Some(frames) = self.frames.clone() else {
             return Err(ViewRefusal::NoSink);
         };
-        let Some(traffic) = connections.traffic(&peer.peer_id()) else {
+        let Some(traffic) = connections.traffic(peer) else {
             return Err(ViewRefusal::NotConnected);
         };
-        let key = (peer.peer_id(), Direction::Watching);
+        let key = (*peer, Direction::Watching);
         let Some(_claim) = Claim::take(&self.claiming, key) else {
             return Err(ViewRefusal::AlreadyRunning);
         };
@@ -1428,7 +1428,7 @@ impl Views {
             return Ok(Claimed::refused(Answer::Unauthorised));
         }
         let shared = Arc::new(Shared {
-            peer: peer.fingerprint(),
+            peer,
             side: Side::Watched {
                 pair: pair.clone(),
                 // The clock starts one pace back, so the first re-read falls a pace before the
@@ -1472,7 +1472,7 @@ impl Views {
         // only once a frame is on the stream: a view that has written nothing yet is, for the
         // keeper, a connection that carried nothing.
         let _round = traffic.round();
-        let peer_key = peer.fingerprint();
+        let peer_key = *peer;
         let mut last = self
             .runtime
             .now()
@@ -1994,7 +1994,7 @@ impl Views {
     /// Forget `shared`'s view, and only that one: a stop followed by a fresh start replaces the
     /// entry, and the old task unwinding must not remove its successor.
     fn forget(&self, shared: &Shared) {
-        let key = (shared.peer.peer_id(), shared.direction());
+        let key = (shared.peer, shared.direction());
         let mut running = self.map();
         if running
             .get(&key)

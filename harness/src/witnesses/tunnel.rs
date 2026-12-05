@@ -59,12 +59,12 @@ struct TunnelPair {
 async fn tunnelled(sim: &Sim, beacon: &TestBeacon) -> Result<TunnelPair, String> {
     let left = sim.machine().map_err(io_error)?;
     let right = sim.machine().map_err(io_error)?;
-    for (store, peer) in [
-        (left.records(), right.peer_id()),
-        (right.records(), left.peer_id()),
+    for (store, key) in [
+        (left.records(), right.identity.public_key()),
+        (right.records(), left.identity.public_key()),
     ] {
         store
-            .record_pairing(&peer, NOW)
+            .record_pairing(key, NOW)
             .map_err(|error| error.to_string())?;
     }
     let left_managed = Managed::start(sim, beacon, &left, &left.records())?;
@@ -107,13 +107,13 @@ impl TunnelPair {
             (
                 "left",
                 &self.left_managed.connections,
-                self.right.peer_id(),
+                self.right.fingerprint(),
                 &self.left_live,
             ),
             (
                 "right",
                 &self.right_managed.connections,
-                self.left.peer_id(),
+                self.left.fingerprint(),
                 &self.right_live,
             ),
         ])
@@ -162,12 +162,22 @@ pub(crate) fn never_when_direct() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, peer, address) in [
-            (left.records(), right.peer_id(), right.addr()),
-            (right.records(), left.peer_id(), left.addr()),
+        for (store, peer, key, address) in [
+            (
+                left.records(),
+                right.fingerprint(),
+                right.identity.public_key(),
+                right.addr(),
+            ),
+            (
+                right.records(),
+                left.fingerprint(),
+                left.identity.public_key(),
+                left.addr(),
+            ),
         ] {
             store
-                .record_pairing(&peer, NOW)
+                .record_pairing(key, NOW)
                 .map_err(|error| error.to_string())?;
             store
                 .record_address(&peer, address, NOW)
@@ -193,10 +203,10 @@ pub(crate) fn never_when_direct() -> Result<(), String> {
         )
         .await?
         .map_err(|failure| format!("the right's direct dial answered {failure}"))?;
-        if left_managed.connections.route(&right.peer_id()) != Some(Route::Direct) {
+        if left_managed.connections.route(&right.fingerprint()) != Some(Route::Direct) {
             return Err(format!(
                 "a direct pair's route is {:?}, not direct",
-                left_managed.connections.route(&right.peer_id())
+                left_managed.connections.route(&right.fingerprint())
             ));
         }
         if left_live.remote_address() != right.addr() {
@@ -231,8 +241,8 @@ pub(crate) fn teaches_no_address() -> Result<(), String> {
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         for (side, machine, peer) in [
-            ("left", &pair.left, pair.right.peer_id()),
-            ("right", &pair.right, pair.left.peer_id()),
+            ("left", &pair.left, pair.right.fingerprint()),
+            ("right", &pair.right, pair.left.fingerprint()),
         ] {
             let record = machine
                 .records()
@@ -282,7 +292,7 @@ pub(crate) fn teaches_no_address() -> Result<(), String> {
         let record = pair
             .left
             .records()
-            .get(&pair.right.peer_id())
+            .get(&pair.right.fingerprint())
             .ok_or("the left's record vanished")?;
         if record.last_address().is_some() || !record.addresses().is_empty() {
             return Err("the next dial taught the record an address".to_owned());
@@ -348,11 +358,15 @@ pub(crate) fn tunnel_teardown() -> Result<(), String> {
         left_again.map_err(|failure| format!("the second left dial answered {failure}"))?;
         right_again.map_err(|failure| format!("the second right dial answered {failure}"))?;
         for (side, manager, peer) in [
-            ("left", &pair.left_managed.connections, pair.right.peer_id()),
+            (
+                "left",
+                &pair.left_managed.connections,
+                pair.right.fingerprint(),
+            ),
             (
                 "right",
                 &pair.right_managed.connections,
-                pair.left.peer_id(),
+                pair.left.fingerprint(),
             ),
         ] {
             if manager.route(&peer) != Some(Route::Beacon) {
@@ -414,8 +428,14 @@ pub(crate) fn direct_wins() -> Result<(), String> {
         // case waits for them rather than reading a moment after its own dial.
         let settled = within(&sim, Duration::from_secs(120), async {
             loop {
-                let left = pair.left_managed.connections.route(&pair.right.peer_id());
-                let right = pair.right_managed.connections.route(&pair.left.peer_id());
+                let left = pair
+                    .left_managed
+                    .connections
+                    .route(&pair.right.fingerprint());
+                let right = pair
+                    .right_managed
+                    .connections
+                    .route(&pair.left.fingerprint());
                 if left == Some(Route::Direct)
                     && right == Some(Route::Direct)
                     && pair.left_live.close_reason().is_some()
@@ -431,8 +451,12 @@ pub(crate) fn direct_wins() -> Result<(), String> {
             return Err(format!(
                 "the pair did not settle on the direct connection: left {:?}, right {:?}, the \
                  tunnel's connections {} and {}",
-                pair.left_managed.connections.route(&pair.right.peer_id()),
-                pair.right_managed.connections.route(&pair.left.peer_id()),
+                pair.left_managed
+                    .connections
+                    .route(&pair.right.fingerprint()),
+                pair.right_managed
+                    .connections
+                    .route(&pair.left.fingerprint()),
                 pair.left_live.close_reason().map_or("open", |_| "closed"),
                 pair.right_live.close_reason().map_or("open", |_| "closed"),
             ));
@@ -455,7 +479,7 @@ pub(crate) fn direct_wins() -> Result<(), String> {
         let record = pair
             .left
             .records()
-            .get(&pair.right.peer_id())
+            .get(&pair.right.fingerprint())
             .ok_or("the left's record vanished")?;
         if record.last_address() != Some(pair.right.addr()) {
             return Err(format!(
@@ -476,12 +500,12 @@ pub(crate) fn asks_apart() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, peer) in [
-            (left.records(), right.peer_id()),
-            (right.records(), left.peer_id()),
+        for (store, key) in [
+            (left.records(), right.identity.public_key()),
+            (right.records(), left.identity.public_key()),
         ] {
             store
-                .record_pairing(&peer, NOW)
+                .record_pairing(key, NOW)
                 .map_err(|error| error.to_string())?;
         }
         let left_managed = Managed::start(&sim, &beacon, &left, &left.records())?;
@@ -530,13 +554,13 @@ pub(crate) fn asks_apart() -> Result<(), String> {
             (
                 "left",
                 &left_managed.connections,
-                right.peer_id(),
+                right.fingerprint(),
                 &left_live,
             ),
             (
                 "right",
                 &right_managed.connections,
-                left.peer_id(),
+                left.fingerprint(),
                 &right_live,
             ),
         ])
@@ -556,12 +580,12 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, peer) in [
-            (left.records(), right.peer_id()),
-            (right.records(), left.peer_id()),
+        for (store, key) in [
+            (left.records(), right.identity.public_key()),
+            (right.records(), left.identity.public_key()),
         ] {
             store
-                .record_pairing(&peer, NOW)
+                .record_pairing(key, NOW)
                 .map_err(|error| error.to_string())?;
         }
         let left_managed = Managed::start(&sim, &beacon, &left, &left.records())?;
@@ -572,7 +596,7 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
         right
             .rights()?
             .withdraw_trust(
-                &left.peer_id(),
+                &left.fingerprint(),
                 PersonName::new("egor").map_err(|error| error.to_string())?,
                 NOW,
             )
@@ -614,8 +638,8 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
             }
         }
         for (side, manager, peer) in [
-            ("left", &left_managed.connections, right.peer_id()),
-            ("right", &right_managed.connections, left.peer_id()),
+            ("left", &left_managed.connections, right.fingerprint()),
+            ("right", &right_managed.connections, left.fingerprint()),
         ] {
             if manager.live(&peer).is_some() {
                 return Err(format!(
@@ -638,7 +662,7 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         let silent = sim.machine().map_err(io_error)?;
         // A pair with no remembered address and no beacon has nowhere to dial.
         left.records()
-            .record_pairing(&empty.peer_id(), NOW)
+            .record_pairing(empty.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let managed = Managed::start_without_beacon(&sim, &left, &left.records())?;
         let nowhere = within(
@@ -660,10 +684,10 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         // A remembered address that answers nothing names itself and the missing beacon.
         let dead: SocketAddr = "198.51.100.77:1".parse().expect("a valid address");
         left.records()
-            .record_pairing(&silent.peer_id(), NOW)
+            .record_pairing(silent.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         left.records()
-            .record_address(&silent.peer_id(), dead, NOW)
+            .record_address(&silent.fingerprint(), dead, NOW)
             .map_err(|error| error.to_string())?;
         let direct = within(
             &sim,
@@ -692,7 +716,7 @@ pub(crate) fn no_beacon() -> Result<(), String> {
                 ));
             }
         }
-        if managed.connections.route(&silent.peer_id()).is_some() {
+        if managed.connections.route(&silent.fingerprint()).is_some() {
             return Err("a pair with no beacon has a route".to_owned());
         }
         let render = beacon
@@ -731,7 +755,7 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
             let left = sim.machine().map_err(io_error)?;
             let peer = sim.machine().map_err(io_error)?;
             left.records()
-                .record_pairing(&peer.peer_id(), NOW)
+                .record_pairing(peer.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
             let endpoint = left.endpoint().map_err(|error| error.to_string())?;
             let manager = Connections::new(
@@ -806,11 +830,15 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
             .close(0u32.into(), b"the pair's connection ends");
         // The side that closed it knows it did; the side that saw it end knows the peer did.
         for (side, manager, peer) in [
-            ("left", &pair.left_managed.connections, pair.right.peer_id()),
+            (
+                "left",
+                &pair.left_managed.connections,
+                pair.right.fingerprint(),
+            ),
             (
                 "right",
                 &pair.right_managed.connections,
-                pair.left.peer_id(),
+                pair.left.fingerprint(),
             ),
         ] {
             // The keeper judges the connection it lost, and may already have dialled again: the
@@ -847,8 +875,15 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
         // The beacon was never the problem: the pair is carried by it again.
         within(&sim, Duration::from_secs(180), async {
             loop {
-                if pair.left_managed.connections.route(&pair.right.peer_id()) == Some(Route::Beacon)
-                    && pair.right_managed.connections.route(&pair.left.peer_id())
+                if pair
+                    .left_managed
+                    .connections
+                    .route(&pair.right.fingerprint())
+                    == Some(Route::Beacon)
+                    && pair
+                        .right_managed
+                        .connections
+                        .route(&pair.left.fingerprint())
                         == Some(Route::Beacon)
                 {
                     return Ok::<(), String>(());
@@ -872,12 +907,22 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
         // A third machine with a direct path to the left: its connection must survive the
         // beacon's death.
         let other = sim.machine().map_err(io_error)?;
-        for (store, peer, address) in [
-            (pair.left.records(), other.peer_id(), other.addr()),
-            (other.records(), pair.left.peer_id(), pair.left.addr()),
+        for (store, peer, key, address) in [
+            (
+                pair.left.records(),
+                other.fingerprint(),
+                other.identity.public_key(),
+                other.addr(),
+            ),
+            (
+                other.records(),
+                pair.left.fingerprint(),
+                pair.left.identity.public_key(),
+                pair.left.addr(),
+            ),
         ] {
             store
-                .record_pairing(&peer, NOW)
+                .record_pairing(key, NOW)
                 .map_err(|error| error.to_string())?;
             store
                 .record_address(&peer, address, NOW)
@@ -893,7 +938,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
         )
         .await?
         .map_err(|failure| format!("the direct dial answered {failure}"))?;
-        if pair.left_managed.connections.route(&other.peer_id()) != Some(Route::Direct) {
+        if pair.left_managed.connections.route(&other.fingerprint()) != Some(Route::Direct) {
             return Err("the third machine's pair is not direct".to_owned());
         }
         // The beacon goes, and the tunnel's link closes the pair's connection with it.
@@ -903,7 +948,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
                 if pair
                     .left_managed
                     .connections
-                    .live(&pair.right.peer_id())
+                    .live(&pair.right.fingerprint())
                     .is_none()
                 {
                     return Ok::<(), String>(());
@@ -915,7 +960,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
         if pair
             .left_managed
             .connections
-            .route(&pair.right.peer_id())
+            .route(&pair.right.fingerprint())
             .is_some()
         {
             return Err("a dead tunnel still names a route".to_owned());
@@ -927,7 +972,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
                 match pair
                     .left_managed
                     .connections
-                    .recovery(&pair.right.peer_id())
+                    .recovery(&pair.right.fingerprint())
                 {
                     DialRecovery::Stopped { cause } => {
                         return Err(format!(
@@ -959,7 +1004,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
         if pair
             .left_managed
             .connections
-            .live(&other.peer_id())
+            .live(&other.fingerprint())
             .is_none()
         {
             return Err("the beacon's death took a direct pair with it".to_owned());
@@ -970,7 +1015,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
             super::support::carries(&direct),
         )
         .await??;
-        if pair.left_managed.connections.route(&other.peer_id()) != Some(Route::Direct) {
+        if pair.left_managed.connections.route(&other.fingerprint()) != Some(Route::Direct) {
             return Err("the surviving pair no longer names a direct route".to_owned());
         }
         Ok(())
@@ -1031,7 +1076,7 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
             loop {
                 if let Some(failure) = mahbot_peers::internals::peer::last_failure(
                     &pair.left_managed.connections,
-                    &pair.right.peer_id(),
+                    &pair.right.fingerprint(),
                 ) && failure.to_string().contains("byte limit")
                 {
                     return Ok::<String, String>(failure.to_string());
@@ -1039,14 +1084,14 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
                 if matches!(
                     pair.left_managed
                         .connections
-                        .recovery(&pair.right.peer_id()),
+                        .recovery(&pair.right.fingerprint()),
                     DialRecovery::Stopped { .. }
                 ) {
                     return Err(format!(
                         "the limit stopped the pair instead of retrying: {:?}",
                         pair.left_managed
                             .connections
-                            .recovery(&pair.right.peer_id())
+                            .recovery(&pair.right.fingerprint())
                     ));
                 }
                 sim.clock().advance(Duration::from_millis(10)).await;
@@ -1056,7 +1101,11 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
         // A fresh dial brings the pair back: the quota is per tunnel, not per pair.
         within(&sim, Duration::from_secs(180), async {
             loop {
-                if pair.left_managed.connections.route(&pair.right.peer_id()) == Some(Route::Beacon)
+                if pair
+                    .left_managed
+                    .connections
+                    .route(&pair.right.fingerprint())
+                    == Some(Route::Beacon)
                 {
                     return Ok::<(), String>(());
                 }
@@ -1138,7 +1187,7 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
             &scaffold.sim,
             left_runner.machine.audit(),
             right_runner.machine.audit(),
-            scaffold.right.peer_id(),
+            scaffold.right.fingerprint(),
             Capability::WRITE,
             words,
         )
@@ -1309,10 +1358,10 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             }
         })
         .await??;
-        if !sink.finished(&scaffold.left.peer_id(), &name) {
+        if !sink.finished(&scaffold.left.fingerprint(), &name) {
             return Err("the sink does not hold the whole file".to_owned());
         }
-        if sink.held_bytes(&scaffold.left.peer_id(), &name) != 2 * 1024 * 1024 {
+        if sink.held_bytes(&scaffold.left.fingerprint(), &name) != 2 * 1024 * 1024 {
             return Err("the sink holds the wrong number of bytes".to_owned());
         }
         // A tool listing answers with the far side's catalogue.
@@ -1482,12 +1531,12 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
         for (store, peer, address) in [
             (
                 scaffold.left.records(),
-                scaffold.right.peer_id(),
+                scaffold.right.fingerprint(),
                 scaffold.right.addr(),
             ),
             (
                 scaffold.right.records(),
-                scaffold.left.peer_id(),
+                scaffold.left.fingerprint(),
                 scaffold.left.addr(),
             ),
         ] {
@@ -1568,14 +1617,14 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
         let other = smaller.pop().ok_or("no second machine")?;
         let asked_for = smaller.pop().ok_or("no first machine")?;
         // This machine trusts the peer it asks for and the machine the rogue will join it to.
-        for peer in [asked_for.peer_id(), other.peer_id()] {
+        for peer in [&asked_for, &other] {
             left.records()
-                .record_pairing(&peer, NOW)
+                .record_pairing(peer.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
         }
         other
             .records()
-            .record_pairing(&left.peer_id(), NOW)
+            .record_pairing(left.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let client =
             |machine: &Machine| -> Result<mahbot_peers::internals::beacon::Beacon, String> {
@@ -1638,10 +1687,10 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
                 "the mispaired dial answered {left_answer:?}, not the tunnel's wrong-key refusal"
             ));
         }
-        if left_manager.live(&asked_for.peer_id()).is_some() {
+        if left_manager.live(&asked_for.fingerprint()).is_some() {
             return Err("the mispaired tunnel was adopted as the peer's connection".to_owned());
         }
-        if left_manager.live(&other.peer_id()).is_some() {
+        if left_manager.live(&other.fingerprint()).is_some() {
             return Err(
                 "the mispaired tunnel was adopted as the other machine's connection".to_owned(),
             );

@@ -8,17 +8,15 @@
 pub mod beacon {
     pub use crate::beacon::*;
 }
-/// The key-level methods a fingerprint answers, as the rig calls them.
+/// The identity the published crate closes, and the measures a rig case needs beside it.
 pub mod identity {
-    pub use crate::identity::{FINGERPRINT_LEN, Identity, PeerId};
+    pub use crate::identity::{Identity, PeerId, PublicKey};
 
-    use crate::identity::Fingerprint;
+    /// The length of the public key a machine presents.
+    pub const PUBLIC_KEY_LEN: usize = crate::identity::PUBLIC_KEY_LEN;
 
-    /// The key's 32 bytes: what a durable file name and the wire carry.
-    #[must_use]
-    pub fn key_bytes(fingerprint: &Fingerprint) -> &[u8] {
-        fingerprint.key_bytes()
-    }
+    /// The length of the signature an identity writes.
+    pub const SIGNATURE_LEN: usize = crate::identity::SIGNATURE_LEN;
 }
 /// The key file under a storage root, and the one create a product does not call.
 pub mod keyfile {
@@ -298,7 +296,7 @@ pub mod peer {
                 endpoint: &Endpoint,
                 peer: &crate::identity::Fingerprint,
             ) -> Result<Listing, Refusal> {
-                self.0.list(connections, endpoint, &peer.peer_id()).await
+                self.0.list(connections, endpoint, peer).await
             }
         }
     }

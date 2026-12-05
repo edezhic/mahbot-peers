@@ -42,7 +42,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
-use mahbot_peers::identity::{Fingerprint, PeerId};
+use mahbot_peers::identity::{PeerId, PublicKey};
 use mahbot_peers::internals::beacon::timeout;
 use mahbot_peers::internals::beacon::wire;
 use mahbot_peers::internals::beacon::{
@@ -243,7 +243,7 @@ impl Drop for Slot {
     }
 }
 
-async fn serve(shared: &Arc<Shared>, connection: Connection, caller: PeerId, id: ConnectionId) {
+async fn serve(shared: &Arc<Shared>, connection: Connection, caller: PublicKey, id: ConnectionId) {
     let alive = Arc::new(AtomicBool::new(true));
     loop {
         let Ok((send, recv)) = connection.accept_bi().await else {
@@ -255,8 +255,9 @@ async fn serve(shared: &Arc<Shared>, connection: Connection, caller: PeerId, id:
         let connection = connection.clone();
         let runtime = Arc::clone(&shared.runtime);
         let alive = Arc::clone(&alive);
+        let caller = caller.clone();
         runtime.spawn(Box::pin(async move {
-            exchange(&shared, &connection, &alive, caller, id, send, recv).await;
+            exchange(&shared, &connection, &alive, &caller, id, send, recv).await;
         }));
     }
     // A stream accepted just before the close may still be read by its task after
@@ -275,7 +276,7 @@ async fn exchange(
     shared: &Arc<Shared>,
     connection: &Connection,
     alive: &AtomicBool,
-    caller: PeerId,
+    caller: &PublicKey,
     id: ConnectionId,
     mut send: SendStream,
     mut recv: RecvStream,
@@ -629,7 +630,7 @@ fn handle(
     shared: &Shared,
     connection: &Connection,
     alive: &AtomicBool,
-    caller: PeerId,
+    caller: &PublicKey,
     id: ConnectionId,
     frame: &Frame,
 ) -> Option<Action> {
@@ -716,14 +717,13 @@ async fn push(connection: &Connection, frame: &[u8]) -> Result<(), ()> {
     send.finish().map_err(|_| ())
 }
 
-/// The caller's id, as the handshake proved it. Under raw public keys the single
-/// certificate is the 44-byte SubjectPublicKeyInfo, so the id is the key inside
-/// it — never a value the request carried.
-fn caller_of(connection: &Connection) -> Option<PeerId> {
+/// The caller's key, as the handshake proved it. Under raw public keys the single certificate is
+/// the 1334-byte SubjectPublicKeyInfo, so the caller is the key itself — and its name is the
+/// digest of it — never a value the request carried.
+fn caller_of(connection: &Connection) -> Option<PublicKey> {
     let identity = connection.peer_identity()?;
     let certificates = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-    let spki = certificates.first()?;
-    Fingerprint::from_spki(spki.as_ref())
+    PublicKey::from_spki(certificates.first()?.as_ref())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

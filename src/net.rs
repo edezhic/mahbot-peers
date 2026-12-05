@@ -180,7 +180,7 @@ impl Transport {
         transport.datagram_receive_buffer_size(None);
         let transport = Arc::new(transport);
         // The crate builds the TLS configuration itself — TLS 1.3 only, with the
-        // ring provider — so an initial cipher suite always exists and this
+        // aws-lc-rs provider — so an initial cipher suite always exists and this
         // conversion cannot fail.
         let server_tls =
             QuicServerConfig::try_from(tls::server_config(me, Arc::clone(&policy), tls::ALPN)?)

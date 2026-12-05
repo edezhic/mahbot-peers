@@ -155,7 +155,7 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let store = laptop.records();
-        let peer = main.peer_id();
+        let peer = main.fingerprint();
         let first = label("first")?;
         let second = label("second")?;
         let older = Timestamp::from_unix_seconds(NOW.unix_seconds() - 1);
@@ -318,7 +318,7 @@ pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let store = laptop.records();
-        let peer = main.peer_id();
+        let peer = main.fingerprint();
         let admin = label("admin")?;
         store
             .record_claim(&peer, &fact_at(&admin, NOW)?)
@@ -375,7 +375,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
         // The main binds the laptop, so every connection the laptop makes
         // is answered with a fact and the exchange runs to its end.
         main.rights()?
-            .bind(&laptop.peer_id(), binding_at(&admin, NOW)?, NOW)
+            .bind(&laptop.fingerprint(), binding_at(&admin, NOW)?, NOW)
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -389,13 +389,13 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
                 // waits for.
                 if keeper.is_finished()
                     || matches!(
-                        managed_laptop.connections.recovery(&main.peer_id()),
+                        managed_laptop.connections.recovery(&main.fingerprint()),
                         Recovery::Exhausted { .. }
                     )
                 {
                     return Ok::<(), String>(());
                 }
-                if let Some(live) = managed_laptop.connections.live(&main.peer_id()) {
+                if let Some(live) = managed_laptop.connections.live(&main.fingerprint()) {
                     // Let the exchange finish on the clean link before the connection
                     // goes. It is the manager's handshake and not the pair's traffic, so
                     // its frames must have been written — and measured — on this very
@@ -418,10 +418,10 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
                         // The claim is written after the measurement, so waiting for it
                         // is waiting for the exchange's frames to have been subtracted
                         // from this connection before it dies.
-                        wait_claim(&sim, &claims, &main.peer_id(), None).await?;
+                        wait_claim(&sim, &claims, &main.fingerprint(), None).await?;
                         measured = true;
                     }
-                    managed_laptop.connections.disconnect(&main.peer_id());
+                    managed_laptop.connections.disconnect(&main.fingerprint());
                 }
                 tokio::task::yield_now().await;
             }
@@ -432,7 +432,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
         if keeper.is_finished() {
             return Err("the keeper stopped after connections that carried nothing".to_owned());
         }
-        let state = managed_laptop.connections.recovery(&main.peer_id());
+        let state = managed_laptop.connections.recovery(&main.fingerprint());
         let Recovery::Exhausted { dials, last, .. } = &state else {
             return Err(format!(
                 "the pair reads `{state}`, not an episode used up after connections that carried \
@@ -451,7 +451,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
         }
         keeper.abort();
         // The exchange really ran: the laptop holds the fact the main sent.
-        let claim = wait_claim(&sim, &claims, &main.peer_id(), None).await?;
+        let claim = wait_claim(&sim, &claims, &main.fingerprint(), None).await?;
         if claim.fact().assistant() != &admin {
             return Err(format!(
                 "the laptop's claim names `{}`, not `{}`",
@@ -473,7 +473,7 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         main.rights()?
-            .bind(&laptop.peer_id(), binding_at(&admin, NOW)?, NOW)
+            .bind(&laptop.fingerprint(), binding_at(&admin, NOW)?, NOW)
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -486,7 +486,7 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         )
         .await?
         .map_err(|error| error.to_string())?;
-        let claim = wait_claim(&sim, &laptop.records(), &main.peer_id(), None).await?;
+        let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), None).await?;
         if claim.fact().assistant() != &admin {
             return Err(format!(
                 "the laptop's claim names `{}`, not `{}`",
@@ -499,7 +499,11 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         // must stop it, not only a keeper started afterwards.
         let keeper = spawn_keeper(&managed_laptop, &main);
         within(&sim, Duration::from_secs(60), async {
-            while managed_laptop.connections.live(&main.peer_id()).is_none() {
+            while managed_laptop
+                .connections
+                .live(&main.fingerprint())
+                .is_none()
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -507,11 +511,11 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         // The person on the laptop withdraws the machine the laptop is connected to.
         laptop
             .rights()?
-            .withdraw_trust(&main.peer_id(), person("egor")?, NOW)
+            .withdraw_trust(&main.fingerprint(), person("egor")?, NOW)
             .map_err(|error| error.to_string())?;
         if !laptop
             .records()
-            .get(&main.peer_id())
+            .get(&main.fingerprint())
             .is_some_and(|record| record.is_withdrawn())
         {
             return Err("the laptop's record does not say the trust was withdrawn".to_owned());
@@ -523,7 +527,11 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         let end = within(&sim, Duration::from_secs(120), keeper)
             .await?
             .map_err(|error| format!("the keeper's task did not finish: {error}"))?;
-        if managed_laptop.connections.live(&main.peer_id()).is_some() {
+        if managed_laptop
+            .connections
+            .live(&main.fingerprint())
+            .is_some()
+        {
             return Err("the withdrawn pair still has a live connection".to_owned());
         }
         match &end {
@@ -567,7 +575,7 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         main.rights()?
-            .bind(&laptop.peer_id(), binding_at(&admin, NOW)?, NOW)
+            .bind(&laptop.fingerprint(), binding_at(&admin, NOW)?, NOW)
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         // The manager holds a store of its own, opened separately from the one the
@@ -587,10 +595,14 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         )
         .await?
         .map_err(|error| error.to_string())?;
-        wait_claim(&sim, &manager_store, &main.peer_id(), None).await?;
+        wait_claim(&sim, &manager_store, &main.fingerprint(), None).await?;
         let keeper = spawn_keeper(&managed_laptop, &main);
         within(&sim, Duration::from_secs(60), async {
-            while managed_laptop.connections.live(&main.peer_id()).is_none() {
+            while managed_laptop
+                .connections
+                .live(&main.fingerprint())
+                .is_none()
+            {
                 tokio::task::yield_now().await;
             }
         })
@@ -598,10 +610,10 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         // The person withdraws through the machine's own store, not the manager's.
         laptop
             .rights()?
-            .withdraw_trust(&main.peer_id(), person("egor")?, NOW)
+            .withdraw_trust(&main.fingerprint(), person("egor")?, NOW)
             .map_err(|error| error.to_string())?;
         if manager_store
-            .get(&main.peer_id())
+            .get(&main.fingerprint())
             .is_some_and(|record| record.is_withdrawn())
         {
             return Err("the manager's own store saw the withdrawal without reading".to_owned());
@@ -626,7 +638,11 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
                 ));
             }
         }
-        if managed_laptop.connections.live(&main.peer_id()).is_some() {
+        if managed_laptop
+            .connections
+            .live(&main.fingerprint())
+            .is_some()
+        {
             return Err("the withdrawn pair still has a live connection".to_owned());
         }
         // And the manager will not dial it again.
@@ -661,7 +677,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         let second = label("second")?;
         let at = NOW.plus(Duration::from_secs(1));
         main.rights()?
-            .bind(&laptop.peer_id(), binding_at(&first, NOW)?, NOW)
+            .bind(&laptop.fingerprint(), binding_at(&first, NOW)?, NOW)
             .map_err(|error| error.to_string())?;
         let managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -674,7 +690,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         )
         .await?
         .map_err(|error| error.to_string())?;
-        let claim = wait_claim(&sim, &laptop.records(), &main.peer_id(), None).await?;
+        let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), None).await?;
         if claim.fact().assistant() != &first {
             return Err(format!(
                 "the first connection's claim names `{}`, not `{}`",
@@ -686,12 +702,12 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         // The main changes its mind while the connection is up. The
         // connection carries the old binding until it is closed and made again.
         main.rights()?
-            .bind(&laptop.peer_id(), binding_at(&second, at)?, at)
+            .bind(&laptop.fingerprint(), binding_at(&second, at)?, at)
             .map_err(|error| error.to_string())?;
-        if !managed_main.connections.disconnect(&laptop.peer_id()) {
+        if !managed_main.connections.disconnect(&laptop.fingerprint()) {
             return Err("the rebind held no live connection to close".to_owned());
         }
-        wait_no_live(&sim, &managed_laptop.connections, &main.peer_id()).await?;
+        wait_no_live(&sim, &managed_laptop.connections, &main.fingerprint()).await?;
         within(
             &sim,
             Duration::from_secs(60),
@@ -701,14 +717,14 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         )
         .await?
         .map_err(|error| error.to_string())?;
-        let claim = wait_claim(&sim, &laptop.records(), &main.peer_id(), Some(&second)).await?;
+        let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), Some(&second)).await?;
 
         // The claim names the pair for the laptop's person and is still not authority.
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &laptop.rights()?,
                 &Question {
-                    speaker: Speaker::Authenticated(main.peer_id()),
+                    speaker: Speaker::Authenticated(main.fingerprint()),
                     pair: Pair::of_claim(&claim),
                     capability: Capability::WORK,
                 },
@@ -729,7 +745,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
 
         let binding = main
             .records()
-            .get(&laptop.peer_id())
+            .get(&laptop.fingerprint())
             .and_then(|record| record.binding().cloned())
             .ok_or("the main's record holds no binding")?;
         let fact = binding.fact();
@@ -755,7 +771,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         let rights = main.rights()?;
-        let pair = Pair::new(laptop.peer_id(), &admin);
+        let pair = Pair::new(laptop.fingerprint(), &admin);
         let egor = person("egor")?;
         let term = NOW.plus(Duration::from_secs(60));
         rights
@@ -787,11 +803,15 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         )
         .await?
         .map_err(|error| error.to_string())?;
-        if managed_laptop.connections.live(&main.peer_id()).is_none() {
+        if managed_laptop
+            .connections
+            .live(&main.fingerprint())
+            .is_none()
+        {
             return Err("the pair holds no live connection to decide against".to_owned());
         }
         let ask = |capability: Capability| Question {
-            speaker: Speaker::Authenticated(laptop.peer_id()),
+            speaker: Speaker::Authenticated(laptop.fingerprint()),
             pair: pair.clone(),
             capability,
         };
@@ -842,7 +862,11 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
                 "the ended right refused as {refusal}, not at {term}"
             ));
         }
-        if managed_laptop.connections.live(&main.peer_id()).is_none() {
+        if managed_laptop
+            .connections
+            .live(&main.fingerprint())
+            .is_none()
+        {
             return Err("the connection did not stay live across the decisions".to_owned());
         }
         Ok(())
@@ -857,9 +881,9 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
-        let pair = Pair::new(laptop.peer_id(), &admin);
+        let pair = Pair::new(laptop.fingerprint(), &admin);
         let ask = Question {
-            speaker: Speaker::Authenticated(laptop.peer_id()),
+            speaker: Speaker::Authenticated(laptop.fingerprint()),
             pair: pair.clone(),
             capability: Capability::WORK,
         };
@@ -925,7 +949,7 @@ pub(crate) fn a_peer_without_a_binding_leaves_no_claim() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
         let live = managed_laptop
             .connections
-            .live(&main.peer_id())
+            .live(&main.fingerprint())
             .ok_or("the connection did not stay live")?;
         // Let the exchange finish on the clean link: it is the manager's handshake and
         // not the pair's traffic, so its frames must have been written on this very
@@ -945,7 +969,7 @@ pub(crate) fn a_peer_without_a_binding_leaves_no_claim() -> Result<(), String> {
         .await?;
         let record = laptop
             .records()
-            .get(&main.peer_id())
+            .get(&main.fingerprint())
             .ok_or("the pairing's record vanished")?;
         if !record.is_paired() {
             return Err("the record no longer says the machines are paired".to_owned());
@@ -955,10 +979,14 @@ pub(crate) fn a_peer_without_a_binding_leaves_no_claim() -> Result<(), String> {
         }
         // The record the exchange might have written is the one still on file: the
         // store reopens and reads the pairing back.
-        if laptop.reopen_records()?.get(&main.peer_id()).is_none() {
+        if laptop.reopen_records()?.get(&main.fingerprint()).is_none() {
             return Err("the record write failed: the reopened store lost the pairing".to_owned());
         }
-        if managed_laptop.connections.live(&main.peer_id()).is_none() {
+        if managed_laptop
+            .connections
+            .live(&main.fingerprint())
+            .is_none()
+        {
             return Err("the connection did not stay live".to_owned());
         }
         // An empty body is no fact at all, and the store is where that is decided: a
@@ -966,11 +994,11 @@ pub(crate) fn a_peer_without_a_binding_leaves_no_claim() -> Result<(), String> {
         // stream never becomes a refusal or a doomed write.
         laptop
             .records()
-            .record_claim(&main.peer_id(), b"")
+            .record_claim(&main.fingerprint(), b"")
             .map_err(|error| format!("an empty fact was refused: {error}"))?;
         if laptop
             .reopen_records()?
-            .get(&main.peer_id())
+            .get(&main.fingerprint())
             .and_then(|record| record.claim())
             .is_some()
         {

@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use mahbot_peers::internals::beacon::Introduction;
 use mahbot_peers::internals::identity::PeerId;
 #[cfg(unix)]
 pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
@@ -73,7 +74,7 @@ pub(super) async fn keep_findable(
 ) -> Result<Presence, String> {
     let presence = open_presence(beacon.client(machine)?);
     let registry = beacon.registry();
-    let peer = machine.peer_id();
+    let peer = machine.fingerprint();
     within(sim, Duration::from_secs(120), async {
         loop {
             let held = registry
@@ -180,7 +181,7 @@ pub(super) fn main_binding(assistant: &Label) -> Result<Binding, String> {
 
 /// The pair a machine's binding of `peer` names.
 pub(super) fn pair(peer: &Machine, assistant: &Label) -> Pair {
-    Pair::new(peer.peer_id(), assistant)
+    Pair::new(peer.fingerprint(), assistant)
 }
 
 /// Run the manager's keeper for `peer` on its own task, as the peer runner does.
@@ -299,13 +300,13 @@ async fn ready_bound(
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
-        .bind(&laptop.peer_id(), main_binding(&label("admin")?)?, NOW)
+        .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
         .map_err(|error| error.to_string())?;
     if bind_laptop {
         laptop
             .rights()?
             .bind(
-                &main.peer_id(),
+                &main.fingerprint(),
                 binding(
                     "laptop-account",
                     "laptop-instance",
@@ -320,7 +321,7 @@ async fn ready_bound(
         wait_claim(
             sim,
             &ready.laptop.reopen_records()?,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
             None,
         )
         .await?;
@@ -355,8 +356,8 @@ async fn connect(
     // Both sides must hold the connection and have finished the exchange before the
     // case speaks of either: the exchange is what makes the pair's "write to me" reach
     // the side that did not decide it.
-    wait_live(sim, &main_managed.connections, &laptop.peer_id()).await?;
-    wait_live(sim, &laptop_managed.connections, &main.peer_id()).await?;
+    wait_live(sim, &main_managed.connections, &laptop.fingerprint()).await?;
+    wait_live(sim, &laptop_managed.connections, &main.fingerprint()).await?;
     Ok(Ready {
         main,
         laptop,
@@ -643,4 +644,14 @@ pub(super) async fn floor_refused(
             "the receiver's floor refused in `{other}`, not in the host's own words"
         )),
     }
+}
+
+/// Sign `payload` as `from` for `to`: the one way a case hands a ceremony flight to a relay.
+pub(crate) fn signed_introduction(
+    from: &Machine,
+    to: &Machine,
+    payload: Vec<u8>,
+) -> Result<Introduction, String> {
+    Introduction::signed(&from.identity, to.fingerprint(), payload)
+        .map_err(|error| error.to_string())
 }

@@ -1,31 +1,31 @@
-//! The instance identity: one ed25519 key per storage root.
+//! The instance identity: one post-quantum signature key per storage root.
 //!
-//! The fingerprint is the 44-byte RFC 8410 SubjectPublicKeyInfo of the key, and
-//! the peer id is the 32-byte public key inside it. Both are pinned byte for byte:
-//! a peer that presents a key which merely verifies, or a key of the right shape
-//! with one byte changed, is not the peer this machine remembers.
+//! The key is ML-DSA-44, the smallest standard parameter set, and the machine presents its
+//! SubjectPublicKeyInfo — 1334 bytes — on every connection. The fingerprint is the SHA-256
+//! digest of exactly those bytes, so the value that names a machine and the value a peer
+//! verifies are the same bytes, and the peer id is that digest.
 //!
-//! There is exactly one human rendering of an identity — the 88 lowercase hex
-//! characters of those 44 bytes, [`Fingerprint`]'s `Display`. There is no second,
-//! hashed or shortened spelling: a hash of a fingerprint identifies nothing, and a
-//! shortened one identifies less. A peer id has no rendering of its own, because
-//! it is the same key: `PeerId`'s `Debug` prints the fingerprint's bytes too.
+//! There is exactly one human rendering of an identity — the 64 lowercase hex characters of
+//! the digest, [`Fingerprint`]'s `Display`. There is no second, longer or shortened spelling:
+//! the rendering is lossless and the digest is what every durable name uses. `PeerId` is that
+//! same value under the crate's internal spelling, so it has no rendering of its own.
 //!
-//! The private half stays in `Identity`: it has no textual form and never
-//! reaches `Debug`. Only the public half crosses a boundary, because that is what
-//! peers exchange, and only a signature over a transcript the caller names crosses
-//! it besides.
+//! The private half stays in `Identity`: it has no textual form and never reaches `Debug`, and
+//! its seed is crate-internal even through the rig's view. The public half crosses no boundary in
+//! a default build: a product names a machine by its [`Fingerprint`] and never holds the key. The
+//! `internals` build lets the rig name the key types and sign with an identity, and that is the
+//! whole of what it adds.
 //!
 //! The key is minted in exactly one place and only when there is no key file yet:
-//! `keyfile::load_or_create`. The crate has no generator on its surface, so no
-//! caller can mint a fresh identity on every start by accident.
+//! `keyfile::load_or_create`. The crate has no generator on its surface, so no caller can
+//! mint a fresh identity on every start by accident.
 
 /// Who may reach the key file, and the rules that decide it.
 pub mod access;
 /// The key itself, declared once: what a default build and the rig's build share.
 ///
 /// Crate-visible rather than private because [`internals`](crate::internals) re-exports the
-/// rig's one way into the fingerprint's key-level methods; nothing outside the crate names it.
+/// rig's view of the public key; nothing outside the crate names the module.
 pub(crate) mod key;
 /// The key file under a storage root: its name, its format, and its one create.
 ///
@@ -35,14 +35,16 @@ pub(crate) mod key;
 pub(crate) mod keyfile;
 
 pub use key::{FINGERPRINT_LEN, Fingerprint};
-// The peer id and the signature measure types a consumer cannot name, so they stay crate-visible.
-pub(crate) use key::{PEER_ID_LEN, SIGNATURE_LEN};
-// The private half and the internal key form: `pub(crate)` in a default build, and `pub` only
-// for the `internals` build the workspace's own rig compiles. A `pub use` cannot lift a
+// The key form a peer presents stays crate-visible, and the rig reaches it through `internals`.
+pub(crate) use key::PUBLIC_KEY_LEN;
+// The signature measure a consumer cannot name stays crate-visible.
+pub(crate) use key::SIGNATURE_LEN;
+// The private half and the public key's internal form: `pub(crate)` in a default build, and `pub`
+// only for the `internals` build the workspace's own rig compiles. A `pub use` cannot lift a
 // `pub(crate)` item to the rig's crate, so the visibility is decided here rather than in
-// `internals`; the type itself is declared once, in `key`.
+// `internals`; the types themselves are declared once, in `key`.
 #[cfg(feature = "internals")]
-pub use key::{Identity, PeerId};
+pub use key::{Identity, PeerId, PublicKey};
 #[cfg(not(feature = "internals"))]
-pub(crate) use key::{Identity, PeerId};
+pub(crate) use key::{Identity, PeerId, PublicKey};
 pub use keyfile::{KeyFileError, Malformed};

@@ -354,7 +354,7 @@ const RECHECK_SPREAD: Duration = Duration::from_secs(5);
 /// moments practically never coincide; the whole of the spread is still a bound a product may
 /// show.
 pub(crate) fn recheck(me: &PeerId) -> Duration {
-    let key = me.key_bytes();
+    let key = me.as_bytes();
     let share = u64::from(u32::from_be_bytes([key[0], key[1], key[2], key[3]]));
     RECOVERY_RECHECK.saturating_sub(Duration::from_micros(share % RECHECK_SPREAD_MICROS))
 }

@@ -1518,31 +1518,26 @@ impl fmt::Display for ActionError {
             Self::ToolName(error) => error.fmt(f),
             Self::NotSent { peer } => write!(
                 f,
-                "the action for {} may not have left this machine: no stream could be opened, or \
+                "the action for {peer} may not have left this machine: no stream could be opened, or \
                  the write did not finish, so the frame never went out whole; this layer keeps no \
-                 mark for it",
-                peer.fingerprint()
+                 mark for it"
             ),
             Self::Unprepared { peer } => write!(
                 f,
-                "the pair with {} had no connection ready to carry the action within the budget; the action was not sent",
-                peer.fingerprint()
+                "the pair with {peer} had no connection ready to carry the action within the budget; the action was not sent"
             ),
             Self::Busy { peer } => write!(
                 f,
-                "another writer holds the action memory for {} this instant; try again",
-                peer.fingerprint()
+                "another writer holds the action memory for {peer} this instant; try again"
             ),
             Self::Untraced { peer, source } => write!(
                 f,
-                "the action for {} may have run, and this machine could not keep the trace of \
-                 it: {source}",
-                peer.fingerprint()
+                "the action for {peer} may have run, and this machine could not keep the trace of \
+                 it: {source}"
             ),
             Self::Execution { peer } => write!(
                 f,
-                "the machine's own code panicked while running an action for {}, so the service stopped",
-                peer.fingerprint()
+                "the machine's own code panicked while running an action for {peer}, so the service stopped"
             ),
             Self::Record(error) => write!(f, "the peer's record: {error}"),
             Self::Audit(error) => write!(f, "the log: {error}"),

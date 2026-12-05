@@ -106,8 +106,13 @@ const FILE_NAME: &str = "audit.log";
 const MAGIC: &[u8] = b"mahbot-peer-audit";
 
 /// The log format this build writes. A higher version is read as this version's
-/// prefix.
-const VERSION: u8 = 1;
+/// prefix; a lower one is refused.
+///
+/// Version 2 is the post-quantum log: a peer field is the SHA-256 digest that names a machine
+/// rather than the ed25519 key that used to be its name. The bytes of the field are the same
+/// width and mean something else, so a version-1 log would be read as a log of peers this
+/// machine never met — refused rather than misread. Nothing has been deployed.
+const VERSION: u8 = 2;
 
 /// The most bytes one entry may have.
 const MAX_ENTRY_BYTES: u32 = 16 * 1024;
@@ -885,10 +890,10 @@ fn split_header<'a>(bytes: &'a [u8], path: &Path) -> Result<(usize, &'a [u8]), A
         path: path.to_owned(),
         detail: "the file has no version byte".to_owned(),
     })?;
-    if version == 0 {
+    if version < VERSION {
         return Err(AuditError::Malformed {
             path: path.to_owned(),
-            detail: format!("the version byte is {version}, which is not a log"),
+            detail: format!("the version byte is {version}, which is not this build's log"),
         });
     }
     Ok((MAGIC.len() + 1, body))
@@ -1111,10 +1116,10 @@ fn one_byte(tag: u8, body: &[u8]) -> Result<u8, String> {
 }
 
 fn read_peer(tag: u8, body: &[u8]) -> Result<Fingerprint, String> {
-    let bytes: [u8; crate::identity::PEER_ID_LEN] = body
+    let bytes: [u8; crate::identity::FINGERPRINT_LEN] = body
         .try_into()
-        .map_err(|_| field_detail(tag, "is not a 32-byte key"))?;
-    Ok(Fingerprint::from_key_bytes(bytes))
+        .map_err(|_| field_detail(tag, "is not a 32-byte name"))?;
+    Ok(Fingerprint::from_digest(bytes))
 }
 
 /// One label field whole, or the act field's refusal naming the tag.
@@ -1228,19 +1233,19 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         }
         Act::TrustWithdrawn { peer, by, rights } => {
             bytes.push(code::TRUST_WITHDRAWN);
-            put_field(&mut bytes, field_tag::PEER, peer.key_bytes())?;
+            put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
             put_person(&mut bytes, by)?;
             let removed = u32::try_from(*rights).unwrap_or(u32::MAX);
             put_field(&mut bytes, field_tag::REMOVED, &removed.to_be_bytes())?;
         }
         Act::TrustRestored { peer, by } => {
             bytes.push(code::TRUST_RESTORED);
-            put_field(&mut bytes, field_tag::PEER, peer.key_bytes())?;
+            put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
             put_person(&mut bytes, by)?;
         }
         Act::AttemptLockCleared { peer, by } => {
             bytes.push(code::ATTEMPT_LOCK_CLEARED);
-            put_field(&mut bytes, field_tag::PEER, peer.key_bytes())?;
+            put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
             put_person(&mut bytes, by)?;
         }
         Act::WriteRefused {
@@ -1255,7 +1260,7 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             };
             put_field(&mut bytes, field_tag::WRITE_REFUSAL, &[refusal])?;
             if let Some(remote) = remote {
-                put_field(&mut bytes, field_tag::REMOTE, remote.key_bytes())?;
+                put_field(&mut bytes, field_tag::REMOTE, remote.as_bytes())?;
             }
         }
         Act::MessageRefused {
@@ -1459,7 +1464,7 @@ fn put_message_refused(
     count: u64,
     reason: RefusedReason,
 ) -> Result<(), String> {
-    put_field(act, field_tag::PEER, peer.key_bytes())?;
+    put_field(act, field_tag::PEER, peer.as_bytes())?;
     put_field(act, field_tag::MESSAGE_ID, id)?;
     put_field(act, field_tag::COUNT, &count.to_be_bytes())?;
     put_field(act, field_tag::REASON, &[refused_reason_byte(reason)])
@@ -1472,7 +1477,7 @@ fn put_messages_dropped(
     dropped: &[Dropped],
     reason: DropReason,
 ) -> Result<(), String> {
-    put_field(act, field_tag::PEER, peer.key_bytes())?;
+    put_field(act, field_tag::PEER, peer.as_bytes())?;
     put_dropped(act, dropped)?;
     put_field(act, field_tag::DROP, &[drop_reason_byte(reason)])
 }
@@ -1539,7 +1544,7 @@ fn detail_bytes(reason: &str) -> &[u8] {
 }
 
 fn put_pair(bytes: &mut Vec<u8>, pair: &Pair) -> Result<(), String> {
-    put_field(bytes, field_tag::PEER, pair.peer().key_bytes())?;
+    put_field(bytes, field_tag::PEER, pair.peer().as_bytes())?;
     let mut label = Vec::new();
     pair.assistant().encode_into(&mut label);
     put_field(bytes, field_tag::ASSISTANT, &label)

@@ -18,7 +18,7 @@ pub(crate) fn machines_are_distinct() -> Result<(), String> {
     if first.root_id() == second.root_id() {
         return Err("two machines share a root".to_owned());
     }
-    if first.peer_id() == second.peer_id() {
+    if first.fingerprint() == second.fingerprint() {
         return Err("two machines share an identity".to_owned());
     }
     if first.fingerprint() == second.fingerprint() {

@@ -275,7 +275,7 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.peer_id();
+        let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
             actions::request(
                 &actions,
@@ -304,7 +304,7 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if !marks.iter().any(|mark| mark.id == id(1)) {
             return Err(format!(
@@ -336,7 +336,7 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if !marks.iter().any(|mark| mark.id == id(1)) {
             return Err(format!(
@@ -377,7 +377,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.peer_id();
+        let peer = ready.main.fingerprint();
         let first = tokio::spawn(async move {
             actions::request(
                 &actions,
@@ -407,7 +407,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair lost its connection while the first action ran")?;
         if traffic.taken() != 1 {
             return Err(format!(
@@ -426,7 +426,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair lost its connection after the answer")?;
         if traffic.taken() != 2 {
             return Err(format!(
@@ -460,7 +460,7 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
         ready
             .main
             .root
-            .write_action(&ready.laptop.peer_id(), &full)
+            .write_action(&ready.laptop.fingerprint(), &full)
             .map_err(io_error)?;
         let refused = request(&ready, id(1), b"echo").await?;
         if refused != ActionAnswer::MemoryFull {
@@ -493,7 +493,7 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
         ready
             .main
             .root
-            .write_action(&ready.laptop.peer_id(), &stale)
+            .write_action(&ready.laptop.fingerprint(), &stale)
             .map_err(io_error)?;
         let ran = request(&ready, id(2), b"echo").await?;
         if !ran_with(&ran, b"done") {
@@ -538,7 +538,7 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair lost its connection after the answer")?;
         if traffic.taken() != 1 {
             return Err(format!(
@@ -556,7 +556,7 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair lost its connection after the repeat")?;
         if traffic.taken() != 2 {
             return Err(format!(
@@ -625,7 +625,7 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
                 one.kind
             ));
         }
-        if one.peer != ready.laptop.peer_id() {
+        if one.peer != ready.laptop.fingerprint() {
             return Err(format!(
                 "the action is attributed to {} instead of the transport's peer",
                 one.peer
@@ -703,7 +703,7 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
         ready
             .main
             .rights()?
-            .withdraw_trust(&ready.laptop.peer_id(), egor.clone(), after)
+            .withdraw_trust(&ready.laptop.fingerprint(), egor.clone(), after)
             .map_err(|error| error.to_string())?;
         let pair = pair(&ready.laptop, &label("admin")?);
         ready
@@ -756,7 +756,7 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
         // The receiver takes the action and outlives the execution budget, so its answer is
         // `unknown` and the sender must keep a trace.
         ready.main_messages.executions.hold_for(
-            &ready.laptop.peer_id(),
+            &ready.laptop.fingerprint(),
             EXECUTION_BUDGET * 2,
             b"slow",
         );
@@ -820,7 +820,7 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
         let written = memory(&[entry(id(1), NOW, &[])], &[entry(id(2), NOW, &[])], &[]);
         laptop
             .root
-            .write_action(&main.peer_id(), &written)
+            .write_action(&main.fingerprint(), &written)
             .map_err(io_error)?;
         drop(opened);
         laptop.root.set_action_dir_mode(0o777).map_err(io_error)?;
@@ -842,9 +842,9 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
         // A memory another account can read is refused, and naming the file is not reading it.
         laptop
             .root
-            .set_action_file_mode(&main.peer_id(), 0o644)
+            .set_action_file_mode(&main.fingerprint(), 0o644)
             .map_err(io_error)?;
-        match reopened.actions.unknown(&main.peer_id()) {
+        match reopened.actions.unknown(&main.fingerprint()) {
             Err(ActionError::Insecure { .. }) => {}
             Err(error) => {
                 return Err(format!("an insecure memory reads `{error}`"));
@@ -858,11 +858,11 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
         }
         laptop
             .root
-            .set_action_file_mode(&main.peer_id(), 0o600)
+            .set_action_file_mode(&main.fingerprint(), 0o600)
             .map_err(io_error)?;
         let marks = reopened
             .actions
-            .unknown(&main.peer_id())
+            .unknown(&main.fingerprint())
             .map_err(|error| error.to_string())?;
         let [mark] = &marks[..] else {
             return Err(format!(
@@ -913,7 +913,7 @@ pub(crate) fn an_action_file_is_additive_and_refuses_garbage() -> Result<(), Str
         ready
             .main
             .root
-            .write_action(&ready.laptop.peer_id(), &crafted)
+            .write_action(&ready.laptop.fingerprint(), &crafted)
             .map_err(io_error)?;
         // A real execution makes the layer read the file and write the whole of it back.
         let ran = request(&ready, id(1), b"echo").await?;
@@ -925,7 +925,7 @@ pub(crate) fn an_action_file_is_additive_and_refuses_garbage() -> Result<(), Str
         let rewritten = ready
             .main
             .root
-            .read_action(&ready.laptop.peer_id())
+            .read_action(&ready.laptop.fingerprint())
             .map_err(io_error)?;
         if !holds_bytes(&rewritten, &top) {
             return Err(
@@ -945,9 +945,13 @@ pub(crate) fn an_action_file_is_additive_and_refuses_garbage() -> Result<(), Str
         ready
             .main
             .root
-            .write_action(&ready.laptop.peer_id(), b"not an action memory")
+            .write_action(&ready.laptop.fingerprint(), b"not an action memory")
             .map_err(io_error)?;
-        match ready.main_messages.actions.unknown(&ready.laptop.peer_id()) {
+        match ready
+            .main_messages
+            .actions
+            .unknown(&ready.laptop.fingerprint())
+        {
             Err(error) if error.to_string().contains("is not an action memory") => {}
             Err(error) => {
                 return Err(format!(
@@ -968,9 +972,13 @@ pub(crate) fn an_action_file_is_additive_and_refuses_garbage() -> Result<(), Str
         ready
             .main
             .root
-            .write_action(&ready.laptop.peer_id(), &unversioned)
+            .write_action(&ready.laptop.fingerprint(), &unversioned)
             .map_err(io_error)?;
-        match ready.main_messages.actions.unknown(&ready.laptop.peer_id()) {
+        match ready
+            .main_messages
+            .actions
+            .unknown(&ready.laptop.fingerprint())
+        {
             Err(error) if error.to_string().contains("is not an action memory") => {}
             Err(error) => {
                 return Err(format!("a memory of version zero was refused as `{error}`"));
@@ -991,9 +999,13 @@ pub(crate) fn an_action_file_is_additive_and_refuses_garbage() -> Result<(), Str
         ready
             .main
             .root
-            .write_action(&ready.laptop.peer_id(), &oversized)
+            .write_action(&ready.laptop.fingerprint(), &oversized)
             .map_err(io_error)?;
-        match ready.main_messages.actions.unknown(&ready.laptop.peer_id()) {
+        match ready
+            .main_messages
+            .actions
+            .unknown(&ready.laptop.fingerprint())
+        {
             Err(error) if error.to_string().contains("more than") => Ok(()),
             Err(error) => Err(format!("a memory over the cap was refused as `{error}`")),
             Ok(marks) => Err(format!(

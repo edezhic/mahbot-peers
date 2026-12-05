@@ -1,54 +1,99 @@
-//! The key itself: the pinned 44 bytes, the 32 inside them, and the identity that signs.
+//! The key itself: the ML-DSA-44 public key a machine presents, the digest that names
+//! it, and the identity that signs.
 //!
 //! This module is crate-visible, not public: [`super`] is the facade that decides what a build
-//! exports — the fingerprint and its length in every build, and the private half only to the
+//! exports — the fingerprint and its length in every build, and the key itself only to the
 //! workspace's own rig. Declaring each type once is what keeps a default build and the rig's
 //! build from drifting apart; the key-level methods stay crate-visible and the rig reaches the
-//! key's bytes through [`crate::internals::identity::key_bytes`].
+//! public key through [`crate::internals::identity`].
 
 use std::fmt;
 use std::sync::Arc;
 
-use ring::signature::{self, Ed25519KeyPair, KeyPair, UnparsedPublicKey};
+use aws_lc_rs::digest;
+use aws_lc_rs::signature::{self, ParsedPublicKey, PqdsaKeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
 
 use crate::hex;
 
-/// RFC 8410 §4: `SEQUENCE { AlgorithmIdentifier id-Ed25519, BIT STRING key }`.
-const ED25519_SPKI_PREFIX: [u8; 12] = [
-    0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,
-];
+/// The length of an ML-DSA-44 SubjectPublicKeyInfo: the public key a machine presents,
+/// in the one encoding it is presented in.
+pub const PUBLIC_KEY_LEN: usize = 1334;
 
-/// Length of an Ed25519 SubjectPublicKeyInfo, which is also the fingerprint.
-pub const FINGERPRINT_LEN: usize = 44;
+/// The length of the SHA-256 digest that names a machine, which is also the peer id.
+pub const FINGERPRINT_LEN: usize = 32;
 
-/// Length of an Ed25519 public key, which is also the peer id.
+/// The length of an ML-DSA-44 signature: the fixed-width field the introduction and the
+/// tunnel request carry.
+pub(crate) const SIGNATURE_LEN: usize = 2420;
+
+/// The length of the seed an ML-DSA-44 private key is minted from and stored as.
+pub(crate) const SEED_LEN: usize = 32;
+
+/// The public half of a machine's identity: the ML-DSA-44 SubjectPublicKeyInfo exactly as
+/// it is presented on a connection.
 ///
-/// Crate-visible: the type it measures, [`PeerId`], is not part of the published surface.
-pub(crate) const PEER_ID_LEN: usize = 32;
+/// One value, two jobs, and they are the same bytes: the handshake hands these bytes over as
+/// the raw public key, and [`Self::fingerprint`] is the digest that names the machine. A peer
+/// that presents the right shape with one byte changed is a different machine, and a peer that
+/// presents another scheme's key does not parse.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PublicKey(Arc<[u8]>);
 
-/// Length of an ed25519 signature.
-///
-/// Crate-visible: the published surface spells the 64 bytes where a signature crosses it.
-pub(crate) const SIGNATURE_LEN: usize = 64;
+impl PublicKey {
+    /// Interpret bytes as an ML-DSA-44 SubjectPublicKeyInfo.
+    ///
+    /// `None` for anything that is not exactly that: the raw-public-key handshake hands over
+    /// whatever the peer sent, and both the length and the algorithm are part of the pin. The
+    /// algorithm check is the provider's — [`ParsedPublicKey`] decides what an ML-DSA-44
+    /// SubjectPublicKeyInfo is — so this crate spells no DER of its own.
+    #[must_use]
+    pub fn from_spki(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() != PUBLIC_KEY_LEN {
+            return None;
+        }
+        ParsedPublicKey::new(&signature::ML_DSA_44, bytes).ok()?;
+        Some(Self(Arc::from(bytes)))
+    }
 
-/// The pinned 44 bytes: the fixed header and the public key. The one place the
-/// fingerprint of a key is assembled, so "the peer id is the key inside it" cannot
-/// drift between a freshly parsed key and one read back from a peer id.
-fn key_spki(key: &[u8; PEER_ID_LEN]) -> Fingerprint {
-    let mut spki = [0u8; FINGERPRINT_LEN];
-    spki[..ED25519_SPKI_PREFIX.len()].copy_from_slice(&ED25519_SPKI_PREFIX);
-    spki[ED25519_SPKI_PREFIX.len()..].copy_from_slice(key);
-    Fingerprint(spki)
+    /// The bytes themselves: what the handshake carries and what the digest covers.
+    #[must_use]
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.0
+    }
+
+    /// The name these bytes answer to.
+    #[must_use]
+    pub fn fingerprint(&self) -> Fingerprint {
+        let mut digest = [0u8; FINGERPRINT_LEN];
+        digest.copy_from_slice(digest::digest(&digest::SHA256, &self.0).as_ref());
+        Fingerprint(digest)
+    }
+
+    /// Whether `signature` is `message` signed by this key.
+    #[must_use]
+    pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
+        ParsedPublicKey::new(&signature::ML_DSA_44, &self.0)
+            .is_ok_and(|key| key.verify_sig(message, signature).is_ok())
+    }
 }
 
-/// The 44-byte SubjectPublicKeyInfo of an identity. Pinned byte for byte, so a
-/// peer cannot substitute a key that merely verifies.
+impl fmt::Debug for PublicKey {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.fingerprint(), f)
+    }
+}
+
+/// The 32-byte SHA-256 digest of a machine's public key: the one name it is known by.
+///
+/// Pinned byte for byte, so a peer cannot substitute a key that merely verifies: the digest is
+/// over exactly the bytes the handshake presents, which is what makes the name and the verified
+/// value the same thing.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Fingerprint([u8; FINGERPRINT_LEN]);
 
-/// The key inside a fingerprint, as this crate's internal code names a peer.
+/// The name inside a fingerprint, as this crate's internal code spells a peer.
 ///
 /// The product names a peer with [`Fingerprint`] and only with it; this alias is the
 /// internal spelling the durable formats and the wire already depend on. The workspace's
@@ -56,73 +101,25 @@ pub struct Fingerprint([u8; FINGERPRINT_LEN]);
 pub type PeerId = Fingerprint;
 
 impl Fingerprint {
-    /// The key's 32 bytes: what a durable file name and the wire carry.
-    #[must_use]
-    pub(crate) fn key_bytes(&self) -> &[u8] {
-        &self.0[ED25519_SPKI_PREFIX.len()..]
-    }
-
-    /// Read a fingerprint from an ed25519 public key's 32 bytes.
+    /// Read a fingerprint from the digest a durable file name or the wire carries.
     ///
-    /// Nothing is checked: a key that does not verify is refused when a signature is
-    /// checked, not here.
+    /// Nothing is checked: a name that no key expands to simply matches no peer.
     #[must_use]
-    pub(crate) fn from_key_bytes(bytes: [u8; PEER_ID_LEN]) -> Self {
-        key_spki(&bytes)
+    pub(crate) const fn from_digest(bytes: [u8; FINGERPRINT_LEN]) -> Self {
+        Self(bytes)
     }
 
-    /// Whether `signature` is `message` signed by this key.
-    #[must_use]
-    pub(crate) fn verify(&self, message: &[u8], signature: &[u8]) -> bool {
-        UnparsedPublicKey::new(&signature::ED25519, self.key_bytes())
-            .verify(message, signature)
-            .is_ok()
-    }
-
-    /// The same value, under the internal name the crate uses.
-    #[must_use]
-    pub(crate) const fn peer_id(&self) -> PeerId {
-        *self
-    }
-
-    /// The same value: a fingerprint is the machine's one public name.
-    #[must_use]
-    pub(crate) const fn fingerprint(&self) -> Self {
-        *self
-    }
-
-    /// Interpret DER-encoded bytes as an Ed25519 SubjectPublicKeyInfo.
+    /// Read back what [`Fingerprint`]'s `Display` wrote: 64 lowercase hex characters,
+    /// and nothing else.
     ///
-    /// Returns `None` for anything that is not exactly one of those 44 bytes:
-    /// the raw-public-key handshake hands over whatever the peer sent, and the
-    /// shape check is part of the pin, not a convenience.
-    #[must_use]
-    pub fn from_spki(bytes: &[u8]) -> Option<Self> {
-        if bytes.len() != FINGERPRINT_LEN || !bytes.starts_with(&ED25519_SPKI_PREFIX) {
-            return None;
-        }
-        let mut spki = [0u8; FINGERPRINT_LEN];
-        spki.copy_from_slice(bytes);
-        Some(Self(spki))
-    }
-
-    /// Read back what [`Fingerprint`]'s `Display` wrote: 88 lowercase hex
-    /// characters, and nothing else.
-    ///
-    /// This is the inverse of the one rendering, which is what makes it a
-    /// rendering of the identity rather than a label for it: a human carrying a
-    /// fingerprint from one machine to another carries these bytes.
+    /// This is the inverse of the one rendering, which is what makes it a rendering of the
+    /// identity rather than a label for it: a human carrying a fingerprint from one machine
+    /// to another carries these bytes.
     #[must_use]
     pub fn from_hex(text: &str) -> Option<Self> {
-        if text.len() != FINGERPRINT_LEN * 2 {
-            return None;
-        }
-        let digits = text.as_bytes();
-        let mut spki = [0u8; FINGERPRINT_LEN];
-        for (index, byte) in spki.iter_mut().enumerate() {
-            *byte = (hex::digit(digits[index * 2])? << 4) | hex::digit(digits[index * 2 + 1])?;
-        }
-        Self::from_spki(&spki)
+        let bytes = hex::decode(text)?;
+        let digest: [u8; FINGERPRINT_LEN] = bytes.as_slice().try_into().ok()?;
+        Some(Self::from_digest(digest))
     }
 
     #[must_use]
@@ -137,7 +134,7 @@ impl fmt::Debug for Fingerprint {
     }
 }
 
-/// The one rendering of an identity: the 44 pinned bytes as 88 lowercase hex
+/// The one rendering of an identity: the 32 digest bytes as 64 lowercase hex
 /// characters. Lossless — [`Fingerprint::from_hex`] gives the same bytes back.
 impl fmt::Display for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -145,82 +142,94 @@ impl fmt::Display for Fingerprint {
     }
 }
 
-/// An ed25519 identity held in memory.
+/// An ML-DSA-44 identity held in memory.
 ///
 /// `Debug` prints the fingerprint only: the private half has no textual form.
 #[derive(Clone)]
 pub struct Identity {
-    fingerprint: Fingerprint,
-    pair: Arc<Ed25519KeyPair>,
-    pkcs8: Arc<[u8]>,
+    public: PublicKey,
+    seed: [u8; SEED_LEN],
+    pair: Arc<PqdsaKeyPair>,
     certified: Arc<CertifiedKey>,
 }
 
 impl Identity {
-    /// Rebuild an identity from the PKCS#8 bytes a key file holds.
+    /// Rebuild an identity from the seed a key file holds and the public key beside it.
     ///
-    /// `None` for anything that is not the v2 PKCS#8 form of an ed25519 key — the
-    /// one the key file holds, with its public key checked against the seed. A
-    /// corrupt or truncated key file must fail loudly rather than start a second
-    /// identity.
+    /// `None` unless the seed expands to exactly `public`: a key file whose two halves
+    /// disagree is refused rather than used as a different machine, which is what makes a
+    /// damaged seed a refusal instead of a silent re-key.
     ///
-    /// Minting a key is not this function's business — see `keyfile::load_or_create`, which mints
-    /// only when there is no key file.
-    #[must_use]
-    pub fn from_pkcs8(pkcs8: &[u8]) -> Option<Self> {
-        let pair = Ed25519KeyPair::from_pkcs8(pkcs8).ok()?;
-        // `from_pkcs8` checks the public key the structure carries against the
-        // seed, so this is the key the private half belongs to.
-        let key: [u8; PEER_ID_LEN] = pair
-            .public_key()
-            .as_ref()
-            .try_into()
-            .expect("an ed25519 public key is 32 bytes");
-        let fingerprint = key_spki(&key);
-        let signer = rustls::crypto::ring::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
-            PrivatePkcs8KeyDer::from(pkcs8.to_vec()),
-        ))
-        .ok()?;
+    /// Minting a key is not this function's business — see `keyfile::load_or_create`, which
+    /// mints only when there is no key file.
+    pub(crate) fn from_seed(seed: [u8; SEED_LEN], public: &PublicKey) -> Option<Self> {
+        let pair = PqdsaKeyPair::from_seed(&signature::ML_DSA_44_SIGNING, &seed).ok()?;
+        let identity = Self::from_pair(seed, pair)?;
+        (&identity.public == public).then_some(identity)
+    }
+
+    /// A fresh ML-DSA-44 identity: a seed from the system's randomness, and the key it
+    /// expands to. The only place in the crate a key is minted.
+    pub(crate) fn mint() -> Option<Self> {
+        use aws_lc_rs::rand::{SecureRandom, SystemRandom};
+
+        let mut seed = [0u8; SEED_LEN];
+        SystemRandom::new().fill(&mut seed).ok()?;
+        let pair = PqdsaKeyPair::from_seed(&signature::ML_DSA_44_SIGNING, &seed).ok()?;
+        Self::from_pair(seed, pair)
+    }
+
+    /// The one assembly: the seed, the key pair it expands to, and the two forms of the key a
+    /// connection needs. The public key is the provider's own encoding of the pair, so this
+    /// crate spells no DER of its own.
+    fn from_pair(seed: [u8; SEED_LEN], pair: PqdsaKeyPair) -> Option<Self> {
+        let signer = signer_of(&pair)?;
+        let public = PublicKey::from_spki(signer.public_key()?.as_ref())?;
         let certified = CertifiedKey::new(
-            vec![CertificateDer::from(fingerprint.as_bytes().to_vec())],
+            vec![CertificateDer::from(public.as_bytes().to_vec())],
             signer,
         );
         Some(Self {
-            fingerprint,
+            public,
+            seed,
             pair: Arc::new(pair),
-            pkcs8: Arc::from(pkcs8),
             certified: Arc::new(certified),
         })
     }
 
-    /// The private key as PKCS#8 bytes: what the key file holds, byte for byte.
-    ///
-    /// Crate-internal: a key is persisted by [`super::keyfile::load_or_create`], which
-    /// owns the name, the format and the permissions, so there is no second way to
-    /// store one and no reason to hand the private half out.
+    /// The seed the key file holds: what this identity is rebuilt from.
     #[must_use]
-    pub(crate) fn pkcs8(&self) -> &[u8] {
-        &self.pkcs8
+    pub(crate) fn seed(&self) -> &[u8; SEED_LEN] {
+        &self.seed
     }
 
-    /// Sign `message` with this identity's key: 64 bytes.
+    /// The public half: what a peer verifies against and what a name is the digest of.
     #[must_use]
-    pub fn sign(&self, message: &[u8]) -> [u8; 64] {
-        let signature = self.pair.sign(message);
+    pub fn public_key(&self) -> &PublicKey {
+        &self.public
+    }
+
+    /// Sign `message` with this identity's key: 2420 bytes.
+    ///
+    /// The provider's `sign` fails for a buffer shorter than an ML-DSA-44 signature or a key it
+    /// cannot sign with. Neither is reachable here: the buffer is 2420 bytes — the size of an
+    /// ML-DSA-44 signature — and the key pair is one the provider itself expanded from a seed
+    /// this crate read or minted. A failure would be a defect in this crate, not an input it was
+    /// handed.
+    #[must_use]
+    pub fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_LEN] {
         let mut bytes = [0u8; SIGNATURE_LEN];
-        bytes.copy_from_slice(signature.as_ref());
+        let length = self
+            .pair
+            .sign(message, &mut bytes)
+            .expect("the identity's own key signs into a buffer of the signature's own size");
+        debug_assert_eq!(length, SIGNATURE_LEN);
         bytes
     }
 
     #[must_use]
-    pub const fn fingerprint(&self) -> Fingerprint {
-        self.fingerprint
-    }
-
-    /// The same value, under the internal name the crate uses.
-    #[must_use]
-    pub fn peer_id(&self) -> PeerId {
-        self.fingerprint.peer_id()
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.public.fingerprint()
     }
 
     /// The key pair as rustls wants it: the raw public key as the "certificate"
@@ -232,8 +241,20 @@ impl Identity {
     }
 }
 
+/// The rustls signer for a key pair: the provider's own parser and signer, reached through the
+/// PKCS#8 form the provider itself writes.
+fn signer_of(pair: &PqdsaKeyPair) -> Option<Arc<dyn rustls::sign::SigningKey>> {
+    let pkcs8 = pair.to_pkcs8v1().ok()?;
+    rustls::crypto::aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
+        PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()),
+    ))
+    .ok()
+}
+
 impl fmt::Debug for Identity {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_tuple("Identity").field(&self.fingerprint).finish()
+        f.debug_tuple("Identity")
+            .field(&self.fingerprint())
+            .finish()
     }
 }

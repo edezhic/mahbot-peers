@@ -23,7 +23,7 @@ pub fn records(root: &Path) -> PathBuf {
 /// One peer's record file.
 #[must_use]
 pub fn record(root: &Path, peer: &Fingerprint) -> PathBuf {
-    RecordStore::path_for(root, &peer.peer_id())
+    RecordStore::path_for(root, peer)
 }
 
 /// The one lock file every record write holds.
@@ -47,13 +47,13 @@ pub fn messages(root: &Path) -> PathBuf {
 /// One peer's message queue.
 #[must_use]
 pub fn message_queue(root: &Path, peer: &Fingerprint) -> PathBuf {
-    Messages::path_for(root, &peer.peer_id())
+    Messages::path_for(root, peer)
 }
 
 /// The lock file one peer's message queue is written under.
 #[must_use]
 pub fn message_lock(root: &Path, peer: &Fingerprint) -> PathBuf {
-    Messages::lock_path_for(root, &peer.peer_id())
+    Messages::lock_path_for(root, peer)
 }
 
 /// The directory the action memories live in.
@@ -65,13 +65,13 @@ pub fn actions(root: &Path) -> PathBuf {
 /// One peer's action memory.
 #[must_use]
 pub fn action_memory(root: &Path, peer: &Fingerprint) -> PathBuf {
-    Actions::path_for(root, &peer.peer_id())
+    Actions::path_for(root, peer)
 }
 
 /// The lock file one peer's action memory is written under.
 #[must_use]
 pub fn action_lock(root: &Path, peer: &Fingerprint) -> PathBuf {
-    Actions::lock_path_for(root, &peer.peer_id())
+    Actions::lock_path_for(root, peer)
 }
 
 /// The machine's key file.

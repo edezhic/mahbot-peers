@@ -30,7 +30,7 @@ use mahbot_peers::internals::peer::{ActionId, DIAL_BUDGET, TRUST_POLL};
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
-use crate::link::{Fault, FaultPlan, Rates};
+use crate::link::{FaultPlan, Rates};
 use crate::messages::{Messaging, wait_for};
 use crate::sim::{Sim, within};
 
@@ -99,14 +99,14 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
         });
         messages::send(
             &ready.laptop_messages.messages,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
             NOW,
             b"a message",
         )
         .map_err(|error| error.to_string())?;
         messages::send(
             &ready.main_messages.messages,
-            &ready.laptop.peer_id(),
+            &ready.laptop.fingerprint(),
             NOW,
             b"a message",
         )
@@ -132,7 +132,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
                 &ready.main_messages.actions,
                 &ready.main_managed.connections,
                 &ready.main_managed.endpoint,
-                &ready.laptop.peer_id(),
+                &ready.laptop.fingerprint(),
                 id(2),
                 ActionKind::COMMAND,
                 b"a command",
@@ -144,7 +144,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             return Err(format!("the action the main sent was answered `{back:?}`"));
         }
         let delivered = wait_for(&sim, &ready.main_messages.collected, 1, LONG).await?;
-        if delivered[0].body != b"a message" || delivered[0].sender != ready.laptop.peer_id() {
+        if delivered[0].body != b"a message" || delivered[0].sender != ready.laptop.fingerprint() {
             return Err(format!(
                 "the main's message sink was handed `{}` from {}",
                 String::from_utf8_lossy(&delivered[0].body),
@@ -152,7 +152,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             ));
         }
         let returned = wait_for(&sim, &ready.laptop_messages.collected, 1, LONG).await?;
-        if returned[0].body != b"a message" || returned[0].sender != ready.main.peer_id() {
+        if returned[0].body != b"a message" || returned[0].sender != ready.main.fingerprint() {
             return Err(format!(
                 "the laptop's message sink was handed `{}` from {}",
                 String::from_utf8_lossy(&returned[0].body),
@@ -194,7 +194,7 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
         let connection = wait_live(
             &sim,
             &ready.laptop_managed.connections,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
         )
         .await?;
         // The identifier must be sixteen bytes, the kind is required, and the frame is read
@@ -305,7 +305,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair has no live connection after the flood")?;
         if traffic.taken() != allowed as u64 || traffic.rounds() != 0 {
             return Err(format!(
@@ -327,7 +327,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
             .serve(&ready.laptop_managed.connections, &ready.main);
         messages::send(
             &ready.laptop_messages.messages,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
             NOW,
             b"a message beside the flood",
         )
@@ -433,18 +433,17 @@ pub(crate) fn an_action_asked_while_the_pair_is_away_waits_for_the_dial() -> Res
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
-        // The next three datagrams are dropped, so the request's handshake is still pending when
-        // the case looks: the action waits for the dial rather than being held anywhere. Three
-        // is inside the connect budget, so the dial then completes.
-        sim.link()
-            .set_plan(FaultPlan::Scripted(vec![vec![Fault::Drop]; 3]));
+        // The peer's address answers nothing, so the request's handshake is still pending when
+        // the case looks: the action waits for the dial rather than being held anywhere. The
+        // address is reachable again below, so the dial then completes.
+        sim.link().silence(ready.main.addr());
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.peer_id();
+        let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
             actions::request(
                 &actions,
@@ -465,6 +464,7 @@ pub(crate) fn an_action_asked_while_the_pair_is_away_waits_for_the_dial() -> Res
         if ready.main_messages.executions.count() != 0 {
             return Err("an action ran before the pair was connected".to_owned());
         }
+        sim.link().resume(ready.main.addr());
         let outcome = within(&sim, LONG, asked)
             .await?
             .map_err(|error| format!("the request's task did not finish: {error}"))??;
@@ -503,7 +503,7 @@ pub(crate) fn a_failed_dial_holds_nothing() -> Result<(), String> {
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         ready.keeper.abort();
         sim.link().silence(ready.main.addr());
         let asked = within(&sim, LONG, request(&ready, id(1), b"a command")).await?;
@@ -521,7 +521,7 @@ pub(crate) fn a_failed_dial_holds_nothing() -> Result<(), String> {
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if !marks.is_empty() {
             return Err(format!(
@@ -558,7 +558,7 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
         // Nothing addressed to the peer arrives, and no registration names it either.
@@ -566,7 +566,7 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.peer_id();
+        let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
             actions::request(
                 &actions,
@@ -600,7 +600,7 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         match ready
             .laptop_managed
             .connections
-            .recovery(&ready.main.peer_id())
+            .recovery(&ready.main.fingerprint())
         {
             Recovery::Waiting { dial: 1, .. } => {}
             other => {
@@ -612,7 +612,7 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if !marks.is_empty() {
             return Err(format!(
@@ -641,26 +641,26 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
         ready
             .main
             .records()
-            .record_pairing(&third.peer_id(), NOW)
+            .record_pairing(third.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         ready
             .main
             .records()
-            .record_address(&third.peer_id(), third.addr(), NOW)
+            .record_address(&third.fingerprint(), third.addr(), NOW)
             .map_err(|error| error.to_string())?;
         third
             .records()
-            .record_pairing(&ready.main.peer_id(), NOW)
+            .record_pairing(ready.main.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         third
             .records()
-            .record_address(&ready.main.peer_id(), ready.main.addr(), NOW)
+            .record_address(&ready.main.fingerprint(), ready.main.addr(), NOW)
             .map_err(|error| error.to_string())?;
         let admin = label("admin")?;
         ready
             .main
             .rights()?
-            .bind(&third.peer_id(), main_binding(&admin)?, NOW)
+            .bind(&third.fingerprint(), main_binding(&admin)?, NOW)
             .map_err(|error| error.to_string())?;
         ready
             .main
@@ -676,8 +676,8 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
         let third_managed = Managed::start(&sim, &beacon, &third, &third.records())?;
         let third_messages = Messaging::open(&sim, &third, Arc::new(NoFloor))?;
         let _third_keeper = spawn_keeper(&third_managed, &ready.main);
-        wait_live(&sim, &third_managed.connections, &ready.main.peer_id()).await?;
-        wait_live(&sim, &ready.main_managed.connections, &third.peer_id()).await?;
+        wait_live(&sim, &third_managed.connections, &ready.main.fingerprint()).await?;
+        wait_live(&sim, &ready.main_managed.connections, &third.fingerprint()).await?;
         // The main answers both peers, one service each.
         ready
             .main_messages
@@ -686,20 +686,20 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
             .main_messages
             .serve(&ready.main_managed.connections, &third);
         ready.main_messages.executions.hold_for(
-            &ready.laptop.peer_id(),
+            &ready.laptop.fingerprint(),
             EXECUTION_BUDGET * 2,
             b"slow",
         );
         ready
             .main_messages
             .executions
-            .run_for(&third.peer_id(), b"fast");
+            .run_for(&third.fingerprint(), b"fast");
         // The laptop's action is running when the third's arrives, and the third's is answered
         // while the laptop's is still running.
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.peer_id();
+        let peer = ready.main.fingerprint();
         let slow = tokio::spawn(async move {
             actions::request(
                 &actions,
@@ -721,7 +721,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
                 &third_messages.actions,
                 &third_managed.connections,
                 &third_managed.endpoint,
-                &ready.main.peer_id(),
+                &ready.main.fingerprint(),
                 id(2),
                 ActionKind::COMMAND,
                 b"a fast command",
@@ -749,7 +749,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if !marks.iter().any(|mark| mark.id == id(1)) {
             return Err(format!(
@@ -796,18 +796,18 @@ pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<
         let name = ready
             .main
             .root
-            .action_name(&ready.laptop.peer_id())
+            .action_name(&ready.laptop.fingerprint())
             .map_err(io_error)?;
         ready
             .main
             .root
-            .write_action(&ready.laptop.peer_id(), b"not an action memory")
+            .write_action(&ready.laptop.fingerprint(), b"not an action memory")
             .map_err(io_error)?;
         // The second request is answered nothing: the receiver's service ends on the file.
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.peer_id();
+        let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
             actions::request(
                 &actions,
@@ -858,14 +858,14 @@ pub(crate) fn an_action_in_flight_is_not_the_pairs_traffic() -> Result<(), Strin
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         let keeper = spawn_keeper(&ready.main_managed, &ready.laptop);
         // The main's inbox is not served: the stream is accepted and nothing answers it.
         let mut asked = Vec::new();
         let connection = wait_live(
             &sim,
             &ready.laptop_managed.connections,
-            &ready.main.peer_id(),
+            &ready.main.fingerprint(),
         )
         .await?;
         // The sender's own side is ready before the request is made, so the request offers
@@ -873,13 +873,13 @@ pub(crate) fn an_action_in_flight_is_not_the_pairs_traffic() -> Result<(), Strin
         let _sent = wait_live(
             &sim,
             &ready.main_managed.connections,
-            &ready.laptop.peer_id(),
+            &ready.laptop.fingerprint(),
         )
         .await?;
         let actions = Arc::clone(&ready.main_messages.actions);
         let connections = Arc::clone(&ready.main_managed.connections);
         let endpoint = ready.main_managed.endpoint.clone();
-        let peer = ready.laptop.peer_id();
+        let peer = ready.laptop.fingerprint();
         asked.push(tokio::spawn(async move {
             actions::request(
                 &actions,
@@ -899,14 +899,14 @@ pub(crate) fn an_action_in_flight_is_not_the_pairs_traffic() -> Result<(), Strin
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         // The close is one dial of the episode, with the connection that carried nothing
         // as its cause: a request in flight is this machine's own act and not the pair's
         // traffic, so a peer that keeps dropping after one is not mistaken for a live pair.
         let counted = counted_dial(
             &sim,
             &ready.main_managed.connections,
-            &ready.laptop.peer_id(),
+            &ready.laptop.fingerprint(),
         )
         .await?;
         if counted == 0 {
@@ -946,7 +946,7 @@ pub(crate) fn an_answered_action_is_the_pairs_traffic() -> Result<(), String> {
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
-        let peer = ready.main.peer_id();
+        let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
             actions::request(
                 &actions,
@@ -964,7 +964,7 @@ pub(crate) fn an_answered_action_is_the_pairs_traffic() -> Result<(), String> {
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair has no live connection while its action is in flight")?;
         if traffic.rounds() != 1 || traffic.taken() != 0 {
             return Err(format!(
@@ -982,7 +982,7 @@ pub(crate) fn an_answered_action_is_the_pairs_traffic() -> Result<(), String> {
         let traffic = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair lost its connection after the answer")?;
         if traffic.taken() != 1 || traffic.rounds() != 0 {
             return Err(format!(
@@ -1035,7 +1035,7 @@ fn panicking_executor(eager: bool) -> Result<(), String> {
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if !marks.iter().any(|mark| mark.id == id(1)) {
             return Err(format!(
@@ -1083,7 +1083,7 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
         let connection = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair has no live connection")?
             .connection()
             .clone();
@@ -1113,7 +1113,7 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if marks.iter().any(|mark| mark.id == id(1)) {
             return Err("a request that never left was marked unknown".to_owned());
@@ -1149,7 +1149,7 @@ pub(crate) fn a_request_whose_write_does_not_finish_is_not_spent() -> Result<(),
         let connection = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair has no live connection")?
             .connection()
             .clone();
@@ -1180,7 +1180,7 @@ pub(crate) fn a_request_whose_write_does_not_finish_is_not_spent() -> Result<(),
         let marks = ready
             .laptop_messages
             .actions
-            .unknown(&ready.main.peer_id())
+            .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
         if marks.iter().any(|mark| mark.id == id(1)) {
             return Err("a request whose write did not finish was marked unknown".to_owned());
@@ -1220,7 +1220,7 @@ pub(crate) fn an_answer_behind_a_write_that_did_not_finish_is_read() -> Result<(
         let connection = ready
             .laptop_managed
             .connections
-            .traffic(&ready.main.peer_id())
+            .traffic(&ready.main.fingerprint())
             .ok_or("the pair has no live connection")?
             .connection()
             .clone();
@@ -1256,7 +1256,7 @@ pub(crate) fn an_answer_behind_a_write_that_did_not_finish_is_read() -> Result<(
         let main = ready
             .main_managed
             .connections
-            .traffic(&ready.laptop.peer_id())
+            .traffic(&ready.laptop.fingerprint())
             .ok_or("the main has no live connection")?
             .connection()
             .clone();
@@ -1323,12 +1323,12 @@ pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
         ready
             .laptop
             .records()
-            .record_address(&ready.main.peer_id(), socket(9999), NOW)
+            .record_address(&ready.main.fingerprint(), socket(9999), NOW)
             .map_err(|error| error.to_string())?;
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         ready.keeper.abort();
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
@@ -1373,20 +1373,24 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         let record = ready
             .laptop
             .storage()
-            .record_name(&ready.main.peer_id())
+            .record_name(&ready.main.fingerprint())
             .map_err(io_error)?;
         // The ask is the only dialer, so what the pair does is what the ask made it do.
         ready.keeper.abort();
         // The pair writes a word on the connection before it is closed, so its loss is a
         // connection the pair used and leaves no failure of its own in the state: what the ask is
         // answered with is the record fault, not a dial this case made.
-        if let Some(live) = ready.laptop_managed.connections.live(&ready.main.peer_id()) {
+        if let Some(live) = ready
+            .laptop_managed
+            .connections
+            .live(&ready.main.fingerprint())
+        {
             within(&sim, Duration::from_secs(10), carries(&live)).await??;
         }
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
         // Every record read under the laptop's root meets an operating-system fault, and it
@@ -1441,7 +1445,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         let state = ready
             .laptop_managed
             .connections
-            .recovery(&ready.main.peer_id());
+            .recovery(&ready.main.fingerprint());
         if matches!(state, Recovery::Stopped { .. }) {
             return Err(format!(
                 "a deferred fault stopped the pair: it reads `{state}`"
@@ -1508,7 +1512,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         ready
             .laptop_managed
             .connections
-            .disconnect(&ready.main.peer_id());
+            .disconnect(&ready.main.fingerprint());
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
         sim.link().silence(ready.main.addr());
@@ -1525,7 +1529,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         let real = match ready
             .laptop_managed
             .connections
-            .recovery(&ready.main.peer_id())
+            .recovery(&ready.main.fingerprint())
         {
             Recovery::Waiting {
                 last: Some(last), ..
@@ -1567,7 +1571,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         match ready
             .laptop_managed
             .connections
-            .recovery(&ready.main.peer_id())
+            .recovery(&ready.main.fingerprint())
         {
             Recovery::Waiting {
                 last: Some(last), ..
@@ -1591,7 +1595,7 @@ fn ask(ready: &Ready, id: ActionId) -> tokio::task::JoinHandle<Result<ActionAnsw
     let actions = Arc::clone(&ready.laptop_messages.actions);
     let connections = Arc::clone(&ready.laptop_managed.connections);
     let endpoint = ready.laptop_managed.endpoint.clone();
-    let peer = ready.main.peer_id();
+    let peer = ready.main.fingerprint();
     tokio::spawn(async move {
         actions::request(
             &actions,

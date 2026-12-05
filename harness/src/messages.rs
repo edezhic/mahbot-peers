@@ -254,7 +254,7 @@ impl Messaging {
     /// The handle is kept: a case that wants to see how the service ended asks
     /// [`Self::endings`], and dropping the layer stops it.
     pub fn serve(&self, connections: &Arc<Connections>, peer: &Machine) {
-        let peer_id = peer.peer_id();
+        let peer_id = peer.fingerprint();
         let inbox = Arc::clone(&self.inbox);
         let connections = Arc::clone(connections);
         let endpoint = self.endpoint.clone();

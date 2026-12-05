@@ -652,15 +652,15 @@ impl Duo {
     ///
     /// When `on` is neither machine of this pair.
     pub fn pair(&self, on: &Machine, to: &Machine) -> Result<Pair, String> {
-        let assistant = if on.peer_id() == self.left.peer_id() {
+        let assistant = if on.fingerprint() == self.left.fingerprint() {
             LEFT_ASSISTANT
-        } else if on.peer_id() == self.right.peer_id() {
+        } else if on.fingerprint() == self.right.fingerprint() {
             RIGHT_ASSISTANT
         } else {
             return Err("the machine is not one of this pair's".to_owned());
         };
         Ok(Pair::new(
-            to.peer_id(),
+            to.fingerprint(),
             &Label::new(assistant).map_err(|error| error.to_string())?,
         ))
     }

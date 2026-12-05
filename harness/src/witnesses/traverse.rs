@@ -13,7 +13,6 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::{Beacon, Refusal, Response};
-use mahbot_peers::internals::identity::key_bytes;
 use mahbot_peers::internals::peer::pair::{Ceremony, PAIR_FLIGHT_TIMEOUT};
 use mahbot_peers::internals::peer::tunnel::TUNNEL_PEER;
 use mahbot_peers::internals::peer::{
@@ -94,12 +93,12 @@ async fn prepare(
     right: Machine,
     declares: bool,
 ) -> Result<Prepared, String> {
-    for (store, peer) in [
-        (left.records(), right.peer_id()),
-        (right.records(), left.peer_id()),
+    for (store, key) in [
+        (left.records(), right.identity.public_key()),
+        (right.records(), left.identity.public_key()),
     ] {
         store
-            .record_pairing(&peer, NOW)
+            .record_pairing(key, NOW)
             .map_err(|error| error.to_string())?;
     }
     let left_presence = keep_findable(sim, beacon, &left).await?;
@@ -204,8 +203,8 @@ fn admitted(to: Nat, from: Nat) -> bool {
 
 /// The one connection the pair ended with, per side, or why it did not end with one.
 fn one_connection(punched: &Punched) -> Result<(Connection, Connection), String> {
-    let left = punched.left_manager.live(&punched.right.peer_id());
-    let right = punched.right_manager.live(&punched.left.peer_id());
+    let left = punched.left_manager.live(&punched.right.fingerprint());
+    let right = punched.right_manager.live(&punched.left.fingerprint());
     match (left, right) {
         (Some(left), Some(right)) => Ok((left, right)),
         (left, right) => Err(format!(
@@ -307,13 +306,13 @@ pub(crate) fn a_home_router_punch_is_the_handshake() -> Result<(), String> {
             (
                 "left",
                 &punched.left,
-                punched.right.peer_id(),
+                punched.right.fingerprint(),
                 right_external,
             ),
             (
                 "right",
                 &punched.right,
-                punched.left.peer_id(),
+                punched.left.fingerprint(),
                 left_external,
             ),
         ] {
@@ -505,8 +504,8 @@ pub(crate) fn the_outcome_table() -> Result<(), String> {
                     DIAL_BUDGET = mahbot_peers::internals::peer::DIAL_BUDGET
                 ));
             }
-            let left_route = punched.left_manager.route(&punched.right.peer_id());
-            let right_route = punched.right_manager.route(&punched.left.peer_id());
+            let left_route = punched.left_manager.route(&punched.right.fingerprint());
+            let right_route = punched.right_manager.route(&punched.left.fingerprint());
             if expected {
                 // The row says the punch connects, so the direct attempt is the one that carried
                 // it.
@@ -524,7 +523,7 @@ pub(crate) fn the_outcome_table() -> Result<(), String> {
                 let record = punched
                     .left
                     .records()
-                    .get(&punched.right.peer_id())
+                    .get(&punched.right.fingerprint())
                     .ok_or_else(|| format!("`{name}`: the left keeps no record for the peer"))?;
                 if !record.addresses().contains(&external) {
                     return Err(format!(
@@ -544,8 +543,8 @@ pub(crate) fn the_outcome_table() -> Result<(), String> {
                 }
                 // A tunnel's two ends are placeholders, so neither record learns an address.
                 for (side, machine, peer) in [
-                    ("left", &punched.left, punched.right.peer_id()),
-                    ("right", &punched.right, punched.left.peer_id()),
+                    ("left", &punched.left, punched.right.fingerprint()),
+                    ("right", &punched.right, punched.left.fingerprint()),
                 ] {
                     let record = machine
                         .records()
@@ -577,7 +576,7 @@ async fn push(
             .connect()
             .await
             .map_err(|error| error.to_string())?
-            .introduce(target.peer_id(), payload)
+            .introduce(target.fingerprint(), payload)
             .await
             .map_err(|error| error.to_string())
     })
@@ -730,13 +729,13 @@ pub(crate) fn without_a_hairpin_the_pair_connects_through_the_beacon() -> Result
                 "left",
                 &punched.left,
                 &punched.left_manager,
-                punched.right.peer_id(),
+                punched.right.fingerprint(),
             ),
             (
                 "right",
                 &punched.right,
                 &punched.right_manager,
-                punched.left.peer_id(),
+                punched.left.fingerprint(),
             ),
         ] {
             if manager.route(&peer) != Some(Route::Beacon) {
@@ -820,13 +819,13 @@ pub(crate) fn udp_blocked_towards_the_peer_connects_through_the_beacon() -> Resu
                 "left",
                 &punched.left,
                 &punched.left_manager,
-                punched.right.peer_id(),
+                punched.right.fingerprint(),
             ),
             (
                 "right",
                 &punched.right,
                 &punched.right_manager,
-                punched.left.peer_id(),
+                punched.left.fingerprint(),
             ),
         ] {
             if manager.route(&peer) != Some(Route::Beacon) {
@@ -870,10 +869,10 @@ pub(crate) fn udp_blocked_entirely_names_the_beacon() -> Result<(), String> {
         let left = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         left.records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         left.records()
-            .record_address(&peer.peer_id(), peer.addr(), NOW)
+            .record_address(&peer.fingerprint(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
         sim.link().silence(left.addr());
         let manager = Connections::new(
@@ -1029,20 +1028,20 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
         store
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let addresses: Vec<SocketAddr> = (1..=6)
             .map(|last| SocketAddr::from(([10, 0, 0, last], 41_000)))
             .collect();
         for address in &addresses {
             store
-                .record_address(&peer.peer_id(), *address, NOW)
+                .record_address(&peer.fingerprint(), *address, NOW)
                 .map_err(|error| error.to_string())?;
         }
         let record = machine
             .reopen_records()
             .map_err(|error| error.to_string())?
-            .get(&peer.peer_id())
+            .get(&peer.fingerprint())
             .ok_or("the record vanished")?;
         let expected: Vec<SocketAddr> = addresses.iter().rev().take(4).copied().collect();
         if record.addresses() != expected.as_slice() {
@@ -1065,18 +1064,18 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
         body.extend_from_slice(&[10, 0, 0, 7]);
         body.extend_from_slice(&41_000u16.to_be_bytes());
         let mut bytes = b"mahbot-peer-record".to_vec();
-        bytes.push(1);
-        bytes.extend_from_slice(&super::support::field(0x01, key_bytes(&peer.peer_id())));
+        bytes.push(2);
+        bytes.extend_from_slice(&super::support::field(0x01, peer.fingerprint().as_bytes()));
         bytes.extend_from_slice(&super::support::field(0x03, &body));
         bytes.extend_from_slice(&super::support::field(0x04, &[0]));
         machine
             .storage()
-            .write_record(&peer.peer_id(), &bytes)
+            .write_record(&peer.fingerprint(), &bytes)
             .map_err(io_error)?;
         let record = machine
             .reopen_records()
             .map_err(|error| error.to_string())?
-            .get(&peer.peer_id())
+            .get(&peer.fingerprint())
             .ok_or("the record vanished")?;
         if record.addresses() != [older] {
             return Err(format!(
@@ -1085,12 +1084,12 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
             ));
         }
         store
-            .record_address(&peer.peer_id(), addresses[5], NOW)
+            .record_address(&peer.fingerprint(), addresses[5], NOW)
             .map_err(|error| error.to_string())?;
         let record = machine
             .reopen_records()
             .map_err(|error| error.to_string())?
-            .get(&peer.peer_id())
+            .get(&peer.fingerprint())
             .ok_or("the record vanished")?;
         if record.addresses() != [addresses[5], older] {
             return Err(format!(
@@ -1115,19 +1114,19 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
             list.extend_from_slice(&v4.port().to_be_bytes());
         }
         let mut bytes = b"mahbot-peer-record".to_vec();
-        bytes.push(1);
-        bytes.extend_from_slice(&super::support::field(0x01, key_bytes(&peer.peer_id())));
+        bytes.push(2);
+        bytes.extend_from_slice(&super::support::field(0x01, peer.fingerprint().as_bytes()));
         bytes.extend_from_slice(&super::support::field(0x03, &body));
         bytes.extend_from_slice(&super::support::field(0x04, &[0]));
         bytes.extend_from_slice(&super::support::field(0x0c, &list));
         machine
             .storage()
-            .write_record(&peer.peer_id(), &bytes)
+            .write_record(&peer.fingerprint(), &bytes)
             .map_err(io_error)?;
         let record = machine
             .reopen_records()
             .map_err(|error| error.to_string())?
-            .get(&peer.peer_id())
+            .get(&peer.fingerprint())
             .ok_or("the record vanished")?;
         let expected = [older, listed[0], listed[1]];
         if record.addresses() != expected {
@@ -1150,7 +1149,7 @@ pub(crate) fn a_coordination_payload_never_reaches_a_ceremony() -> Result<(), St
         let target = sim.machine().map_err(io_error)?;
         let presence = keep_findable(&sim, &beacon, &target).await?;
         let sender = sim.machine().map_err(io_error)?;
-        let claim = presence.flights(sender.peer_id());
+        let claim = presence.flights(sender.fingerprint());
         let woken = Woken::default();
         if poll_once(claim.next(), &woken).is_ready() {
             return Err("a claim was handed a payload before anything was pushed".to_owned());
@@ -1180,8 +1179,13 @@ pub(crate) fn a_coordination_payload_never_reaches_a_ceremony() -> Result<(), St
             return Err("an unrecognised payload woke a ceremony".to_owned());
         }
         // The control: a real ceremony flight reaches the same claim.
-        let (_, opening) = Ceremony::initiate(sender.peer_id(), target.fingerprint(), None, false)
-            .map_err(|error| error.to_string())?;
+        let (_, opening) = Ceremony::initiate(
+            sender.identity.public_key(),
+            target.fingerprint(),
+            None,
+            false,
+        )
+        .map_err(|error| error.to_string())?;
         push(&sim, &beacon, &sender, &target, &opening).await?;
         sim.clock().advance(Duration::from_secs(2)).await;
         let flight = within(&sim, Duration::from_secs(30), claim.next()).await?;
@@ -1212,7 +1216,7 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
         // address for it and the first dials end with the tunnel's refusal.
         let peer = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
         left.records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let peer_presence = keep_findable(&sim, &beacon, &peer).await?;
         let reachable = sim
@@ -1257,7 +1261,7 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
                     until,
                     last: Some(ConnectFailure::TunnelRefused { .. }),
                     ..
-                } = manager.recovery(&peer.peer_id())
+                } = manager.recovery(&peer.fingerprint())
                     && dial >= 4
                 {
                     return (dial, until);
@@ -1281,7 +1285,7 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
             until.saturating_duration_since(sim.clock().now()),
             async {
                 loop {
-                    match manager.recovery(&peer.peer_id()) {
+                    match manager.recovery(&peer.fingerprint()) {
                         Recovery::Dialling { dial: later } if later > dial => {
                             return Ok::<(), String>(());
                         }
@@ -1311,7 +1315,7 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
             loop {
                 if let Recovery::Waiting {
                     dial: later, until, ..
-                } = manager.recovery(&peer.peer_id())
+                } = manager.recovery(&peer.fingerprint())
                     && later > dial
                 {
                     return (later, until);
@@ -1342,7 +1346,7 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
         )
         .await?;
         sim.clock().advance(Duration::from_secs(1)).await;
-        match manager.recovery(&peer.peer_id()) {
+        match manager.recovery(&peer.fingerprint()) {
             Recovery::Waiting {
                 dial: still,
                 until: moment,
@@ -1378,7 +1382,7 @@ pub(crate) fn a_beacon_that_answered_is_not_unreachable() -> Result<(), String> 
         let left = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         left.records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         // A rogue at the beacon's key that refuses every request under another version: the
         // handshake succeeds, so only the protocol can say what happened.
@@ -1455,15 +1459,15 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
         // address, as a stale mapping would.
         for other in [&peer, &impostor] {
             left.records()
-                .record_pairing(&other.peer_id(), NOW)
+                .record_pairing(other.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
             impostor
                 .records()
-                .record_pairing(&left.peer_id(), NOW)
+                .record_pairing(left.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
         }
         left.records()
-            .record_address(&peer.peer_id(), impostor.addr(), NOW)
+            .record_address(&peer.fingerprint(), impostor.addr(), NOW)
             .map_err(|error| error.to_string())?;
         // The impostor answers the handshake — it is a machine this one trusts, so only the key
         // it proves can say it is not the peer.
@@ -1547,7 +1551,7 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
         // remembered: the answer is given once, not on every later call.
         let record = left
             .reopen_records()?
-            .get(&peer.peer_id())
+            .get(&peer.fingerprint())
             .ok_or("the peer's record vanished")?;
         if record.addresses().contains(&impostor.addr()) {
             return Err(format!(
@@ -1561,13 +1565,13 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
         // dropped the address that answered with another machine's key, so it is written
         // again here: a stale mapping is learned again the way it was learned the first time.
         left.records()
-            .record_address(&peer.peer_id(), impostor.addr(), NOW)
+            .record_address(&peer.fingerprint(), impostor.addr(), NOW)
             .map_err(|error| error.to_string())?;
         peer.records()
-            .record_pairing(&left.peer_id(), NOW)
+            .record_pairing(left.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         peer.records()
-            .record_address(&left.peer_id(), left.addr(), NOW)
+            .record_address(&left.fingerprint(), left.addr(), NOW)
             .map_err(|error| error.to_string())?;
         let peer_manager = Arc::new(
             Connections::new(
@@ -1596,7 +1600,7 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
         .map_err(|failure| format!("the peer's own dial answered {failure}"))?;
         within(&sim, Duration::from_secs(30), async {
             loop {
-                if manager.live(&peer.peer_id()).is_some() {
+                if manager.live(&peer.fingerprint()).is_some() {
                     return Ok::<_, String>(());
                 }
                 tokio::task::yield_now().await;
@@ -1618,7 +1622,7 @@ pub(crate) fn a_wrong_key_is_its_own_answer() -> Result<(), String> {
             }
         }
         // And the pair is not refused for it: the answer is the wrong key, not a teardown.
-        if manager.live(&peer.peer_id()).is_none() {
+        if manager.live(&peer.fingerprint()).is_none() {
             return Err("the wrong key's answer took the pair's connection with it".to_owned());
         }
         serve.abort();
@@ -1649,18 +1653,18 @@ pub(crate) fn the_wrong_key_reaches_a_pair_that_came_up_while_dialling() -> Resu
         // only the key it proves says whose connection it is.
         for other in [&peer, &impostor] {
             left.records()
-                .record_pairing(&other.peer_id(), NOW)
+                .record_pairing(other.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
             other
                 .records()
-                .record_pairing(&left.peer_id(), NOW)
+                .record_pairing(left.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
         }
         // The one dial's set: the peer's own address, which answers with the peer's key, and the
         // impostor's, which a stale mapping left in the record.
         for address in [peer.addr(), impostor.addr()] {
             left.records()
-                .record_address(&peer.peer_id(), address, NOW)
+                .record_address(&peer.fingerprint(), address, NOW)
                 .map_err(|error| error.to_string())?;
         }
         let manager = Arc::new(
@@ -1726,14 +1730,14 @@ pub(crate) fn the_wrong_key_reaches_a_pair_that_came_up_while_dialling() -> Resu
                 ));
             }
         }
-        if manager.live(&peer.peer_id()).is_none() {
+        if manager.live(&peer.fingerprint()).is_none() {
             return Err("the wrong key's answer took the pair's connection with it".to_owned());
         }
         // The address that proved the other machine's key is gone from the record, so the next
         // pace call does not meet it again; the peer's own address stays.
         let record = left
             .reopen_records()?
-            .get(&peer.peer_id())
+            .get(&peer.fingerprint())
             .ok_or("the peer's record vanished")?;
         if record.addresses() != [peer.addr()] {
             return Err(format!(
@@ -1825,14 +1829,14 @@ pub(crate) fn more_than_two_completed_dials_end_with_one_connection() -> Result<
         let first = sim.machine().map_err(io_error)?;
         let second = sim.clone_of(&first).map_err(io_error)?;
         let third = sim.clone_of(&first).map_err(io_error)?;
-        let identity = first.peer_id();
+        let identity = first.fingerprint();
         let peer = first.fingerprint();
         left.records()
-            .record_pairing(&identity, NOW)
+            .record_pairing(first.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         for copy in [&first, &second, &third] {
             copy.records()
-                .record_pairing(&left.peer_id(), NOW)
+                .record_pairing(left.identity.public_key(), NOW)
                 .map_err(|error| error.to_string())?;
             // The one dial's set: every address the left remembers for that identity.
             left.records()
@@ -1895,8 +1899,9 @@ pub(crate) fn more_than_two_completed_dials_end_with_one_connection() -> Result<
         // Every copy adopts its own handshake and the left's two closes reach them: the clock is
         // stepped until the pair has settled on one, bounded so a case that never settles fails
         // rather than spending its budget on steps.
-        let holds =
-            |copy: &(Machine, Arc<Connections>, Endpoint)| copy.1.live(&left.peer_id()).is_some();
+        let holds = |copy: &(Machine, Arc<Connections>, Endpoint)| {
+            copy.1.live(&left.fingerprint()).is_some()
+        };
         let settled = sim
             .clock()
             .advance_until(Duration::from_secs(10), Duration::from_millis(100), || {
@@ -1915,7 +1920,7 @@ pub(crate) fn more_than_two_completed_dials_end_with_one_connection() -> Result<
         // The surviving copy holds the same connection the left kept: a word crosses it.
         let survivor = holding[0]
             .1
-            .live(&left.peer_id())
+            .live(&left.fingerprint())
             .ok_or("the surviving machine lost its connection between two reads")?;
         within(
             &sim,
@@ -2016,19 +2021,19 @@ pub(crate) fn coordination_is_not_sent_while_a_ceremony_runs() -> Result<(), Str
             let right = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
             let left_records = left.records();
             let right_records = right.records();
-            for (store, peer) in [
-                (&left_records, right.peer_id()),
-                (&right_records, left.peer_id()),
+            for (store, key) in [
+                (&left_records, right.identity.public_key()),
+                (&right_records, left.identity.public_key()),
             ] {
                 store
-                    .record_pairing(&peer, NOW)
+                    .record_pairing(key, NOW)
                     .map_err(|error| error.to_string())?;
             }
             let right_presence = keep_findable(&sim, &beacon, &right).await?;
             let left_presence = Arc::new(keep_findable(&sim, &beacon, &left).await?);
             // With `ceremony`, the left is comparing with the right for as long as the claim is
             // held, and the manager shares the same registration.
-            let claim = ceremony.then(|| left_presence.flights(right.peer_id()));
+            let claim = ceremony.then(|| left_presence.flights(right.fingerprint()));
             let left_manager = Arc::new(
                 Connections::new(
                     &left.identity,
@@ -2149,7 +2154,7 @@ pub(crate) fn a_punch_of_many_candidates_is_one_dial() -> Result<(), String> {
         let left = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
         let peer = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
         left.records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let peer_presence = keep_findable(&sim, &beacon, &peer).await?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
@@ -2228,12 +2233,12 @@ pub(crate) fn a_completed_handshake_the_pair_did_not_keep_is_not_a_network_failu
         // the handshake completes; the right's record still knows nothing of the left, so its
         // accept closes what the handshake proved.
         left.records()
-            .record_pairing(&right.peer_id(), NOW)
+            .record_pairing(right.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         right.trust(&left);
         let dead: SocketAddr = "198.51.100.91:1".parse().expect("a valid address");
         left.records()
-            .record_address(&right.peer_id(), dead, NOW)
+            .record_address(&right.fingerprint(), dead, NOW)
             .map_err(|error| error.to_string())?;
         let _right_presence = keep_findable(&sim, &beacon, &right).await?;
         let right_manager = Arc::new(
@@ -2321,7 +2326,7 @@ pub(crate) fn a_withdrawn_peer_s_payload_causes_no_dial() -> Result<(), String> 
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         left.records()
-            .record_pairing(&right.peer_id(), NOW)
+            .record_pairing(right.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         // The right registers, so the beacon has an address for it; nothing serves that address,
         // so every dial the left makes fails and the pair waits.
@@ -2351,12 +2356,12 @@ pub(crate) fn a_withdrawn_peer_s_payload_causes_no_dial() -> Result<(), String> 
         wait_for_state(
             &sim,
             &manager,
-            &right.peer_id(),
+            &right.fingerprint(),
             "a wait for the next dial",
             |state| matches!(state, Recovery::Waiting { .. }),
         )
         .await?;
-        let Recovery::Waiting { until: first, .. } = manager.recovery(&right.peer_id()) else {
+        let Recovery::Waiting { until: first, .. } = manager.recovery(&right.fingerprint()) else {
             return Err("the pair stopped waiting between two reads".to_owned());
         };
         // The path works: the same push ends the wait, and the keeper dials.
@@ -2364,7 +2369,7 @@ pub(crate) fn a_withdrawn_peer_s_payload_causes_no_dial() -> Result<(), String> 
         wait_for_state(
             &sim,
             &manager,
-            &right.peer_id(),
+            &right.fingerprint(),
             "a dial after a payload",
             |state| matches!(state, Recovery::Dialling { .. }),
         )
@@ -2374,7 +2379,7 @@ pub(crate) fn a_withdrawn_peer_s_payload_causes_no_dial() -> Result<(), String> 
         wait_for_state(
             &sim,
             &manager,
-            &right.peer_id(),
+            &right.fingerprint(),
             "a second wait after a payload",
             |state| matches!(state, Recovery::Waiting { until, .. } if *until != first),
         )
@@ -2383,14 +2388,14 @@ pub(crate) fn a_withdrawn_peer_s_payload_causes_no_dial() -> Result<(), String> 
         // passed — the dial took longer than it — so trust is the only thing left to refuse it.
         left.rights()
             .map_err(|error| error.to_string())?
-            .withdraw_trust(&right.peer_id(), super::rights::person("egor")?, NOW)
+            .withdraw_trust(&right.fingerprint(), super::rights::person("egor")?, NOW)
             .map_err(|error| error.to_string())?;
         let mark = sim.link().trace().len();
         push(&sim, &beacon, &right, &left, &coordination_payload(&[bait])).await?;
         wait_for_state(
             &sim,
             &manager,
-            &right.peer_id(),
+            &right.fingerprint(),
             "a stop naming the withdrawal",
             |state| {
                 matches!(
@@ -2423,18 +2428,18 @@ pub(crate) fn a_refusal_is_answered_beside_a_live_connection() -> Result<(), Str
         let sim = Sim::new().map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, peer) in [
-            (left.records(), right.peer_id()),
-            (right.records(), left.peer_id()),
+        for (store, key) in [
+            (left.records(), right.identity.public_key()),
+            (right.records(), left.identity.public_key()),
         ] {
             store
-                .record_pairing(&peer, NOW)
+                .record_pairing(key, NOW)
                 .map_err(|error| error.to_string())?;
         }
         // No beacon: the record's address is the whole path, so the pair is connected before
         // anything is withdrawn.
         left.records()
-            .record_address(&right.peer_id(), right.addr(), NOW)
+            .record_address(&right.fingerprint(), right.addr(), NOW)
             .map_err(|error| error.to_string())?;
         let right_manager = Arc::new(
             Connections::new(
@@ -2472,7 +2477,7 @@ pub(crate) fn a_refusal_is_answered_beside_a_live_connection() -> Result<(), Str
         // A person withdraws trust; no keeper runs, so the connection stays live.
         left.rights()
             .map_err(|error| error.to_string())?
-            .withdraw_trust(&right.peer_id(), super::rights::person("egor")?, NOW)
+            .withdraw_trust(&right.fingerprint(), super::rights::person("egor")?, NOW)
             .map_err(|error| error.to_string())?;
         let answer = within(
             &sim,
@@ -2488,7 +2493,7 @@ pub(crate) fn a_refusal_is_answered_beside_a_live_connection() -> Result<(), Str
                 ));
             }
         }
-        if manager.live(&right.peer_id()).is_none() {
+        if manager.live(&right.fingerprint()).is_none() {
             return Err("the refusal took the pair's live connection with it".to_owned());
         }
         accept.abort();
@@ -2540,7 +2545,7 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
         // The payloads come from the peer and are signed by it; the peer registers nothing, so
         // every dial the keeper makes ends with the tunnel's refusal and the episode is spent.
         left.records()
-            .record_pairing(&peer.peer_id(), NOW)
+            .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let left_presence = Arc::new(keep_findable(&sim, &beacon, &left).await?);
         let manager = Arc::new(
@@ -2567,7 +2572,8 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
         // tunnel stage gives each dial its own budget, so six of them take several minutes.
         let spent = within(&sim, Duration::from_secs(900), async {
             loop {
-                if let Recovery::Exhausted { until, dials, .. } = manager.recovery(&peer.peer_id())
+                if let Recovery::Exhausted { until, dials, .. } =
+                    manager.recovery(&peer.fingerprint())
                 {
                     return (until, dials);
                 }
@@ -2594,7 +2600,7 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
             was.saturating_duration_since(sim.clock().now()),
             async {
                 loop {
-                    if let Recovery::Dialling { .. } = manager.recovery(&peer.peer_id()) {
+                    if let Recovery::Dialling { .. } = manager.recovery(&peer.fingerprint()) {
                         return Ok::<(), String>(());
                     }
                     sim.clock().advance(Duration::from_millis(100)).await;
@@ -2616,7 +2622,7 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
                     until,
                     dials: still,
                     ..
-                } = manager.recovery(&peer.peer_id())
+                } = manager.recovery(&peer.fingerprint())
                     && until != was
                 {
                     return (until, still);
@@ -2665,12 +2671,12 @@ pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String>
         let peer = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
         // The peer is paired and listens, and it registers nothing: the beacon has no address for
         // it, so only a candidate list can tell this machine where it is.
-        for (store, id) in [
-            (left.records(), peer.peer_id()),
-            (peer.records(), left.peer_id()),
+        for (store, key) in [
+            (left.records(), peer.identity.public_key()),
+            (peer.records(), left.identity.public_key()),
         ] {
             store
-                .record_pairing(&id, NOW)
+                .record_pairing(key, NOW)
                 .map_err(|error| error.to_string())?;
         }
         // The peer registers once so its network makes the mapping this case dials, and then its
@@ -2728,7 +2734,7 @@ pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String>
                             ..
                         }),
                     ..
-                } = manager.recovery(&peer.peer_id())
+                } = manager.recovery(&peer.fingerprint())
                 {
                     return Ok::<(), String>(());
                 }
@@ -2748,7 +2754,7 @@ pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String>
         .await?;
         let connection = within(&sim, Duration::from_secs(30), async {
             loop {
-                if let Some(connection) = manager.live(&peer.peer_id()) {
+                if let Some(connection) = manager.live(&peer.fingerprint()) {
                     return Ok::<Connection, String>(connection);
                 }
                 tokio::task::yield_now().await;
@@ -2758,8 +2764,8 @@ pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String>
         .map_err(|late| {
             format!(
                 "{late}: the pair reads `{}` and the peer's own state is `{}`",
-                manager.recovery(&peer.peer_id()),
-                peer_manager.recovery(&left.peer_id())
+                manager.recovery(&peer.fingerprint()),
+                peer_manager.recovery(&left.fingerprint())
             )
         })??;
         if connection.remote_address() != reachable {
@@ -2790,12 +2796,12 @@ pub(crate) fn it_offers_the_address_the_beacon_observed() -> Result<(), String> 
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let left = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, peer) in [
-            (left.records(), right.peer_id()),
-            (right.records(), left.peer_id()),
+        for (store, key) in [
+            (left.records(), right.identity.public_key()),
+            (right.records(), left.identity.public_key()),
         ] {
             store
-                .record_pairing(&peer, NOW)
+                .record_pairing(key, NOW)
                 .map_err(|error| error.to_string())?;
         }
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
@@ -2882,7 +2888,7 @@ pub(crate) fn it_offers_the_address_the_beacon_observed() -> Result<(), String> 
                 connection.remote_address()
             ));
         }
-        if accepting.live(&right.peer_id()).is_none() {
+        if accepting.live(&right.fingerprint()).is_none() {
             return Err("the left did not adopt the connection the right dialled".to_owned());
         }
         accepting_loop.abort();
@@ -2907,7 +2913,7 @@ async fn forget_registration(
                 .expect("the beacon registry is not poisoned")
                 .snapshot()
                 .iter()
-                .any(|(id, _)| *id == machine.peer_id());
+                .any(|(id, _)| *id == machine.fingerprint());
             if !held {
                 return Ok::<(), String>(());
             }
