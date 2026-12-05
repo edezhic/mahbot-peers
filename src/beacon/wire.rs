@@ -8,6 +8,11 @@
 //!
 //! The server's state machine and the client's request loop both speak these types,
 //! so the wire has one definition.
+//!
+//! One kind is not one frame on one stream: a tunnel request is answered with a
+//! frame, and the same stream then carries opaque bytes in both directions. Its
+//! answer is read with [`Frame::read_open`], which does not require the stream to
+//! end after the frame, and written with [`write_open`], which does not finish it.
 
 // The server half of the wire set is used by the beacon crate through `internals`; a
 // default build has the client half only.
@@ -26,7 +31,11 @@ use crate::identity::{Fingerprint, PEER_ID_LEN, PeerId, SIGNATURE_LEN};
 /// still completes the handshake and is then named in a refusal — "the beacon
 /// speaks 2, this client speaks 1" — instead of failing TLS with a generic
 /// transport error.
-pub const PROTOCOL_VERSION: u8 = 1;
+///
+/// Version 2 added the tunnel: a pair that cannot meet directly asks the beacon to
+/// carry their already-encrypted bytes between them. Nothing has been deployed, so
+/// no version-1 beacon has to be spoken to.
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// The largest frame this protocol reads or writes, header included. A peer that
 /// announces more is refused before a byte of its body is buffered.
@@ -34,6 +43,19 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024;
 
 /// `[version][kind][body_len u32 big-endian]`.
 const HEADER_BYTES: usize = 6;
+
+/// The QUIC application error a tunnel's stream is reset with when the beacon's byte
+/// limit for that tunnel is reached. It is one of only two things the beacon says inside a
+/// tunnel: everything else it carries is the pair's own.
+pub const TUNNEL_LIMIT_CODE: u32 = 1;
+
+/// The QUIC application error a tunnel's stream is reset with when the *other* machine's
+/// connection ended — the pair's own end, not the beacon's.
+///
+/// Without it the surviving side could not tell the two apart: the beacon dropping a stream is
+/// what a beacon going away looks like too, and a pair that ended its own connection would be
+/// reported as a beacon failure.
+pub const TUNNEL_PEER_GONE_CODE: u32 = 2;
 
 /// The kind byte of every message in the closed set. Requests, answers and
 /// server-initiated pushes occupy separate ranges, so a message sent the wrong
@@ -43,12 +65,14 @@ mod kind {
     pub const LOOKUP: u8 = 0x02;
     pub const OBSERVED_ADDRESS: u8 = 0x03;
     pub const INTRODUCE: u8 = 0x04;
+    pub const TUNNEL: u8 = 0x05;
 
     pub const REGISTERED: u8 = 0x81;
     pub const ADDRESS: u8 = 0x82;
     pub const OBSERVED: u8 = 0x83;
     pub const DELIVERED: u8 = 0x84;
     pub const UNKNOWN_PEER: u8 = 0x85;
+    pub const TUNNELED: u8 = 0x86;
     pub const REFUSED: u8 = 0x8F;
 
     pub const INTRODUCTION: u8 = 0xC1;
@@ -121,8 +145,28 @@ impl Frame {
     ///
     /// The length is checked before the body is read, so an oversized frame costs
     /// a header and no buffer; a second frame on the same stream is refused, which
-    /// is what makes the message set closed rather than merely enumerated.
+    /// is what makes the message set closed rather than merely enumerated. One kind
+    /// is the exception and continues after its frame: the tunnel request, whose
+    /// stream carries the pair's bytes once the beacon has paired it.
     pub async fn read(recv: &mut RecvStream) -> Result<Self, BeaconError> {
+        let frame = Self::read_open(recv).await?;
+        if frame.kind() != kind::TUNNEL {
+            let mut trailing = [0u8; 1];
+            match recv.read(&mut trailing).await {
+                Ok(None | Some(0)) => {}
+                Err(error) => return Err(trailing_error(&error)),
+                _ => return Err(BeaconError::Malformed),
+            }
+        }
+        Ok(frame)
+    }
+
+    /// Read exactly one frame from a stream that carries something after it.
+    ///
+    /// This is the tunnel's answer: the frame says the pair is paired, and the same
+    /// stream then carries the pair's bytes in both directions, so the end of the
+    /// frame is not the end of the stream.
+    pub async fn read_open(recv: &mut RecvStream) -> Result<Self, BeaconError> {
         let mut header = [0u8; HEADER_BYTES];
         recv.read_exact(&mut header)
             .await
@@ -139,12 +183,6 @@ impl Frame {
         recv.read_exact(&mut bytes[HEADER_BYTES..])
             .await
             .map_err(|error| read_error(&error))?;
-        let mut trailing = [0u8; 1];
-        match recv.read(&mut trailing).await {
-            Ok(None | Some(0)) => {}
-            Err(error) => return Err(trailing_error(&error)),
-            _ => return Err(BeaconError::Malformed),
-        }
         Self::parse(&bytes)
     }
 
@@ -202,6 +240,14 @@ pub async fn write(send: &mut SendStream, bytes: &[u8]) -> Result<(), BeaconErro
     send.finish().map_err(|_| BeaconError::Unavailable)
 }
 
+/// Write one frame and leave the stream open for what follows it: the tunnel's
+/// answer, after which the same stream carries the pair's bytes.
+pub async fn write_open(send: &mut SendStream, bytes: &[u8]) -> Result<(), BeaconError> {
+    send.write_all(bytes)
+        .await
+        .map_err(|_| BeaconError::Unavailable)
+}
+
 /// One request, from a client to the beacon.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Request {
@@ -219,6 +265,18 @@ pub enum Request {
         /// The sender's ed25519 signature: 64 bytes.
         signature: [u8; 64],
         payload: Vec<u8>,
+    },
+    /// Ask the beacon to carry this machine's bytes to and from `to` until the
+    /// stream ends.
+    ///
+    /// `signature` is this machine's consent, over both ids: the beacon pairs two
+    /// machines only when each has signed a request naming the other, and verifies
+    /// both signatures before it carries a byte. The pair is live for as long as
+    /// the stream is; nothing is stored.
+    Tunnel {
+        to: PeerId,
+        /// The sender's ed25519 signature over both ids: 64 bytes.
+        signature: [u8; 64],
     },
 }
 
@@ -245,6 +303,12 @@ impl Request {
                 );
                 body.extend_from_slice(payload);
                 (kind::INTRODUCE, body)
+            }
+            Self::Tunnel { to, signature } => {
+                let mut body = Vec::with_capacity(PEER_ID_LEN + SIGNATURE_LEN);
+                body.extend_from_slice(to.key_bytes());
+                body.extend_from_slice(signature);
+                (kind::TUNNEL, body)
             }
         };
         Frame::new(PROTOCOL_VERSION, kind, body).encode()
@@ -277,6 +341,12 @@ impl Request {
                     signature,
                     payload,
                 }
+            }
+            kind::TUNNEL => {
+                let to = body.peer_id()?;
+                let signature = body.signature()?;
+                body.finish()?;
+                Self::Tunnel { to, signature }
             }
             other => return Err(BeaconError::UnknownMessage(other)),
         };
@@ -318,6 +388,9 @@ pub enum Response {
     /// bound. Either way nothing was stored. This is the beacon's one answer about a delivery,
     /// and it is not a statement about the peer.
     UnknownPeer(PeerId),
+    /// The peer asked for this machine too: the rest of this stream is the tunnel, in
+    /// both directions, until either side ends it.
+    Tunneled,
     /// The request was not understood. See [`Refusal`].
     Refused(Refusal),
 }
@@ -331,6 +404,7 @@ impl Response {
             Self::Observed(_) => "Observed",
             Self::Delivered => "Delivered",
             Self::UnknownPeer(_) => "UnknownPeer",
+            Self::Tunneled => "Tunneled",
             Self::Refused(_) => "Refused",
         }
     }
@@ -347,6 +421,7 @@ impl Response {
             Self::Observed(address) => (kind::OBSERVED, encode_address(*address)),
             Self::Delivered => (kind::DELIVERED, Vec::new()),
             Self::UnknownPeer(id) => (kind::UNKNOWN_PEER, id.key_bytes().to_vec()),
+            Self::Tunneled => (kind::TUNNELED, Vec::new()),
             Self::Refused(refusal) => (kind::REFUSED, vec![refusal.code()]),
         };
         Frame::new(PROTOCOL_VERSION, kind, body).encode()
@@ -381,6 +456,10 @@ impl Response {
                 let id = body.peer_id()?;
                 body.finish()?;
                 Self::UnknownPeer(id)
+            }
+            kind::TUNNELED => {
+                body.finish()?;
+                Self::Tunneled
             }
             kind::REFUSED => {
                 let refusal = Refusal::decode(body.u8()?)?;
@@ -464,6 +543,18 @@ pub enum Refusal {
     /// The exchange did not complete within the beacon's bound: a peer opened a
     /// stream and did not finish its frame in time.
     Slow,
+    /// The peer named in a tunnel request is not asking for this machine at this
+    /// moment: the beacon holds a request only while both sides want the pair.
+    TunnelNotAsked,
+    /// The beacon is carrying as many tunnels as it allows, or holding as many
+    /// requests as it will.
+    TunnelFull,
+    /// The beacon already carries a tunnel for this pair: a second request for it has
+    /// nothing to pair with.
+    TunnelCarried,
+    /// A tunnel request's signature is not the caller's consent for the peer it
+    /// names.
+    TunnelSignature,
 }
 
 impl Refusal {
@@ -474,6 +565,10 @@ impl Refusal {
             Self::Malformed => 3,
             Self::PayloadTooLarge => 4,
             Self::Slow => 5,
+            Self::TunnelNotAsked => 6,
+            Self::TunnelFull => 7,
+            Self::TunnelSignature => 8,
+            Self::TunnelCarried => 9,
         }
     }
 
@@ -484,6 +579,10 @@ impl Refusal {
             3 => Ok(Self::Malformed),
             4 => Ok(Self::PayloadTooLarge),
             5 => Ok(Self::Slow),
+            6 => Ok(Self::TunnelNotAsked),
+            7 => Ok(Self::TunnelFull),
+            8 => Ok(Self::TunnelSignature),
+            9 => Ok(Self::TunnelCarried),
             other => Err(BeaconError::UnknownMessage(other)),
         }
     }

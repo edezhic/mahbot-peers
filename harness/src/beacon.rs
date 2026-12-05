@@ -6,8 +6,10 @@
 //! restart it, and a stopped one answers nothing — the "beacon is down" case is
 //! expressible without a network.
 //!
-//! The server's whole memory is exposed as a [`Registry`] so a case can assert
-//! what the beacon does *not* hold: there is no mailbox and no payload in it.
+//! The server's whole memory is exposed as a [`Registry`] so a case can assert what
+//! the beacon does *not* hold: there is no mailbox and no payload in it, and the
+//! tunnel requests and carried tunnels it does hold name a pair and a connection
+//! and never a byte.
 
 use std::io;
 use std::net::SocketAddr;
@@ -83,6 +85,9 @@ pub struct TestBeacon {
     clock: MockClock,
     runtime: Arc<dyn quinn::Runtime>,
     max_connections: usize,
+    /// What the server paces and bounds one tunnel's direction by, when a case moves it to
+    /// prove the pacing or the limit cheaply: bytes per second, then bytes in one direction.
+    tunnel: Option<(u64, u64)>,
     endpoint: Mutex<Option<Endpoint>>,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     registry: Mutex<Option<Arc<Mutex<Registry>>>>,
@@ -94,8 +99,19 @@ impl TestBeacon {
         Self::start_with_limit(sim, DEFAULT_MAX_CONNECTIONS)
     }
 
+    /// Start a beacon that paces each tunnel at `rate` bytes per second per direction and
+    /// ends it after `quota` bytes in one direction. A case moves both so the pacing and the
+    /// limit are provable without moving a gigabyte.
+    pub fn start_with_tunnel(sim: &Sim, rate: u64, quota: u64) -> io::Result<Self> {
+        Self::build(sim, DEFAULT_MAX_CONNECTIONS, Some((rate, quota)))
+    }
+
     /// Start a beacon that serves at most `max` connections at once.
     pub fn start_with_limit(sim: &Sim, max: usize) -> io::Result<Self> {
+        Self::build(sim, max, None)
+    }
+
+    fn build(sim: &Sim, max: usize, tunnel: Option<(u64, u64)>) -> io::Result<Self> {
         let beacon = Self {
             identity: crate::root::detached_identity()?,
             socket: sim.link().attach_next(),
@@ -103,6 +119,7 @@ impl TestBeacon {
             clock: sim.clock().clone(),
             runtime: sim.clock().runtime(),
             max_connections: max,
+            tunnel,
             endpoint: Mutex::new(None),
             task: Mutex::new(None),
             registry: Mutex::new(None),
@@ -166,7 +183,7 @@ impl TestBeacon {
             },
         ) {
             Action::Deliver { connection, .. } => Some(connection.0),
-            Action::Reply(_) => None,
+            Action::Reply(_) | Action::Pair { .. } | Action::Wait { .. } => None,
         }
     }
 
@@ -240,6 +257,10 @@ impl TestBeacon {
             Arc::clone(&registry),
         )
         .with_max_connections(self.max_connections);
+        let server = match self.tunnel {
+            Some((rate, quota)) => server.with_tunnel_rate(rate).with_tunnel_quota(quota),
+            None => server,
+        };
         *self.endpoint() = Some(endpoint);
         *self.task() = Some(tokio::spawn(server.run()));
         *self

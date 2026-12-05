@@ -80,6 +80,7 @@ mod tools;
 mod transfers;
 mod transport;
 mod traverse;
+mod tunnel;
 
 /// Every recorded case, in both runs, and the capability each speaks for.
 #[must_use]
@@ -484,9 +485,9 @@ const WITNESSES: &[Witness] = &[
         seam_rig::startup_prunes_expired_attempts
     ),
     witness!(
-        slow: "a_disproved_pair_stops",
-        ["library.peer.seam.disproved"],
-        seam_rig::a_disproved_pair_stops
+        slow: "a_disproved_pair_keeps_trying",
+        ["library.peer.seam.wrong_key_keeps_trying"],
+        seam_rig::a_disproved_pair_keeps_trying
     ),
     witness!(
         "a_cadence_fault_does_not_stop_another_peer",
@@ -577,6 +578,56 @@ const WITNESSES: &[Witness] = &[
         "version_mismatch_is_explicit",
         ["library.beacon.wire_version"],
         beacon::version_mismatch_is_explicit
+    ),
+    witness!(
+        "wire_tunnel",
+        ["library.beacon.wire_tunnel"],
+        beacon::wire_tunnel
+    ),
+    witness!(
+        "tunnel_pairing",
+        ["library.beacon.tunnel_pairing"],
+        beacon::tunnel_pairing
+    ),
+    witness!(
+        "tunnel_consent",
+        ["library.beacon.tunnel_consent"],
+        beacon::tunnel_consent
+    ),
+    witness!(
+        "tunnel_capacity",
+        ["library.beacon.tunnel_capacity"],
+        beacon::tunnel_capacity
+    ),
+    witness!(
+        "tunnel_self_pair",
+        ["library.beacon.tunnel_self_pair"],
+        beacon::tunnel_self_pair
+    ),
+    witness!(
+        "tunnel_pending_cap",
+        ["library.beacon.tunnel_pending"],
+        beacon::tunnel_pending_cap
+    ),
+    witness!(
+        "tunnel_limits",
+        ["library.beacon.tunnel_limits"],
+        beacon::tunnel_limits
+    ),
+    witness!(
+        "tunnel_carried",
+        ["library.beacon.tunnel_carried"],
+        beacon::tunnel_carried
+    ),
+    witness!(
+        "tunnel_abandoned",
+        ["library.beacon.tunnel_abandoned"],
+        beacon::tunnel_abandoned
+    ),
+    witness!(
+        "tunnel_nothing_stored",
+        ["library.beacon.tunnel_nothing_stored"],
+        beacon::tunnel_nothing_stored
     ),
     witness!(
         "impostor_beacon_gives_no_answers",
@@ -2886,9 +2937,9 @@ const WITNESSES: &[Witness] = &[
         traverse::the_hairpin_row
     ),
     witness!(
-        "without_a_hairpin_the_pair_does_not_connect",
+        "without_a_hairpin_the_pair_connects_through_the_beacon",
         ["library.peer.traverse.hairpin"],
-        traverse::without_a_hairpin_the_pair_does_not_connect
+        traverse::without_a_hairpin_the_pair_connects_through_the_beacon
     ),
     witness!(
         "double_translation_connects",
@@ -2896,9 +2947,12 @@ const WITNESSES: &[Witness] = &[
         traverse::double_translation_connects
     ),
     witness!(
-        "udp_blocked_towards_the_peer_is_no_direct_path",
-        ["library.peer.traverse.udp_blocked_peer"],
-        traverse::udp_blocked_towards_the_peer_is_no_direct_path
+        "udp_blocked_towards_the_peer_connects_through_the_beacon",
+        [
+            "library.peer.traverse.udp_blocked_peer",
+            "library.peer.tunnel.fallback"
+        ],
+        traverse::udp_blocked_towards_the_peer_connects_through_the_beacon
     ),
     witness!(
         "udp_blocked_entirely_names_the_beacon",
@@ -2984,6 +3038,86 @@ const WITNESSES: &[Witness] = &[
         "a_refusal_is_answered_beside_a_live_connection",
         ["library.peer.traverse.refusal_beside_a_connection"],
         traverse::a_refusal_is_answered_beside_a_live_connection
+    ),
+    witness!(
+        "never_when_direct",
+        ["library.peer.tunnel.never_when_direct"],
+        tunnel::never_when_direct
+    ),
+    witness!(
+        "carries_everything",
+        ["library.peer.tunnel.carries_everything"],
+        tunnel::carries_everything
+    ),
+    witness!(
+        "teaches_no_address",
+        ["library.peer.tunnel.teaches_no_address"],
+        tunnel::teaches_no_address
+    ),
+    witness!(
+        "tunnel_teardown",
+        ["library.peer.tunnel.teardown"],
+        tunnel::tunnel_teardown
+    ),
+    witness!(
+        "direct_wins",
+        ["library.peer.tunnel.direct_wins"],
+        tunnel::direct_wins
+    ),
+    witness!(
+        "a_floor_holds_over_the_tunnel",
+        ["library.peer.tunnel.floor"],
+        tunnel::a_floor_holds_over_the_tunnel
+    ),
+    witness!(
+        "a_refusal_is_named",
+        ["library.peer.tunnel.reasons"],
+        tunnel::a_refusal_is_named
+    ),
+    witness!(
+        "asks_apart",
+        ["library.peer.tunnel.asks_apart"],
+        tunnel::asks_apart
+    ),
+    witness!(
+        "a_stalled_transfer_over_the_tunnel_is_abandoned",
+        ["library.peer.tunnel.stalled_transfer"],
+        transfers::a_stalled_transfer_over_the_tunnel_is_abandoned
+    ),
+    witness!(
+        "a_withdrawal_is_not_bypassed",
+        ["library.peer.tunnel.withdrawal"],
+        tunnel::a_withdrawal_is_not_bypassed
+    ),
+    witness!(
+        "state_names_the_beacon",
+        ["library.peer.tunnel.state_names_the_beacon"],
+        tunnel::state_names_the_beacon
+    ),
+    witness!(
+        "a_close_is_not_blamed",
+        ["library.peer.tunnel.close_is_not_blamed"],
+        tunnel::a_close_is_not_blamed
+    ),
+    witness!(
+        "beacon_gone",
+        ["library.peer.tunnel.beacon_gone"],
+        tunnel::beacon_gone
+    ),
+    witness!(
+        "no_beacon",
+        ["library.peer.tunnel.no_beacon"],
+        tunnel::no_beacon
+    ),
+    witness!(
+        "limit_is_named",
+        ["library.peer.tunnel.limit_is_named"],
+        tunnel::limit_is_named
+    ),
+    witness!(
+        "a_mispaired_tunnel_proves_the_wrong_key",
+        ["library.peer.tunnel.wrong_peer"],
+        tunnel::a_mispaired_tunnel_proves_the_wrong_key
     ),
     witness!(
         slow: "an_empty_connection_is_paced",

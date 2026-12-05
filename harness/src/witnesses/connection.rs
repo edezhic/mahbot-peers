@@ -8,13 +8,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mahbot_peers::identity::PeerId;
+use mahbot_peers::internals::beacon::Beacon;
 use mahbot_peers::internals::net::TransportError;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
     ADDRESS_FRESH, ActionError, ActionId, ActionKind, ConnectFailure, Connections, KEEPER_SETTLE,
     Moment, NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP,
     RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Started,
-    StopCause, TRUST_POLL, Timestamp, VANISH_BOUND, Vanish,
+    StopCause, TRUST_POLL, Timestamp, TunnelReason, VANISH_BOUND, Vanish,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
@@ -56,6 +57,23 @@ impl Managed {
         )
     }
 
+    /// The same manager with no beacon of its own and no presence: nothing carries the punch and
+    /// the tunnel stage never runs, so the direct answer stands. A manager given a presence has a
+    /// beacon with it, which is why this one is given neither.
+    pub(super) fn start_without_beacon(
+        sim: &Sim,
+        machine: &Machine,
+        store: &RecordStore,
+    ) -> Result<Self, String> {
+        Self::build(
+            sim.clock().runtime(),
+            crate::messages::manager_moment(sim),
+            None,
+            machine,
+            store,
+        )
+    }
+
     /// The same manager over a runtime the caller names: a case that has to make the manager's
     /// own reader unable to run hands in a runtime that drops the tasks spawned through it.
     pub(super) fn start_over(
@@ -65,18 +83,33 @@ impl Managed {
         machine: &Machine,
         store: &RecordStore,
     ) -> Result<Self, String> {
+        Self::build(
+            runtime,
+            moment,
+            Some(beacon.client(machine)?),
+            machine,
+            store,
+        )
+    }
+
+    fn build(
+        runtime: Arc<dyn quinn::Runtime>,
+        moment: Arc<dyn Moment>,
+        beacon: Option<Beacon>,
+        machine: &Machine,
+        store: &RecordStore,
+    ) -> Result<Self, String> {
         let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
-        let connections = Arc::new(
-            Connections::new(
-                &machine.identity,
-                store.clone(),
-                moment,
-                Some(beacon.client(machine)?),
-                runtime,
-                &machine.transport,
-            )
-            .map_err(|error| error.to_string())?,
-        );
+        let connections = Connections::new(
+            &machine.identity,
+            store.clone(),
+            moment,
+            beacon,
+            runtime,
+            &machine.transport,
+        )
+        .map_err(|error| error.to_string())?;
+        let connections = Arc::new(connections);
         // The same rights the seam attaches, so a claim for a paired peer issues the default
         // here too: the rig's manager behaves like the product's.
         mahbot_peers::internals::peer::connect::attach_rights(
@@ -304,6 +337,12 @@ pub(crate) fn reconnect_falls_back_to_the_beacon() -> Result<(), String> {
     })
 }
 
+/// One call to the manager's `connect` makes one direct attempt, and — only when that attempt
+/// failed and a beacon is configured — one tunnel stage, and then no more: the tunnel stage is
+/// the last part of the same dial, so it still spends one dial of the recovery episode. After the
+/// remembered address and the tunnel both fail it reports the tunnel's refusal as itself, naming
+/// why the beacon would not carry the pair, and moves nothing afterwards — the retry belongs to
+/// the keeper and the pair's policy, not to the call.
 pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -330,10 +369,14 @@ pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
                 .connect(&managed.endpoint, &peer.fingerprint()),
         )
         .await?;
+        // The direct attempt tried the remembered address and the peer never asked for a
+        // tunnel, so the one dial ends with the tunnel's own refusal — a single dial, not a
+        // second attempt hidden behind the first.
         match failure {
-            Err(ConnectFailure::PeerUnknown { cause, .. })
-                if cause.contains(&silent_addr.to_string()) && cause.contains("not registered") => {
-            }
+            Err(ConnectFailure::TunnelRefused {
+                reason: TunnelReason::NotAsked,
+                ..
+            }) => {}
             other => return Err(format!("the failure reads {other:?}")),
         }
         // The beacon session the dial opened is dropped and its close flushed;
@@ -346,7 +389,7 @@ pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
         let trace = sim.link().trace();
         if !trace[mark..].is_empty() {
             return Err(format!(
-                "the manager moved {} time(s) after both sources failed",
+                "the manager moved {} time(s) after the one dial ended",
                 trace[mark..].len()
             ));
         }
@@ -354,6 +397,14 @@ pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
     })
 }
 
+/// The failures a dial can meet are reported as themselves, each with its own words, and none as
+/// another.
+///
+/// A configured beacon adds the tunnel's own answer to the set: a peer whose direct addresses all
+/// failed and which is not asking for a tunnel is answered `Refusal::Tunnel`, where a machine with
+/// no beacon and no address answers `Nowhere` — configuration, not a network state. Both managers
+/// are built here: the one with the beacon proves the tunnel's refusal, and the one with neither
+/// beacon nor presence proves the direct answer the tunnel would otherwise hide.
 pub(crate) fn failures_are_distinct() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -374,6 +425,17 @@ pub(crate) fn failures_are_distinct() -> Result<(), String> {
         )
         .map_err(|error| error.to_string())?;
         let not_trusted = manager.connect(&endpoint, &stranger.fingerprint()).await;
+        // The same manager with no beacon and no presence: the tunnel stage never runs, and the
+        // direct answer stands.
+        let direct_manager = Connections::new(
+            &left.identity,
+            left_store.clone(),
+            crate::messages::manager_moment(&sim),
+            None,
+            sim.clock().runtime(),
+            &left.transport,
+        )
+        .map_err(|error| error.to_string())?;
 
         // The beacon is configured and does not answer.
         let unreachable_peer = sim.machine().map_err(io_error)?;
@@ -398,35 +460,27 @@ pub(crate) fn failures_are_distinct() -> Result<(), String> {
         )
         .await?;
 
-        // The beacon does not know the peer.
+        // The beacon does not know the peer. With a beacon the tunnel answers that the peer is
+        // not asking; with no beacon and no address there is nowhere to dial at all.
         let unknown_peer = sim.machine().map_err(io_error)?;
         left_store
             .record_pairing(&unknown_peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
-        let unknown = manager
-            .connect(&endpoint, &unknown_peer.fingerprint())
-            .await;
-
-        // The beacon knows the peer and gives its address, and no connection can be
-        // made to it: the peer's path answers nothing.
-        let pathless_peer = sim.machine().map_err(io_error)?;
-        let _pathless_presence = keep_findable(&sim, &beacon, &pathless_peer).await?;
-        left_store
-            .record_pairing(&pathless_peer.peer_id(), NOW)
-            .map_err(|error| error.to_string())?;
-        sim.link().silence(pathless_peer.addr());
-        let no_path = within(
+        let unknown_tunnel = within(
             &sim,
             Duration::from_secs(120),
-            manager.connect(&endpoint, &pathless_peer.fingerprint()),
+            manager.connect(&endpoint, &unknown_peer.fingerprint()),
         )
         .await?;
+        let unknown_direct = direct_manager
+            .connect(&endpoint, &unknown_peer.fingerprint())
+            .await;
 
         let reported = [
             ("not trusted", &not_trusted, "not trusted"),
             ("beacon unreachable", &unreachable, "could not reach"),
-            ("peer unknown", &unknown, "the beacon does not know"),
-            ("no direct path", &no_path, "no direct path"),
+            ("tunnel refused", &unknown_tunnel, "did not come up"),
+            ("nowhere to dial", &unknown_direct, "no beacon"),
         ];
         for (what, failure, expected) in reported {
             let Err(error) = failure else {
@@ -439,8 +493,14 @@ pub(crate) fn failures_are_distinct() -> Result<(), String> {
         let variants = [
             matches!(not_trusted, Err(ConnectFailure::NotTrusted { .. })),
             matches!(unreachable, Err(ConnectFailure::BeaconUnreachable { .. })),
-            matches!(unknown, Err(ConnectFailure::PeerUnknown { .. })),
-            matches!(no_path, Err(ConnectFailure::NoDirectPath { .. })),
+            matches!(
+                unknown_tunnel,
+                Err(ConnectFailure::TunnelRefused {
+                    reason: TunnelReason::NotAsked,
+                    ..
+                })
+            ),
+            matches!(unknown_direct, Err(ConnectFailure::Nowhere { .. })),
         ];
         if variants.iter().any(|found| !found) {
             return Err("a failure was reported as another".to_owned());
@@ -704,10 +764,11 @@ pub(crate) fn one_connection_per_pair() -> Result<(), String> {
 pub(crate) fn same_starter_tie_break_keeps_one() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
-        let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
-        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        // The tie-break is a direct-path rule, so neither manager carries a beacon: a dial that
+        // failed would answer the direct fact rather than spend the tunnel's stage.
+        let managed_right = Managed::start_without_beacon(&sim, &right, &right_store)?;
+        let managed_left = Managed::start_without_beacon(&sim, &left, &left_store)?;
         let right_fingerprint = right.fingerprint();
         // Both connections are started by the same machine: the exporter rule, not
         // the fingerprint rule, decides, and both sides compute the same value.
@@ -722,8 +783,22 @@ pub(crate) fn same_starter_tie_break_keeps_one() -> Result<(), String> {
             )
         })
         .await?;
-        first.map_err(|error| error.to_string())?;
-        second.map_err(|error| error.to_string())?;
+        // The two dials race the tie-break: one may answer the direct failure while the other's
+        // connection is still being adopted. The pair's one connection is what the case is about,
+        // so a failed answer is followed by the live connection the tie-break kept.
+        if first.is_err() || second.is_err() {
+            within(&sim, Duration::from_secs(60), async {
+                loop {
+                    if managed_left.connections.live(&right.peer_id()).is_some()
+                        && managed_right.connections.live(&left.peer_id()).is_some()
+                    {
+                        return Ok::<(), String>(());
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await??;
+        }
         let left_live = managed_left
             .connections
             .live(&right.peer_id())
@@ -2029,14 +2104,19 @@ async fn wait_exhausted(
 /// keeps its own name in the state, the pause before each next dial is the gap that dial
 /// earned, the episode is used up, and the pair is then tried once a re-check — bounded, paced
 /// and readable the whole time.
+///
+/// The manager is built with no beacon of its own and no presence, so the tunnel stage never runs
+/// and the direct answer stands: the remembered address's own dial failure, with the missing
+/// beacon named beside it. A configured beacon would add the tunnel's refusal to that answer,
+/// which is its own case.
 pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        // The far side is paired but never runs: its address answers nothing, and the
-        // beacon has no registration for it either, so every dial ends with `PeerUnknown`.
+        // The far side is paired but never runs: its address answers nothing, and there is no
+        // beacon to ask, so every dial ends with the address's own failure and the missing
+        // beacon named beside it.
         let (left, right, left_store, _) = paired_machines(&sim)?;
-        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let managed_left = Managed::start_without_beacon(&sim, &left, &left_store)?;
         let keeper = spawn_keeper(&managed_left, &right);
         // The first dial fails and the state says which failure, in its own name, and
         // names the remembered address that did not answer.
@@ -2056,9 +2136,9 @@ pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
         if dial != 1 {
             return Err(format!("the first failed dial is numbered {dial}, not 1"));
         }
-        let ConnectFailure::PeerUnknown { peer, cause } = &failure else {
+        let ConnectFailure::BeaconUnreachable { peer, cause } = &failure else {
             return Err(format!(
-                "a failed dial is reported as `{failure}`, not peer unknown"
+                "a failed dial is reported as `{failure}`, not the beacon it could not ask"
             ));
         };
         if *peer != right.fingerprint() {
@@ -2127,7 +2207,7 @@ pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
                 "the episode was used up after {dials} dials, not {RECOVERY_DIALS}"
             ));
         }
-        if !matches!(last, ConnectFailure::PeerUnknown { .. }) {
+        if !matches!(last, ConnectFailure::BeaconUnreachable { .. }) {
             return Err(format!("the used-up episode names `{last}`"));
         }
         if keeper.is_finished() {
@@ -2221,7 +2301,8 @@ pub(crate) fn keeper_survives_a_failed_dial_while_the_pair_connects() -> Result<
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         // The left's remembered address for the right goes stale, and the beacon does
-        // not know the right, so the left's dial ends with `PeerUnknown`.
+        // not know the right, so the left's dial ends with the tunnel's refusal: the direct
+        // attempt at the stale address, then a beacon nobody is asking to pair through.
         right.rebind_next();
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -2881,16 +2962,16 @@ pub(crate) fn a_keeper_that_stops_is_not_a_retry() -> Result<(), String> {
 /// A second keeper for a pair already watched does not hand it a second episode.
 ///
 /// The state the case produces: the left's keeper is the only dialer and the peer is paired
-/// but never answers, so the episode is being spent on `PeerUnknown`. A caller starts a second
-/// keeper for the same pair — nothing in the crate forbids it — and the count must stay where
-/// it was: a keeper starting is a person's answer to whatever stopped the last one, so only
-/// the pair's *first* keeper starts the episode over, or an accept-and-drop peer could be
+/// but never answers, so the episode is being spent on the tunnel's refusal. A caller starts a
+/// second keeper for the same pair — nothing in the crate forbids it — and the count must stay
+/// where it was: a keeper starting is a person's answer to whatever stopped the last one, so
+/// only the pair's *first* keeper starts the episode over, or an accept-and-drop peer could be
 /// given a fresh episode by starting another keeper.
 pub(crate) fn a_second_keeper_does_not_restart_the_episode() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        // The far side is paired but never runs, so every dial ends with `PeerUnknown`.
+        // The far side is paired but never runs, so every dial ends with the tunnel's refusal.
         let (left, right, left_store, _) = paired_machines(&sim)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let first = spawn_keeper(&managed_left, &right);
@@ -2976,19 +3057,19 @@ pub(crate) fn a_second_keeper_does_not_restart_the_episode() -> Result<(), Strin
 /// nothing on a pair no keeper runs for.
 ///
 /// The state the case produces: the left's keeper is the only dialer and its remembered
-/// address for the right is stale, so the left uses its whole episode up on `PeerUnknown`.
-/// The right then dials in — its own remembered address for the left is still good — and the
-/// left must keep the count at the cap: an authenticated inbound connection is not a reason
-/// to speed the pair up again, or a peer that accepts and drops and also dials in would
-/// escape the bound. The right's own one-shot `Connections::connect` runs no keeper, so once
-/// its connection is gone it reads `Unwatched`: no retry was promised, and none is shown.
+/// address for the right is stale, so the left uses its whole episode up on the tunnel's
+/// refusal. The right then dials in — its own remembered address for the left is still
+/// good — and the left must keep the count at the cap: an authenticated inbound connection is
+/// not a reason to speed the pair up again, or a peer that accepts and drops and also dials in
+/// would escape the bound. The right's own one-shot `Connections::connect` runs no keeper, so
+/// once its connection is gone it reads `Unwatched`: no retry was promised, and none is shown.
 pub(crate) fn a_peer_dialling_in_does_not_restart_a_used_up_episode() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         // The left's remembered address for the right goes stale, and the beacon does not
-        // know the right, so every dial the left makes ends with `PeerUnknown`.
+        // know the right, so every dial the left makes ends with the tunnel's refusal.
         right.rebind_next();
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -3978,15 +4059,19 @@ async fn drive_until(
 /// [`RECOVERY_FIRST_GAP`] — 1, 2, 4, 8 and 16 seconds for the episode's dials — and a peer
 /// that comes back is then found again by the keeper's own re-check, with nobody dialling.
 ///
-/// The far side is paired and never runs: its remembered address answers nothing and the
-/// beacon holds no registration for it, so every dial meets `PeerUnknown` — the honest
-/// failure for a machine that is not there, not a silence.
+/// The far side is paired and never runs: its remembered address answers nothing and there is no
+/// beacon to ask, so every dial meets the address's own failure with the missing beacon named
+/// beside it — the honest failure for a machine that is not there, not a silence.
+///
+/// The manager is built with no beacon of its own and no presence, so the tunnel stage never runs
+/// and the direct answer stands. A configured beacon would add the tunnel's refusal, which is the
+/// subject of its own cases.
 pub(crate) fn the_recovery_state_is_readable() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
-        let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let managed_left = Managed::start_without_beacon(&sim, &left, &left_store)?;
         // No keeper has run for the pair, and the state says exactly that.
         let untouched = managed_left.connections.recovery(&right.peer_id());
         if untouched != Recovery::Unwatched {
@@ -4016,7 +4101,7 @@ pub(crate) fn the_recovery_state_is_readable() -> Result<(), String> {
                     dial,
                     last: Some(failure),
                 } => {
-                    if !matches!(failure, ConnectFailure::PeerUnknown { .. }) {
+                    if !matches!(failure, ConnectFailure::BeaconUnreachable { .. }) {
                         return Err(format!(
                             "a dial to a machine that never ran met `{failure}`"
                         ));
@@ -4098,9 +4183,9 @@ pub(crate) fn the_recovery_state_is_readable() -> Result<(), String> {
                 "the episode was used up after {dials} dials, not {RECOVERY_DIALS}"
             ));
         }
-        if !matches!(failure, ConnectFailure::PeerUnknown { .. }) {
+        if !matches!(failure, ConnectFailure::BeaconUnreachable { .. }) {
             return Err(format!(
-                "the used-up episode names `{failure}`, not the peer the beacon does not know"
+                "the used-up episode names `{failure}`, not the address and the missing beacon"
             ));
         }
         // The wait is the slow re-check, not the next gap of a run of dials: longer than every
@@ -5851,10 +5936,13 @@ async fn stall_wait(
     }
 }
 
-/// A pair whose remembered address answers with another machine's key, and whose beacon knows
-/// nothing, is answered `ConnectFailure::Disproved` naming the addresses — on the dial after the
-/// wrong key, and again after the store is reopened, because the fact is durable — and the record
-/// does not offer those addresses to a dial again.
+/// A pair whose remembered address answers with another machine's key is answered
+/// `ConnectFailure::WrongPeer` on that dial; the record then holds the address as disproved and
+/// does not offer it to a dial again. The dial after it, with no beacon configured, is `Nowhere` —
+/// configuration, not a network state — and a configured beacon adds the tunnel's refusal instead.
+///
+/// The fact is durable: a store reopened over the root and a manager of its own answer the same,
+/// and the disproved address answered exactly one handshake in all.
 pub(crate) fn nowhere_left_to_dial_is_its_own_answer() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -5878,7 +5966,7 @@ pub(crate) fn nowhere_left_to_dial_is_its_own_answer() -> Result<(), String> {
         impostor.trust(&left);
         let (closer, accepted) = closing_peer(&sim, &impostor, |_, _| Duration::from_secs(60))?;
         let left_store = left.records();
-        let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let managed = Managed::start_without_beacon(&sim, &left, &left_store)?;
         let asked = peer.fingerprint();
         // The dial that meets the wrong key answers it.
         let first = within(
@@ -5895,47 +5983,61 @@ pub(crate) fn nowhere_left_to_dial_is_its_own_answer() -> Result<(), String> {
                 ));
             }
         }
-        // The dial after it: every address this machine remembered was disproved and the beacon
-        // knows nothing, so the answer is this machine's own state and not the peer's.
+        // The dial after it: every address this machine remembered was disproved and there is no
+        // beacon to ask, so the answer is `Nowhere` — configuration, not a network state — and
+        // the record still holds the disproved address without offering it to a dial.
         let second = within(
             &sim,
             Duration::from_secs(120),
             managed.connections.connect(&managed.endpoint, &asked),
         )
         .await?;
-        let sentence = match &second {
-            Err(
-                failure @ ConnectFailure::Disproved {
-                    peer: named,
-                    addresses,
-                },
-            ) => {
-                if *named != asked {
-                    return Err(format!("the refusal names {named}, not the peer asked for"));
-                }
-                if addresses != &[impostor.addr()] {
-                    return Err(format!(
-                        "the refusal names {addresses:?}, not the address that proved another \
-                         machine's key"
-                    ));
-                }
-                failure.to_string()
-            }
+        match &second {
+            Err(ConnectFailure::Nowhere { .. }) => {}
             other => {
                 return Err(format!(
-                    "a pair with nowhere left to dial was answered {other:?}, not `Disproved`"
+                    "a pair with nowhere left to dial was answered {other:?}, not `Nowhere`"
                 ));
             }
-        };
-        // The sentence is this machine's problem and not the peer's, and it says what brings the
-        // pair back.
-        for needed in [
-            "this machine has nowhere left to dial",
-            "still paired",
-            "does not offer those addresses to a dial again",
-        ] {
-            if !sentence.contains(needed) {
-                return Err(format!("the refusal does not say {needed:?}: {sentence:?}"));
+        }
+        let record = left
+            .reopen_records()?
+            .get(&peer.peer_id())
+            .ok_or("the peer's record vanished")?;
+        if record.disproved() != [impostor.addr()] || !record.addresses().is_empty() {
+            return Err(format!(
+                "the record does not hold the address that proved another machine's key as \
+                 disproved and nothing to dial: {:?} / {:?}",
+                record.disproved(),
+                record.addresses()
+            ));
+        }
+        // A configured beacon adds the tunnel's answer, and the same record still offers the
+        // disproved address to nothing.
+        let with_beacon = Connections::new(
+            &left.identity,
+            left.records(),
+            crate::messages::manager_moment(&sim),
+            Some(beacon.client(&left)?),
+            sim.clock().runtime(),
+            &left.transport,
+        )
+        .map_err(|error| error.to_string())?;
+        let third = within(
+            &sim,
+            Duration::from_secs(120),
+            with_beacon.connect(&managed.endpoint, &asked),
+        )
+        .await?;
+        match third {
+            Err(ConnectFailure::TunnelRefused {
+                reason: TunnelReason::NotAsked,
+                ..
+            }) => {}
+            other => {
+                return Err(format!(
+                    "a configured beacon answered {other:?}, not the tunnel's refusal"
+                ));
             }
         }
         // The fact is durable: a store reopened over the root and a manager of its own answer the
@@ -5946,26 +6048,25 @@ pub(crate) fn nowhere_left_to_dial_is_its_own_answer() -> Result<(), String> {
                 &left.identity,
                 reopened,
                 crate::messages::manager_moment(&sim),
-                Some(beacon.client(&left)?),
+                None,
                 sim.clock().runtime(),
                 &left.transport,
             )
             .map_err(|error| error.to_string())?,
         );
         let endpoint = left.endpoint().map_err(|error| error.to_string())?;
-        let third = within(
+        let again = within(
             &sim,
             Duration::from_secs(120),
             manager.connect(&endpoint, &asked),
         )
         .await?;
-        match third {
-            Err(ConnectFailure::Disproved { addresses, .. })
-                if addresses == vec![impostor.addr()] => {}
+        match again {
+            Err(ConnectFailure::Nowhere { .. }) => {}
             other => {
                 return Err(format!(
                     "after the store was reopened the pair was answered {other:?}, not the same \
-                     disproved address"
+                     nowhere left to dial"
                 ));
             }
         }
@@ -5990,16 +6091,18 @@ pub(crate) fn nowhere_left_to_dial_is_its_own_answer() -> Result<(), String> {
 }
 
 /// A record that remembers an address which proved another machine's key *and* one that is still
-/// this machine's own answers `PeerUnknown`, naming the address it dialled — not `Disproved`,
-/// which would claim this machine has nowhere left to dial while it still has somewhere.
+/// this machine's own answers that the beacon could not be reached, naming the address it dialled
+/// — not a refusal claiming this machine has nowhere left to dial while it still has somewhere.
 ///
 /// The dial after the wrong key dials the address that is still this machine's, fails at it, and
 /// reports it; the disproved one is gone from the list a dial reads and the record does not offer
 /// it to a dial again.
+///
+/// The manager is built with no beacon of its own and no presence, so the tunnel stage never runs
+/// and the direct answer stands. A configured beacon would answer the tunnel's refusal instead.
 pub(crate) fn one_disproved_address_is_not_nowhere_to_dial() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let impostor = sim.machine().map_err(io_error)?;
@@ -6018,7 +6121,7 @@ pub(crate) fn one_disproved_address_is_not_nowhere_to_dial() -> Result<(), Strin
         left.trust(&impostor);
         impostor.trust(&left);
         let (closer, _accepted) = closing_peer(&sim, &impostor, |_, _| Duration::from_secs(60))?;
-        let managed = Managed::start(&sim, &beacon, &left, &store)?;
+        let managed = Managed::start_without_beacon(&sim, &left, &store)?;
         let asked = peer.fingerprint();
         let first = within(
             &sim,
@@ -6042,7 +6145,7 @@ pub(crate) fn one_disproved_address_is_not_nowhere_to_dial() -> Result<(), Strin
         )
         .await?;
         match &second {
-            Err(ConnectFailure::PeerUnknown { peer: named, cause }) => {
+            Err(ConnectFailure::BeaconUnreachable { peer: named, cause }) => {
                 if *named != asked {
                     return Err(format!("the refusal names {named}, not the peer asked for"));
                 }
@@ -6055,7 +6158,7 @@ pub(crate) fn one_disproved_address_is_not_nowhere_to_dial() -> Result<(), Strin
             other => {
                 return Err(format!(
                     "a record with one disproved and one live address was answered {other:?}, not \
-                     `PeerUnknown`: this machine still has somewhere to dial"
+                     the beacon it could not ask: this machine still has somewhere to dial"
                 ));
             }
         }
@@ -6695,9 +6798,14 @@ pub(crate) fn a_pair_nothing_asks_about_is_released() -> Result<(), String> {
         )
         .await?;
         match state {
+            // The fresh episode's first dial may still be in flight, or it may have completed and
+            // left the pair waiting. Either way it is dial 1, and its last refusal is the fresh
+            // one — the tunnel's or the direct path's — not the released run's.
+            Recovery::Dialling { dial: 1 } => {}
             Recovery::Waiting {
                 dial: 1,
-                last: Some(ConnectFailure::NoDirectPath { .. }),
+                last:
+                    Some(ConnectFailure::TunnelRefused { .. } | ConnectFailure::NoDirectPath { .. }),
                 ..
             } => {}
             other => {

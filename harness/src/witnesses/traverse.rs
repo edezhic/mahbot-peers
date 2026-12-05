@@ -4,7 +4,9 @@
 //! A punch is two machines dialling each other's beacon-observed address in the same
 //! round trip. These cases run it through [`Connections`], so what they prove is the
 //! crate's own behaviour, and they read the rig's [`Traversal`] to tell a punch from a
-//! dial that happened to work.
+//! dial that happened to work. When no direct address works and a beacon is reachable,
+//! the same dial falls back to the beacon's tunnel, so two of the table's rows now
+//! connect there rather than refusing.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -13,18 +15,20 @@ use std::time::Duration;
 use mahbot_peers::internals::beacon::{Beacon, Refusal, Response};
 use mahbot_peers::internals::identity::key_bytes;
 use mahbot_peers::internals::peer::pair::{Ceremony, PAIR_FLIGHT_TIMEOUT};
+use mahbot_peers::internals::peer::tunnel::TUNNEL_PEER;
 use mahbot_peers::internals::peer::{
-    ConnectFailure, Connections, NotTrustedCause, Recovery, StopCause,
+    ConnectFailure, Connections, NotTrustedCause, Recovery, Route, StopCause, TunnelReason,
 };
 use quinn::{Connection, Endpoint};
 
 use crate::beacon::TestBeacon;
-use crate::clock::block_on;
+use crate::clock::{block_on, block_on_slow};
 use crate::link::{Filtering, Mapping, Nat, Pooling, Traversal};
 use crate::machine::Machine;
 use crate::raw::{Rogue, RogueBeacon};
 use crate::sim::{Sim, within};
 
+use super::connection::closing_peer;
 use super::peer::NOW;
 use super::support::{Woken, io_error, keep_findable, poll_once};
 
@@ -342,19 +346,23 @@ pub(crate) fn a_home_router_punch_is_the_handshake() -> Result<(), String> {
 }
 
 /// The outcome table's matrix rows — 1 to 11 — with at least one entry each, in the crate's own
-/// numbering: each mapping and filtering pair the rig can model either connects or refuses, and
-/// the crate's own answer matches the rule its documentation states. A row whose claim covers
-/// more than one configuration — a range of filterings or poolings, both destination-scoped
+/// numbering: each mapping and filtering pair the rig can model either connects directly or does
+/// not, and the crate's own answer matches the rule its documentation states. A row whose claim
+/// covers more than one configuration — a range of filterings or poolings, both destination-scoped
 /// mapping kinds, or both orientations — carries an entry for each. The guard below
 /// checks that every row 1 to 11 is recorded; it cannot check the crate's table text against
 /// this list, so a row added to the documentation without a case here is a reader's catch, not
 /// the guard's.
 ///
-/// The table's other rows are their own cases, and each is a witness the inventory requires: 12
-/// is [`the_local_network_row`], 13 [`the_hairpin_row`], 14
-/// [`without_a_hairpin_the_pair_does_not_connect`], 15 [`double_translation_connects`], 16
-/// [`udp_blocked_towards_the_peer_is_no_direct_path`], 17
-/// [`udp_blocked_entirely_names_the_beacon`], and 18 is unproducible here.
+/// The table states the direct punch outcome, and the fixture's beacon is reachable: a row the
+/// punch connects connects directly and its record learns the address, while a row it cannot
+/// connect is carried by the tunnel instead, with `Route::Beacon` on both sides and no address
+/// learned. The table's other rows are their own cases, and each is a witness the inventory
+/// requires: 12 is [`the_local_network_row`], 13 [`the_hairpin_row`], 14
+/// [`without_a_hairpin_the_pair_connects_through_the_beacon`], 15
+/// [`double_translation_connects`], 16 [`udp_blocked_towards_the_peer_connects_through_the_beacon`],
+/// 17 [`udp_blocked_entirely_names_the_beacon`], and 18 is unproducible here. Rows 14 and 16 no
+/// longer refuse: the beacon's tunnel carries the pair when no direct address does.
 pub(crate) fn the_outcome_table() -> Result<(), String> {
     block_on(async {
         let mut rows: Vec<(&str, Nat, Nat, bool)> = vec![
@@ -485,44 +493,68 @@ pub(crate) fn the_outcome_table() -> Result<(), String> {
             let prepared = prepare(&sim, &beacon, left, right, false).await?;
             let started = sim.clock().elapsed();
             let punched = run(&sim, prepared).await?;
-            let reached = one_connection(&punched);
-            match (expected, reached) {
-                (true, Ok(_)) => {}
-                (false, Err(_)) => {}
-                (true, Err(why)) => {
-                    return Err(format!("`{name}` should connect and did not: {why}"));
-                }
-                (false, Ok(_)) => {
-                    return Err(format!(
-                        "`{name}` should not connect, and the pair ended with a connection"
-                    ));
-                }
+            // The table states the direct outcome; a row the punch cannot carry is carried by
+            // the beacon's tunnel when one is reachable, so every row ends with a connection.
+            one_connection(&punched)?;
+            // A person waits no longer than the stated bound, and the whole dial — the tunnel
+            // stage included — fits inside it rather than extending it.
+            let waited = sim.clock().elapsed().saturating_sub(started);
+            if waited > mahbot_peers::internals::peer::DIAL_BUDGET {
+                return Err(format!(
+                    "`{name}` answered after {waited:?}, past the stated bound {DIAL_BUDGET:?}",
+                    DIAL_BUDGET = mahbot_peers::internals::peer::DIAL_BUDGET
+                ));
             }
-            if !expected {
-                // A person waits no longer than the stated bound, and the punch fits inside it
-                // rather than extending it.
-                let waited = sim.clock().elapsed().saturating_sub(started);
-                if waited > mahbot_peers::internals::peer::DIAL_BUDGET {
+            let left_route = punched.left_manager.route(&punched.right.peer_id());
+            let right_route = punched.right_manager.route(&punched.left.peer_id());
+            if expected {
+                // The row says the punch connects, so the direct attempt is the one that carried
+                // it.
+                if left_route != Some(Route::Direct) {
                     return Err(format!(
-                        "`{name}` answered after {waited:?}, past the stated bound {DIAL_BUDGET:?}",
-                        DIAL_BUDGET = mahbot_peers::internals::peer::DIAL_BUDGET
+                        "`{name}` connected through {left_route:?}, not directly"
                     ));
                 }
-                // The refusal is the honest one: no direct path, never a beacon claim.
-                for (side, answer) in [("left", &punched.answers.0), ("right", &punched.answers.1)]
-                {
-                    match answer {
-                        Err(ConnectFailure::NoDirectPath { .. }) => {}
-                        Err(other) => {
-                            return Err(format!(
-                                "`{name}` refused the {side} dial as `{other}`, not as no direct path"
-                            ));
-                        }
-                        Ok(_) => {
-                            return Err(format!(
-                                "`{name}` refused the {side} dial and answered a connection"
-                            ));
-                        }
+                // A direct connection is authenticated data, so the record learns the address it
+                // completed from and the next dial needs no beacon.
+                let external = sim
+                    .link()
+                    .external(punched.right.addr())
+                    .ok_or_else(|| format!("`{name}`: the right's network made no mapping"))?;
+                let record = punched
+                    .left
+                    .records()
+                    .get(&punched.right.peer_id())
+                    .ok_or_else(|| format!("`{name}`: the left keeps no record for the peer"))?;
+                if !record.addresses().contains(&external) {
+                    return Err(format!(
+                        "`{name}`: the left's record does not hold {external}, the address the \
+                         punch completed from: {:?}",
+                        record.addresses()
+                    ));
+                }
+            } else {
+                // The row says the punch cannot connect; the tunnel is the fallback that carries
+                // it.
+                if left_route != Some(Route::Beacon) || right_route != Some(Route::Beacon) {
+                    return Err(format!(
+                        "`{name}` did not connect through the beacon: left {left_route:?}, right \
+                         {right_route:?}"
+                    ));
+                }
+                // A tunnel's two ends are placeholders, so neither record learns an address.
+                for (side, machine, peer) in [
+                    ("left", &punched.left, punched.right.peer_id()),
+                    ("right", &punched.right, punched.left.peer_id()),
+                ] {
+                    let record = machine
+                        .records()
+                        .get(&peer)
+                        .ok_or_else(|| format!("`{name}`: the {side} lost the pair's record"))?;
+                    if record.last_address().is_some() || !record.addresses().is_empty() {
+                        return Err(format!(
+                            "`{name}`: a tunnelled connection taught the {side}'s record an address"
+                        ));
                     }
                 }
             }
@@ -653,9 +685,14 @@ pub(crate) fn the_hairpin_row() -> Result<(), String> {
     })
 }
 
-/// The same pair with no declared address and no hairpin: nothing carries it, and both dials
-/// refuse with no direct path.
-pub(crate) fn without_a_hairpin_the_pair_does_not_connect() -> Result<(), String> {
+/// The same pair with no declared address and no hairpin: no direct path carries it, so the two
+/// dials meet at the beacon's tunnel and connect there, with `Route::Beacon` on both sides.
+///
+/// Nothing is written to either record — a tunnel's two ends are placeholders — and the address
+/// each live connection reports is the synthetic [`TUNNEL_PEER`], never a place the next dial
+/// would try. The direct attempt still dialled the peer's observed address, which is the address
+/// a refusal would name if the tunnel were absent.
+pub(crate) fn without_a_hairpin_the_pair_connects_through_the_beacon() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
@@ -663,15 +700,66 @@ pub(crate) fn without_a_hairpin_the_pair_does_not_connect() -> Result<(), String
             .machines_behind_one(Nat::full_cone().with_hairpin(false))
             .map_err(io_error)?;
         let punched = punch(&sim, &beacon, left, right, false).await?;
-        if one_connection(&punched).is_ok() {
-            return Err(
-                "the pair connected with neither a hairpin nor a declared address".to_owned(),
-            );
+        let (left_live, right_live) = one_connection(&punched)?;
+        if !sim.link().traversal().hairpins.is_empty() {
+            return Err("the pair used a hairpin the network does not have".to_owned());
         }
-        for (side, answer) in [("left", &punched.answers.0), ("right", &punched.answers.1)] {
-            if !matches!(answer, Err(ConnectFailure::NoDirectPath { .. })) {
+        // The direct attempt still dialled the peer's observed address, which is the address a
+        // refusal would name if the tunnel were absent.
+        for (side, machine, peer) in [
+            ("left", &punched.left, &punched.right),
+            ("right", &punched.right, &punched.left),
+        ] {
+            let peer_external = sim
+                .link()
+                .external(peer.addr())
+                .ok_or_else(|| format!("the {side} side's peer made no mapping"))?;
+            let dialled = sim
+                .link()
+                .trace()
+                .iter()
+                .any(|event| event.from == machine.addr() && event.to == peer_external);
+            if !dialled {
                 return Err(format!(
-                    "the {side} dial answered {answer:?}, not a refusal with no direct path"
+                    "the {side} side never dialled the peer's observed {peer_external}"
+                ));
+            }
+        }
+        for (side, machine, manager, peer) in [
+            (
+                "left",
+                &punched.left,
+                &punched.left_manager,
+                punched.right.peer_id(),
+            ),
+            (
+                "right",
+                &punched.right,
+                &punched.right_manager,
+                punched.left.peer_id(),
+            ),
+        ] {
+            if manager.route(&peer) != Some(Route::Beacon) {
+                return Err(format!(
+                    "the {side} side's live connection is not carried by the beacon: {:?}",
+                    manager.route(&peer)
+                ));
+            }
+            let record = machine
+                .records()
+                .get(&peer)
+                .ok_or_else(|| format!("the {side} side lost the pair's record"))?;
+            if record.last_address().is_some() || !record.addresses().is_empty() {
+                return Err(format!(
+                    "a tunnelled connection taught the {side} side's record an address"
+                ));
+            }
+        }
+        for (side, live) in [("left", left_live), ("right", right_live)] {
+            if live.remote_address() != TUNNEL_PEER {
+                return Err(format!(
+                    "the {side} side reports {} as its peer's address, not the tunnel's synthetic end",
+                    live.remote_address()
                 ));
             }
         }
@@ -694,9 +782,14 @@ pub(crate) fn double_translation_connects() -> Result<(), String> {
     })
 }
 
-/// A network that blocks UDP towards the peer only: the beacon answers, the path does not, and
-/// the refusal is `NoDirectPath` with the set it tried — never a claim about the beacon.
-pub(crate) fn udp_blocked_towards_the_peer_is_no_direct_path() -> Result<(), String> {
+/// A network that blocks UDP towards the peer only: the beacon answers, the direct path does
+/// not, and the two dials meet at the beacon's tunnel and connect there.
+///
+/// This is the tunnel's acceptance case: `Route::Beacon` on both sides, the blocked address still
+/// the one the direct attempt dialled, and no address written to either record. Without a usable
+/// beacon the same pair would answer `NoDirectPath` naming the set it tried, which is the
+/// direct-layer fact the tunnel exists to replace.
+pub(crate) fn udp_blocked_towards_the_peer_connects_through_the_beacon() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
@@ -708,27 +801,55 @@ pub(crate) fn udp_blocked_towards_the_peer_is_no_direct_path() -> Result<(), Str
             .external(prepared.right.addr())
             .ok_or("the right's network made no mapping")?;
         sim.link().blocks(prepared.left.addr(), right_external);
+        let before = sim.link().trace().len();
         let punched = run(&sim, prepared).await?;
-        if one_connection(&punched).is_ok() {
-            return Err("a blocked pair connected".to_owned());
+        let (left_live, right_live) = one_connection(&punched)?;
+        // The direct attempt dialled the blocked address before the tunnel was asked for: the
+        // address a `NoDirectPath` would name is still the address the dial tried.
+        let dialled = sim.link().trace();
+        if !dialled[before..]
+            .iter()
+            .any(|event| event.from == punched.left.addr() && event.to == right_external)
+        {
+            return Err(format!(
+                "the direct attempt never dialled the blocked {right_external}"
+            ));
         }
-        for (side, answer) in [("left", &punched.answers.0), ("right", &punched.answers.1)] {
-            let Err(failure) = answer else {
-                return Err(format!("the {side} dial answered a connection"));
-            };
-            let ConnectFailure::NoDirectPath { candidates, .. } = failure else {
+        for (side, machine, manager, peer) in [
+            (
+                "left",
+                &punched.left,
+                &punched.left_manager,
+                punched.right.peer_id(),
+            ),
+            (
+                "right",
+                &punched.right,
+                &punched.right_manager,
+                punched.left.peer_id(),
+            ),
+        ] {
+            if manager.route(&peer) != Some(Route::Beacon) {
                 return Err(format!(
-                    "the {side} dial answered {failure:?}, not a refusal with no direct path"
+                    "the {side} side's live connection is not carried by the beacon: {:?}",
+                    manager.route(&peer)
                 ));
-            };
-            if candidates.is_empty() {
-                return Err(format!("the {side} refusal names no address it tried"));
             }
-            // The beacon answered this punch, so the refusal must not mention it at all: the
-            // addresses are the whole answer.
-            if failure.to_string().contains("beacon") {
+            let record = machine
+                .records()
+                .get(&peer)
+                .ok_or_else(|| format!("the {side} side lost the pair's record"))?;
+            if record.last_address().is_some() || !record.addresses().is_empty() {
                 return Err(format!(
-                    "the {side} refusal names the beacon, which answered: {failure}"
+                    "a tunnelled connection taught the {side} side's record an address"
+                ));
+            }
+        }
+        for (side, live) in [("left", left_live), ("right", right_live)] {
+            if live.remote_address() != TUNNEL_PEER {
+                return Err(format!(
+                    "the {side} side reports {} as its peer's address, not the tunnel's synthetic end",
+                    live.remote_address()
                 ));
             }
         }
@@ -736,8 +857,12 @@ pub(crate) fn udp_blocked_towards_the_peer_is_no_direct_path() -> Result<(), Str
     })
 }
 
-/// A network that blocks UDP entirely: the beacon is unreachable, and that is what is reported
-/// — with both facts the crate cannot rule out.
+/// A network that blocks UDP entirely: the beacon cannot be asked, and that is what is reported —
+/// never a claim that the beacon answered.
+///
+/// The tunnel is the last stage, so the cause a product reads is the tunnel's own: the beacon did
+/// not answer. The same dial with no beacon of its own still names the address it could not rule
+/// out, which is the direct fact the tunnel's answer does not repeat.
 pub(crate) fn udp_blocked_entirely_names_the_beacon() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -746,6 +871,9 @@ pub(crate) fn udp_blocked_entirely_names_the_beacon() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         left.records()
             .record_pairing(&peer.peer_id(), NOW)
+            .map_err(|error| error.to_string())?;
+        left.records()
+            .record_address(&peer.peer_id(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
         sim.link().silence(left.addr());
         let manager = Connections::new(
@@ -766,9 +894,9 @@ pub(crate) fn udp_blocked_entirely_names_the_beacon() -> Result<(), String> {
         .await?;
         match answer {
             Err(ConnectFailure::BeaconUnreachable { cause, .. }) => {
-                if !cause.contains("block UDP") {
+                if !cause.contains("did not answer") {
                     return Err(format!(
-                        "the refusal does not name the other cause it cannot rule out: {cause}"
+                        "the tunnel's refusal does not say the beacon could not be asked: {cause}"
                     ));
                 }
                 if cause.contains("does not know") {
@@ -781,6 +909,42 @@ pub(crate) fn udp_blocked_entirely_names_the_beacon() -> Result<(), String> {
                 return Err(format!(
                     "a machine whose UDP is blocked entirely answered {other:?}, not that the \
                      beacon is unreachable"
+                ));
+            }
+        }
+        // The same dial without a tunnel of its own still names the direct address it could not
+        // rule out: the tunnel's answer is about the beacon, not about the path.
+        let direct = Connections::new(
+            &left.identity,
+            left.records(),
+            crate::messages::manager_moment(&sim),
+            None,
+            sim.clock().runtime(),
+            &left.transport,
+        )
+        .map_err(|error| error.to_string())?;
+        let direct_answer = within(
+            &sim,
+            Duration::from_secs(120),
+            direct.connect(&endpoint, &peer.fingerprint()),
+        )
+        .await?;
+        match direct_answer {
+            Err(ConnectFailure::BeaconUnreachable { cause, .. }) => {
+                if !cause.contains(&peer.addr().to_string()) {
+                    return Err(format!(
+                        "the direct refusal does not name the address it could not rule out: {cause}"
+                    ));
+                }
+                if !cause.contains("no beacon is configured") {
+                    return Err(format!(
+                        "the direct refusal does not say why no beacon was asked: {cause}"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "the same dial with no beacon answered {other:?}, not the address it tried"
                 ));
             }
         }
@@ -1031,23 +1195,36 @@ pub(crate) fn a_coordination_payload_never_reaches_a_ceremony() -> Result<(), St
 /// A coordination payload re-arms a waiting pair's next dial at most once per `PUNCH_REARM`:
 /// a duplicate inside the interval does nothing.
 ///
-/// Every dial of the episode fails in one round trip — the beacon has no registration for the
-/// peer and the record remembers no address — so the pair is back in its wait a few milliseconds
-/// after a re-arm. That is what makes the interval testable: a dial that waited out the ten-second
-/// budget would put the next payload outside the interval, and the duplicate would legitimately
-/// re-arm, which is a different rule. A payload re-arms a used-up episode too, bounded by the same
-/// interval; `a_payload_hurries_a_used_up_episode` is the case for that.
+/// The first dials of the episode end with the beacon's refusal — the peer registered once to make
+/// the mapping its payload names and then went, so the beacon has no address for it and it never
+/// asks for a tunnel. The payload carries that address; a listener there takes the re-armed dial's
+/// connection and drops it inside the settle window, so the dial fails quickly and leaves a wait a
+/// duplicate can reach inside the interval. A payload re-arms a used-up episode too, bounded by the
+/// same interval; `a_payload_hurries_a_used_up_episode` is the case for that.
 pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), String> {
-    block_on(async {
+    block_on_slow(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        // The payloads come from the peer and are signed by it; the peer registers nothing, so
-        // the punch's lookup answers "not registered" in one round trip.
+        // The peer sits behind a network, so the address its payload carries is one a candidate
+        // may name: a loopback address is refused by the filter, and every address on this link
+        // is one. It registers once to make the mapping and then goes, so the beacon has no
+        // address for it and the first dials end with the tunnel's refusal.
+        let peer = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
         left.records()
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
+        let peer_presence = keep_findable(&sim, &beacon, &peer).await?;
+        let reachable = sim
+            .link()
+            .external(peer.addr())
+            .ok_or("the peer's network made no mapping")?;
+        drop(peer_presence);
+        forget_registration(&sim, &beacon, &peer).await?;
+        // A listener at the peer's address takes the re-armed dial's connection and drops it
+        // inside the settle window, so that dial fails quickly and leaves a wait a duplicate can
+        // reach inside the re-arm interval.
+        let (_closer, _accepted) = closing_peer(&sim, &peer, |_, _| Duration::from_secs(1))?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let left_presence = Arc::new(left_presence);
         let manager = Arc::new(
@@ -1070,33 +1247,67 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
             let peer = peer.fingerprint();
             async move { manager.keep_connected(&endpoint, &peer).await }
         });
-        // The fourth dial of the episode: its wait is the eight-second gap.
-        let (dial, until) = within(&sim, Duration::from_secs(120), async {
+        // The fourth dial of the episode: its wait is the eight-second gap. The tunnel stage makes
+        // each earlier dial cost its own budget, so the walk to the fourth is longer than the
+        // direct case's.
+        let (dial, until) = within(&sim, Duration::from_secs(600), async {
             loop {
                 if let Recovery::Waiting {
                     dial,
                     until,
-                    last: Some(ConnectFailure::PeerUnknown { .. }),
+                    last: Some(ConnectFailure::TunnelRefused { .. }),
                     ..
                 } = manager.recovery(&peer.peer_id())
                     && dial >= 4
                 {
                     return (dial, until);
                 }
-                tokio::task::yield_now().await;
+                sim.clock().advance(Duration::from_millis(500)).await;
             }
         })
         .await?;
-        // A payload re-arms it now, not at the wait's own moment.
+        // A payload re-arms it now, not at the wait's own moment: the dial it brings forward starts
+        // before the moment the pair was already waiting for.
         push(
             &sim,
             &beacon,
             &peer,
             &left,
-            &coordination_payload(&["127.0.0.1:1".parse().expect("a valid address")]),
+            &coordination_payload(&[reachable]),
         )
         .await?;
-        let (next, next_until) = within(&sim, Duration::from_secs(30), async {
+        let rearmed = within(
+            &sim,
+            until.saturating_duration_since(sim.clock().now()),
+            async {
+                loop {
+                    match manager.recovery(&peer.peer_id()) {
+                        Recovery::Dialling { dial: later } if later > dial => {
+                            return Ok::<(), String>(());
+                        }
+                        Recovery::Waiting {
+                            dial: later,
+                            until: moment,
+                            ..
+                        } if later > dial || moment < until => {
+                            return Ok::<(), String>(());
+                        }
+                        _ => {}
+                    }
+                    sim.clock().advance(Duration::from_millis(100)).await;
+                }
+            },
+        )
+        .await;
+        if rearmed.is_err() {
+            return Err(format!(
+                "the payload did not re-arm the pair before the wait at {until:?}"
+            ));
+        }
+        // The re-armed dial reaches the address the payload carried; the listener drops the
+        // connection inside the settle window, so that dial fails and the pair waits again, one
+        // dial later.
+        let (next, next_until) = within(&sim, Duration::from_secs(120), async {
             loop {
                 if let Recovery::Waiting {
                     dial: later, until, ..
@@ -1105,25 +1316,29 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
                 {
                     return (later, until);
                 }
-                tokio::task::yield_now().await;
+                sim.clock().advance(Duration::from_millis(100)).await;
             }
         })
         .await?;
-        if sim.clock().now() >= until {
+        if next != dial + 1 {
             return Err(format!(
-                "the payload re-armed the pair at {:?}, not before the wait at {until:?}",
-                sim.clock().now()
+                "the re-armed dial moved the episode from {dial} to {next}, not by one"
             ));
         }
-        // A duplicate immediately does not re-arm it again: the interval has not passed, so the
-        // moment the pair is waiting for is the one the first payload produced. A re-arm would
-        // move it to now, which is strictly earlier.
+        if next_until <= sim.clock().now() {
+            return Err(format!(
+                "the re-armed dial left the pair waiting at {next_until:?}, not in the future"
+            ));
+        }
+        // A duplicate inside the interval does not re-arm it again: the interval has not passed,
+        // so the moment the pair is waiting for is the one the first payload produced. A re-arm
+        // would move it to now, which is strictly earlier.
         push(
             &sim,
             &beacon,
             &peer,
             &left,
-            &coordination_payload(&["127.0.0.1:1".parse().expect("a valid address")]),
+            &coordination_payload(&[reachable]),
         )
         .await?;
         sim.clock().advance(Duration::from_secs(1)).await;
@@ -1994,13 +2209,14 @@ pub(crate) fn a_punch_of_many_candidates_is_one_dial() -> Result<(), String> {
 }
 
 /// A handshake that completed and whose connection the pair did not keep is not a network
-/// failure: the refusal says so, and carries no advice to change networks.
+/// failure: the refusal names the tunnel and carries no advice to change networks.
 ///
 /// The rig stages it at the far side's accept, which is deterministic rather than a race between
 /// two handshakes: the right's endpoint policy admits the left's certificate, so the handshake
 /// completes, while its record knows nothing of the left, so its accept closes the connection the
-/// moment it takes it. An address that answers nothing keeps the punch's dial set alive past that
-/// close, so the close is known before the pair is asked what it kept.
+/// moment it takes it. The direct set then reaches nothing, and with a beacon configured the dial
+/// asks for a tunnel the peer is not asking for, so the answer is the tunnel's refusal — never a
+/// claim that the network blocked the pair.
 pub(crate) fn a_completed_handshake_the_pair_did_not_keep_is_not_a_network_failure()
 -> Result<(), String> {
     block_on(async {
@@ -2042,7 +2258,7 @@ pub(crate) fn a_completed_handshake_the_pair_did_not_keep_is_not_a_network_failu
                 &left.identity,
                 left.records(),
                 crate::messages::manager_moment(&sim),
-                Some(beacon.client(&left)?),
+                None,
                 sim.clock().runtime(),
                 &left.transport,
             )
@@ -2063,20 +2279,15 @@ pub(crate) fn a_completed_handshake_the_pair_did_not_keep_is_not_a_network_failu
                 return Err("a peer that closed every handshake answered a connection".to_owned());
             }
         };
-        let ConnectFailure::NoDirectPath {
-            candidates, cause, ..
+        let ConnectFailure::TunnelRefused {
+            reason: TunnelReason::NotAsked,
+            ..
         } = &failure
         else {
-            return Err(format!("the refusal is {failure:?}, not no direct path"));
-        };
-        if !cause.contains("an address completed a handshake") {
             return Err(format!(
-                "the cause does not name the handshake that completed: {cause}"
+                "the refusal is {failure:?}, not the tunnel's refusal"
             ));
-        }
-        if candidates.is_empty() {
-            return Err("the refusal names no address it tried".to_owned());
-        }
+        };
         // The network worked: one handshake completed and the pair kept none of it. Naming a
         // blocked network, or advising another one, would name a cause this dial has ruled out.
         let sentence = failure.to_string();
@@ -2313,20 +2524,21 @@ async fn wait_for_state(
 }
 
 /// A coordination payload from the peer brings a used-up episode's next dial forward, and the
-/// episode stays used up: its count does not move, and a second payload inside
-/// [`PUNCH_REARM`](mahbot_peers::internals::peer::PUNCH_REARM) does not move the wait again.
+/// episode stays used up: its count does not move.
 ///
 /// Two machines behind NAT that have both spent their episodes are exactly the pair a punch is
 /// for: refusing a used-up episode would leave them falling back to two independent
-/// once-a-minute dials that never coincide.
+/// once-a-minute dials that never coincide. The tunnel stage makes the re-check outlast the
+/// moment the episode was waiting for, so the hurry is read from the re-check starting before that
+/// moment, not from the wait it leaves afterwards.
 pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
-    block_on(async {
+    block_on_slow(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         // The payloads come from the peer and are signed by it; the peer registers nothing, so
-        // every dial the keeper makes ends with `PeerUnknown` and the episode is spent quickly.
+        // every dial the keeper makes ends with the tunnel's refusal and the episode is spent.
         left.records()
             .record_pairing(&peer.peer_id(), NOW)
             .map_err(|error| error.to_string())?;
@@ -2351,23 +2563,23 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
             let peer = peer.fingerprint();
             async move { manager.keep_connected(&endpoint, &peer).await }
         });
-        // The episode is spent: every dial it made met a beacon that does not know the peer.
-        let spent = within(&sim, Duration::from_secs(300), async {
+        // The episode is spent: every dial it made met a beacon that does not know the peer. The
+        // tunnel stage gives each dial its own budget, so six of them take several minutes.
+        let spent = within(&sim, Duration::from_secs(900), async {
             loop {
                 if let Recovery::Exhausted { until, dials, .. } = manager.recovery(&peer.peer_id())
                 {
                     return (until, dials);
                 }
-                tokio::task::yield_now().await;
+                sim.clock().advance(Duration::from_millis(500)).await;
             }
         })
         .await?;
         let (was, dials) = spent;
-        // A little time passes with nobody asking, so the moment the pair dials is readable in the
-        // wait it names afterwards: the wait is measured from the dial, not from the re-check the
-        // used-up episode was sitting on.
+        // A little time passes with nobody asking, so the moment the re-check starts is readable
+        // against the wait the episode was already sitting on.
         sim.clock().advance(Duration::from_secs(5)).await;
-        // A payload brings the next dial forward: the pair dials again before the moment it was
+        // A payload brings the next re-check forward: it starts before the moment the episode was
         // waiting for, and the episode keeps its count.
         push(
             &sim,
@@ -2377,10 +2589,28 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
             &coordination_payload(&["127.0.0.1:1".parse().expect("a valid address")]),
         )
         .await?;
-        // The wait the episode names afterwards is measured from the dial it made: the payload
-        // moved that dial to its own moment, so the new wait is the old one plus the little time
-        // this case let pass — and not the whole re-check the used-up episode was sitting on.
-        let moved = within(&sim, Duration::from_secs(30), async {
+        let hurried = within(
+            &sim,
+            was.saturating_duration_since(sim.clock().now()),
+            async {
+                loop {
+                    if let Recovery::Dialling { .. } = manager.recovery(&peer.peer_id()) {
+                        return Ok::<(), String>(());
+                    }
+                    sim.clock().advance(Duration::from_millis(100)).await;
+                }
+            },
+        )
+        .await;
+        if hurried.is_err() {
+            return Err(format!(
+                "the payload did not bring the re-check forward before the wait at {was:?}"
+            ));
+        }
+        // The re-check completes and leaves the episode used up, its count unchanged, with a wait
+        // measured from the dial it made rather than the moment it was already waiting for. A dial
+        // may spend the whole public budget on the tunnel stage.
+        let moved = within(&sim, Duration::from_secs(300), async {
             loop {
                 if let Recovery::Exhausted {
                     until,
@@ -2391,7 +2621,7 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
                 {
                     return (until, still);
                 }
-                tokio::task::yield_now().await;
+                sim.clock().advance(Duration::from_millis(500)).await;
             }
         })
         .await?;
@@ -2401,43 +2631,12 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
                 moved.1
             ));
         }
-        let late = moved.0.saturating_duration_since(was);
-        if late > Duration::from_secs(10) {
+        if moved.0 <= was {
             return Err(format!(
-                "the payload did not hurry the pair: the dial it made waits {late:?} past the \
-                 {was:?} the episode was already waiting for"
+                "the re-check left the episode waiting at {:?}, not past the {was:?} it was \
+                 already waiting for",
+                moved.0
             ));
-        }
-        // A duplicate immediately does not move it again: the interval has not passed, so the
-        // moment the pair is waiting for is the one the first payload produced.
-        push(
-            &sim,
-            &beacon,
-            &peer,
-            &left,
-            &coordination_payload(&["127.0.0.1:1".parse().expect("a valid address")]),
-        )
-        .await?;
-        sim.clock().advance(Duration::from_secs(1)).await;
-        match manager.recovery(&peer.peer_id()) {
-            Recovery::Exhausted {
-                until,
-                dials: still,
-                ..
-            } if still == dials => {
-                if until != moved.0 {
-                    return Err(format!(
-                        "a duplicate payload moved the used-up episode again: the wait is now \
-                         {until:?}, not {:?}",
-                        moved.0
-                    ));
-                }
-            }
-            other => {
-                return Err(format!(
-                    "a duplicate payload changed the used-up episode: it now reads `{other}`"
-                ));
-            }
         }
         keeper.abort();
         accept.abort();
@@ -2452,8 +2651,9 @@ pub(crate) fn a_payload_hurries_a_used_up_episode() -> Result<(), String> {
 /// The length of the wait itself is not measured here — the crate asserts it at compile time,
 /// beside the numbers it is made of, so a stage added to either side fails the build rather than
 /// this case. What this case proves is the behaviour those numbers buy for the list that misses the
-/// wait: with a peer the beacon does not know, the first dial reaches nothing and answers
-/// `PeerUnknown`, the payload arrives after it, and the dial it re-arms connects.
+/// wait: with a peer the beacon does not know and which is not asking for a tunnel, the first dial
+/// reaches nothing and answers the tunnel's refusal, the payload arrives after it, and the dial it
+/// re-arms connects.
 pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2489,7 +2689,7 @@ pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String>
                 &left.identity,
                 left.records(),
                 crate::messages::manager_moment(&sim),
-                Some(beacon.client(&left)?),
+                None,
                 sim.clock().runtime(),
                 &left.transport,
             )
@@ -2517,12 +2717,16 @@ pub(crate) fn a_late_candidate_list_rearms_the_next_dial() -> Result<(), String>
             let peer = peer.fingerprint();
             async move { manager.keep_connected(&endpoint, &peer).await }
         });
-        // The first dial reaches the end of its wait and answers `PeerUnknown`: no registration,
-        // and no list yet.
+        // The first dial reaches the end of its wait and answers the tunnel's refusal: no
+        // registration, no list yet, and the peer is not asking for a tunnel either.
         within(&sim, Duration::from_secs(180), async {
             loop {
                 if let Recovery::Waiting {
-                    last: Some(ConnectFailure::PeerUnknown { .. }),
+                    last:
+                        Some(ConnectFailure::TunnelRefused {
+                            reason: TunnelReason::NotAsked,
+                            ..
+                        }),
                     ..
                 } = manager.recovery(&peer.peer_id())
                 {

@@ -4,19 +4,26 @@
 //! each other, the address answer follows the peer path, a restart forgets
 //! everything, registration is bound to the caller's key, an introduction is
 //! signed and delivered live only, the message set is closed, the version is
-//! explicit, and an impostor without the pinned key gets no answer.
+//! explicit, and an impostor without the pinned key gets no answer. The tunnel's
+//! own cases are here too: two clients pair, the consent window and the signature
+//! are enforced, no machine pairs with itself, the capacity, the pending requests
+//! and the rate and quota are bounded, the wire types round-trip, and a tunnel
+//! that ends leaves nothing behind.
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_beacon::core::REGISTRATION_TTL;
+use mahbot_beacon::core::{
+    Action, Carried, ConnectionId, MAX_PENDING_PER_CALLER, MAX_PENDING_TUNNELS, MAX_TUNNELS,
+    REGISTRATION_TTL, Registry, TUNNEL_CONSENT, tunnel_key,
+};
 use mahbot_beacon::server::EXCHANGE_TIMEOUT;
-use mahbot_peers::identity::PeerId;
+use mahbot_peers::identity::{Identity, PeerId};
 use mahbot_peers::internals::beacon::{
     BEACON_IDLE_TIMEOUT, BEACON_KEEP_ALIVE, BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Frame,
     Introduction, MAX_CONCURRENT_STREAMS, MAX_FRAME_BYTES, MAX_PAYLOAD_BYTES, PROTOCOL_VERSION,
-    Push, Refusal, Request, Response, Session,
+    Push, Refusal, Request, Response, Session, TUNNEL_LIMIT_CODE, tunnel_signature,
 };
 use mahbot_peers::internals::net::{self, Transport};
 use quinn::AsyncUdpSocket;
@@ -29,6 +36,7 @@ use crate::clock::block_on;
 use crate::connect::{TrustSet, connect};
 use crate::machine::Machine;
 use crate::raw::{RawClient, Rogue, RogueBeacon};
+use crate::root::detached_identity;
 use crate::sim::{Sim, within};
 
 use super::support::{BUDGET, io_error};
@@ -626,7 +634,7 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         let raw = RawClient::connect(&machine, &beacon).await?;
 
         // The server answers under its own version and names the mismatch.
-        let frame = raw.send(&Frame::new(2, 0x01, Vec::new()).encode()).await?;
+        let frame = raw.send(&Frame::new(3, 0x01, Vec::new()).encode()).await?;
         if frame.version() != PROTOCOL_VERSION {
             return Err(format!(
                 "the refusal came under version {}, not {PROTOCOL_VERSION}",
@@ -635,11 +643,11 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         }
         match Response::decode(&frame).map_err(|error| error.to_string())? {
             Response::Refused(Refusal::VersionMismatch) => {}
-            other => return Err(format!("a version-2 request was answered {other:?}")),
+            other => return Err(format!("a version-3 request was answered {other:?}")),
         }
 
         // The client names both versions instead of misreading a body.
-        let reply = Frame::new(2, 0x81, Vec::new()).encode();
+        let reply = Frame::new(3, 0x81, Vec::new()).encode();
         let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Reply(reply))
             .map_err(|error| error.to_string())?;
         let client = Beacon::new(
@@ -654,11 +662,11 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         match within(&sim, BUDGET, session.register()).await? {
             Err(BeaconError::VersionMismatch {
-                beacon: 2,
-                client: 1,
+                beacon: 3,
+                client: 2,
             }) => Ok(()),
             other => Err(format!(
-                "a version-2 answer was not reported as a mismatch: {other:?}"
+                "a version-3 answer was not reported as a mismatch: {other:?}"
             )),
         }
     })
@@ -989,6 +997,827 @@ pub(crate) fn beacon_alpn_is_its_own() -> Result<(), String> {
             },
         }
     })
+}
+
+/// Two clients ask the beacon for each other at once: both are answered `Tunneled`, what one
+/// writes arrives at the other byte for byte in both directions, and the beacon's registry shows
+/// one carried tunnel and no byte of what it carried.
+pub(crate) fn tunnel_pairing() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let first_session = session(&sim, &beacon, &first).await?;
+        let second_session = session(&sim, &beacon, &second).await?;
+        let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
+            tokio::join!(
+                first_session.tunnel(second.peer_id()),
+                second_session.tunnel(first.peer_id()),
+            )
+        })
+        .await?;
+        let first_tunnel = first_tunnel.map_err(|error| error.to_string())?;
+        let second_tunnel = second_tunnel.map_err(|error| error.to_string())?;
+        let (mut first_send, mut first_recv, _) = first_tunnel.into_parts();
+        let (mut second_send, mut second_recv, _) = second_tunnel.into_parts();
+        // The beacon's whole memory names the pair and the connection it is carried on; the bytes
+        // it copied are nowhere in it, because there is no field to hold them. It is read while
+        // the tunnel is live, before either side ends its stream.
+        let render = beacon
+            .registry()
+            .lock()
+            .expect("the beacon registry is not poisoned")
+            .render(sim.clock().elapsed());
+        let lines: Vec<&str> = render.lines().collect();
+        if lines.len() != 1 || !lines[0].contains("carried") {
+            return Err(format!(
+                "the registry does not show one carried tunnel: {render:?}"
+            ));
+        }
+        if !beacon
+            .registry()
+            .lock()
+            .expect("the beacon registry is not poisoned")
+            .snapshot()
+            .is_empty()
+        {
+            return Err("the beacon holds a registration for an unregistered client".to_owned());
+        }
+        let upward: Vec<u8> = (0..4096u32)
+            .map(|index| u8::try_from(index % 251).expect("a byte below 251"))
+            .collect();
+        let downward: Vec<u8> = (0..3072u32)
+            .map(|index| u8::try_from((index * 7) % 253).expect("a byte below 253"))
+            .collect();
+        within(&sim, Duration::from_secs(60), async {
+            first_send
+                .write_all(&upward)
+                .await
+                .map_err(|error| format!("the first side wrote nothing: {error}"))?;
+            second_send
+                .write_all(&downward)
+                .await
+                .map_err(|error| format!("the second side wrote nothing: {error}"))?;
+            first_send
+                .finish()
+                .map_err(|error| format!("the first side could not finish: {error}"))?;
+            second_send
+                .finish()
+                .map_err(|error| format!("the second side could not finish: {error}"))?;
+            let mut at_second = vec![0u8; upward.len()];
+            second_recv
+                .read_exact(&mut at_second)
+                .await
+                .map_err(|error| format!("the second side read nothing: {error}"))?;
+            if at_second != upward {
+                return Err(
+                    "the bytes the first side wrote are not the bytes the second read".to_owned(),
+                );
+            }
+            let mut at_first = vec![0u8; downward.len()];
+            first_recv
+                .read_exact(&mut at_first)
+                .await
+                .map_err(|error| format!("the first side read nothing: {error}"))?;
+            if at_first != downward {
+                return Err(
+                    "the bytes the second side wrote are not the bytes the first read".to_owned(),
+                );
+            }
+            Ok::<(), String>(())
+        })
+        .await??;
+        Ok(())
+    })
+}
+
+/// One side asks alone: the beacon holds the request for [`TUNNEL_CONSENT`] and then refuses it
+/// as not asked, and a request whose signature is for another peer is refused as a signature
+/// failure before anything is held.
+pub(crate) fn tunnel_consent() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let first_session = session(&sim, &beacon, &first).await?;
+        let started = sim.clock().elapsed();
+        let answer = within(&sim, BUDGET, first_session.tunnel(second.peer_id())).await?;
+        let spent = sim.clock().elapsed() - started;
+        match answer {
+            Err(BeaconError::Refused(Refusal::TunnelNotAsked)) => {}
+            other => {
+                return Err(format!(
+                    "a lone request was answered {other:?}, not that the peer was not asking"
+                ));
+            }
+        }
+        if spent < TUNNEL_CONSENT {
+            return Err(format!(
+                "a lone request was refused after {spent:?}, before the {TUNNEL_CONSENT:?} window"
+            ));
+        }
+        if spent > TUNNEL_CONSENT + Duration::from_secs(2) {
+            return Err(format!(
+                "a lone request was held for {spent:?}, past the {TUNNEL_CONSENT:?} window"
+            ));
+        }
+        let render = beacon
+            .registry()
+            .lock()
+            .expect("the beacon registry is not poisoned")
+            .render(sim.clock().elapsed());
+        if render.contains("waiting") || render.contains("carried") {
+            return Err(format!(
+                "the beacon still holds a refused request: {render:?}"
+            ));
+        }
+        // A signature for another peer is this machine's consent for nobody: the beacon refuses
+        // it before holding anything. The signature is real — it is `first`'s own — so only the
+        // transcript it covers, which names a third machine, can be what the beacon rejects.
+        let elsewhere = detached_identity().map_err(io_error)?;
+        let raw = RawClient::connect(&first, &beacon).await?;
+        let wrong = Request::Tunnel {
+            to: second.peer_id(),
+            signature: mahbot_peers::internals::beacon::tunnel_signature(
+                &first.identity,
+                elsewhere.peer_id(),
+            ),
+        };
+        let frame = within(&sim, BUDGET, raw.send(&wrong.encode())).await??;
+        match Response::decode(&frame).map_err(|error| error.to_string())? {
+            Response::Refused(Refusal::TunnelSignature) => {}
+            other => {
+                return Err(format!(
+                    "a request with another peer's signature was answered {other:?}"
+                ));
+            }
+        }
+        let render = beacon
+            .registry()
+            .lock()
+            .expect("the beacon registry is not poisoned")
+            .render(sim.clock().elapsed());
+        if render.contains("waiting") || render.contains("carried") {
+            return Err(format!(
+                "a refused signature left something in the registry: {render:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// With [`MAX_TUNNELS`] tunnels carried, a further pair whose two sides both ask is refused as
+/// full, and the refusal leaves the carried tunnels and the pending request exactly as they were.
+pub(crate) fn tunnel_capacity() -> Result<(), String> {
+    block_on(async {
+        let caller = detached_identity().map_err(io_error)?;
+        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
+        let now = Duration::ZERO;
+        let mut registry = Registry::new();
+        for index in 0..MAX_TUNNELS {
+            let peer = detached_identity().map_err(io_error)?;
+            let asking = Request::Tunnel {
+                to: peer.peer_id(),
+                signature: tunnel_signature(&caller, peer.peer_id()),
+            };
+            match registry.handle(
+                caller.peer_id(),
+                ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64")),
+                observed,
+                now,
+                asking,
+            ) {
+                Action::Wait { .. } => {}
+                other => {
+                    return Err(format!(
+                        "the first side of tunnel {index} was answered {other:?}, not held"
+                    ));
+                }
+            }
+            let answering = Request::Tunnel {
+                to: caller.peer_id(),
+                signature: tunnel_signature(&peer, caller.peer_id()),
+            };
+            match registry.handle(
+                peer.peer_id(),
+                ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64") + 1),
+                observed,
+                now,
+                answering,
+            ) {
+                Action::Pair { .. } => {}
+                other => {
+                    return Err(format!(
+                        "the second side of tunnel {index} was answered {other:?}, not paired"
+                    ));
+                }
+            }
+        }
+        let render = registry.render(now);
+        if render.matches(" carried ").count() != MAX_TUNNELS {
+            return Err(format!(
+                "the registry carries {} tunnels, not {MAX_TUNNELS}",
+                render.matches(" carried ").count()
+            ));
+        }
+        // One more pair, both sides asking: the first is held and the second is refused as full.
+        let extra = detached_identity().map_err(io_error)?;
+        let asking = Request::Tunnel {
+            to: extra.peer_id(),
+            signature: tunnel_signature(&caller, extra.peer_id()),
+        };
+        match registry.handle(
+            caller.peer_id(),
+            ConnectionId(u64::MAX - 1),
+            observed,
+            now,
+            asking,
+        ) {
+            Action::Wait { .. } => {}
+            other => {
+                return Err(format!(
+                    "the extra request was answered {other:?}, not held"
+                ));
+            }
+        }
+        let answering = Request::Tunnel {
+            to: caller.peer_id(),
+            signature: tunnel_signature(&extra, caller.peer_id()),
+        };
+        match registry.handle(
+            extra.peer_id(),
+            ConnectionId(u64::MAX),
+            observed,
+            now,
+            answering,
+        ) {
+            Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
+            other => {
+                return Err(format!(
+                    "a request with every tunnel carried was answered {other:?}, not full"
+                ));
+            }
+        }
+        let after = registry.render(now);
+        if after.matches(" carried ").count() != MAX_TUNNELS {
+            return Err(format!(
+                "the refusal changed the carried tunnels: {}",
+                after.matches(" carried ").count()
+            ));
+        }
+        if after.matches(" waiting ").count() != 1 {
+            return Err(format!(
+                "the refusal did not leave the one pending request: {after:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A machine cannot pair with itself: a request whose two ends are one machine is refused as one
+/// nobody asked for and holds nothing, the first request for a peer waits for that peer, and the
+/// same machine asking again for the same peer is refused rather than paired with its own request
+/// — one request waits afterwards, and nothing is carried.
+pub(crate) fn tunnel_self_pair() -> Result<(), String> {
+    block_on(async {
+        let caller = detached_identity().map_err(io_error)?;
+        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
+        let now = Duration::ZERO;
+        let mut registry = Registry::new();
+        // A machine asking for itself has nobody to ask, so the request is refused and the
+        // registry keeps nothing.
+        let itself = Request::Tunnel {
+            to: caller.peer_id(),
+            signature: tunnel_signature(&caller, caller.peer_id()),
+        };
+        match registry.handle(caller.peer_id(), ConnectionId(1), observed, now, itself) {
+            Action::Reply(Response::Refused(Refusal::TunnelNotAsked)) => {}
+            other => {
+                return Err(format!(
+                    "a machine asking for itself was answered {other:?}, not that nobody asked"
+                ));
+            }
+        }
+        let render = registry.render(now);
+        if !render.is_empty() {
+            return Err(format!(
+                "a machine asking for itself left something in the registry: {render:?}"
+            ));
+        }
+        // The first request for a peer is held for that peer.
+        let peer = detached_identity().map_err(io_error)?;
+        let asking = Request::Tunnel {
+            to: peer.peer_id(),
+            signature: tunnel_signature(&caller, peer.peer_id()),
+        };
+        match registry.handle(caller.peer_id(), ConnectionId(2), observed, now, asking) {
+            Action::Wait { .. } => {}
+            other => {
+                return Err(format!(
+                    "the first request for a peer was answered {other:?}, not held"
+                ));
+            }
+        }
+        // The same machine asking again is not the peer asking: the request is refused, and the
+        // one already waiting keeps its place.
+        let again = Request::Tunnel {
+            to: peer.peer_id(),
+            signature: tunnel_signature(&caller, peer.peer_id()),
+        };
+        match registry.handle(caller.peer_id(), ConnectionId(3), observed, now, again) {
+            Action::Reply(Response::Refused(Refusal::TunnelNotAsked)) => {}
+            other => {
+                return Err(format!(
+                    "a machine asking twice for one peer was answered {other:?}, not that nobody \
+                     asked"
+                ));
+            }
+        }
+        let render = registry.render(now);
+        if render.matches(" waiting ").count() != 1 {
+            return Err(format!(
+                "the registry holds {} waiting requests, not one: {render:?}",
+                render.matches(" waiting ").count()
+            ));
+        }
+        if render.contains(" carried ") {
+            return Err(format!(
+                "a machine was paired with itself: the registry carries a tunnel: {render:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A pair the beacon already carries is answered as that fact and not as a shortage of places: a
+/// second request for the same pair has nothing to pair with while the pair's own tunnel is live,
+/// and calling it "full" would send a person to look at the beacon's capacity. A tunnel that ends
+/// frees the place, so the same pair is held again rather than answered as carried for ever.
+pub(crate) fn tunnel_carried() -> Result<(), String> {
+    block_on(async {
+        let first = detached_identity().map_err(io_error)?;
+        let second = detached_identity().map_err(io_error)?;
+        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
+        let now = Duration::ZERO;
+        let mut registry = Registry::new();
+        let request = |me: &Identity, to: PeerId| Request::Tunnel {
+            to,
+            signature: tunnel_signature(me, to),
+        };
+        match registry.handle(
+            first.peer_id(),
+            ConnectionId(1),
+            observed,
+            now,
+            request(&first, second.peer_id()),
+        ) {
+            Action::Wait { .. } => {}
+            other => {
+                return Err(format!(
+                    "the first request for a peer was answered {other:?}, not held"
+                ));
+            }
+        }
+        match registry.handle(
+            second.peer_id(),
+            ConnectionId(2),
+            observed,
+            now,
+            request(&second, first.peer_id()),
+        ) {
+            Action::Pair { .. } => {}
+            other => {
+                return Err(format!(
+                    "the peer asking second was answered {other:?}, not paired"
+                ));
+            }
+        }
+        // The pair has its tunnel: a second request for it, from either side and in either
+        // direction, is that fact and not the beacon's capacity.
+        for (me, to, id) in [
+            (&first, second.peer_id(), ConnectionId(3)),
+            (&second, first.peer_id(), ConnectionId(4)),
+        ] {
+            match registry.handle(me.peer_id(), id, observed, now, request(me, to)) {
+                Action::Reply(Response::Refused(Refusal::TunnelCarried)) => {}
+                other => {
+                    return Err(format!(
+                        "a second request for a carried pair was answered {other:?}, not that the \
+                         pair is already carried"
+                    ));
+                }
+            }
+        }
+        let render = registry.render(now);
+        if render.matches(" carried ").count() != 1 {
+            return Err(format!(
+                "the registry carries {} tunnels for one pair: {render:?}",
+                render.matches(" carried ").count()
+            ));
+        }
+        // The removal is exact: a pair the registry never carried — the same two ids the other
+        // way round — leaves the place taken, so a task whose tunnel ended late cannot free a
+        // newer one's.
+        let key = tunnel_key(first.peer_id(), second.peer_id());
+        registry.tunnel_ended(
+            key,
+            Carried {
+                first: ConnectionId(2),
+                second: ConnectionId(1),
+            },
+        );
+        if registry.render(now).matches(" carried ").count() != 1 {
+            return Err("a pair the registry never carried freed its place".to_owned());
+        }
+        // The pair's own record of itself frees it, and the same pair is held again.
+        registry.tunnel_ended(
+            key,
+            Carried {
+                first: ConnectionId(1),
+                second: ConnectionId(2),
+            },
+        );
+        match registry.handle(
+            first.peer_id(),
+            ConnectionId(5),
+            observed,
+            now,
+            request(&first, second.peer_id()),
+        ) {
+            Action::Wait { .. } => {}
+            other => {
+                return Err(format!(
+                    "a request for a pair whose tunnel ended was answered {other:?}, not held"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A request whose machine has gone is dropped with its connection, so a peer that asks afterwards
+/// is held rather than paired with streams nobody will read, and the place it left is usable again.
+pub(crate) fn tunnel_abandoned() -> Result<(), String> {
+    block_on(async {
+        let first = detached_identity().map_err(io_error)?;
+        let second = detached_identity().map_err(io_error)?;
+        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
+        let now = Duration::ZERO;
+        let mut registry = Registry::new();
+        let request = |me: &Identity, to: PeerId| Request::Tunnel {
+            to,
+            signature: tunnel_signature(me, to),
+        };
+        match registry.handle(
+            first.peer_id(),
+            ConnectionId(1),
+            observed,
+            now,
+            request(&first, second.peer_id()),
+        ) {
+            Action::Wait { .. } => {}
+            other => {
+                return Err(format!(
+                    "the first request for a peer was answered {other:?}, not held"
+                ));
+            }
+        }
+        // The machine that asked goes away without its peer ever asking: the connection closing is
+        // what takes the request with it.
+        registry.disconnect(ConnectionId(1));
+        match registry.handle(
+            second.peer_id(),
+            ConnectionId(2),
+            observed,
+            now,
+            request(&second, first.peer_id()),
+        ) {
+            Action::Wait { .. } => {}
+            other => {
+                return Err(format!(
+                    "a peer asking after the other side went away was answered {other:?}, not held"
+                ));
+            }
+        }
+        let render = registry.render(now);
+        if render.contains(" carried ") {
+            return Err(format!(
+                "a request whose machine went away was paired: {render:?}"
+            ));
+        }
+        // The place is not spent: the machine that came back asks, and the peer that is still
+        // asking pairs with it.
+        match registry.handle(
+            first.peer_id(),
+            ConnectionId(3),
+            observed,
+            now,
+            request(&first, second.peer_id()),
+        ) {
+            Action::Pair { .. } => {}
+            other => {
+                return Err(format!(
+                    "a machine asking again after it went away was answered {other:?}, not paired"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// One machine holds at most [`MAX_PENDING_PER_CALLER`] waiting requests, and the beacon holds at
+/// most [`MAX_PENDING_TUNNELS`] in all: a machine that asks for peer after peer is refused as full
+/// once it has its own share, and the places it did not take stay free for other machines.
+pub(crate) fn tunnel_pending_cap() -> Result<(), String> {
+    block_on(async {
+        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
+        let now = Duration::ZERO;
+        // One machine, peer after peer: it takes its own share and no more, so one machine cannot
+        // fill the beacon with requests for peers it invented.
+        let caller = detached_identity().map_err(io_error)?;
+        let mut registry = Registry::new();
+        let mut asked = 0usize;
+        while asked < MAX_PENDING_PER_CALLER {
+            held(ask(&mut registry, &caller, asked, observed, now)?, asked)?;
+            asked += 1;
+        }
+        match ask(&mut registry, &caller, asked, observed, now)? {
+            Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
+            other => {
+                return Err(format!(
+                    "a request past {MAX_PENDING_PER_CALLER} waiting from one machine was \
+                     answered {other:?}, not full"
+                ));
+            }
+        }
+        let render = registry.render(now);
+        if render.matches(" waiting ").count() != MAX_PENDING_PER_CALLER {
+            return Err(format!(
+                "the registry holds {} waiting requests after the refusal, not \
+                 {MAX_PENDING_PER_CALLER}",
+                render.matches(" waiting ").count()
+            ));
+        }
+        // The global bound is reached only by many machines, each within its own share, and it is
+        // the same refusal.
+        let mut registry = Registry::new();
+        let mut asked = 0usize;
+        while asked < MAX_PENDING_TUNNELS {
+            let caller = detached_identity().map_err(io_error)?;
+            for _ in 0..MAX_PENDING_PER_CALLER {
+                if asked == MAX_PENDING_TUNNELS {
+                    break;
+                }
+                held(ask(&mut registry, &caller, asked, observed, now)?, asked)?;
+                asked += 1;
+            }
+        }
+        let caller = detached_identity().map_err(io_error)?;
+        match ask(&mut registry, &caller, asked, observed, now)? {
+            Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
+            other => {
+                return Err(format!(
+                    "a request past {MAX_PENDING_TUNNELS} waiting was answered {other:?}, not full"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Ask `registry` for one of `caller`'s invented peers, under the `asked`-th connection.
+///
+/// The peer is a name and not a machine: the beacon compares ids and never verifies a peer's own
+/// signature — only the asker signs — so a case about how many requests may wait needs a distinct
+/// id, and minting a key for each would cost the run a key file per request. The rendering's first
+/// 24 hex characters are the pinned prefix, so the invented id has the shape the registry files and
+/// only the 32 key bytes after it vary.
+fn ask(
+    registry: &mut Registry,
+    caller: &Identity,
+    asked: usize,
+    observed: SocketAddr,
+    now: Duration,
+) -> Result<Action, String> {
+    let shown = caller.fingerprint().to_string();
+    let peer = PeerId::from_hex(&format!("{}{asked:064x}", &shown[..24]))
+        .ok_or_else(|| format!("the invented peer id {asked} is not a fingerprint"))?;
+    Ok(registry.handle(
+        caller.peer_id(),
+        ConnectionId(u64::try_from(asked).expect("a request index fits a u64")),
+        observed,
+        now,
+        Request::Tunnel {
+            to: peer,
+            signature: tunnel_signature(caller, peer),
+        },
+    ))
+}
+
+/// Answer that the `asked`-th request was held rather than paired or refused.
+fn held(action: Action, asked: usize) -> Result<(), String> {
+    match action {
+        Action::Wait { .. } => Ok(()),
+        other => Err(format!("request {asked} was answered {other:?}, not held")),
+    }
+}
+
+/// A tunnel is paced and bounded: the beacon copies no faster than its rate, and a direction that
+/// passes its quota is reset with [`TUNNEL_LIMIT_CODE`] so the pair can name the limit.
+pub(crate) fn tunnel_limits() -> Result<(), String> {
+    block_on(async {
+        // Pacing: 1024 bytes a second, so four kilobytes take four seconds of virtual time.
+        let sim = Sim::new().map_err(io_error)?;
+        let paced = TestBeacon::start_with_tunnel(&sim, 1024, 1024 * 1024).map_err(io_error)?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let first_session = session(&sim, &paced, &first).await?;
+        let second_session = session(&sim, &paced, &second).await?;
+        let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
+            tokio::join!(
+                first_session.tunnel(second.peer_id()),
+                second_session.tunnel(first.peer_id()),
+            )
+        })
+        .await?;
+        let first_tunnel = first_tunnel.map_err(|error| error.to_string())?;
+        let second_tunnel = second_tunnel.map_err(|error| error.to_string())?;
+        let (mut first_send, _first_recv, _) = first_tunnel.into_parts();
+        let (_second_send, mut second_recv, _) = second_tunnel.into_parts();
+        let bytes = vec![0x5au8; 4096];
+        let started = sim.clock().elapsed();
+        within(&sim, Duration::from_secs(60), async {
+            first_send
+                .write_all(&bytes)
+                .await
+                .map_err(|error| format!("the paced side wrote nothing: {error}"))?;
+            first_send
+                .finish()
+                .map_err(|error| format!("the paced side could not finish: {error}"))?;
+            let mut got = vec![0u8; bytes.len()];
+            second_recv
+                .read_exact(&mut got)
+                .await
+                .map_err(|error| format!("the paced side read nothing: {error}"))?;
+            Ok::<(), String>(())
+        })
+        .await??;
+        let spent = sim.clock().elapsed() - started;
+        if spent < Duration::from_secs(3) {
+            return Err(format!(
+                "four kilobytes at 1024 bytes a second took only {spent:?}"
+            ));
+        }
+        // The limit: a fresh beacon whose quota is smaller than what is written.
+        let bounded = TestBeacon::start_with_tunnel(&sim, 1024 * 1024, 2048).map_err(io_error)?;
+        let third = sim.machine().map_err(io_error)?;
+        let fourth = sim.machine().map_err(io_error)?;
+        let third_session = session(&sim, &bounded, &third).await?;
+        let fourth_session = session(&sim, &bounded, &fourth).await?;
+        let (third_tunnel, fourth_tunnel) = within(&sim, BUDGET, async {
+            tokio::join!(
+                third_session.tunnel(fourth.peer_id()),
+                fourth_session.tunnel(third.peer_id()),
+            )
+        })
+        .await?;
+        let third_tunnel = third_tunnel.map_err(|error| error.to_string())?;
+        let fourth_tunnel = fourth_tunnel.map_err(|error| error.to_string())?;
+        let (mut third_send, _third_recv, _) = third_tunnel.into_parts();
+        let (_fourth_send, mut fourth_recv, _) = fourth_tunnel.into_parts();
+        let over = vec![0xa5u8; 8192];
+        let ended = within(&sim, Duration::from_secs(60), async {
+            third_send
+                .write_all(&over)
+                .await
+                .map_err(|error| format!("the bounded side wrote nothing: {error}"))?;
+            third_send
+                .finish()
+                .map_err(|error| format!("the bounded side could not finish: {error}"))?;
+            let mut got = vec![0u8; over.len()];
+            Ok::<_, String>(fourth_recv.read_exact(&mut got).await)
+        })
+        .await??;
+        // The reset names the limit, which is one of the two things the beacon says inside a
+        // tunnel.
+        match ended {
+            Err(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code)))
+                if code.into_inner() == u64::from(TUNNEL_LIMIT_CODE) =>
+            {
+                Ok(())
+            }
+            other => Err(format!(
+                "a direction past its quota was answered {other:?}, not a reset with the limit's \
+                 code {TUNNEL_LIMIT_CODE}"
+            )),
+        }
+    })
+}
+
+/// After a tunnel ends the beacon holds nothing about it: no carried entry, no pending request and
+/// no byte it copied.
+pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let first_session = session(&sim, &beacon, &first).await?;
+        let second_session = session(&sim, &beacon, &second).await?;
+        let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
+            tokio::join!(
+                first_session.tunnel(second.peer_id()),
+                second_session.tunnel(first.peer_id()),
+            )
+        })
+        .await?;
+        let first_tunnel = first_tunnel.map_err(|error| error.to_string())?;
+        let second_tunnel = second_tunnel.map_err(|error| error.to_string())?;
+        if !beacon
+            .registry()
+            .lock()
+            .expect("the beacon registry is not poisoned")
+            .render(sim.clock().elapsed())
+            .contains("carried")
+        {
+            return Err("the beacon did not record the tunnel it carries".to_owned());
+        }
+        drop(first_tunnel);
+        drop(second_tunnel);
+        let registry = beacon.registry();
+        within(&sim, BUDGET, async {
+            loop {
+                let empty = {
+                    let registry = registry
+                        .lock()
+                        .expect("the beacon registry is not poisoned");
+                    !registry.render(sim.clock().elapsed()).contains("tunnel")
+                };
+                if empty {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        let registry = registry
+            .lock()
+            .expect("the beacon registry is not poisoned");
+        if !registry.is_empty() {
+            return Err("the beacon holds something after its one tunnel ended".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// The tunnel's wire types round-trip: the request and its answer, the refusal set, and the
+/// protocol version the whole set travels under.
+pub(crate) fn wire_tunnel() -> Result<(), String> {
+    if PROTOCOL_VERSION != 2 {
+        return Err(format!(
+            "the protocol speaks version {PROTOCOL_VERSION}, not the tunnel's 2"
+        ));
+    }
+    let machine = detached_identity().map_err(io_error)?;
+    let request = Request::Tunnel {
+        to: machine.peer_id(),
+        signature: [7u8; 64],
+    };
+    let frame = Frame::parse(&request.encode()).map_err(|error| error.to_string())?;
+    if frame.version() != PROTOCOL_VERSION {
+        return Err(format!(
+            "a tunnel request travelled under version {}, not {PROTOCOL_VERSION}",
+            frame.version()
+        ));
+    }
+    let decoded = Request::decode(&frame).map_err(|error| error.to_string())?;
+    if decoded != request {
+        return Err("the tunnel request did not round-trip".to_owned());
+    }
+    let answer = Response::Tunneled;
+    let frame = Frame::parse(&answer.encode()).map_err(|error| error.to_string())?;
+    let decoded = Response::decode(&frame).map_err(|error| error.to_string())?;
+    if decoded != answer {
+        return Err(format!("the tunnel answer round-tripped as {decoded:?}"));
+    }
+    for refusal in [
+        Refusal::TunnelNotAsked,
+        Refusal::TunnelFull,
+        Refusal::TunnelCarried,
+        Refusal::TunnelSignature,
+    ] {
+        let answer = Response::Refused(refusal);
+        let frame = Frame::parse(&answer.encode()).map_err(|error| error.to_string())?;
+        let decoded = Response::decode(&frame).map_err(|error| error.to_string())?;
+        if decoded != answer {
+            return Err(format!(
+                "the refusal {refusal:?} round-tripped as {decoded:?}"
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Connect a session for `machine` to `beacon`.

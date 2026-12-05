@@ -237,7 +237,7 @@ pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
 /// slow execution arrives only if the dial and the stream open left [`EXECUTION_BUDGET`] of the
 /// budget; when they did not, the sender stops waiting first and marks the action unknown
 /// itself, which is the same answer.
-pub const ACTION_BUDGET: Duration = Duration::from_secs(110);
+pub const ACTION_BUDGET: Duration = Duration::from_secs(145);
 // The published total is the two halves: a stage added to either without re-arguing the total
 // fails the build here rather than quietly making a caller wait longer than the number it was
 // given.

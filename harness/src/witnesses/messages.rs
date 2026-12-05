@@ -3116,58 +3116,18 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
                 connected.main_messages.collected.len()
             ));
         }
-        // The sender's own words about the refusal are this crate's, never the host's: the
-        // log holds a class, and the class is not the host's sentence.
-        let refused_here = connected
-            .laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
-        let reason = refused_here
-            .iter()
-            .find_map(|entry| match &entry.act {
-                Act::MessageRefused { peer, reason, .. } if *peer == connected.main.peer_id() => {
-                    Some(*reason)
-                }
-                _ => None,
-            })
-            .ok_or("the sender recorded no refusal of the message")?;
-        if reason != RefusedReason::Rights {
-            return Err(format!(
-                "the sender's log holds `{reason}` for a message the host's floor refused"
-            ));
-        }
-        // The receiver's log is where the host's words are, at the floor's step.
-        let refused_there = connected
-            .main
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
-        let refusal = refused_there
-            .iter()
-            .find_map(|entry| match &entry.act {
-                Act::Refused {
-                    capability,
-                    refusal,
-                    ..
-                } if *capability == Capability::WRITE => Some(refusal.clone()),
-                _ => None,
-            })
-            .ok_or("the receiver recorded no refusal of the message")?;
-        if refusal.step() != Step::Floor {
-            return Err(format!(
-                "the receiver recorded the refusal at the `{}` step, not the floor",
-                refusal.step()
-            ));
-        }
-        match &refusal {
-            Refusal::Floor { reason } if reason == words => {}
-            other => {
-                return Err(format!(
-                    "the receiver's floor refused in `{other}`, not in the host's own words"
-                ));
-            }
-        }
+        // The sender's own words about the refusal are this crate's, never the host's: the log
+        // holds a class, and the class is not the host's sentence. The host's words are on the
+        // receiver, at the floor's step.
+        super::support::floor_refused(
+            &sim,
+            &connected.laptop.audit()?,
+            &connected.main.audit()?,
+            connected.main.peer_id(),
+            Capability::WRITE,
+            words,
+        )
+        .await?;
         // A floor refusal is not a withdrawal: with no floor at all the right still allows.
         let admin = label("admin")?;
         let question = Question {

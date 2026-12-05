@@ -11,9 +11,7 @@ use mahbot_beacon::core::REGISTRATION_TTL;
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::beacon::{BeaconError, Introduction, Request};
 use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, PAIR_FLIGHT_TIMEOUT};
-use mahbot_peers::internals::peer::{
-    ConnectFailure, Connections, MAX_HELD, MAX_PENDING, RECOVERY_DIALS, Registration,
-};
+use mahbot_peers::internals::peer::{MAX_HELD, MAX_PENDING, RECOVERY_DIALS, Registration};
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
@@ -21,7 +19,7 @@ use crate::machine::Machine;
 use crate::raw::RawClient;
 use crate::sim::{Sim, within};
 
-use super::peer::{NOW, Pairing, Shown, now, pair_together, pair_with_delay, paired};
+use super::peer::{Pairing, Shown, now, pair_together, pair_with_delay, paired};
 use super::support::{Woken, io_error, keep_findable, poll_once};
 
 /// Push one opaque introduction from `sender` to `target` over `beacon`.
@@ -275,12 +273,14 @@ pub(crate) fn a_flight_that_arrives_before_the_person_starts_is_held() -> Result
     })
 }
 
-/// A flight the beacon did not hand over is reported as not delivered; a lookup that missed as
-/// not registered; and a registered peer whose path answers nothing as no direct path.
+/// A flight the beacon did not hand over is reported as not delivered; a lookup that missed
+/// answers nothing; and a registered peer's lookup answers its address.
 ///
 /// The beacon's one answer covers both a peer it holds no registration for and a connection that
 /// could not take the frame, so a sentence naming either would be a cause this machine did not
-/// observe. The crate knows which call it made, and each failure is reported as itself.
+/// observe. The crate knows which call it made, and each answer is its own: the delivery failure
+/// says the payload was not handed over, and the lookup says only where the peer is or that it is
+/// not registered.
 pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -338,77 +338,46 @@ pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), 
         }
         // The same peer, looked up: this machine made the lookup, and the beacon had no
         // registration for it. That is what the sentence says.
-        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
-        left_store
-            .record_pairing(&absent.peer_id(), NOW)
-            .map_err(|error| error.to_string())?;
-        let manager = Connections::new(
-            &left.identity,
-            left_store.clone(),
-            crate::messages::manager_moment(&sim),
-            Some(beacon.client(&left)?),
-            sim.clock().runtime(),
-            &left.transport,
-        )
-        .map_err(|error| error.to_string())?;
-        let unknown = within(
+        let absent_session = within(
             &sim,
             Duration::from_secs(120),
-            manager.connect(&endpoint, &absent.fingerprint()),
+            beacon.client(&left)?.connect(),
         )
-        .await?;
-        let Err(unknown) = unknown else {
-            return Err("a peer with no registration was reached".to_owned());
-        };
-        if !matches!(unknown, ConnectFailure::PeerUnknown { .. }) {
-            return Err(format!("a lookup that missed was reported as `{unknown}`"));
-        }
-        let looked_up = unknown.to_string();
-        if !looked_up.contains("the beacon does not know") {
+        .await?
+        .map_err(|error| error.to_string())?;
+        let missed = within(
+            &sim,
+            Duration::from_secs(120),
+            absent_session.lookup(&absent.peer_id()),
+        )
+        .await?
+        .map_err(|error| error.to_string())?;
+        if missed.is_some() {
             return Err(format!(
-                "a lookup that missed reads `{looked_up}`, not that the beacon does not know the \
-                 peer"
+                "a lookup for a machine with no registration answered {missed:?}"
             ));
         }
-        if looked_up.contains("did not hand") {
-            return Err(format!(
-                "a lookup that missed is reported as a delivery: {looked_up}"
-            ));
-        }
-        // A peer that is registered and whose path answers nothing: the beacon knew it, so the
-        // failure is the path, and it is neither of the two above.
+        // A peer that is registered answers its address: the lookup says where the peer is, and
+        // says nothing about whether a payload would be handed over.
         let pathless = sim.machine().map_err(io_error)?;
         let pathless_presence = keep_findable(&sim, &beacon, &pathless).await?;
-        left_store
-            .record_pairing(&pathless.peer_id(), NOW)
-            .map_err(|error| error.to_string())?;
-        sim.link().silence(pathless.addr());
-        let no_path = within(
+        let found = within(
             &sim,
             Duration::from_secs(120),
-            manager.connect(&endpoint, &pathless.fingerprint()),
+            absent_session.lookup(&pathless.peer_id()),
         )
-        .await?;
-        let Err(no_path) = no_path else {
-            return Err("a silenced peer was reached".to_owned());
-        };
-        if !matches!(no_path, ConnectFailure::NoDirectPath { .. }) {
+        .await?
+        .map_err(|error| error.to_string())?;
+        if found != Some(pathless.addr()) {
             return Err(format!(
-                "a registered peer with no path was reported as `{no_path}`"
+                "a registered peer's lookup answered {found:?}, not its address {}",
+                pathless.addr()
             ));
         }
-        let path = no_path.to_string();
-        for wrong in ["does not know", "not registered"] {
-            if path.contains(wrong) {
-                return Err(format!(
-                    "a registered peer whose path answered nothing claims `{wrong}`: {path}"
-                ));
-            }
-        }
-        // The registration is still there: it is the path that answered nothing, not the machine.
+        // The registration is still there: the lookup read it, and reading it changed nothing.
         if pathless_presence.state() != Registration::Registered {
             return Err(format!(
-                "the silenced peer reads `{}` instead of a held registration",
+                "the registered peer reads `{}` instead of a held registration",
                 pathless_presence.state()
             ));
         }

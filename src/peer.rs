@@ -11,7 +11,8 @@
 //! and reports the first fault it could not mend.
 //! [`Machine::peer`] hands back the runner of a peer a person paired, and [`Peer::run`] is the
 //! keeper and the reading service for that peer. The two states, [`MachineState`] and
-//! [`PeerState`], are what a product shows.
+//! [`PeerState`], are what a product shows, and [`Route`] is how [`PeerState::route`] says
+//! whether the pair's live connection is direct or carried by the beacon.
 //!
 //! A machine may host no assistant of its own or take no message: [`MachineConfig::binding`] and
 //! [`MachineConfig::deliveries`] say what each absence means.
@@ -40,9 +41,10 @@
 //! - [`moment`] is the clock every layer records from, and [`paths`] names what a backup or a
 //!   repair must copy without opening the root.
 //!
-//! The connection manager, the presence, the inbox, the binding exchange, the retry policy and
-//! the ceremony's state machine are internal: the two runners own them, and the workspace's own
-//! rig reaches them through the non-default `internals` feature, which is not a product surface.
+//! The connection manager, the tunnel, the presence, the inbox, the binding exchange, the retry
+//! policy and the ceremony's state machine are internal: the two runners own them, and the
+//! workspace's own rig reaches them through the non-default `internals` feature, which is not a
+//! product surface.
 //!
 //! Every type is re-exported here, so a caller names one path. A constant is too when a caller
 //! acts on it — a bound it must plan around, a size it may fill, a window it may spend — and a
@@ -98,6 +100,7 @@ pub(crate) mod stream;
 pub(crate) mod sweep;
 pub(crate) mod tlv;
 pub(crate) mod traverse;
+pub(crate) mod tunnel;
 pub(crate) mod window;
 
 /// The shortest wait a throttling answer may name, and the floor every peer's number is read to.
@@ -160,11 +163,11 @@ pub use presence::Registration;
 pub use record::{
     Attempt, Limits, MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, Malformed, RecordError, Timestamp,
 };
-pub use refusal::{Refusal, Step};
+pub use refusal::{Refusal, Step, TunnelReason};
 pub use rights::{Closed, Floor, NoFloor, Restored, Rights, RightsError};
 pub use runner::{
     BeaconConfig, Link, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer,
-    PeerState, Recovery,
+    PeerState, Recovery, Route,
 };
 pub use screen::{
     Available, Capture, Captured, Direction, Frames, MAX_FRAME_BYTES, MAX_INTERVAL,

@@ -1,12 +1,13 @@
 # mahbot-peers
 
-The peer layer between mahbot instances: machines connect directly, with no relay in the path,
-and remember each other by key. This crate is the network half — keys, addresses, byte counts, the
-messages one machine queues for another, the actions one asks another to run, the tools one offers
-and lists, the bytes of a whole file in flight, and the frames of a screen one machine shows
-another; the product knows people, accounts, rights, what a message means, what an action or a tool
-runs, which directory receives a file and what happens to one left unfinished, how to capture a
-screen and how to show one.
+The peer layer between mahbot instances: machines connect directly when they can and, when they
+cannot, through the beacon, which forwards their own end-to-end encrypted connection and cannot read
+it. They remember each other by key. This crate is the network half — keys, addresses,
+byte counts, the messages one machine queues for another, the actions one asks another to run, the
+tools one offers and lists, the bytes of a whole file in flight, and the frames of a screen one
+machine shows another; the product knows people, accounts, rights, what a message means, what an
+action or a tool runs, which directory receives a file and what happens to one left unfinished, how
+to capture a screen and how to show one.
 
 The seam is `mahbot_peers::peer`: one `Machine` built from the product's supplies and run, and
 one `Peer` runner per peer a person paired. The public modules are `identity` and `peer`;
@@ -185,13 +186,15 @@ round's attempt prune, rights expiry, message sweep or action-memory sweep — a
 what the read itself could not do: a records directory that could not be listed, which is why
 `peers` is then empty. Both are in the same `Refusal` vocabulary and may be `Refusal::Momentary` (a
 fault the runner retries); each is `None` when its own work succeeded. `peer.state()` gives
-`Some(PeerState)` — `link`, `recovery`, `last`, `rights`, `queued`, `waiting` and `trouble` — read
+`Some(PeerState)` — `link`, `route`, `recovery`, `last`, `rights`, `queued`, `waiting` and
+`trouble` — read
 now, or `None` once the machine is dropped. Its `trouble` is what this machine could not read or
 find for the peer at that instant — a record or a queue it could not read, or `NotPaired` when the
 record has gone — in that same vocabulary. Both are true at the instant they are read: the
-registration while a re-registration is in flight, and the last refusal while the pair happens to
-be connected. A machine that hosts no assistant must not be presented as paired to one until the
-product has bound it.
+registration while a re-registration is in flight, and the last refusal the pair met — a tunnel's
+stops counting once a direct path carries the pair, because it is then not what is wrong now. A
+machine that hosts no assistant must not be presented as paired to one until the product has bound
+it.
 
 The layer handles (`Messages`, `Actions`, `Transfers`, `Views`, `Rights` and `AuditLog`)
 are public and obtained from the machine. Their constructors are crate-internal, so the seam is
@@ -249,8 +252,10 @@ The seam is the only documented way in. Gone from the public surface: `Connectio
 `ManagerError`, `Traffic`, `Started`, `Vanish`, `Inbox`, `Presence`, `Flights`, `ConnectFailure`,
 `StopCause`, `NotTrustedCause`, the recovery constants (`RECOVERY_FIRST_GAP`, `RECOVERY_DIALS`,
 `RECOVERY_RECHECK`, `RECOVERY_FORGET`), the dial and accept bounds (`DIAL_BUDGET`, `VANISH_BOUND`,
-`ACCEPT_IN_FLIGHT`, `ADDRESS_FRESH`), `Beacon`, `Session`, the `tls` and `net` internals, the whole
-of `identity::keyfile` (including `load_or_create` and `file_in`), and `PeerId`. The
+`ACCEPT_IN_FLIGHT`, `ADDRESS_FRESH`), `Beacon`, `Session`, `Tunnel`, the `tls` and `net` internals,
+the whole of `identity::keyfile` (including `load_or_create` and `file_in`), `PeerId`, and the
+`tunnel` module with its bounds and its socket (`Tunnelled`, `Socket`, `Unavailable`,
+`STAGE_BUDGET`, `PAIR_BUDGET`, `RETRY`, `TUNNEL_PEER`). The
 ceremony's `pair::Ceremony`, `pair::Turn` and `pair::run` are no longer re-exported or named by the
 seam.
 
@@ -271,7 +276,10 @@ and the keep-alive. `Rights::rights` is a fresh read of one pair's rows, and `Ri
 is the pair a person's act names, so both are the seam's own vocabulary; `Machine::claim` is the
 far side's fact, read so a product on a machine that hosts no assistant can bind on it. `Recovery`
 is the seam's projection of the internal pacing, and it carries the dial's own failure — a
-`Refusal` — for the layers that show it. `Rights::decide`, `Question`, `Decision`, `Speaker`,
+`Refusal` — for the layers that show it. `Route` and `PeerState.route` are the seam's projection
+of how the pair's live connection is carried, and `TunnelReason` names why the beacon would not
+carry it or stopped; the tunnel module itself, its budgets and its socket stay internal, and the rig
+reaches them through `internals`. `Rights::decide`, `Question`, `Decision`, `Speaker`,
 `on_acquaintance` and `end_expired` are closed: the seam's layers and the machine runner own them,
 and a product that asked would be deciding for the pair. The layer handles (`Messages`, `Actions`,
 `Transfers`, `Views`, `Rights`, `AuditLog`) are public but their constructors are crate-internal, so
@@ -298,16 +306,22 @@ product started was cancelled, or a stop's cause a person has since removed; `Co
 `Exhausted { until, dials, last }` once an episode is used up and the pair is dialled once a
 re-check; or `Stopped { cause }`, a stop that still holds and that nothing dials past by itself.
 
-The dial order is unchanged: the caller's hint, then every address the record proved recently,
-then the beacon — and, at the beacon, the punch that lets two machines behind network address
-translation meet. `MAX_CANDIDATES` bounds one punch, `PUNCH_REARM` is the least time between two
-re-arms, and a coordination payload from the peer brings the next dial forward.
+The dial order is: the caller's hint, then every address the record proved recently, then the
+beacon — and, at the beacon, the punch that lets two machines behind network address translation
+meet. When every direct address has failed, the last stage of the same dial asks the beacon to carry
+the pair's own connection: the tunnel. `DIAL_BUDGET` bounds one dial including that stage.
+`MAX_CANDIDATES` bounds one punch, `PUNCH_REARM` is the least time between two re-arms, and a
+coordination payload from the peer brings the next dial forward.
 
 `Refusal::Momentary` is the one answer the runner retries inside itself. A dial outcome —
-`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `PeerUnknown` — is retried by the recovery
-policy and does not end the runner either; the product shows it as the last refusal. The runner
+`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `TunnelLost`, `Tunnel` — is
+retried by the recovery policy and does not end the runner either; the product shows it as the last
+refusal. The runner
 ends on a decision: a pair a person stopped, a record that has gone or cannot be read, a peer with
-nowhere left to dial (`Disproved`), or a frame the reading service must refuse. The product shows
+nowhere to dial at all (`Nowhere`: no beacon configured and no address remembered), or a frame the
+reading service must refuse. A pair with a usable beacon is never out of ways to reach the peer by
+itself: its addresses may all be disproved and the beacon may know nothing today, and the tunnel is
+still there to ask for tomorrow. The product shows
 that reason and, where `person_can_help` is true, waits for the person. A refusal's text may have
 been written by the far side, so nothing decides trust
 or a retry from it. `Refusal::Untrusted` is only the audit log's frozen code 2 read back: that code
@@ -325,11 +339,78 @@ shown: `Idle`, `Registered`, `Renewing`, or `Unreachable { retry_at, dials, last
 `machine.network_changed()` tells the machine runner the network changed; the runner re-registers
 and reports `Renewing` until the beacon answers.
 
-The beacon is introduction and address service and nothing else; the client half is crate-internal
-and its wire set is closed. It sees the candidate list a punch relays, private local addresses
-included, because an introduction is signed and not encrypted. The product pins its address and key
-in `BeaconConfig`; without one `machine.pair` answers `PairError::NoBeacon`. The library in
+The beacon is the introduction and address service and, when no direct path exists, the carrier of
+the pair's own encrypted connection; the client half is crate-internal and its wire set is closed.
+It sees the candidate list a punch relays, private local addresses included, because an
+introduction is signed and not encrypted. The product pins its address and key in `BeaconConfig`;
+without one `machine.pair` answers `PairError::NoBeacon` and no tunnel is possible. The library in
 `beacon/` is the server half.
+
+## The tunnel
+
+A pair connects directly whenever it can. The tunnel is the last stage of one dial: after the hint,
+the addresses the record proved, the punch and the beacon's lookup have all failed, the machine asks
+the beacon to carry the pair's own connection. A pair with a working direct path never reaches it,
+and the tunnel is never dialled first.
+
+The beacon carries and does not terminate. What travels through it is the pair's own QUIC connection
+with TLS 1.3 and raw public keys, end to end: the same key check, refusals, rights, floor and audit
+entries a direct connection produces, because the beacon is not a party to that connection. The
+guarantee is confidentiality and unforgeability — the beacon cannot read the traffic and cannot
+forge or impersonate a frame in it — not literal immutability: it can drop, delay or corrupt
+what it forwards, and such a connection then fails or stalls honestly. Both machines must ask: the
+beacon pairs two streams only while both have signed a request naming the other, and it verifies
+both signatures before carrying a byte.
+
+`PeerState.route` is how a product shows it. `Some(Route::Direct)` is a connection straight
+between the machines, `Some(Route::Beacon)` is one carried through the beacon, and `None` is no live
+connection. A tunnelled pair is slower because the beacon's link is in the path, and it stops when
+the beacon does.
+
+The tunnel is the fallback, and a live direct connection always wins. A tunnel that completes while
+a direct connection is live is dropped, and a direct connection that arrives while a tunnel carries
+the pair replaces it: the tunnel's connection is closed rather than converted, and the pair continues
+direct. Nothing tries to migrate a live tunnel into a direct one — a connection cannot be moved — and
+the next attempt after one ends starts with the direct path again. The tunnel teaches the record no
+address: the endpoints it reports are placeholders, never dialled and never remembered.
+
+When the beacon goes away the pair's connection ends and the state names it:
+`Refusal::TunnelLost { cause }` for a connection the beacon was carrying, or
+`Refusal::BeaconUnreachable { cause }` when the beacon could not be asked. Recovery retries it; it
+is not a permanent stop, and a pair that has a direct path keeps working through a beacon outage.
+With no beacon configured there is no tunnel at all.
+
+`Refusal::Tunnel { reason }` is the beacon's answer when it will not carry the pair, and
+`TunnelReason` says why: `NotAsked` (the peer was not asking at the same moment), `AtCapacity` (the
+beacon was carrying or holding as many as it allows — in all, or, for its waiting requests, from
+this machine alone), `Carried` (it already carries this pair's tunnel, so a second request had
+nothing to pair with), `Refused` (it would not accept this machine's consent) or `WrongPeer` (the
+beacon paired this machine with another machine, and the tunnel's own handshake proved a key that is
+not the peer's — the same check a direct address gets). `Refusal::person_can_help`
+is false for every tunnel refusal: a person's act does not make the beacon reachable, make the peer
+ask, or enlarge the beacon's capacity.
+
+The beacon paces each tunnel at a rate per direction and ends it at a quota per direction. The quota
+is several maximal transfers — four times the largest file the transfer layer allows — so a 1 GiB
+file goes through slowly rather than being refused for being large; a pair that wants more opens a
+fresh tunnel on its next attempt, with a fresh quota. Waiting requests are bounded in all and per
+asking machine, so one machine cannot take the fallback from everyone, and a request whose machine
+has gone is dropped rather than paired, so a peer is never handed streams nobody will answer. A
+tunnel that reaches the quota ends like a beacon that went away, with the limit named in
+`Refusal::TunnelLost`'s cause, and the pair is not stopped.
+
+Whichever end of a tunnel goes first closes the other: the beacon going away closes the pair's
+connection at once rather than at the transport's idle timeout, and the pair's connection ending
+closes the beacon's, so the beacon frees the pair's slot instead of holding it until its own
+keep-alive stops. Only the beacon's own failure is named as one: a pair that closes its own
+connection sees what happened to that connection, and a machine that goes away takes its tunnels
+with it. Nothing about the tunnel is remembered on disk either side.
+
+The internal dial outcome `NoDirectPath` — shown as `Refusal::NoPath` — now means exactly what
+its name says: there was neither a direct path nor a usable beacon. A beacon that refused answers
+`Refusal::Tunnel { reason }`, and one that could not be asked answers
+`Refusal::BeaconUnreachable`. There is no separate opt-out switch: the beacon is either configured
+in `MachineConfig` or it is not.
 
 ## Messages
 
@@ -462,6 +543,15 @@ privacy rule as a machine's, created once and never replaced. It is printed at s
 fingerprint; that is the key the product pins. Keep the directory out of the checkout:
 `.gitignore` covers `*.key` as a second line of defence.
 
+The server also carries tunnels. Its state stays in memory: one map of registrations, one of tunnel
+requests waiting for their peer, one of the tunnels it carries, and — beside the registry rather than
+in it — the streams of the requests still waiting, which are the server's and not a fact about a
+pair. The bounds on those — the consent
+window, the carried and waiting caps, and the per-direction rate and quota — are `beacon/src/core.rs`'s
+and `beacon/src/server.rs`'s to state, and this file does not restate their values. It never holds
+the bytes it forwards: it copies one direction each way, paced, and frees a pair's slot when neither
+direction is moving any more. The beacon speaks protocol version 2.
+
 ## What 0.1.0 contains
 
 This release cuts the public seam to one machine runner and one runner per paired peer, a
@@ -560,6 +650,13 @@ transfer that waited out its pair. The old boundary — the product decides wher
 is now: the product names the directory and chooses what happens to an unfinished file, and the
 library writes there.
 
+A fallback tunnel through the beacon is new in this release: `Route` (`Direct` and `Beacon`) with
+`PeerState.route`, `TunnelReason` with `Refusal::Tunnel` and `Refusal::TunnelLost`, the beacon's
+`Request::Tunnel`/`Response::Tunneled` at `PROTOCOL_VERSION` 2, and `DIAL_BUDGET` grown by the
+tunnel stage's own bound. The `tunnel` module, its budgets and its socket are crate-internal; the
+rig reaches them through `internals`. The beacon's server half gains the waiting requests, the
+carried tunnels and the per-direction rate and quota that go with them.
+
 ## Building and testing
 
 The crate declares 1.99.1 as its minimum Rust version (`rust-version` in its manifest). This
@@ -642,13 +739,16 @@ the beacon library: the library is handed a runtime and a socket by its caller, 
 executor, socket or timer driver to a consumer's graph. Only the beacon server's binary enables
 `quinn/runtime-tokio`. (`quinn` still depends on `tokio` for synchronization; what is absent is
 the runtime.) Three dependencies are the private files': `tempfile`, `libc` on unix and
-`windows-sys` on Windows.
+`windows-sys` on Windows. The tunnel adds no dependency: it is the same `quinn` endpoint running
+over a stream the beacon paired, on the same `quinn`/`rustls` line.
 
 ## How this repository proves itself
 
 Every capability is a recorded case or a declared unproducible with its reason and procedure, and
-every row of the internal dial outcome table is a recorded case or a declared gap. `harness/` is
-that rig, and is never published. `harness/src/witnesses/seam.rs` is product-only: the file itself
+every row of the internal dial outcome table is a recorded case or a declared gap. The inventory
+pairs every capability with its case and every case with its capability; how many there are is what
+`harness/tests/summary.rs` counts, and the ceilings it pins are where growth is a decision about the
+run's cost. `harness/` is that rig, and is never published. `harness/src/witnesses/seam.rs` is product-only: the file itself
 never names `mahbot_peers::internals`, and the inventory refuses that file if its text names the
 mechanism as code — `seam_rig.rs` is where states a consumer cannot arrange are driven. The rig's
 shared fixtures — its machine handle, beacon and record helpers — are built on that mechanism, so
@@ -663,5 +763,10 @@ Nothing here was measured on a real network: the suite opens no socket and start
 the topology, the translation model and the dial order are simulated and what a real router does
 is not observed. The two-host procedure is `library.peer.connect.real_network` in
 `harness/src/inventory.rs`: two hosts behind different home routers, one root each, a reachable
-beacon, a six-symbol pairing, one dial and a keeper left running; `ss -u` shows no relay, and the
-record then holds the punched address.
+beacon, a six-symbol pairing, one dial and a keeper left running. On a direct pair, `ss -u` on each
+host shows a UDP flow to the other host's address — beside the flow to the beacon that keeps the
+registration alive — and the record then holds the punched address. A tunnelled pair shows no flow
+between the two hosts at all: each side's only flow is to the beacon, which forwards the pair's own
+connection, `PeerState.route` reads `Some(Route::Beacon)`, and the record learns no address from it.
+Because the tunnel is the last stage of a dial, a pair that can meet directly never uses it; a pair
+that cannot shows the tunnel instead.

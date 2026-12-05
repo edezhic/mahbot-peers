@@ -18,7 +18,7 @@ use mahbot_peers::peer::{
     DropReason, Dropped, Envelope, Instance, Issuer, Label, Link, Listing, MESSAGE_RETENTION,
     MessageError, NoFloor, Opening, Outcome, Pair, PersonName, QueueState, Recovery, Refusal,
     RefusedReason, Registration, Standing, TRANSFER_WAIT, Tool, TransferName, TransferOutcome,
-    TransferState,
+    TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Comparison, Person};
@@ -1453,7 +1453,8 @@ pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
 }
 
 /// The peer's state, read through `Peer::state`, shows the link, the recovery — including the
-/// named moment a `Waiting` dial waits for and the last refusal — the rights and the queue.
+/// named moment a `Waiting` dial waits for and the last refusal — the rights and the queue, and
+/// drops a tunnel's refusal once a direct path carries the pair.
 pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
     block_on(async {
         // One keeper only: the other side must not reconnect while this side's dial is made to
@@ -1516,8 +1517,9 @@ pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
             }
         })
         .await??;
-        // Put the peer back where this machine remembers it: the next dial connects, and the
-        // refusal stays in the state while the pair is live again.
+        // Put the peer back where this machine remembers it: the next dial connects, directly,
+        // and the refusal the pair met on the way — the tunnel's, because the seam's machines
+        // have a beacon — is not kept: it is not what is wrong with a pair a direct path carries.
         pair.right.rebind(home).map_err(|error| error.to_string())?;
         within(&pair.sim, SEAM_BUDGET, async {
             loop {
@@ -1530,8 +1532,11 @@ pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
         })
         .await??;
         let state = peer.state().ok_or("the peer runner has no state")?;
-        if state.last.is_none() {
-            return Err("the live pair forgot the last refusal".to_owned());
+        if state.last.is_some() {
+            return Err(format!(
+                "the live pair keeps a tunnel refusal as its last: {:?}",
+                state.last
+            ));
         }
         Ok(())
     })
@@ -1558,9 +1563,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::Floor {
             reason: "the host's own policy".to_owned(),
         },
-        Refusal::Disproved {
-            addresses: Vec::new(),
-        },
         Refusal::Layer {
             detail: "a queue this build cannot read".to_owned(),
         },
@@ -1582,9 +1584,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::BeaconUnreachable {
             cause: "no answer".to_owned(),
         },
-        Refusal::PeerUnknown {
-            cause: "not registered".to_owned(),
-        },
         Refusal::Lost {
             address: std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
             cause: "the connection ended".to_owned(),
@@ -1596,6 +1595,14 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         },
         Refusal::Momentary {
             detail: "a lock".to_owned(),
+        },
+        // The beacon is the network's: it may be unreachable, full, or paired with the wrong
+        // machine, and no act of a person's changes that.
+        Refusal::Tunnel {
+            reason: TunnelReason::NotAsked,
+        },
+        Refusal::TunnelLost {
+            cause: "the beacon went away".to_owned(),
         },
     ];
     for reason in &decided_by_the_world {

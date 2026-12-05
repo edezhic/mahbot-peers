@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use mahbot_peers::peer::{
     Authority, Capability, Executor, Label, Link, NoFloor, Opening, Outcome, Pair, Recovery,
-    Refusal, Registration,
+    Refusal, Registration, TunnelReason,
 };
 
 use crate::actions::Executions;
@@ -70,15 +70,16 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
     })
 }
 
-/// A pair whose remembered address answered with another machine's key, and whose beacon knows
-/// nothing of the peer, ends its peer runner with one `Disproved` reason.
+/// A pair whose remembered address answered with another machine's key keeps trying while a
+/// beacon is configured: the wrong key is a fact about an address, not a verdict about the pair,
+/// and the tunnel does not need the peer's registration.
 ///
 /// The wrong key is arranged rather than waited for: the peer's address is handed to a third
 /// machine, which this machine's record admits so the handshake completes and the key it proves
 /// is the only thing that says whose connection it is. The peer's own runner is then dropped, so
-/// its beacon registration goes with it and the dial after the wrong key has nowhere left to
-/// look.
-pub(crate) fn a_disproved_pair_stops() -> Result<(), String> {
+/// its beacon registration goes with it; the dial after the wrong key falls back to the tunnel,
+/// which cannot ask a peer that is not dialling, and the pair waits to try again.
+pub(crate) fn a_disproved_pair_keeps_trying() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
@@ -167,25 +168,29 @@ pub(crate) fn a_disproved_pair_stops() -> Result<(), String> {
         drop(peer_runner);
         // This machine's own news closes the live connection and wakes the keeper at once.
         left_runner.machine.network_changed();
-        // The keeper's own pacing is what takes the time here: one dial meets the wrong key, the
-        // dials after it find nothing to try, and the episode is used up only at the sixth. The
-        // clock is walked in quarter-seconds, so a case that waits out five dials does not spend
-        // the poll budget on a thousandth of a second at a time.
-        let stopped = sim
+        // The wrong key is a fact about one address, not the pair: with a beacon configured the
+        // tunnel does not need the peer's registration, so the runner keeps trying. The clock is
+        // walked in quarter-seconds until the dial names the tunnel it could not ask.
+        let named = sim
             .clock()
             .advance_until(Duration::from_secs(400), Duration::from_millis(250), || {
-                left_runner
-                    .peer_state(&peer)
-                    .is_some_and(|state| matches!(state.recovery, Recovery::Stopped { .. }))
+                left_runner.peer_state(&peer).is_some_and(|state| {
+                    matches!(
+                        state.last,
+                        Some(Refusal::Tunnel {
+                            reason: TunnelReason::NotAsked,
+                        })
+                    )
+                })
             })
             .await;
         let state = left_runner
             .peer_state(&peer)
             .ok_or("the machine keeps no runner for the peer")?;
-        if !stopped {
+        if !named {
             return Err(format!(
-                "the peer runner never stopped: the pair reads `{:?}` with last `{:?}` after \
-                 {accepted} wrong-key dial(s)",
+                "the peer runner never named the tunnel after the wrong key: it reads `{:?}` with \
+                 last `{:?}` after {accepted} wrong-key dial(s)",
                 state.recovery,
                 state.last,
                 accepted = accepted.load(std::sync::atomic::Ordering::SeqCst),
@@ -194,23 +199,26 @@ pub(crate) fn a_disproved_pair_stops() -> Result<(), String> {
         if accepted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
             return Err("no dial reached the address that answered with another key".to_owned());
         }
-        let reason = left_runner
-            .wait_end()
-            .await
-            .ok_or("the peer runner ended without a reason")?;
-        if !matches!(reason, Refusal::Disproved { .. }) {
+        // The same window the stop used to arrive in: the runner is still going, because a beacon
+        // can carry a pair whose remembered address proved another key.
+        sim.clock().advance(Duration::from_secs(400)).await;
+        let state = left_runner
+            .peer_state(&peer)
+            .ok_or("the machine keeps no runner for the peer")?;
+        if left_runner.any_ended() {
             return Err(format!(
-                "the peer runner ended as `{reason}`, not as one `Disproved` reason"
+                "the peer runner stopped although a beacon can carry the pair: it reads `{:?}` \
+                 with last `{:?}`",
+                state.recovery, state.last
             ));
         }
-        match state.recovery {
-            Recovery::Stopped {
-                cause: Refusal::Disproved { addresses },
-            } if addresses == [remembered] => Ok(()),
-            other => Err(format!(
-                "the pair reads `{other:?}`, not a stop naming the disproved address"
-            )),
+        if matches!(state.recovery, Recovery::Stopped { .. }) {
+            return Err(format!(
+                "the peer runner stopped although a beacon can carry the pair: it reads `{:?}`",
+                state.recovery
+            ));
         }
+        Ok(())
     })
 }
 

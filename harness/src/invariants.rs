@@ -542,7 +542,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "peer.one_beacon_registration",
-        claim: "the machine's beacon registration is made and read in one file — the presence — and nowhere else under the crate's sources: the beacon keeps one registration per peer, so a second session that registers displaces the machine's, and a second reader takes a pushed introduction the ceremony was waiting for. The harness's rig registers raw sessions of its own, which the claim's scope leaves out; the one session the crate opens elsewhere — the manager's lookup — registers nothing and reads nothing, and nothing in the beacon's server or its entry point opens a client session at all",
+        claim: "the machine's beacon registration is made and read in one file — the presence — and nowhere else under the crate's sources: the beacon keeps one registration per peer, so a second session that registers displaces the machine's, and a second reader takes a pushed introduction the ceremony was waiting for. The harness's rig registers raw sessions of its own, which the claim's scope leaves out; the two sessions the crate opens elsewhere — the manager's lookup and the tunnel's own ask — register nothing and read nothing, and nothing in the beacon's server or its entry point opens a client session at all",
         scope: &["src/"],
         control: "let lifetime = session.register().await?;\nlet introduction = session.next_introduction().await?;",
         check: one_beacon_registration,

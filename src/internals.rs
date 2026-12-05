@@ -109,6 +109,25 @@ pub mod peer {
         }
     }
 
+    /// What the pair's recovery last met, as the keeper recorded it.
+    ///
+    /// The reading is crate-internal because the product reads it as `PeerState::last`; the rig
+    /// asks the manager directly when it drives a pair without a runner.
+    #[must_use]
+    pub fn last_failure(
+        connections: &Connections,
+        peer: &crate::identity::PeerId,
+    ) -> Option<ConnectFailure> {
+        connections.last_failure(peer)
+    }
+
+    /// The tunnel's synthetic far end, which a case asserts is never dialled and never written to a
+    /// record, and the two causes a tunnel closes the pair's connection with, which a case compares
+    /// against to prove neither side blames the beacon for an end the pair caused.
+    pub mod tunnel {
+        pub use crate::peer::tunnel::{TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER};
+    }
+
     /// The ceremony's internal half, which the rig drives turn by turn.
     pub mod pair {
         pub use crate::peer::pair::*;

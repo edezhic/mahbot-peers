@@ -9,6 +9,7 @@
 //! checks the sender's signature.
 
 use std::net::SocketAddr;
+use std::sync::{Arc, Mutex};
 
 use mahbot_peers::identity::Identity;
 use mahbot_peers::internals::beacon::Frame;
@@ -115,6 +116,10 @@ impl RawClient {
     }
 }
 
+/// One tunnel request a [`Rogue::MisPair`] holds: the connection it came in on, and the two
+/// halves of its stream.
+type Held = (usize, quinn::SendStream, quinn::RecvStream);
+
 /// What a rogue server does with every connection it accepts.
 #[derive(Clone)]
 pub enum Rogue {
@@ -122,6 +127,10 @@ pub enum Rogue {
     Push(Vec<u8>),
     /// Answer every request stream with these bytes, whatever the request was.
     Reply(Vec<u8>),
+    /// Answer every tunnel request with `Tunneled` and pair the first two of them with each
+    /// other, whatever ids they named — the compromised beacon the tunnel's own key check
+    /// defends against.
+    MisPair,
 }
 
 /// A beacon at the real one's address and key that behaves as a case tells it to.
@@ -142,6 +151,7 @@ impl RogueBeacon {
         let endpoint = crate::beacon::endpoint(&socket, config, sim.clock().runtime())
             .map_err(|error| error.to_string())?;
         let accepting = endpoint.clone();
+        let forked = Arc::new(Mutex::new(Vec::new()));
         let task = tokio::spawn(async move {
             while let Some(incoming) = accepting.accept().await {
                 let Ok(connecting) = incoming.accept() else {
@@ -151,8 +161,9 @@ impl RogueBeacon {
                     continue;
                 };
                 let script = script.clone();
+                let waiting = Arc::clone(&forked);
                 tokio::spawn(async move {
-                    script.serve(connection).await;
+                    script.serve(connection, &waiting).await;
                 });
             }
         });
@@ -170,7 +181,7 @@ impl RogueBeacon {
 }
 
 impl Rogue {
-    async fn serve(&self, connection: Connection) {
+    async fn serve(&self, connection: Connection, waiting: &Arc<Mutex<Vec<Held>>>) {
         match self {
             Self::Push(bytes) => {
                 if let Ok(mut send) = connection.open_uni().await {
@@ -189,6 +200,78 @@ impl Rogue {
                     }
                 }
             }
+            Self::MisPair => {
+                while let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let Ok(frame) = Frame::read(&mut recv).await else {
+                        continue;
+                    };
+                    // Only a tunnel request is paired. Everything else — a lookup, a
+                    // registration — is answered with "no address", so the punch takes its
+                    // ordinary path and the tunnel stage is what asks for a stream.
+                    if !matches!(
+                        mahbot_peers::internals::beacon::Request::decode(&frame),
+                        Ok(mahbot_peers::internals::beacon::Request::Tunnel { .. })
+                    ) {
+                        let answer =
+                            mahbot_peers::internals::beacon::Response::Address(None).encode();
+                        let _ = send.write_all(&answer).await;
+                        let _ = send.finish();
+                        continue;
+                    }
+                    // Two machines, never one machine with itself: a retried request from the
+                    // same connection would otherwise be paired with its own first attempt, and
+                    // the case would prove nothing. The request is held, unanswered, until its
+                    // partner arrives — which is what the real beacon does too.
+                    let mine = connection.stable_id();
+                    let partner = {
+                        let mut held = waiting
+                            .lock()
+                            .expect("the rogue's pair list is not poisoned");
+                        held.iter()
+                            .position(|(id, ..)| *id != mine)
+                            .map(|index| held.remove(index))
+                    };
+                    let Some((_, mut their_send, their_recv)) = partner else {
+                        waiting
+                            .lock()
+                            .expect("the rogue's pair list is not poisoned")
+                            .push((mine, send, recv));
+                        continue;
+                    };
+                    let ready = mahbot_peers::internals::beacon::Response::Tunneled.encode();
+                    if send.write_all(&ready).await.is_err()
+                        || their_send.write_all(&ready).await.is_err()
+                    {
+                        continue;
+                    }
+                    tokio::spawn(async move {
+                        let _ = copy(their_recv, send).await;
+                    });
+                    tokio::spawn(async move {
+                        let _ = copy(recv, their_send).await;
+                    });
+                }
+                // A request whose connection has gone is not a partner for anyone: an attempt
+                // that gave up leaves its stream here, and pairing a live request with it would
+                // hand the live side a tunnel to nothing.
+                waiting
+                    .lock()
+                    .expect("the rogue's pair list is not poisoned")
+                    .retain(|(id, ..)| *id != connection.stable_id());
+            }
+        }
+    }
+}
+
+/// Copy one direction until either end stops.
+async fn copy(mut from: quinn::RecvStream, mut to: quinn::SendStream) -> Result<(), ()> {
+    let mut buffer = vec![0u8; 16 * 1024];
+    loop {
+        match from.read(&mut buffer).await {
+            Ok(Some(read)) => {
+                to.write_all(&buffer[..read]).await.map_err(|_| ())?;
+            }
+            _ => return Ok(()),
         }
     }
 }

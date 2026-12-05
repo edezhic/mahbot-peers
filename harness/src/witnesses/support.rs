@@ -14,7 +14,10 @@ pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;
 use mahbot_peers::internals::peer::{ConnectFailure, Connections, Presence, Recovery, StopCause};
 use mahbot_peers::internals::tls::PeerPolicy;
-use mahbot_peers::peer::{Account, Binding, Catalogue, Floor, Instance, Label, Pair, Registration};
+use mahbot_peers::peer::{
+    Account, Act, AuditLog, Binding, Capability, Catalogue, Floor, Instance, Label, Pair, Refusal,
+    RefusedReason, Registration, Step,
+};
 use quinn::crypto::rustls::QuicServerConfig;
 use quinn::udp::RecvMeta;
 use quinn::{AsyncUdpSocket, Connection, Endpoint, EndpointConfig};
@@ -102,12 +105,21 @@ pub(super) async fn counted_dial(
     let mut spent = Duration::ZERO;
     loop {
         match connections.recovery(peer) {
-            // A dial that reached nothing writes `NoDirectPath`, and a connection it made that
-            // carried nothing writes `Ended`; both count the dial, so this pattern cannot match an
-            // episode that has dialled nothing.
+            // A dial that reached nothing writes `NoDirectPath` (no beacon), `BeaconUnreachable`
+            // or `TunnelRefused` (a beacon that could not be asked, or would not carry the pair),
+            // and a connection it made that carried nothing writes `Ended` — or `TunnelEnded` when
+            // the beacon carried it. Each counts the dial, so this pattern cannot match an episode
+            // that has dialled nothing.
             Recovery::Waiting {
                 dial,
-                last: Some(ConnectFailure::NoDirectPath { .. } | ConnectFailure::Ended { .. }),
+                last:
+                    Some(
+                        ConnectFailure::NoDirectPath { .. }
+                        | ConnectFailure::BeaconUnreachable { .. }
+                        | ConnectFailure::TunnelRefused { .. }
+                        | ConnectFailure::TunnelEnded { .. }
+                        | ConnectFailure::Ended { .. },
+                    ),
                 ..
             } => return Ok(dial),
             Recovery::Exhausted { dials, .. } => return Ok(dials),
@@ -198,6 +210,27 @@ pub(super) struct Ready {
     pub(super) keeper: tokio::task::JoinHandle<StopCause>,
 }
 
+/// The same as [`ready`], with the dialling machine's manager built so the tunnel stage never
+/// runs: its direct answer stands, and a presence carries the punch.
+pub(super) async fn ready_without_tunnel(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    floor: Arc<dyn Floor + Send + Sync>,
+) -> Result<Ready, String> {
+    ready_bound(sim, beacon, false, floor, Catalogue::new(Vec::new()), false).await
+}
+
+/// The same as [`ready_with_catalogue`], with the dialling machine's manager built so the tunnel
+/// stage never runs.
+pub(super) async fn ready_with_catalogue_without_tunnel(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    floor: Arc<dyn Floor + Send + Sync>,
+    catalogue: Catalogue,
+) -> Result<Ready, String> {
+    ready_bound(sim, beacon, false, floor, catalogue, false).await
+}
+
 /// Two paired machines, connected, with a message layer on each and nothing bound.
 ///
 /// `floor` is the host's own say over what it allows at all, for both machines' layers:
@@ -209,7 +242,16 @@ pub(super) async fn connected(
     floor: Arc<dyn Floor + Send + Sync>,
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
-    connect(sim, beacon, main, laptop, floor, Catalogue::new(Vec::new())).await
+    connect(
+        sim,
+        beacon,
+        main,
+        laptop,
+        floor,
+        Catalogue::new(Vec::new()),
+        true,
+    )
+    .await
 }
 
 /// Two paired machines, connected, with a message layer on each and the main bound to the
@@ -223,7 +265,15 @@ pub(super) async fn ready(
     bind_laptop: bool,
     floor: Arc<dyn Floor + Send + Sync>,
 ) -> Result<Ready, String> {
-    ready_bound(sim, beacon, bind_laptop, floor, Catalogue::new(Vec::new())).await
+    ready_bound(
+        sim,
+        beacon,
+        bind_laptop,
+        floor,
+        Catalogue::new(Vec::new()),
+        true,
+    )
+    .await
 }
 
 /// The same as [`ready`], with `catalogue` served by the main machine and an empty one by the
@@ -234,7 +284,7 @@ pub(super) async fn ready_with_catalogue(
     floor: Arc<dyn Floor + Send + Sync>,
     catalogue: Catalogue,
 ) -> Result<Ready, String> {
-    ready_bound(sim, beacon, false, floor, catalogue).await
+    ready_bound(sim, beacon, false, floor, catalogue, true).await
 }
 
 /// Two paired machines, connected, with a message layer on each, the main bound to the laptop,
@@ -245,6 +295,7 @@ async fn ready_bound(
     bind_laptop: bool,
     floor: Arc<dyn Floor + Send + Sync>,
     catalogue: Catalogue,
+    tunnel: bool,
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
@@ -264,7 +315,7 @@ async fn ready_bound(
             )
             .map_err(|error| error.to_string())?;
     }
-    let ready = connect(sim, beacon, main, laptop, floor, catalogue).await?;
+    let ready = connect(sim, beacon, main, laptop, floor, catalogue, tunnel).await?;
     if !bind_laptop {
         wait_claim(
             sim,
@@ -280,6 +331,8 @@ async fn ready_bound(
 /// The connection itself: managers, layers, keeper, and both sides' exchange.
 ///
 /// `main_catalogue` is what the main machine's tools layer serves; the laptop serves nothing.
+/// `tunnel` is whether the dialling machine's manager carries the beacon's tunnel stage: `false`
+/// builds it with no beacon and no presence, so a later dial answers the direct-layer fact.
 async fn connect(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -287,9 +340,14 @@ async fn connect(
     laptop: Machine,
     floor: Arc<dyn Floor + Send + Sync>,
     main_catalogue: Catalogue,
+    tunnel: bool,
 ) -> Result<Ready, String> {
     let main_managed = Managed::start(sim, beacon, &main, &main.records())?;
-    let laptop_managed = Managed::start(sim, beacon, &laptop, &laptop.records())?;
+    let laptop_managed = if tunnel {
+        Managed::start(sim, beacon, &laptop, &laptop.records())?
+    } else {
+        Managed::start_without_beacon(sim, &laptop, &laptop.records())?
+    };
     let main_messages =
         Messaging::open_with_catalogue(sim, &main, Arc::clone(&floor), main_catalogue)?;
     let laptop_messages = Messaging::open(sim, &laptop, floor)?;
@@ -526,4 +584,63 @@ pub(super) fn poll_once<F: Future>(future: F, woken: &Woken) -> Poll<F::Output> 
     let mut context = Context::from_waker(&waker);
     let mut future = std::pin::pin!(future);
     future.as_mut().poll(&mut context)
+}
+
+/// Wait for the pair's floor to refuse a message, and assert what each side's log holds: the
+/// sender's the class of the refusal and never the host's sentence, the receiver's the host's own
+/// words at the floor's step.
+pub(super) async fn floor_refused(
+    sim: &crate::sim::Sim,
+    sender: &AuditLog,
+    receiver: &AuditLog,
+    peer: PeerId,
+    capability: Capability,
+    words: &str,
+) -> Result<(), String> {
+    let reason = crate::sim::within(sim, Duration::from_secs(120), async {
+        loop {
+            let entries = sender.entries().map_err(|error| error.to_string())?;
+            if let Some(reason) = entries.iter().find_map(|entry| match &entry.act {
+                Act::MessageRefused {
+                    peer: refused,
+                    reason,
+                    ..
+                } if *refused == peer => Some(*reason),
+                _ => None,
+            }) {
+                return Ok::<RefusedReason, String>(reason);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    if reason != RefusedReason::Rights {
+        return Err(format!(
+            "the sender's log holds `{reason}` for a message the host's floor refused"
+        ));
+    }
+    let there = receiver.entries().map_err(|error| error.to_string())?;
+    let refusal = there
+        .iter()
+        .find_map(|entry| match &entry.act {
+            Act::Refused {
+                capability: refused,
+                refusal,
+                ..
+            } if *refused == capability => Some(refusal.clone()),
+            _ => None,
+        })
+        .ok_or_else(|| "the receiver recorded no refusal of the message".to_owned())?;
+    if refusal.step() != Step::Floor {
+        return Err(format!(
+            "the receiver recorded the refusal at the `{}` step, not the floor",
+            refusal.step()
+        ));
+    }
+    match &refusal {
+        Refusal::Floor { reason } if reason == words => Ok(()),
+        other => Err(format!(
+            "the receiver's floor refused in `{other}`, not in the host's own words"
+        )),
+    }
 }

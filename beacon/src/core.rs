@@ -1,14 +1,25 @@
 //! What the beacon remembers, and what it answers.
 //!
-//! One map: id → (address, live connection, expiry). Nothing else — no payload,
-//! no pending introduction, no attempt counter. A request is answered from that
-//! map and the caller's own connection, and an introduction is turned into a
-//! frame for the addressee's connection in the same step, so the beacon never
-//! holds the bytes it relays.
+//! One map of registrations: id → (address, live connection, expiry); one map of
+//! tunnel requests waiting for the other machine to ask; and one map of the tunnels the
+//! beacon is carrying. Nothing else — no payload, no pending introduction, no attempt
+//! counter, no bytes. A request is answered from those maps and the caller's own
+//! connection, and an introduction is turned into a frame for the addressee's connection
+//! in the same step, so the beacon never holds the bytes it relays. A tunnel is a pair of
+//! streams the server copies between; the bytes are the pair's own, encrypted end to end,
+//! and the beacon reads none of them. At most [`MAX_TUNNELS`] are carried at once, at most
+//! [`MAX_PENDING_TUNNELS`] requests may wait, and one machine may hold at most
+//! [`MAX_PENDING_PER_CALLER`] of them; past any of those a request is refused.
 //!
-//! Time is a parameter. The map is swept on every request, so an expired
-//! registration is never answered even if the connection that made it is still
-//! open, and the sweep needs no timer of its own.
+//! The streams of a waiting request are the one thing the beacon holds that is not in this
+//! registry: `server.rs`'s `Shared::pending` owns them, because a stream is the server's and not a
+//! fact about a pair. They are named here so that "the registry is everything the beacon knows" is
+//! not read as "everything the beacon holds".
+//!
+//! Time is a parameter. The registrations are swept on every request, so an expired one is
+//! never answered even if the connection that made it is still open, and the sweep needs no
+//! timer of its own. A tunnel request is not swept: it lives exactly as long as the task that
+//! holds its streams, which answers it one consent window after asking.
 //!
 //! The latest registration for an id wins. A machine that presents a copied key
 //! therefore displaces the original here — which is why the product drops a
@@ -21,22 +32,73 @@ use std::net::SocketAddr;
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::beacon::{Push, Request, Response};
+use mahbot_peers::internals::beacon::{Push, Refusal, Request, Response, tunnel_consent};
 
 /// How long a registration lasts without a refresh. It is housekeeping, not an
 /// attempt limit: it never gates an acquaintance and says nothing about trust.
 pub const REGISTRATION_TTL: Duration = Duration::from_secs(120);
+
+/// How long a tunnel request is held waiting for the other machine to ask for the same
+/// pair. It is the "at the same moment" in the tunnel's rule: two machines' dials are
+/// independently scheduled, so each asks, waits this long, and asks again.
+pub const TUNNEL_CONSENT: Duration = Duration::from_secs(5);
+
+/// How many tunnels the beacon carries at once. Past it a request is refused, so a
+/// single machine cannot turn the beacon into its own transport.
+pub const MAX_TUNNELS: usize = 128;
+
+/// How many tunnel requests may wait for their peer at once.
+pub const MAX_PENDING_TUNNELS: usize = 512;
+
+/// How many tunnel requests one machine may have waiting at once.
+///
+/// The global bound alone lets one machine hold every place with requests for peers it invented,
+/// which would deny the fallback to every other pair for as long as it keeps asking. A machine's
+/// keepers dial their pairs independently, so a busy one has several outstanding at once and this
+/// is well above that; it is an eighth of [`MAX_PENDING_TUNNELS`], so one machine can never take
+/// more than its share.
+pub const MAX_PENDING_PER_CALLER: usize = MAX_PENDING_TUNNELS / 8;
 
 /// One live connection to the beacon, as the server numbers it. The core never
 /// sees a socket, so it names connections by number and the server resolves them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct ConnectionId(pub u64);
 
+/// The key a tunnel request and a carried tunnel are filed under: the pair, in one
+/// order, so both sides of a request name the same entry.
+#[must_use]
+pub fn tunnel_key(a: PeerId, b: PeerId) -> (PeerId, PeerId) {
+    if a < b { (a, b) } else { (b, a) }
+}
+
 #[derive(Debug)]
 struct Entry {
     address: SocketAddr,
     connection: ConnectionId,
     expires: Duration,
+}
+
+/// A tunnel request waiting for the other machine to ask for the same pair.
+#[derive(Debug)]
+struct Waiting {
+    /// The machine that asked, so a second request from the same machine is refused rather
+    /// than paired with its own first one.
+    peer: PeerId,
+    /// The connection that asked: a machine that goes away takes its request with it.
+    connection: ConnectionId,
+}
+
+/// One tunnel the beacon carries, and the two connections it joins.
+///
+/// It is handed around whole rather than as two ids in an order a caller has to remember: the
+/// registry compares what it stored with what it is given, so a swapped pair cannot free another
+/// tunnel's place.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Carried {
+    /// The connection that asked first.
+    pub first: ConnectionId,
+    /// The connection that asked second.
+    pub second: ConnectionId,
 }
 
 /// What the server must do with one request.
@@ -51,12 +113,26 @@ pub enum Action {
         peer: PeerId,
         frame: Vec<u8>,
     },
+    /// The peer asked for this machine too: `key` names the entry it is waiting on, `carried`
+    /// the two connections that are now one tunnel — the first side's streams being the ones the
+    /// caller takes.
+    Pair {
+        key: (PeerId, PeerId),
+        carried: Carried,
+    },
+    /// The request is held for the peer. `key` names it; the caller keeps its own
+    /// streams and answers `TunnelNotAsked` when [`TUNNEL_CONSENT`] passes with the
+    /// entry still its own.
+    Wait { key: (PeerId, PeerId) },
 }
 
-/// The whole of the beacon's memory.
+/// What the beacon remembers about the peers it serves; the streams of a waiting request are the
+/// server's and live beside it — see the module note.
 #[derive(Debug, Default)]
 pub struct Registry {
     entries: HashMap<PeerId, Entry>,
+    waiting: HashMap<(PeerId, PeerId), Waiting>,
+    carried: HashMap<(PeerId, PeerId), Carried>,
 }
 
 impl Registry {
@@ -117,17 +193,124 @@ impl Registry {
                     .encode(),
                 }
             }
+            Request::Tunnel { to, signature } => {
+                if !tunnel_consent(caller, to, &signature) {
+                    return Action::Reply(Response::Refused(Refusal::TunnelSignature));
+                }
+                // A machine cannot ask for itself: a tunnel joins two machines, and a request
+                // whose two ends are one machine has nobody to ask. Refusing it is what keeps a
+                // single machine from taking carried slots for a loop it cannot use.
+                if caller == to {
+                    return Action::Reply(Response::Refused(Refusal::TunnelNotAsked));
+                }
+                let key = tunnel_key(caller, to);
+                match self.waiting.get(&key) {
+                    // The peer asked first: the two become one tunnel, and the entry it
+                    // was waiting under is gone.
+                    Some(waiting) if waiting.peer != caller => {
+                        if self.carried.len() >= MAX_TUNNELS {
+                            return Action::Reply(Response::Refused(Refusal::TunnelFull));
+                        }
+                        let carried = Carried {
+                            first: waiting.connection,
+                            second: connection,
+                        };
+                        self.waiting.remove(&key);
+                        self.carried.insert(key, carried);
+                        Action::Pair { key, carried }
+                    }
+                    // This machine already has a request waiting for the same peer, and the
+                    // peer has not asked: the first keeps its place and this one is answered as
+                    // one nobody has asked for, so a machine cannot pair with itself.
+                    Some(_) => Action::Reply(Response::Refused(Refusal::TunnelNotAsked)),
+                    // The pair already has a tunnel: a second request has nothing to pair
+                    // with, and saying so is not the same fact as being full.
+                    None if self.carried.contains_key(&key) => {
+                        Action::Reply(Response::Refused(Refusal::TunnelCarried))
+                    }
+                    None if self.waiting.len() >= MAX_PENDING_TUNNELS
+                        || self.asking(caller) >= MAX_PENDING_PER_CALLER =>
+                    {
+                        Action::Reply(Response::Refused(Refusal::TunnelFull))
+                    }
+                    None => {
+                        self.waiting.insert(
+                            key,
+                            Waiting {
+                                peer: caller,
+                                connection,
+                            },
+                        );
+                        Action::Wait { key }
+                    }
+                }
+            }
         }
     }
 
-    /// Forget every registration made over a connection that has gone.
+    /// How many requests `caller` has waiting now.
+    fn asking(&self, caller: PeerId) -> usize {
+        self.waiting
+            .values()
+            .filter(|waiting| waiting.peer == caller)
+            .count()
+    }
+
+    /// Forget every registration made over a connection that has gone, and every
+    /// tunnel request or carried tunnel it held.
     pub fn disconnect(&mut self, connection: ConnectionId) {
         self.entries
             .retain(|_, entry| entry.connection != connection);
+        self.waiting
+            .retain(|_, waiting| waiting.connection != connection);
+        self.carried
+            .retain(|_, carried| carried.first != connection && carried.second != connection);
     }
 
-    /// Drop every registration whose lifetime has run out. The sweep is lazy:
-    /// it runs at the start of every request, so no timer is needed.
+    /// Whether `connection` is the request waiting under `key`.
+    ///
+    /// The side that asked asks this before it publishes its streams: an entry that is gone means
+    /// the peer asked in the instant before, and the answer is the one that side already has.
+    #[must_use]
+    pub fn waiting(&self, key: (PeerId, PeerId), connection: ConnectionId) -> bool {
+        self.waiting
+            .get(&key)
+            .is_some_and(|waiting| waiting.connection == connection)
+    }
+
+    /// Take back the request `connection` made under `key`, answering whether it was still its
+    /// own. `false` means the request is no longer that connection's: the peer asked and the
+    /// tunnel is already being carried, or the connection that made it went away — the streams
+    /// belong to the side that paired them, or to nobody.
+    ///
+    /// A request lives as long as the task that holds its streams, which answers it
+    /// [`TUNNEL_CONSENT`] after asking; [`Self::disconnect`] is the one other thing that removes
+    /// it, when the asking connection closes.
+    pub fn give_up(&mut self, key: (PeerId, PeerId), connection: ConnectionId) -> bool {
+        if self.waiting(key, connection) {
+            self.waiting.remove(&key);
+            return true;
+        }
+        false
+    }
+
+    /// A tunnel the beacon carried has ended; its place is free again.
+    ///
+    /// The two connections that were paired are named so the removal is exact: a task whose
+    /// tunnel ended after [`Self::disconnect`] had already freed the slot must not take a newer
+    /// tunnel's place with it.
+    pub fn tunnel_ended(&mut self, key: (PeerId, PeerId), carried: Carried) {
+        if self.carried.get(&key) == Some(&carried) {
+            self.carried.remove(&key);
+        }
+    }
+
+    /// Drop every registration whose lifetime has run out. The sweep is lazy: it runs at the
+    /// start of every request, so no timer is needed.
+    ///
+    /// Tunnel requests are not swept: one lives as long as the task that holds its streams, which
+    /// answers it [`TUNNEL_CONSENT`] after asking, so only that task and [`Self::disconnect`]
+    /// remove one.
     fn expire(&mut self, now: Duration) {
         self.entries.retain(|_, entry| entry.expires > now);
     }
@@ -146,17 +329,22 @@ impl Registry {
     }
 
     /// A canonical rendering of everything the registry holds, one line per
-    /// registration, for the case that asserts the beacon stores no payload.
+    /// registration and one per tunnel request or carried tunnel, for the case that
+    /// asserts the beacon stores no payload.
     ///
-    /// Every field of the registry and of a registration is named in the
-    /// destructuring below, so a field added to either stops this from compiling
-    /// until it is named here too; a payload field therefore cannot be added
-    /// silently. Expiry is rendered as whether the registration is still live at
-    /// `now`, because the instant itself is the clock's and not a value a case
-    /// can compare.
+    /// Every field of the registry and of each entry is named in the destructuring
+    /// below, so a field added to either stops this from compiling until it is named
+    /// here too; a payload field therefore cannot be added silently. Expiry is
+    /// rendered as whether the entry is still live at `now`, because the instant
+    /// itself is the clock's and not a value a case can compare. A tunnel is rendered
+    /// by its pair and its state: the bytes it carries are never a field.
     #[must_use]
     pub fn render(&self, now: Duration) -> String {
-        let Self { entries } = self;
+        let Self {
+            entries,
+            waiting,
+            carried,
+        } = self;
         let mut registrations: Vec<(&PeerId, &Entry)> = entries.iter().collect();
         registrations.sort_by_key(|(id, _)| **id);
         let mut rendered = String::new();
@@ -169,11 +357,31 @@ impl Registry {
             let liveness = if *expires > now { "live" } else { "expired" };
             let _ = writeln!(rendered, "{id:?} at {address} on {connection:?} {liveness}");
         }
+        let mut requests: Vec<(&(PeerId, PeerId), &Waiting)> = waiting.iter().collect();
+        requests.sort_by_key(|(key, _)| **key);
+        for (key, waiting) in requests {
+            let Waiting { peer, connection } = waiting;
+            let _ = writeln!(
+                rendered,
+                "tunnel {key:?} waiting on {connection:?} asked by {peer:?}"
+            );
+        }
+        let mut tunnels: Vec<(&(PeerId, PeerId), &Carried)> = carried.iter().collect();
+        tunnels.sort_by_key(|(key, _)| **key);
+        for (key, carried) in tunnels {
+            let Carried { first, second } = carried;
+            let _ = writeln!(
+                rendered,
+                "tunnel {key:?} carried between {first:?} and {second:?}"
+            );
+        }
         rendered
     }
 
+    /// Whether the beacon knows nothing at all: no registration, no waiting request and no
+    /// carried tunnel.
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.entries.is_empty() && self.waiting.is_empty() && self.carried.is_empty()
     }
 }

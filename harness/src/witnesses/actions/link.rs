@@ -42,8 +42,8 @@ use super::super::support::Ready;
 use super::super::support::carries;
 use super::super::support::counted_dial;
 use super::super::support::{
-    field, io_error, keep_findable, main_binding, pair, single_ending, socket, spawn_keeper,
-    wait_live,
+    field, io_error, keep_findable, main_binding, pair, ready_without_tunnel, single_ending,
+    socket, spawn_keeper, wait_live,
 };
 use super::{
     ACTION_MAGIC, ACTION_VERSION, LONG, NOW, id, offer_bytes, ran_with, ready, request,
@@ -485,11 +485,15 @@ pub(crate) fn an_action_asked_while_the_pair_is_away_waits_for_the_dial() -> Res
 
 /// A failed dial holds nothing: the ask is answered with the dial's own failure, no mark is
 /// written, and nothing is queued for a later dial.
+///
+/// The dialling machine's manager is built with no beacon of its own and no presence, so the
+/// tunnel stage never runs and the direct answer stands: the address it dialled and the missing
+/// beacon, named together. A configured beacon would add the tunnel's refusal to that answer.
 pub(crate) fn a_failed_dial_holds_nothing() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        let ready = ready_without_tunnel(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
             .main_messages
@@ -511,7 +515,7 @@ pub(crate) fn a_failed_dial_holds_nothing() -> Result<(), String> {
                 ));
             }
         };
-        if !text.contains("the beacon does not know the peer") {
+        if !text.contains("could not be asked") || !text.contains("no beacon is configured") {
             return Err(format!("the failed dial is reported as `{text}`"));
         }
         let marks = ready
@@ -537,14 +541,18 @@ pub(crate) fn a_failed_dial_holds_nothing() -> Result<(), String> {
 /// own failure, and the ask costs one dial rather than a dial a second.
 ///
 /// The pair's connection is taken away and the peer's address is silenced, so the ask's dial
-/// spends the connect budget and the beacon then says the peer is not registered: the answer
-/// is `ActionError::Refused` naming that failure — not a bare "nothing was ready" — and the
-/// pair made the one dial, which is what the layer's wait on the policy's own moment is for.
+/// spends the connect budget and reports that the beacon could not be reached with the address
+/// named: the answer is `ActionError::Refused` naming that failure — not a bare "nothing was
+/// ready" — and the pair made the one dial, which is what the layer's wait on the policy's own
+/// moment is for.
+///
+/// The dialling machine's manager is built with no beacon of its own and no presence, so the
+/// tunnel stage never runs and the direct answer stands.
 pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        let ready = ready_without_tunnel(&sim, &beacon, Arc::new(NoFloor)).await?;
         // The ask is the only dialer, so the dials the pair makes are the ones it spent.
         ready.keeper.abort();
         ready
@@ -575,7 +583,7 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
             .await?
             .map_err(|error| format!("the request's task did not finish: {error}"))?;
         match &answered {
-            Err(ActionError::Refused(Refusal::PeerUnknown { cause })) => {
+            Err(ActionError::Refused(Refusal::BeaconUnreachable { cause })) => {
                 if cause.is_empty() {
                     return Err("the failure names no cause for the dial".to_owned());
                 }

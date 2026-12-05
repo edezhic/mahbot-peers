@@ -49,7 +49,7 @@ use super::actions::{ACTION_MAGIC, ACTION_VERSION, LONG, id, offer_bytes, ran_wi
 use super::rights::{fill_log, label, person};
 use super::support::{
     Ready, connected, field, holds_bytes, io_error, offer_frame, pair, ready_with_catalogue,
-    wait_live,
+    ready_with_catalogue_without_tunnel, wait_live,
 };
 
 /// Grant "work on me" on `machine` for `peer`'s pair, as a person does, and answer the pair.
@@ -402,15 +402,24 @@ pub(crate) fn a_listing_dials_a_pair_that_is_not_connected() -> Result<(), Strin
 /// than a dial a second.
 ///
 /// The pair's connection is taken away and the peer's address is silenced, so the ask's dial
-/// spends the connect budget and the beacon then says the peer is not registered: the answer is
-/// [`Refusal::PeerUnknown`] — not a bare "not reached" — and the pair made the one dial.
+/// spends the connect budget and reports that the beacon could not be reached with the address
+/// named: the answer is [`Refusal::BeaconUnreachable`] — not a bare "not reached" — and the pair
+/// made the one dial.
+///
+/// The dialling machine's manager is built with no beacon of its own and no presence, so the
+/// tunnel stage never runs and the direct answer stands. A configured beacon would add the
+/// tunnel's refusal to that answer.
 pub(crate) fn a_listing_to_a_peer_that_is_not_there_names_the_failure() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let ready =
-            ready_with_catalogue(&sim, &beacon, Arc::new(NoFloor), Catalogue::new(Vec::new()))
-                .await?;
+        let ready = ready_with_catalogue_without_tunnel(
+            &sim,
+            &beacon,
+            Arc::new(NoFloor),
+            Catalogue::new(Vec::new()),
+        )
+        .await?;
         // The ask is the only dialer, so the dials the pair makes are the ones it spent.
         ready.keeper.abort();
         ready
@@ -423,7 +432,7 @@ pub(crate) fn a_listing_to_a_peer_that_is_not_there_names_the_failure() -> Resul
         sim.link().silence(ready.main.addr());
         let answered = within(&sim, LONG, ask(&ready)).await?;
         match &answered {
-            Err(Refusal::PeerUnknown { cause }) => {
+            Err(Refusal::BeaconUnreachable { cause }) => {
                 if cause.is_empty() {
                     return Err("the failure names no cause for the dial".to_owned());
                 }

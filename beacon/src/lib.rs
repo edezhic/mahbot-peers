@@ -1,10 +1,13 @@
 //! The beacon server: the one global service, as the owner runs it.
 //!
-//! The server is not part of the product and is not published. It holds one map
-//! in memory — which id is reachable on which live connection, and where that
-//! connection appears from — with a short lifetime, and nothing else: no
-//! mailbox, no attempt counter, no disk, no recovery. Restarting it loses every
-//! registration by construction.
+//! The server is not part of the product and is not published. It holds, in memory, one
+//! map of registrations — which id is reachable on which live connection, and where that
+//! connection appears from — with a short lifetime; the tunnel requests waiting for their
+//! peer; and the tunnels it currently carries. Nothing else: no mailbox, no attempt
+//! counter, no disk, no recovery, and never the bytes it forwards. A tunnel is a pair of
+//! streams the server copies between, carrying the pair's own end-to-end encrypted
+//! connection, which the beacon cannot read. Restarting it loses every registration and
+//! every tunnel by construction.
 //!
 //! The crate is split so the testable part is the whole of the behaviour. [`core`]
 //! is a plain state machine over the protocol's own types, with time passed in;

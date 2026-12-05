@@ -70,7 +70,7 @@ fn the_split_is_the_one_argued_here() {
         standard + slow
     );
     assert!(
-        standard <= 520,
+        standard <= 540,
         "the standard run holds {standard} cases: growth past this is a decision about the run's cost, not a side effect of adding a case"
     );
     assert!(

@@ -1,12 +1,15 @@
 //! The beacon: the one global service, as the protocol and the client see it.
 //!
-//! The beacon helps machines find each other and tells a machine how it appears
-//! from outside. It remembers, in memory and for a short lifetime, where an id
-//! currently is; it hands one opaque payload from one machine to another while
-//! they are both present; and it answers with the address it observes on the
-//! connection the question arrived over. It never sees conversation bytes,
-//! accounts, rights or authorship, it keeps no state on disk, and it has no say in
-//! whether a connection is allowed.
+//! The beacon helps machines find each other, tells a machine how it appears from
+//! outside, and carries a pair's bytes when the two machines cannot reach each other
+//! directly. It remembers, in memory and for a short lifetime, where an id currently
+//! is; it hands one opaque payload from one machine to another while they are both
+//! present; it answers with the address it observes on the connection the question
+//! arrived over; and, when both machines have asked for each other, it pairs two
+//! streams and copies bytes between them. It keeps no state on disk, it never sees a
+//! conversation it can read — a tunnelled pair's traffic is encrypted between the two
+//! machines and the beacon only forwards it — and it has no say in whether a
+//! connection is allowed.
 //!
 //! Two properties are structural rather than promised. Registration is bound to
 //! the caller's key as the TLS handshake proved it — no frame carries an id — and
@@ -14,6 +17,15 @@
 //! one the caller names. An introduction is signed by its sender over both ids
 //! and the payload, so a relay that rewrites any of them is refused by the
 //! recipient; the beacon cannot make a payload arrive under another id.
+//!
+//! A tunnel is the same kind of fact. Each side signs a request naming the other,
+//! the beacon verifies both signatures, and it pairs them only while both are
+//! asking. What it carries is the pair's own QUIC connection, end to end: the key
+//! check, the refusals, the rights, the host's floor and the audit entries are the
+//! ones a direct connection would produce, because the beacon is not a party to
+//! that connection. It can drop, delay or corrupt what it forwards, and such a
+//! connection then fails or stalls honestly; it cannot read the traffic or forge a
+//! frame in it.
 //!
 //! The server is a separate crate the product never runs and never ships: the
 //! product pins the beacon's address and key, and the machine's presence speaks
@@ -35,10 +47,13 @@ pub mod client;
 mod time;
 pub mod wire;
 
-pub use client::{Beacon, Session};
+pub use client::{Beacon, Session, Tunnel};
 pub use time::{sleep, timeout};
 #[cfg_attr(not(feature = "internals"), allow(unused_imports))]
-pub use wire::{Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response};
+pub use wire::{
+    Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response, TUNNEL_LIMIT_CODE,
+    TUNNEL_PEER_GONE_CODE,
+};
 
 /// The beacon's own protocol, distinct from the peer layer's: a connection
 /// offered to one must not complete on the other.
@@ -89,8 +104,51 @@ pub const BEACON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// attempt.
 pub const MAX_CONCURRENT_STREAMS: u32 = 16;
 
+/// How many bytes of one tunnel's stream the beacon buffers before the pair must be
+/// reading: the bandwidth-delay product of the rate the beacon advertises for a tunnel
+/// at a quarter second of round trip.
+///
+/// Flow control, not the link, is what a window this size stops being: a tunnel is
+/// paced at four mebibytes a second, and at 250 ms of round trip that rate needs a
+/// mebibyte in flight — so a smaller window would cap a tunnelled transfer far below
+/// what the contract promises, and a 1 GiB file would take hours instead of minutes.
+/// The connection's own window is this one plus a frame, so one control frame still fits
+/// beside a tunnel that is using all of its window.
+pub const TUNNEL_STREAM_WINDOW: u64 = 1024 * 1024;
+
 /// The domain separator of an introduction's signature.
 const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v1";
+
+/// The domain separator of a tunnel request's signature: one machine's consent to
+/// have the beacon carry its bytes to and from one peer.
+const TUNNEL_DOMAIN: &[u8] = b"mahbot-peers beacon tunnel v1";
+
+/// This machine's consent to a tunnel with `to`, for a beacon to verify.
+#[must_use]
+pub fn tunnel_signature(me: &Identity, to: PeerId) -> [u8; SIGNATURE_LEN] {
+    me.sign(&tunnel_transcript(&me.peer_id(), &to))
+}
+
+/// Whether `signature` is `from`'s consent to a tunnel with `to`.
+///
+/// The beacon verifies both sides' signatures before it carries a byte, so a
+/// machine that did not ask for a peer is never carried to or from it — as long as
+/// the beacon is honest, which is the only thing a signature checked by the beacon
+/// can promise.
+#[must_use]
+pub fn tunnel_consent(from: PeerId, to: PeerId, signature: &[u8; SIGNATURE_LEN]) -> bool {
+    from.verify(&tunnel_transcript(&from, &to), signature)
+}
+
+/// What a tunnel request's signature covers: both ids, so consent for one peer
+/// cannot be replayed as consent for another.
+fn tunnel_transcript(from: &PeerId, to: &PeerId) -> Vec<u8> {
+    let mut message = Vec::with_capacity(TUNNEL_DOMAIN.len() + 2 * PEER_ID_LEN);
+    message.extend_from_slice(TUNNEL_DOMAIN);
+    message.extend_from_slice(from.key_bytes());
+    message.extend_from_slice(to.key_bytes());
+    message
+}
 
 /// Why the beacon, or a session with it, refused something.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -317,17 +375,19 @@ pub fn client_config(
 }
 
 /// The transport settings the protocol needs: the idle timeout, the keep-alive
-/// interval that makes a quiet session survive it, and the per-connection stream
-/// limit that bounds the beacon's state.
+/// interval that makes a quiet session survive it, the per-connection stream limit
+/// that bounds the beacon's state, and the receive window a tunnel needs.
 ///
-/// The receive window is one frame per stream and that multiplied by the stream
-/// limit across the connection — [`MAX_FRAME_BYTES`] × [`MAX_CONCURRENT_STREAMS`],
-/// 256 KiB — rather than quinn's defaults: the largest thing the beacon sends is a
-/// frame, and the protocol never uses QUIC datagrams, so nothing advertises or
-/// buffers a channel it would not drain. At the server's default cap of 1024
-/// connections, 256 KiB per connection is at most 256 MiB of received stream data
-/// in the beacon's memory. The server differs in one respect — it accepts no
-/// unidirectional stream — and says so where its own configuration is built.
+/// The receive window is not one frame per stream: a tunnel's stream carries the pair's
+/// own traffic, and [`TUNNEL_STREAM_WINDOW`] is what keeps the beacon's flow control from
+/// capping it below the rate the contract advertises. The connection's window is that
+/// window plus one frame, so one control frame fits beside a tunnel using all of its window.
+/// Nothing else here advertises or buffers a channel the protocol would not drain: no
+/// QUIC datagram is offered, and the largest control frame is [`MAX_FRAME_BYTES`]. Every
+/// connection advertises the window, so what the beacon can be made to buffer is its
+/// connection cap times one window — a bound the server states, because the cap is its own.
+/// The server differs in one respect — it accepts no unidirectional stream — and says so
+/// where its own configuration is built.
 ///
 /// # Errors
 ///
@@ -343,8 +403,9 @@ pub fn transport_config() -> Result<quinn::TransportConfig, BeaconError> {
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_STREAMS));
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_STREAMS));
     let frame = u32::try_from(MAX_FRAME_BYTES).expect("a frame fits a u32");
-    transport.stream_receive_window(frame.into());
-    transport.receive_window((frame * MAX_CONCURRENT_STREAMS).into());
+    let window = u32::try_from(TUNNEL_STREAM_WINDOW).expect("a window fits a u32");
+    transport.stream_receive_window(window.into());
+    transport.receive_window((window + frame).into());
     // Disabled, not merely unused: a buffer for a channel the protocol never
     // reads is memory a peer could pin, and `None` is what stops quinn from
     // advertising DATAGRAM support at all.

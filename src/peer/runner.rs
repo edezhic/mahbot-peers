@@ -35,7 +35,7 @@ use crate::net::Transport;
 use crate::peer::access::{Binding, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, ActionKind, Actions, Executor};
 use crate::peer::audit::{AuditError, AuditLog};
-use crate::peer::connect::Connections;
+use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE};
 use crate::peer::inbox::Inbox;
 use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages, QueueState};
 use crate::peer::moment::Moment;
@@ -277,6 +277,9 @@ pub enum Link {
     Down,
 }
 
+/// How a live connection is carried, as a product shows it.
+pub use crate::peer::connect::Route;
+
 /// The recovery state of one pair, as the product shows it.
 ///
 /// `Idle` when nothing is dialling — the product has not started the runner, a runner it started
@@ -328,11 +331,16 @@ pub enum Recovery {
 pub struct PeerState {
     /// The peer.
     pub peer: Fingerprint,
-    /// Whether a connection is live.
+    /// Whether a connection is live: `Up` exactly when [`PeerState::route`] is `Some`, because both
+    /// are read from the same connection map.
     pub link: Link,
+    /// How the live connection is carried: `Some(Route::Beacon)` says it goes through the
+    /// beacon, `Some(Route::Direct)` says it is straight between the machines, and `None`
+    /// says there is no live connection to name a route for.
+    pub route: Option<Route>,
     /// What the recovery policy is doing.
     pub recovery: Recovery,
-    /// The last refusal, kept while the pair happens to be connected.
+    /// The last refusal the pair met. A tunnel's stops being it once a direct path carries the pair.
     pub last: Option<Refusal>,
     /// The rights this pair holds, per assistant, as the record carries them.
     pub rights: Vec<Right>,
@@ -385,9 +393,12 @@ impl fmt::Debug for Inner {
 impl Drop for Machine {
     fn drop(&mut self) {
         self.inner.stopped.store(true, Ordering::SeqCst);
+        // Every pair this machine holds ends with it, tunnels included, so a peer's runner still
+        // alive cannot keep a connection — or the beacon's place for it — past the machine.
+        self.inner.connections.close_all();
         self.inner
             .endpoint
-            .close(0u32.into(), b"the machine stopped");
+            .close(0u32.into(), MACHINE_GONE_CAUSE.as_bytes());
         if let Some(presence) = &self.inner.presence {
             presence.halt();
         }
@@ -1105,15 +1116,21 @@ impl Peer {
     }
 
     fn state_of(inner: &Inner, peer: &Fingerprint) -> PeerState {
-        // One read of the policy gives both the link and the recovery: `Connected` is the
-        // policy's own answer for a live connection, so the two cannot disagree.
-        let recovery = inner.connections.recovery(peer);
+        // One read of the policy gives the link, the route and the recovery: `Connected` is the
+        // policy's own answer for a live connection, so the three cannot disagree.
+        let (recovery, route) = inner.connections.recovery_and_route(peer);
         let last = match &recovery {
             Pacing::Stopped { cause } => Some(crate::peer::refusal::from_stop(cause.clone())),
+            // A tunnel's refusal describes the tunnel, not the pair: while a direct path carries
+            // the pair, it is not what is wrong now, and a product reads `last` as current trouble.
             _ => inner
                 .connections
                 .last_failure(peer)
-                .map(crate::peer::refusal::from_connect),
+                .map(crate::peer::refusal::from_connect)
+                .filter(|last| {
+                    route != Some(Route::Direct)
+                        || !matches!(last, Refusal::Tunnel { .. } | Refusal::TunnelLost { .. })
+                }),
         };
         // One read of the peer's record, and the only value the fields below are derived from: a
         // missing record, an unreadable one and a record are three answers, not two plus a flag.
@@ -1151,11 +1168,12 @@ impl Peer {
         }
         PeerState {
             peer: peer.fingerprint(),
-            link: if matches!(public, Recovery::Connected) {
+            link: if route.is_some() {
                 Link::Up
             } else {
                 Link::Down
             },
+            route,
             recovery: public,
             last,
             rights,
@@ -1361,8 +1379,8 @@ enum Looked {
 /// Whether a stop's cause still holds, read from the record this state just read.
 ///
 /// Only the causes a person can remove are re-asked: a withdrawal, a closed attempt and a
-/// missing pairing. A stop for a disproved address or for nowhere to dial is not a person's
-/// act, and is left as the stop it is.
+/// missing pairing. A stop for nowhere to dial is not a person's act, and is left as the stop
+/// it is.
 ///
 /// A record that could not be read leaves every stop standing: the read failed, so nothing says
 /// the cause has gone, and telling the product a person has acted would be a guess. The trouble

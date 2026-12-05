@@ -1521,7 +1521,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.introduction_opaque",
-        "the beacon relays an introduction payload byte for byte and remembers none of it: its whole memory is the registrations",
+        "the beacon relays an introduction payload byte for byte and remembers none of it: its whole memory is the registrations, plus the tunnel requests and carried tunnels, and neither holds a byte",
     ),
     Capability::witnessed(
         "library.beacon.wire_closed",
@@ -1549,7 +1549,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.relay_bounded",
-        "a recipient that never reads its pushes cannot stall the sender: the push gives up within the server's bound, the sender's own registration stays served, and the recipient stays registered — a third party cannot use a failed push to evict it",
+        "a recipient that never reads its pushes cannot stall the sender: the push gives up within the server's bound, the sender's own registration stays served, and the recipient stays registered — a third party cannot use a failed push to evict it; a tunnel's copy is bounded separately by the beacon's rate and quota, which `library.beacon.tunnel_limits` states",
     ),
     Capability::witnessed(
         "library.beacon.exchange_bounded",
@@ -1562,6 +1562,46 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.beacon.handshake_bounded",
         "a half-open handshake gives its connection slot back within the server's bound instead of holding it until the idle timeout, so a stalled dialer cannot occupy the cap",
+    ),
+    Capability::witnessed(
+        "library.beacon.wire_tunnel",
+        "the tunnel's request and its answer round-trip through the wire unchanged, the four tunnel refusals do too, and the whole set travels under protocol version 2 — the version the tunnel was added in",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_pairing",
+        "two clients that ask the beacon for each other at once are both answered `Tunneled`, bytes written by one arrive at the other byte for byte in both directions, and the registry renders one carried tunnel naming the pair and the two connections it joins while holding no byte of what it carried",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_consent",
+        "a request with no peer asking is held for `TUNNEL_CONSENT` and then refused as not asked, leaving nothing in the registry; a request whose signature is not the caller's consent for the peer it names is refused as a signature failure before anything is held, and carries nothing",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_capacity",
+        "with `MAX_TUNNELS` tunnels carried, a further pair whose two sides both ask is refused as full, and the refusal leaves the carried tunnels and the one pending request exactly as they were",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_self_pair",
+        "a machine asking the beacon for itself is refused as one nobody asked for and holds nothing; the first request for a peer waits; and the same machine asking again for that peer is refused as one nobody asked for rather than paired with its own waiting request, so one request waits afterwards and no tunnel is carried",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_pending",
+        "`MAX_PENDING_PER_CALLER` requests from one machine may wait at once: each is held, the next from that machine is refused as full, and the refusal leaves exactly its share waiting — the global `MAX_PENDING_TUNNELS` is reached only by many machines, and the one after it is refused the same way, so one machine cannot fill the beacon by itself",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_limits",
+        "a tunnel's direction is paced by the beacon's rate, so four kilobytes at a kilobyte a second take seconds of virtual time rather than an instant, and a direction that passes the beacon's quota is reset with `TUNNEL_LIMIT_CODE` so the pair can name the limit",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_carried",
+        "a pair the beacon already carries is answered as that fact and not as a shortage of places: a second request for the same pair, from either side and in either direction, is `TunnelCarried`, the registry still carries one tunnel for the pair, and a tunnel that ends frees the place so the same pair is held again rather than answered as carried for ever",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_abandoned",
+        "a request whose machine has gone is dropped with its connection: a peer that asks afterwards is held rather than paired with streams nobody will read, the registry carries no tunnel for the pair, and the place is not spent — the machine that came back asks again and the two are paired",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_nothing_stored",
+        "when a tunnel ends the beacon holds nothing about it: no carried entry, no waiting request and no registration — the registry is back to empty, and the waiting streams that live beside it rather than in it go with the connections that own them",
     ),
     Capability::witnessed(
         "server.transport_advertisement",
@@ -1762,7 +1802,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.stops",
-        "one call to the manager's connect makes one dial and no more: after the remembered address and the beacon both fail it reports `PeerUnknown` with the remembered address's dial failure as its cause, and moves nothing afterwards — the retry belongs to the keeper and the pair's policy, not to the call",
+        "one call to the manager's connect makes one direct attempt and, only when it fails and a beacon is configured, one tunnel stage — still one dial of the recovery episode: after the remembered address and the tunnel both fail it reports the tunnel's refusal as itself, naming why the beacon would not carry the pair, and moves nothing afterwards — the retry belongs to the keeper and the pair's policy, not to the call",
     ),
     Capability::witnessed(
         "library.peer.connect.recovery_state",
@@ -1844,7 +1884,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.failures",
-        "the failures — beacon unreachable, peer unknown, no direct path, a wrong key and not trusted — are reported as themselves, each with its own words, and none as another; the other four are one case, and a wrong key is the subject of `library.peer.traverse.wrong_key`",
+        "the failures — beacon unreachable, the tunnel's refusal, nowhere to dial and not trusted — are reported as themselves, each with its own words, and none as another; a wrong key is the subject of `library.peer.traverse.wrong_key`, and the direct-layer answers the tunnel hides are `library.peer.tunnel.no_beacon`'s",
     ),
     Capability::witnessed(
         "library.peer.connect.unwatchable_transport",
@@ -1888,7 +1928,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.keeper_failed",
-        "a keeper whose dial fails while the pair holds no connection does not stop: the failure keeps its own name in the pair's state — a peer the beacon does not know, after the remembered address timed out — the pause before each next dial is the gap that dial earned, read as the distance from the end of one dial to the start of the next, and the episode is used up at the stated cap, where the pair reads `Exhausted` with that cap's dial count; one re-check adds at most one dial and never restarts the episode",
+        "a keeper whose dial fails while the pair holds no connection does not stop: the failure keeps its own name in the pair's state — the remembered address that did not answer, with no beacon configured — the pause before each next dial is the gap that dial earned, read as the distance from the end of one dial to the start of the next, and the episode is used up at the stated cap, where the pair reads `Exhausted` with that cap's dial count; one re-check adds at most one dial and never restarts the episode",
     ),
     Capability::witnessed(
         "library.peer.connect.keeper_bound",
@@ -1966,11 +2006,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.punch_rearm_after_an_episode",
-        "a coordination payload from the peer moves a used-up episode's next dial to now, at most once per `PUNCH_REARM` — a duplicate inside the interval does nothing — and the episode stays used up with its count unchanged",
+        "a coordination payload from the peer moves a waiting or used-up episode's next dial to now, at most once per `PUNCH_REARM` — a duplicate inside the interval does nothing — and the episode keeps its count, with the next wait measured from the dial it made rather than the moment it replaced",
     ),
     Capability::witnessed(
         "library.peer.connect.disproved_addresses",
-        "a pair whose remembered address answered with another machine's key and whose beacon knows nothing is answered `Refusal::Disproved` naming the addresses on the dial after the wrong key and again after the store is reopened, the sentence names this machine's own state rather than the peer's, and the record does not offer those addresses to a dial again while it holds them as disproved",
+        "a pair whose remembered address answered with another machine's key is answered `WrongPeer` on that dial and keeps the address as disproved, not offered to a dial again; the dial after it is `Nowhere` with no beacon configured, and a configured beacon answers the tunnel's refusal instead — the record still holds the disproved address and answers exactly one handshake in all",
     ),
     Capability::witnessed(
         "library.peer.connect.stale_address_beside_the_beacon",
@@ -1982,7 +2022,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.disproved_address_names_its_own_state",
-        "a record that remembers both a disproved address and one that is still this machine's own is answered `PeerUnknown` naming the address it dialled, not `Disproved`, which would claim this machine has nowhere left to dial; the record does not offer the disproved address to a dial again",
+        "a record that remembers both a disproved address and one that is still this machine's own is answered `BeaconUnreachable` naming the address it dialled and the missing beacon, not a refusal claiming this machine has nowhere left to dial while it still has somewhere; the record does not offer the disproved address to a dial again",
     ),
     Capability::witnessed(
         "library.peer.connect.disproved_address_tried_once_more",
@@ -2224,7 +2264,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.presence.delivery_and_lookup_told_apart",
-        "the crate reports the call it made: a flight the beacon did not hand over says so and claims nothing about the peer's state; a lookup that missed says the beacon does not know the peer and claims nothing about a delivery; a registered peer whose path answered nothing is reported as no direct path, not as an unregistered machine",
+        "the crate reports the call it made: a flight the beacon did not hand over says so and claims nothing about the peer's state; a lookup that missed answers nothing, while a registered peer's lookup answers its address; and neither answer is a delivery failure",
     ),
     Capability::witnessed(
         "library.peer.presence.two_ceremonies",
@@ -2890,9 +2930,9 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::unproducible(
         "library.peer.connect.real_network",
-        "a direct path over a real network, punched where the networks translate: two machines behind ordinary home routers reach each other by dialling the address the beacon observed for the other while each sends its own candidate list inside the signed payload the beacon relays, the completed authenticated handshake being the connectivity check — no relay, no STUN exchange and no second socket in the path",
+        "a direct path over a real network, punched where the networks translate: two machines behind ordinary home routers reach each other by dialling the address the beacon observed for the other while each sends its own candidate list inside the signed payload the beacon relays, the completed authenticated handshake being the connectivity check — no tunnel in the path when the punch works, and the beacon's tunnel only as the fallback when it does not",
         "the suite opens no socket and starts no process, so no real path exists here; the simulated link proves the topology, the translation model and the order the dials go in, not what a real router does, and the classes that do not connect are refused by construction rather than observed",
-        "on two hosts behind different home routers, with a reachable beacon: start the beacon, run one installation per host with its own storage root, pair them by the six-symbol comparison, then dial the peer once and leave a keeper running — the beacon lookup and the candidate exchange overlap, both sides dial each other's observed address in the same round trip, and `Connection::remote_address` is the peer's external address as this side's network presents it, never the beacon's; `ss -u` on either host shows no relay and no TURN allocation; the peer's record then holds the address the punch completed from, so the next dial reaches the peer without asking the beacon again. Two machines in one local network connect the same way once the product declares each machine's own address, with the router's hairpin never asked for",
+        "on two hosts behind different home routers, with a reachable beacon: start the beacon, run one installation per host with its own storage root, pair them by the six-symbol comparison, then dial the peer once and leave a keeper running — the beacon lookup and the candidate exchange overlap, both sides dial each other's observed address in the same round trip, and `Connection::remote_address` is the peer's external address as this side's network presents it, never the beacon's; `ss -u` on either host shows no tunnel and no TURN allocation for a pair that punched; the peer's record then holds the address the punch completed from, so the next dial reaches the peer without asking the beacon again. Two machines in one local network connect the same way once the product declares each machine's own address, with the router's hairpin never asked for. The fallback is the beacon's tunnel: block UDP between the two hosts in both directions (one firewall rule each way, leaving the beacon reachable) and pair them again; both sides then report the beacon as their route, the connection's remote address is the tunnel's synthetic end rather than the peer's, `ss -u` on either host shows a flow to the beacon and none to the peer, and neither record learns an address — the beacon's own output names only its identity and its listening address, and nothing it prints ever contains a byte of the pair's traffic. A pair that punched reports a direct route, and the beacon is asked for nothing but the lookup",
     ),
     Capability::unproducible(
         "library.peer.record.crash_mid_publish",
@@ -3518,7 +3558,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.traverse.outcome_table",
-        "the mapping × filtering × pooling table in `connect`'s documentation is the crate's behaviour row for row: every row that states a connection ends with exactly one connection, and every row that states none refuses both dials with `NoDirectPath` and never with a beacon claim, and each failing row answers within the public `DIAL_BUDGET`",
+        "the mapping × filtering × pooling table in `connect`'s documentation states the direct punch outcome row for row: a row that states a direct connection ends with exactly one direct connection, names `Route::Direct`, and teaches the record the address it completed from, while a row that states none is carried by the beacon's tunnel instead — `Route::Beacon` on both sides, with neither record learning an address — and every row, the tunnel included, answers within the public `DIAL_BUDGET`",
     ),
     Capability::witnessed(
         "library.peer.traverse.local_network",
@@ -3526,7 +3566,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.traverse.hairpin",
-        "two machines behind one network with no declared address connect through the network's hairpin when it has one, the rig records the hairpin, and the same pair refuses with no direct path when it has none",
+        "two machines behind one network with no declared address connect through the network's hairpin when it has one, and with no hairpin the same pair connects through the beacon's tunnel instead: the rig records no hairpin, both sides name `Route::Beacon`, the peer's observed address is still the one the direct attempt dialled, and neither record learns an address",
     ),
     Capability::witnessed(
         "library.peer.traverse.double_translation",
@@ -3534,7 +3574,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.traverse.udp_blocked_peer",
-        "a network that blocks UDP towards one peer only is reported as no direct path, with the candidate set it tried and without naming the beacon, which answered",
+        "a network that blocks UDP towards one peer only is still a pair that connects: the beacon answers, the blocked address is the one the direct attempt dialled, and the tunnel carries the pair with `Route::Beacon` on both sides while neither record learns an address",
     ),
     Capability::witnessed(
         "library.peer.traverse.udp_blocked_beacon",
@@ -3596,7 +3636,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.traverse.completed_not_kept",
-        "a handshake that completed and whose connection the pair did not keep is refused as itself — the cause names the completion and carries no advice to change networks and no clause about a blocked network, because the network is what worked",
+        "a handshake that completed and whose connection the pair did not keep is not a network failure: with a beacon configured the dial's answer is the tunnel's refusal — the peer was not asking — and it carries no advice to change networks and no clause about a blocked network, because the network is what worked",
     ),
     Capability::witnessed(
         "library.peer.traverse.withdrawn_payload",
@@ -3605,6 +3645,74 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.traverse.refusal_beside_a_connection",
         "a refusal is answered as itself even when the pair holds a connection — a live connection does not change a decision this machine made — and the refusal does not take that connection down",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.fallback",
+        "two machines whose direct path is blocked and whose beacon is reachable connect through the beacon's tunnel inside the same dial: both dials answer a connection, both sides name `Route::Beacon`, the blocked address is still the one the direct attempt dialled, and neither record learns an address",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.never_when_direct",
+        "a pair that can reach each other directly connects directly: the route is `Route::Direct`, the connection reached the peer's own address, and the beacon's registry holds no tunnel at all — the fallback is never the first choice",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.carries_everything",
+        "over one tunnelled connection the whole seam works: a message reaches the far side's sink with its author named, an action runs and answers, a whole file arrives and its digest verifies, a tool listing answers with the far side's catalogue, and a screen view delivers a frame — the beacon is a link, not a party, so nothing above it changes. The file is larger than the tunnel's own buffers and the frame is larger still, so a tunnelled transfer and a tunnelled screen view both cross the queue that paces them; the largest file the transfer layer allows is not moved here — at the beacon's pace it would cost minutes — and what stands for it is the compile-time assert that the quota is four times that file and that the file crosses in under ten minutes at the beacon's pace, beside the transfer layer's own path, which the tunnel does not touch",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.teaches_no_address",
+        "a tunnelled connection writes no address to either record: the remembered set is exactly what it was before, the synthetic address a tunnel reports appears in no record and no refusal, and the next dial — with neither side's keeper asking for a tunnel — starts with the direct path and is answered a refusal rather than a connection",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.teardown",
+        "a tunnelled pair's own connection ending closes the beacon's side of the tunnel: the beacon stops showing a carried tunnel for the pair, and a later dial of the same two machines is carried again instead of being answered as full — a carried slot is freed by the teardown and not by a restart",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.direct_wins",
+        "a direct connection that arrives while a tunnel is live replaces it on both sides: a live direct connection always wins, so the route both machines report is `Route::Direct`, the tunnel's own connection is closed rather than converted, the beacon stops carrying the pair, and the record learns the address the direct handshake proved — a pair is never carried by the beacon while a direct path works",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.floor",
+        "the host's floor holds over the tunnel exactly as over a direct connection: a machine whose floor refuses \"write to me\" is handed nothing, records the refusal at the floor's step in its own words, and the sender records the class of the refusal — the tunnel is a link, not a way around the receiver's own policy",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.close_is_not_blamed",
+        "a tunnel the pair itself ends is not reported as the beacon's doing: the link records the first end it learns, so a connection the pair closes names what happened to it and neither side's state says the beacon stopped carrying the pair — and the pair is carried by the same beacon again, which is what proves the beacon was never what ended it",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.reasons",
+        "every answer a beacon can give a tunnel request reaches the product as its own reason with its own words: a peer that was not asking, a beacon at its limits, one already carrying this pair and one refusing this machine's consent are four facts, each named by `TunnelReason` and by the refusal's text, and no two read the same",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.asks_apart",
+        "the two machines need not ask at the same instant: one dials, the beacon holds its request, and a peer that asks two seconds later is paired with it inside the same attempt — both dials answer a connection carried by the beacon",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.stalled_transfer",
+        "a transfer over the tunnel that stops moving bytes is abandoned at the stall bound on both machines, naming no progress: the tunnel's own keep-alives hold the pair's connection open while nothing moves, so the transfer ends under the transfer layer's rule instead of being reported as a pair that went away or hanging until the tunnel idles out",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.withdrawal",
+        "the tunnel is never a way around a decision: with the direct path blocked both ways and a beacon reachable, the machine whose trust was withdrawn refuses at its own record before it asks, the other side's dial reaches the tunnel stage and finds nobody to pair with, and neither side holds a connection for the other afterwards",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.state_names_the_beacon",
+        "the product's own state names the route: `Some(Route::Beacon)` while a tunnelled connection is live, `None` once the beacon goes and the connection with it, and `Some(Route::Direct)` again once the direct path comes back, with nothing about the tunnel left in the state — a tunnel's refusal is not kept as `last` while a direct path carries the pair; a lost tunnel names the beacon and leaves the recovery retrying rather than stopped",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.beacon_gone",
+        "when the beacon goes while a tunnelled pair is up, the pair's connection ends at once, the recovery names the beacon and keeps trying instead of stopping, and a direct pair on the same manager keeps carrying traffic — a beacon's death is not the pair's network",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.no_beacon",
+        "with no beacon configured there is no tunnel: a pair with no remembered address is `Nowhere`, a remembered address that answers nothing is `BeaconUnreachable` naming it and the missing beacon, no route is named, and the beacon's registry holds no tunnel",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.wrong_peer",
+        "a beacon that pairs this machine with a machine it never asked for cannot make it adopt that machine: the tunnel's own handshake proves a key that is not the peer's, the pairing is refused as the tunnel's wrong-key answer, and no connection is adopted for either peer",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.limit_is_named",
+        "a tunnel that passes the beacon's byte limit ends: the pair's connection closes, the pair is not stopped and keeps dialling, and the next dial brings it back on a fresh tunnel because the quota is per tunnel and not per pair; the limit's own code is the beacon's message on the stream, which `library.beacon.tunnel_limits` proves at the beacon",
     ),
     Capability::witnessed(
         "library.peer.seam.machine_runner",
@@ -3763,8 +3871,8 @@ const CAPABILITIES: &[Capability] = &[
         "opening the machine prunes an attempt whose lifetime passed, with no start-up call a product can forget",
     ),
     Capability::witnessed(
-        "library.peer.seam.disproved",
-        "a pair every remembered address answered with another machine's key stops with one `Disproved` reason, and the peer runner ends naming it; the wrong key itself is arranged through the rig's one mechanism, so this entry is reached through it",
+        "library.peer.seam.wrong_key_keeps_trying",
+        "a wrong key at an address is not a verdict about the pair while a beacon can carry it: a pair every remembered address answered with another machine's key keeps trying, its last refusal names the tunnel it could not ask, and its peer runner is still running; the wrong key itself is arranged through the rig's one mechanism, so this entry is reached through it",
     ),
     Capability::witnessed(
         "library.peer.screen.view",

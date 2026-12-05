@@ -28,6 +28,7 @@ use quinn::{Connection, Endpoint, RecvStream, Runtime};
 use crate::identity::{Fingerprint, Identity, PeerId};
 
 use super::time::timeout;
+use super::wire::write_open;
 use super::{
     BEACON_REQUEST_TIMEOUT, BeaconError, Frame, Introduction, Push, Request, Response, SERVER_NAME,
     client_config,
@@ -105,6 +106,35 @@ impl Beacon {
             runtime: Arc::clone(&self.runtime),
             me: self.me.clone(),
         })
+    }
+}
+
+/// One paired tunnel through the beacon: a stream the beacon copies to and from the
+/// peer.
+///
+/// The beacon connection is held for the tunnel's life: the tunnel is a stream on
+/// it, so dropping it ends the tunnel. Nothing here is stored by the beacon, and
+/// nothing it carries is readable to it.
+pub struct Tunnel {
+    connection: Connection,
+    send: quinn::SendStream,
+    recv: RecvStream,
+}
+
+impl Tunnel {
+    /// The two halves the tunnel is driven through, and the beacon connection it rides
+    /// on — held by the caller so the tunnel lives exactly as long as it is used.
+    #[must_use]
+    pub fn into_parts(self) -> (quinn::SendStream, RecvStream, Connection) {
+        (self.send, self.recv, self.connection)
+    }
+}
+
+impl fmt::Debug for Tunnel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tunnel")
+            .field("connection", &self.connection.remote_address())
+            .finish_non_exhaustive()
     }
 }
 
@@ -237,6 +267,95 @@ impl Session {
             .await
             .map_err(|_| BeaconError::Unavailable)?;
         self.read_introduction(recv).await
+    }
+
+    /// Ask the beacon to carry this machine's bytes to and from `to`.
+    ///
+    /// The answer is a paired stream: what is written to it reaches `to`, and what
+    /// `to` writes arrives on it, for as long as the stream lives. The beacon pairs
+    /// the two only while both machines are asking, and answers
+    /// [`BeaconError::Refused`] with [`crate::beacon::Refusal::TunnelNotAsked`] when the window
+    /// passed with no request from the peer — the caller retries if it still wants
+    /// the tunnel.
+    ///
+    /// What travels is whatever the caller writes. The peer layer writes one
+    /// end-to-end QUIC connection through it, so the beacon forwards bytes it cannot
+    /// read and the pair's key check is the one a direct connection makes.
+    ///
+    /// # Errors
+    ///
+    /// [`BeaconError::Unavailable`] when the session is closed or the beacon did not
+    /// answer, [`BeaconError::Refused`] when it declined, or
+    /// [`BeaconError::Unexpected`] for an answer this request does not expect.
+    pub async fn tunnel(&self, to: PeerId) -> Result<Tunnel, BeaconError> {
+        match self.tunnel_within(to, BEACON_REQUEST_TIMEOUT).await? {
+            Some(tunnel) => Ok(tunnel),
+            None => Err(BeaconError::Unavailable),
+        }
+    }
+
+    /// [`Self::tunnel`], with the whole request — writing it and waiting for the answer —
+    /// bounded by `after`.
+    ///
+    /// `Ok(None)` is `after` passing with the beacon silent: the caller's own deadline and not a
+    /// dead beacon, so a caller with a stage budget to keep can name the fact it already knows.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::tunnel`], which this is the whole of.
+    pub async fn tunnel_within(
+        &self,
+        to: PeerId,
+        after: Duration,
+    ) -> Result<Option<Tunnel>, BeaconError> {
+        if self.connection.close_reason().is_some() {
+            return Err(BeaconError::Unavailable);
+        }
+        let deadline = self.runtime.now() + after;
+        let left = || deadline.saturating_duration_since(self.runtime.now());
+        // Opening the stream is inside the bound too: a connection at its stream limit makes this
+        // wait for credit, and a bound that starts after it would outlive the caller's budget.
+        let (mut send, mut recv) =
+            match timeout(&*self.runtime, left(), self.connection.open_bi()).await {
+                Some(Ok(streams)) => streams,
+                Some(Err(_)) => return Err(BeaconError::Unavailable),
+                None => return Ok(None),
+            };
+        let request = Request::Tunnel {
+            to,
+            signature: super::tunnel_signature(&self.me, to),
+        };
+        // The stream stays open after the request: the answer is a frame, and the
+        // pair's bytes follow it in both directions.
+        match timeout(
+            &*self.runtime,
+            left(),
+            write_open(&mut send, &request.encode()),
+        )
+        .await
+        {
+            Some(Ok(())) => {}
+            Some(Err(error)) => return Err(error),
+            None => return Ok(None),
+        }
+        if left().is_zero() {
+            return Ok(None);
+        }
+        let frame = match timeout(&*self.runtime, left(), Frame::read_open(&mut recv)).await {
+            Some(Ok(frame)) => frame,
+            Some(Err(error)) => return Err(error),
+            None => return Ok(None),
+        };
+        frame.require_version()?;
+        match Response::decode(&frame)? {
+            Response::Tunneled => Ok(Some(Tunnel {
+                connection: self.connection.clone(),
+                send,
+                recv,
+            })),
+            Response::Refused(refusal) => Err(BeaconError::Refused(refusal)),
+            other => Err(unexpected(&other)),
+        }
     }
 
     /// The next introduction, waiting at most `after` for the beacon to speak.

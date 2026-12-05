@@ -376,11 +376,15 @@ async fn reader(
     let presented = presented(&connection);
     if presented != Some(peer.fingerprint()) {
         // Nothing read on this connection could be attributed to the pair, so the service ends
-        // with that refusal rather than receiving nothing for the connection's life.
+        // with that refusal rather than receiving nothing for the connection's life. A tunnelled
+        // connection has no address a product may act on — the one it reports is a placeholder —
+        // so only a direct one names where the wrong key answered.
+        let address = (traffic.route() == crate::peer::connect::Route::Direct)
+            .then(|| connection.remote_address());
         fault.set(InboxError::WrongPeer {
             peer,
             presented,
-            address: connection.remote_address(),
+            address,
         });
         return;
     }
@@ -506,8 +510,9 @@ pub enum InboxError {
         peer: PeerId,
         /// The key the connection presented, if any.
         presented: Option<Fingerprint>,
-        /// The address the connection is at.
-        address: std::net::SocketAddr,
+        /// The address the connection is at, when it is a direct one: a tunnel has none a
+        /// product may act on.
+        address: Option<std::net::SocketAddr>,
     },
 }
 
@@ -525,9 +530,10 @@ impl fmt::Display for InboxError {
             } => {
                 let presented =
                     presented.map_or_else(|| "no key".to_owned(), |key| key.to_string());
+                let at = address.map_or_else(String::new, |address| format!(" at {address}"));
                 write!(
                     f,
-                    "the connection for {} at {address} presents {presented}, not the peer",
+                    "the connection for {}{at} presents {presented}, not the peer",
                     peer.fingerprint()
                 )
             }

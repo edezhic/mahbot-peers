@@ -70,12 +70,6 @@ pub enum Refusal {
         /// The keys that answered, one per address, in the order they answered.
         answered: Vec<(SocketAddr, Fingerprint)>,
     },
-    /// Every address this machine remembered answered with another machine's key, and the
-    /// beacon has no registration for the peer: this machine has nowhere left to dial.
-    Disproved {
-        /// The addresses that answered with another machine's key, newest first.
-        addresses: Vec<SocketAddr>,
-    },
     /// No address this machine tried reached the peer.
     NoPath {
         /// Every address the dial failed at, in the order it tried them.
@@ -88,17 +82,26 @@ pub enum Refusal {
         /// The beacon's or the transport's own words.
         cause: String,
     },
-    /// The beacon has no registration for the peer.
-    PeerUnknown {
-        /// What the addresses tried before the beacon met.
-        cause: String,
-    },
     /// A connection the pair held ended before the pair used it.
     Lost {
         /// The address the connection was at.
         address: SocketAddr,
         /// What ended it.
         cause: String,
+    },
+    /// A connection the pair held through the beacon ended: the beacon went away, its byte limit
+    /// was reached, or the pair's own side ended it.
+    ///
+    /// It names no address: a tunnel has no address a product may act on, and the one it
+    /// would show is a placeholder the next attempt never dials.
+    TunnelLost {
+        /// What ended it, in the beacon's or the transport's own words.
+        cause: String,
+    },
+    /// The beacon would not carry the pair.
+    Tunnel {
+        /// Why it would not, or why it stopped.
+        reason: TunnelReason,
     },
     /// A fault of the moment: a lock another writer holds, a directory that is not there, an
     /// operating-system refusal that may pass. It is retried inside the runner and is not a
@@ -118,6 +121,46 @@ pub enum Refusal {
     /// There is no beacon configured and the record remembers no address: configuration,
     /// not a network state that can pass.
     Nowhere,
+}
+
+/// Why the beacon would not carry a pair, or would not go on carrying it.
+///
+/// It is the tunnel's own vocabulary: every variant is a fact about the beacon or about
+/// the peer's own asking, never about the peer's identity or trust — those are decided by
+/// the pair's own handshake, which a tunnel does not change.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TunnelReason {
+    /// The peer was not asking for this machine at the same moment. The tunnel needs both
+    /// machines, so a peer whose runner is not dialling cannot be reached this way.
+    NotAsked,
+    /// The beacon was carrying as many pairs as it allows, or holding as many requests as it
+    /// allows — in all, or, for its waiting requests, from this machine alone.
+    AtCapacity,
+    /// The beacon already carries a tunnel for this pair, so a second request for it had nothing
+    /// to pair with. It is not a shortage of places: the pair's own tunnel is live.
+    Carried,
+    /// The beacon would not accept this machine's consent for the pair.
+    Refused,
+    /// The beacon paired this machine with another machine: the tunnel's own handshake proved
+    /// a key that is not the peer's, exactly as a direct address that answered with another
+    /// key does. It is a fact about the beacon, which is why no address is named.
+    WrongPeer,
+}
+
+impl fmt::Display for TunnelReason {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotAsked => f.write_str("the peer was not asking for this machine"),
+            Self::AtCapacity => f.write_str(
+                "the beacon has no room: as many tunnels carried, or as many requests held — in \
+                 all, or from this machine alone — as it allows",
+            ),
+            Self::Carried => f.write_str("the beacon already carries this pair"),
+            Self::Refused => f.write_str("the beacon refused this machine's consent"),
+            Self::WrongPeer => f.write_str("the beacon paired this machine with another machine"),
+        }
+    }
 }
 
 /// One step of the plan's order.
@@ -198,14 +241,14 @@ impl Refusal {
             | Self::RightEnded { .. }
             | Self::NoRight { .. }
             | Self::Floor { .. }
-            | Self::Disproved { .. }
             | Self::Layer { .. }
             | Self::Nowhere => true,
             Self::NotAuthenticated
             | Self::NoPath { .. }
             | Self::BeaconUnreachable { .. }
-            | Self::PeerUnknown { .. }
             | Self::Lost { .. }
+            | Self::TunnelLost { .. }
+            | Self::Tunnel { .. }
             | Self::WrongKey { .. }
             | Self::Momentary { .. } => false,
         }
@@ -250,13 +293,6 @@ impl fmt::Display for Refusal {
                     (None, _) => f.write_str("an address answered with another machine's key"),
                 }
             }
-            Self::Disproved { addresses } => write!(
-                f,
-                "every remembered address answered with another machine's key ({} address{}), \
-                 and the beacon has no registration for the peer",
-                addresses.len(),
-                if addresses.len() == 1 { "" } else { "es" }
-            ),
             Self::NoPath { candidates, cause } => {
                 if candidates.is_empty() {
                     write!(f, "no direct path to the peer: {cause}")
@@ -272,15 +308,17 @@ impl fmt::Display for Refusal {
             Self::BeaconUnreachable { cause } => {
                 write!(f, "the beacon could not be asked: {cause}")
             }
-            Self::PeerUnknown { cause } => {
-                write!(f, "the beacon does not know the peer: {cause}")
-            }
             Self::Lost { address, cause } => {
                 write!(
                     f,
                     "the connection at {address} ended before the pair used it: {cause}"
                 )
             }
+            Self::TunnelLost { cause } => {
+                write!(f, "the connection through the beacon ended: {cause}")
+            }
+            // The reasons name the beacon themselves, so this says which stage answered.
+            Self::Tunnel { reason } => write!(f, "the tunnel did not come up: {reason}"),
             Self::Momentary { detail } => write!(f, "a fault of the moment: {detail}"),
             Self::Layer { detail } => write!(f, "a layer of this machine refused: {detail}"),
             Self::Nowhere => f.write_str("no beacon is configured and no address is remembered"),
@@ -306,7 +344,6 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
     use crate::peer::recovery::ConnectFailure;
     match failure {
         ConnectFailure::BeaconUnreachable { cause, .. } => Refusal::BeaconUnreachable { cause },
-        ConnectFailure::PeerUnknown { cause, .. } => Refusal::PeerUnknown { cause },
         ConnectFailure::NoDirectPath {
             candidates, cause, ..
         } => Refusal::NoPath { candidates, cause },
@@ -318,7 +355,8 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
         ConnectFailure::NotTrusted { cause, .. } => from_not_trusted(cause),
         ConnectFailure::Deferred { detail, .. } => Refusal::Momentary { detail },
         ConnectFailure::Ended { address, cause, .. } => Refusal::Lost { address, cause },
-        ConnectFailure::Disproved { addresses, .. } => Refusal::Disproved { addresses },
+        ConnectFailure::TunnelEnded { cause, .. } => Refusal::TunnelLost { cause },
+        ConnectFailure::TunnelRefused { reason, .. } => Refusal::Tunnel { reason },
         ConnectFailure::Nowhere { .. } => Refusal::Nowhere,
     }
 }
@@ -329,7 +367,6 @@ pub(crate) fn from_stop(cause: crate::peer::recovery::StopCause) -> Refusal {
     match cause {
         StopCause::NotTrusted(cause) => from_not_trusted(cause),
         StopCause::Nowhere => Refusal::Nowhere,
-        StopCause::Disproved { addresses } => Refusal::Disproved { addresses },
     }
 }
 
@@ -351,7 +388,7 @@ pub(crate) fn from_inbox(error: crate::peer::inbox::InboxError) -> Refusal {
             address,
             ..
         } => Refusal::WrongKey {
-            answered: vec![(address, presented)],
+            answered: address.into_iter().map(|at| (at, presented)).collect(),
         },
         InboxError::WrongPeer {
             presented: None, ..

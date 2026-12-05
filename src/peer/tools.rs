@@ -64,8 +64,8 @@
 //! listing answers *before* a request leaves this machine — a pair this machine does not remember,
 //! one whose trust it withdrew, one closed by failed comparisons, a record it cannot read or whose
 //! read is still failing, or a dial that named its own failure — is the one [`Refusal`] vocabulary,
-//! exactly as an action's is. A dial's named failure is never "not reached": a wrong key or a
-//! disproved address is a fact a person can act on.
+//! exactly as an action's is. A dial's named failure is never "not reached": a wrong key, or a
+//! beacon that would not carry the pair, is the answer the caller is shown.
 //!
 //! A listing has its own per-peer window, [`LISTING_WINDOW`] and [`MAX_LISTINGS_PER_WINDOW`], so
 //! a peer that asks too often is slowed rather than served without limit; its own caller-side
@@ -138,7 +138,7 @@ pub const MAX_CATALOGUE_BYTES: usize = 32 * 1024;
 /// it: reading the record, reaching the pair and reading the answer. It is the record read's own
 /// window plus one dial, exactly as [`ACTION_BUDGET`](crate::peer::ACTION_BUDGET) is, because a
 /// listing is the same shape of request.
-pub const LISTING_BUDGET: Duration = Duration::from_secs(110);
+pub const LISTING_BUDGET: Duration = Duration::from_secs(145);
 // The published total is the two halves, as the action budget's is: a stage added to either
 // without re-arguing the total fails the build here rather than quietly making a caller wait
 // longer than the number it was given.
@@ -625,8 +625,8 @@ impl Tools {
             Ok(traffic) => traffic,
             // A dial that came back with a reason names it, in the one vocabulary, exactly as an
             // action's does: a record that stopped vouching for the pair between the read above
-            // and the dial, a peer the beacon does not know, a wrong key or a disproved address is
-            // a fact a person can act on, not "the same call is worth making again".
+            // and the dial, a wrong key, or a beacon that would not carry the pair is that reason,
+            // not "the same call is worth making again".
             Err(unreached) => match unreached.refusal() {
                 Some(refusal) => return Err(refusal),
                 // Nothing was named: no connection became ready within the budget.

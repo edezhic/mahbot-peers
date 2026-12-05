@@ -448,6 +448,11 @@ impl Link {
         self.state().blocked.insert((from, to));
     }
 
+    /// Deliver `from`'s datagrams to `to` again, undoing one [`Link::blocks`] rule.
+    pub fn unblocks(&self, from: SocketAddr, to: SocketAddr) {
+        self.state().blocked.remove(&(from, to));
+    }
+
     /// The address traffic from `addr` comes from once it has left every network the
     /// machine is behind.
     ///

@@ -63,20 +63,20 @@
 //!
 //! # What is retried and what is not
 //!
-//! Beacon unreachable, peer unknown, no direct path, a key that is not the peer's, an
-//! address set that was entirely disproved and a connection that ended before the pair used it
+//! Beacon unreachable, no direct path, the beacon's refusal to carry the pair, a connection the
+//! beacon ended, a key that is not the peer's, and a connection that ended before the pair used it
 //! are retried: each of them is a state that can pass, and a machine that has been switched off, a
-//! beacon that was down and a path that changed all look like one of them for a while. "No direct
-//! path" is still reported as itself — being retried does not make it a different failure, it makes
-//! it one that may stop being true — and it carries the honest advice that another network may work
-//! only where the network is what failed: silence from every address it tried. A handshake that
-//! completed and lost the tie-break is not a network failure, and it carries no advice to change
-//! networks. A wrong key is retried for the same reason and never decides trust: the address that
-//! answered that way may be a stale mapping the peer's network has since given to another machine,
-//! the peer may be somewhere else entirely, and the peer's own key is still the only one this
-//! machine accepts. "Every address disproved" is retried for the same reason: the beacon may learn
-//! where the peer is, and the peer may dial in, which teaches the record the address it arrived
-//! from.
+//! beacon that was down, a peer that was not dialling at that moment and a path that changed all
+//! look like one of them for a while. "No direct path" is still reported as itself — being retried
+//! does not make it a different failure, it makes it one that may stop being true — and it carries
+//! the honest advice that another network may work only where the network is what failed: silence
+//! from every address it tried and no usable beacon. A handshake that completed and lost the
+//! tie-break is not a network failure, and it carries no advice to change networks. A wrong key is
+//! retried for the same reason and never decides trust: the address that answered that way may be
+//! a stale mapping the peer's network has since given to another machine, the peer may be somewhere
+//! else entirely, and the peer's own key is still the only one this machine accepts. A tunnel the
+//! beacon ended is retried on the same footing: its quota is per tunnel and not per pair, so the
+//! next attempt opens a fresh one, and a beacon that went away may come back.
 //!
 //! A refusal of trust is never retried, and neither is a pair with no beacon and no remembered
 //! address: the first is decided locally and only a person changes it, and the second is
@@ -112,10 +112,6 @@ pub enum ConnectFailure {
     /// that did not answer, because the failures are classes and the cause is the detail a
     /// reader acts on.
     BeaconUnreachable { peer: Fingerprint, cause: String },
-    /// The beacon has no address for the peer: it is not registered. `cause` names
-    /// the addresses tried before the beacon, because the remembered dial's detail
-    /// is what a reader acts on.
-    PeerUnknown { peer: Fingerprint, cause: String },
     /// The peer's address is known and no connection could be made — or a dial's
     /// handshake completed but the tie-break dropped it while the pair held nothing.
     ///
@@ -191,23 +187,21 @@ pub enum ConnectFailure {
         address: SocketAddr,
         cause: String,
     },
-    /// The addresses this machine was told were the peer's answered with another machine's key,
-    /// and the beacon has no registration for it either: this machine has nowhere left to dial.
+    /// A connection this pair held through the beacon ended: the beacon went away, its byte limit
+    /// was reached, or the pair's own side ended it.
     ///
-    /// This is this machine's state and not the peer's: the addresses it tried are somebody
-    /// else's now, the beacon does not know the peer, and the pair is still paired. The record
-    /// does not offer those addresses to a dial again, so the answer repeats while nothing new is
-    /// learned about where the peer is. A fresh statement from the beacon, from the caller or from
-    /// the peer is new knowledge and is tried once more, and a handshake that proves one of them is
-    /// the peer's again brings it back.
+    /// The same pacing as [`Self::Ended`] and the same meaning — the pair is not refused, it
+    /// comes back by itself — with no address to name, because a tunnel has none a product
+    /// may act on. A connection the pair had been using is reported here too when the beacon is
+    /// what ended it, so a drop the beacon caused is never shown as the peer going away.
+    TunnelEnded { peer: Fingerprint, cause: String },
+    /// The beacon would not carry the pair, or would not go on carrying it.
     ///
-    /// It is retried: the beacon may learn where the peer is, and the peer may dial in, which
-    /// teaches the record the address it arrived from. A person can act on it too, by pairing
-    /// again where the peer now answers.
-    Disproved {
+    /// It is the one answer a dial reaches after every direct address failed and a usable
+    /// beacon refused, so it is not [`Self::NoDirectPath`]: there was a beacon to ask.
+    TunnelRefused {
         peer: Fingerprint,
-        /// The addresses that answered with another machine's key, newest first.
-        addresses: Vec<SocketAddr>,
+        reason: crate::peer::refusal::TunnelReason,
     },
     /// There is no beacon configured and the record remembers no address, so this machine
     /// has nowhere to dial. Configuration, not a network state that can pass: a person
@@ -228,9 +222,6 @@ impl fmt::Display for ConnectFailure {
                 // beacon here would assert one the first case rules out, and calling it
                 // unreachable would name a cause the other two just ruled out.
                 write!(f, "could not reach {peer}: {cause}")
-            }
-            Self::PeerUnknown { peer, cause } => {
-                write!(f, "the beacon does not know {peer}: {cause}")
             }
             Self::NoDirectPath {
                 peer,
@@ -281,22 +272,13 @@ impl fmt::Display for ConnectFailure {
                 "the connection to {peer} at {address} ended before the pair used it: {cause}; \
                  the pair is not refused, and it is dialled again after a growing wait"
             ),
-            // This machine's own state, never the peer's: it is this machine that has run out of
-            // addresses, and the pair is untouched. The addresses are named because a person is
-            // the one who can do something about them.
-            Self::Disproved { peer, addresses } => {
-                let tried = addresses
-                    .iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ");
-                write!(
-                    f,
-                    "this machine has nowhere left to dial {peer}: {tried} answered with another \
-                     machine's key, and the beacon does not know {peer}; the pair is still paired, \
-                     the record does not offer those addresses to a dial again, and it comes back \
-                     when {peer} dials in or the beacon learns where it is"
-                )
+            Self::TunnelEnded { peer, cause } => write!(
+                f,
+                "the connection to {peer} through the beacon ended: {cause}; the pair is not \
+                 refused, and it is dialled again"
+            ),
+            Self::TunnelRefused { peer, reason } => {
+                write!(f, "the tunnel to {peer} did not come up: {reason}")
             }
         }
     }
@@ -528,14 +510,6 @@ pub enum StopCause {
     /// somewhere — a dial that reached it, or the peer's own connection, whose source
     /// address the record then holds.
     Nowhere,
-    /// Every address this machine remembered answered with another machine's key, and the
-    /// beacon has no registration for the peer. A runner that is told to end on a wrong key
-    /// stops here; a manager that is not keeps the pair and tries again when the beacon learns
-    /// something.
-    Disproved {
-        /// The addresses that answered with another machine's key, newest first.
-        addresses: Vec<SocketAddr>,
-    },
 }
 
 impl Recovery {
@@ -890,13 +864,6 @@ impl fmt::Display for StopCause {
         match self {
             Self::NotTrusted(cause) => write!(f, "this machine does not trust the peer: {cause}"),
             Self::Nowhere => write!(f, "{NOWHERE}, so there is nothing to dial"),
-            Self::Disproved { addresses } => write!(
-                f,
-                "every remembered address answered with another machine's key ({} address{}), \
-                 and the beacon has no registration for the peer",
-                addresses.len(),
-                if addresses.len() == 1 { "" } else { "es" }
-            ),
         }
     }
 }
@@ -905,7 +872,7 @@ impl std::error::Error for StopCause {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::NotTrusted(cause) => Some(cause),
-            Self::Nowhere | Self::Disproved { .. } => None,
+            Self::Nowhere => None,
         }
     }
 }
@@ -917,7 +884,6 @@ impl StopCause {
         match self {
             Self::NotTrusted(cause) => ConnectFailure::NotTrusted { peer, cause },
             Self::Nowhere => ConnectFailure::Nowhere { peer },
-            Self::Disproved { addresses } => ConnectFailure::Disproved { peer, addresses },
         }
     }
 }

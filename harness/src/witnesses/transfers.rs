@@ -26,8 +26,8 @@ use mahbot_peers::internals::peer::{
     ACTION_ID_BYTES, Act, ActionAnswer, ActionId, ActionKind, Actions, Answer, Authority,
     Capability, Catalogue, Deliveries, Digest, Executor, Floor, InboxError, Issuer,
     MAX_OFFERS_PER_WINDOW, MAX_PUBLISHED_NAMES, MAX_TRANSFER_BYTES, MAX_TRANSFER_STARTS,
-    MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Pair, RECOVERY_DIALS, Recovery, Sink, Step,
-    Stored, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP,
+    MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Pair, RECOVERY_DIALS, Recovery, Route, Sink,
+    Step, Stored, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP,
     TRANSFER_WAIT, Transfer, TransferError, TransferFailure, TransferLimit, TransferName,
     TransferOutcome, TransferState, Transfers, UNFINISHED_DIR, Unfinished,
 };
@@ -1208,32 +1208,98 @@ pub(crate) fn a_stalled_transfer_is_abandoned() -> Result<(), String> {
         let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let name = file.name().clone();
-        file.stall_reads(usize::MAX);
-        let transfer = offer(&duo, &file)?;
-        // The bound is on no progress, so the case crosses it.
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_STALL + Duration::from_secs(30),
-            Duration::from_secs(5),
-            &transfer,
-        )
-        .await?;
-        failed(state, TransferFailure::NoProgress)?;
-        let arriving = incoming_state(&duo, &name)?;
-        if arriving
-            != Some(TransferState::Failed {
-                failure: TransferFailure::NoProgress,
-            })
-        {
-            return Err(format!(
-                "the receiving machine reads `{arriving:?}` of a transfer that stopped moving \
-                 on a live connection, not `no progress`"
-            ));
-        }
-        Ok(())
+        stalled(&sim, &duo, "on a live connection").await
     })
+}
+
+/// A transfer over the tunnel that stops moving bytes is abandoned at the stall bound, exactly as
+/// one over a direct connection.
+///
+/// The source answers "not now" for every read, so the pair's connection is up and nothing moves.
+/// The tunnel's own keep-alives hold that connection open while nothing else does, so the transfer
+/// ends naming no progress on both machines rather than being reported as a pair that went away or
+/// hanging until the tunnel idles out.
+pub(crate) fn a_stalled_transfer_over_the_tunnel_is_abandoned() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let hashing = Store::hashing();
+        let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
+        let duo = wired_pair(&sim, &beacon, Files::sending(), Files::taking(sink))?;
+        allow_files(&duo)?;
+        // The direct path is blocked both ways, so both dials fall through to the tunnel.
+        sim.link().blocks(duo.sender.addr(), duo.receiver.addr());
+        sim.link().blocks(duo.receiver.addr(), duo.sender.addr());
+        let (sending_dials, receiving_dials) =
+            (duo.receiver.fingerprint(), duo.sender.fingerprint());
+        let (sending, arriving) = within(&sim, BUDGET, async {
+            tokio::join!(
+                duo.sending
+                    .managed
+                    .connections
+                    .connect(&duo.sending.managed.endpoint, &sending_dials),
+                duo.arriving
+                    .managed
+                    .connections
+                    .connect(&duo.arriving.managed.endpoint, &receiving_dials),
+            )
+        })
+        .await?;
+        sending.map_err(|failure| format!("the sending dial answered {failure}"))?;
+        arriving.map_err(|failure| format!("the receiving dial answered {failure}"))?;
+        for (side, manager, peer) in [
+            (
+                "sending",
+                &duo.sending.managed.connections,
+                duo.receiver.peer_id(),
+            ),
+            (
+                "receiving",
+                &duo.arriving.managed.connections,
+                duo.sender.peer_id(),
+            ),
+        ] {
+            if manager.route(&peer) != Some(Route::Beacon) {
+                return Err(format!(
+                    "the {side} side's connection is not carried by the beacon: {:?}",
+                    manager.route(&peer)
+                ));
+            }
+        }
+        stalled(&sim, &duo, "over the tunnel").await
+    })
+}
+
+/// Drive a transfer that never moves a byte to the stall bound, and assert both machines name it.
+///
+/// The bound is on no progress, so the case crosses it: the source answers "not now" for every
+/// read while the connection stays up, and both the sending machine's handle and the receiving
+/// machine's own view of the transfer read `no progress`.
+async fn stalled(sim: &Sim, duo: &Duo, over: &str) -> Result<(), String> {
+    let file = Generated::new(FILE_NAME, FILE_BYTES);
+    let name = file.name().clone();
+    file.stall_reads(usize::MAX);
+    let transfer = offer(duo, &file)?;
+    let state = drive_transfer_in(
+        sim,
+        TRANSFER_STALL + Duration::from_secs(30),
+        Duration::from_secs(5),
+        &transfer,
+    )
+    .await?;
+    failed(state, TransferFailure::NoProgress)?;
+    let arriving = incoming_state(duo, &name)?;
+    if arriving
+        != Some(TransferState::Failed {
+            failure: TransferFailure::NoProgress,
+        })
+    {
+        return Err(format!(
+            "the receiving machine reads `{arriving:?}` of a transfer that stopped moving \
+             {over}, not `no progress`"
+        ));
+    }
+    Ok(())
 }
 
 /// A receiving-side transfer that is dead is shown as dead, and is no longer stoppable.
@@ -4808,16 +4874,22 @@ pub(crate) fn a_transfer_causes_a_dial() -> Result<(), String> {
             ));
         };
         // A second offer, with the episode under way, joins it: the count does not go back to
-        // the first dial of a fresh run.
+        // the first dial of a fresh run. A dial now takes the tunnel stage too, so the offer may
+        // arrive while the next dial is already in flight; the episode's count is what says it
+        // joined the same run.
         let second = Generated::new("a-dialled-two.bin", FILE_BYTES);
         let two = offer(&duo, &second)?;
+        let mut after_second = None;
         for _ in 0..YIELDS {
-            tokio::task::yield_now().await;
+            match duo.sending.managed.connections.recovery(&peer) {
+                Recovery::Waiting { dial, .. } | Recovery::Dialling { dial, .. } => {
+                    after_second = Some(dial);
+                    break;
+                }
+                _ => tokio::task::yield_now().await,
+            }
         }
-        let Recovery::Waiting {
-            dial: after_second, ..
-        } = duo.sending.managed.connections.recovery(&peer)
-        else {
+        let Some(after_second) = after_second else {
             return Err(format!(
                 "a second offer left the pair `{}`, not the episode it was in",
                 duo.sending.managed.connections.recovery(&peer)

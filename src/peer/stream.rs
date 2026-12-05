@@ -263,9 +263,10 @@ pub(crate) async fn write_reply(
 
 /// Poll `first` and `second` together, returning the first value either produces.
 ///
-/// The two services of a pair — the keeper and the stream reader — belong to one task and one
-/// caller, so one ending reaches whoever started them. Both are infinite loops that return only
-/// a decision.
+/// The two halves of a pair's runner — the keeper and the stream reader — belong to one task and
+/// one caller, so one ending reaches whoever started them; the tunnel's watcher joins two finite
+/// futures the same way, the link's end and the connection's close, so whichever comes first is
+/// the answer.
 pub(crate) async fn either<F, S, T>(first: F, second: S) -> T
 where
     F: Future<Output = T>,
