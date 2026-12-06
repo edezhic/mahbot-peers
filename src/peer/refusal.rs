@@ -48,12 +48,28 @@ pub enum Refusal {
         /// The capability that was asked for.
         capability: Capability,
     },
-    /// The floor refused the capability: the host's policy, or the one refusal this machine
-    /// makes for what it was not supplied — no file sink, or no delivery sink.
+    /// The floor refused the capability: the host's policy.
     Floor {
         /// The reason, in the words of the policy that refused.
         reason: String,
     },
+    /// This machine has no supply for the capability: nowhere to put a message, nowhere to put a
+    /// file, or no capture for its screen.
+    ///
+    /// It is the floor step's answer and not the right step's, because it is this machine's own
+    /// fact about itself rather than anything about the pair: the right may well be on file, and
+    /// a row granted on a machine that had the supply then stays there. No person's act can change
+    /// it — a person cannot give a machine somewhere to put what it has nowhere to put.
+    NotSupplied {
+        /// The capability this machine cannot carry out.
+        capability: Capability,
+    },
+    /// The floor panicked while it was asked, so this machine has no answer from it.
+    ///
+    /// The pair's service survives: the caller gets this refusal, the lock the floor was asked
+    /// without is not poisoned, and the machine keeps running. No person can mend a floor that
+    /// panics, so this is not one to act on.
+    FloorBroken,
     /// An address answered with a key that is not the peer's.
     ///
     /// The recovery policy goes on dialling the rest of the list and the next episode, because a
@@ -167,7 +183,8 @@ pub enum Step {
     Authenticate,
     /// The pair holds no right the question could use.
     Right,
-    /// The floor: the host's policy, or this machine's own refusal for what it was not supplied.
+    /// The floor: the host's policy, or this machine's own answer at the floor — no supply for the
+    /// capability, or a floor that panicked while it was asked.
     Floor,
 }
 
@@ -213,7 +230,7 @@ impl Refusal {
             Self::NoRight { .. } | Self::RightWithdrawn { .. } | Self::RightEnded { .. } => {
                 Step::Right
             }
-            Self::Floor { .. } => Step::Floor,
+            Self::Floor { .. } | Self::NotSupplied { .. } | Self::FloorBroken => Step::Floor,
             _ => Step::Authenticate,
         }
     }
@@ -222,7 +239,7 @@ impl Refusal {
     ///
     /// True for everything a person decides or repairs — a pairing, a trust, a right, the
     /// floor, an unreadable record, a copied root — and false for everything the
-    /// network, the beacon or a moment decides.
+    /// network, the beacon, a moment or this machine's own supplies decide.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         match self {
@@ -243,7 +260,9 @@ impl Refusal {
             | Self::TunnelLost { .. }
             | Self::Tunnel { .. }
             | Self::WrongKey { .. }
-            | Self::Momentary { .. } => false,
+            | Self::Momentary { .. }
+            | Self::NotSupplied { .. }
+            | Self::FloorBroken => false,
         }
     }
 }
@@ -271,6 +290,10 @@ impl fmt::Display for Refusal {
             }
             Self::NoRight { capability } => write!(f, "the pair holds no right to {capability}"),
             Self::Floor { reason } => write!(f, "the floor refused: {reason}"),
+            Self::NotSupplied { capability } => {
+                write!(f, "this machine has no supply for {capability}")
+            }
+            Self::FloorBroken => f.write_str("the floor panicked while it was asked"),
             Self::WrongKey { answered } => {
                 let first = answered.first();
                 match (first, answered.len()) {

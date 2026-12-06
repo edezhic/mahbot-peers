@@ -1,31 +1,35 @@
 //! The one way this crate publishes a private file of its own: a temporary file beside the
 //! destination, given the rule and checked, flushed, and published by one rename.
 //!
-//! The key file, the peer record, the audit log's creation, the message queues and the
-//! action memories all write this way, and all read through the same checked open, so the
-//! ordering that keeps a private half out of the wrong access has one spelling: a file is
-//! private before its first byte lands, not made private afterwards. The log is only
-//! *created* this way — it is appended in place, because an append-only record cannot be
-//! rewritten without losing a concurrent writer's entry, so its appends are opened,
-//! checked and written through the same descriptor, and `peer::audit` states the lock
-//! and the flush that make them safe. The rule itself is `identity::access`; this
-//! module only applies it around the write and the read.
+//! The key file, the peer record, the audit log's creation and its compaction, the message queues
+//! and the action memories all write this way, and all read through the same checked open, so the
+//! ordering that keeps a private half out of the wrong access has one spelling: a file is private
+//! before its first byte lands, not made private afterwards — every creating call carries the rule
+//! itself, and the rule's values are `identity::access`'s. The log is created this way and its
+//! entries are appended in place, because an append-only record must not be rewritten for an
+//! ordinary write: its appends are opened, checked and written through the same descriptor, and
+//! `peer::audit` states the lock, the flush and the one publish that replaces the log.
 //!
-//! The directories this crate keeps under a root — `peers/`, `messages/` and `actions/` —
-//! are made and checked by the one function here too: a directory another account can
-//! write lets it delete what this crate keeps, which is a silent un-pairing, so a directory
-//! this crate creates is hardened before it is checked and one it finds is checked.
+//! The directories this crate keeps under a root — `peers/`, `messages/` and `actions/` — are made
+//! and checked by the one function here too: a directory another account can write lets it delete
+//! what this crate keeps, which is a silent un-pairing, so one this crate creates is born protected
+//! and one it finds is checked.
+//!
+//! The lock files are the third shape: `peers/lock`, the `<hex>.lock` beside each queue and each
+//! action memory, and the audit log's `audit.lock`. Every one of them is created and opened by
+//! [`open_or_create_private`], because a lock published by a rename can leave two racing processes
+//! holding two files at one path, each locking a file the other cannot see.
 //!
 //! One caller is not under the root. The file sink (`peer::transfer::Directory`) keeps the
 //! product's received files and its unfinished ones in a directory the product names, which may
 //! be anywhere the product can write; it creates and checks that directory and its `.unfinished`
 //! child with [`create_private_dir`], and appends each unfinished file through
-//! [`append_private`]. Its finished file is the one publish that does not come through here: the
-//! unfinished file is already private and already whole, so the sink gives it its final name with
-//! a hard link, which cannot replace one that is there. Nothing else outside the root uses this
-//! module.
+//! [`open_or_create_private`]. Its finished file is the one publish that does not come through
+//! here: the unfinished file is already private and already whole, so the sink gives it its final
+//! name with a hard link, which cannot replace one that is there. Nothing else outside the root
+//! uses this module.
 
-use std::fs::{self, File, OpenOptions};
+use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -76,29 +80,25 @@ fn held(opening: io::Result<Opening>) -> Result<Option<File>, PrivateFileError> 
     }
 }
 
-/// Open `path` for appending, creating it privately when it is not there.
+/// Open `path`, creating it privately when it is not there: the one create-and-open a file this
+/// crate keeps open to write or to lock is made through — `open_private`'s creating sibling.
 ///
-/// The one caller outside the root is the file sink's unfinished file: it is created with the
-/// rule's mode from its first instant where the platform can, and a link at that path is never
-/// followed. An existing file is checked like any other private one, so a file another account
-/// can read is refused rather than appended to.
-pub(crate) fn append_private(path: &Path) -> Result<File, PrivateFileError> {
-    let mut options = OpenOptions::new();
-    options.read(true).append(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    match options.open(path) {
-        Ok(file) => {
-            access::make_private(&file, path).map_err(PrivateFileError::Io)?;
-            match access::check(&file) {
-                Ok(Some(reason)) => Err(PrivateFileError::Insecure(reason)),
-                Ok(None) => Ok(file),
-                Err(source) => Err(PrivateFileError::Io(source)),
-            }
-        }
+/// Three callers: the file sink's unfinished file, which appends the bytes of a transfer as they
+/// arrive; the audit log's lock file, which is never written; and the record store's per-peer and
+/// per-directory lock files, which are opened to be locked. What all three need is what it
+/// guarantees: the file is created through [`access::create_private_file`], so it carries the
+/// rule's protection from its first instant on both platforms, and a link at that path is never
+/// followed. A create that races another creator answers "already there" and the file is opened
+/// instead, so two racing processes end up holding one file rather than two files at one path. A
+/// file that is already there is checked like any other private one, so a file another account can
+/// read is refused rather than appended to or locked.
+pub(crate) fn open_or_create_private(path: &Path) -> Result<File, PrivateFileError> {
+    match access::create_private_file(path) {
+        Ok(file) => match access::check(&file) {
+            Ok(Some(reason)) => Err(PrivateFileError::Insecure(reason)),
+            Ok(None) => Ok(file),
+            Err(source) => Err(PrivateFileError::Io(source)),
+        },
         // There already: opened and checked the way every private file of this crate is, so a
         // link or a file another account can read is refused rather than appended to.
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
@@ -117,9 +117,10 @@ pub(crate) fn append_private(path: &Path) -> Result<File, PrivateFileError> {
 
 /// A temporary file beside `path`, already carrying the rule and checked.
 ///
-/// Nothing is written into it until this returns: on Windows the temporary file
-/// inherits the directory's list until `access::make_private` replaces it, and the
-/// private half must not sit behind that list even for an instant.
+/// Nothing is written into it until this returns, and nothing can be: the creating call is
+/// [`access::create_private_file`], so the file is born with the rule's protection on both
+/// platforms. `tempfile` supplies the unique name and retries a name that is taken; the check
+/// after it is the rule's own verdict on what was created.
 pub(crate) fn private_temp(
     path: &Path,
     prefix: &str,
@@ -132,9 +133,8 @@ pub(crate) fn private_temp(
     })?;
     let temp = tempfile::Builder::new()
         .prefix(prefix)
-        .tempfile_in(dir)
+        .make_in(dir, access::create_private_file)
         .map_err(PrivateFileError::Io)?;
-    access::make_private(temp.as_file(), temp.path()).map_err(PrivateFileError::Io)?;
     match access::check(temp.as_file()) {
         Ok(Some(reason)) => Err(PrivateFileError::Insecure(reason)),
         Ok(None) => Ok(temp),
@@ -142,25 +142,19 @@ pub(crate) fn private_temp(
     }
 }
 
-/// How many times a directory that carries a half-made shape is re-checked before it is
-/// refused: a creator that started at the same instant is a moment from applying the rule.
-#[cfg(not(unix))]
-const SETTLE_ATTEMPTS: usize = 1000;
-
-/// Create `dir` if it is missing, and hold it to the key file's rule.
+/// Create `dir` if it is missing, and hold it to the directory rule.
 ///
-/// A directory another account can write lets it delete a record or a queue, which is
-/// a silent un-pairing, so an existing directory is checked as well as a new one.
+/// A directory another account can write lets it delete a record or a queue, which is a silent
+/// un-pairing, so an existing directory is checked as well as a new one.
 ///
-/// A directory this crate creates is hardened before it is checked: a fresh directory
-/// inherits its parent's access list on Windows and the umask's mode on unix, and the
-/// rule would refuse what it inherited. Nothing is repaired: a directory that really is
-/// reachable by another account is refused, with its remedy. See [`settle`] for the one
-/// window the platforms differ on.
+/// A directory this crate creates is born with the rule's protection — the creating call
+/// carries mode 0700 on unix and a protected access list on Windows — so it is never seen
+/// half-made, by this process or another. Nothing is repaired and nothing is waited for: a
+/// directory that does not pass is refused at once, with its remedy.
 pub(crate) fn create_private_dir(dir: &Path) -> Result<(), PrivateFileError> {
     if !dir.is_dir() {
-        match create_directory(dir) {
-            Ok(()) => access::make_directory_private(dir).map_err(PrivateFileError::Io)?,
+        match access::create_private_directory(dir) {
+            Ok(()) => {}
             // Something is at the path and is not a directory — a regular file, or a
             // link to one. The check below refuses a link as a link; a regular file
             // fails its `O_DIRECTORY` open and surfaces as `Io`.
@@ -168,53 +162,10 @@ pub(crate) fn create_private_dir(dir: &Path) -> Result<(), PrivateFileError> {
             Err(source) => return Err(PrivateFileError::Io(source)),
         }
     }
-    settle(dir)
-}
-
-/// Check `dir`, refusing at once on unix and re-checking a half-made shape on Windows.
-///
-/// Unix creates the directory with its final mode in the one `mkdir`, so a second process
-/// never sees it half-made and a directory that does not pass is refused without a retry:
-/// an operator's directory left at 0755 costs one check, not a thousand descriptor opens.
-/// Windows applies the access list after the creation, so a directory that carries a
-/// merely half-made shape is re-checked a bounded number of times before it is refused.
-#[cfg(unix)]
-fn settle(dir: &Path) -> Result<(), PrivateFileError> {
     match access::check_directory(dir).map_err(PrivateFileError::Io)? {
         None => Ok(()),
         Some(reason) => Err(PrivateFileError::Insecure(reason)),
     }
-}
-
-#[cfg(not(unix))]
-fn settle(dir: &Path) -> Result<(), PrivateFileError> {
-    let mut half_made = None;
-    for _ in 0..SETTLE_ATTEMPTS {
-        match access::check_directory(dir).map_err(PrivateFileError::Io)? {
-            None => return Ok(()),
-            Some(reason) if matches!(&reason, Insecurity::AccessList { .. }) => {
-                half_made = Some(reason);
-                std::thread::yield_now();
-            }
-            Some(reason) => return Err(PrivateFileError::Insecure(reason)),
-        }
-    }
-    Err(PrivateFileError::Insecure(half_made.expect(
-        "a half-made directory was found before the last attempt",
-    )))
-}
-
-/// Make `dir`, carrying the final mode from its first instant where the platform can.
-#[cfg(unix)]
-fn create_directory(dir: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt;
-
-    fs::DirBuilder::new().mode(0o700).create(dir)
-}
-
-#[cfg(not(unix))]
-fn create_directory(dir: &Path) -> io::Result<()> {
-    fs::create_dir(dir)
 }
 
 /// Read at most `max` bytes from `file`, and answer the length the file claimed.

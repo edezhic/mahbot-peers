@@ -21,15 +21,15 @@ use std::time::Duration;
 use mahbot_peers::internals::net::{
     MAX_BUFFERED_BYTES, MAX_STREAM_BYTES, MAX_STREAMS, SERVER_NAME,
 };
-use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
 use mahbot_peers::internals::peer::{
     ACTION_ID_BYTES, Act, ActionAnswer, ActionId, ActionKind, Actions, Answer, Authority,
     Capability, Catalogue, Deliveries, Digest, Executor, Floor, InboxError, Issuer,
-    MAX_OFFERS_PER_WINDOW, MAX_PUBLISHED_NAMES, MAX_TRANSFER_BYTES, MAX_TRANSFER_STARTS,
-    MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Pair, RECOVERY_DIALS, Recovery, Route, Sink,
-    Step, Stored, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP,
-    TRANSFER_WAIT, Transfer, TransferError, TransferFailure, TransferLimit, TransferName,
-    TransferOutcome, TransferState, Transfers, UNFINISHED_DIR, Unfinished,
+    MAX_OFFERS_PER_WINDOW, MAX_PUBLISHED_NAMES, MAX_TRANSFER_BYTES, MAX_TRANSFER_RESUMES,
+    MAX_TRANSFER_STARTS, MAX_UNFINISHED_BYTES, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Pair,
+    RECOVERY_DIALS, Recovery, Route, Sink, Step, Stored, TRANSFER_CHUNK, TRANSFER_STALL,
+    TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, Transfer, TransferError,
+    TransferFailure, TransferLimit, TransferName, TransferNameError, TransferOutcome,
+    TransferState, Transfers, UNFINISHED_DIR, Unfinished,
 };
 use mahbot_peers::internals::peer::{actions, messages, transfer};
 
@@ -43,7 +43,7 @@ use crate::sim::{Sim, within};
 use crate::transfers::{Generated, Received, Store, drive_transfer, drive_transfer_in};
 
 use super::connection::{self, Managed};
-use super::rights::{fill_log, label, paired_machines, person};
+use super::rights::{label, paired_machines, person};
 use super::support::{
     binding, counted_dial, field, io_error, keep_findable, offer_frame, pair, round_trip,
     spawn_keeper, wait_live,
@@ -2740,7 +2740,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
         let mut truncated = offer_fields(b"a-truncated-frame", FILE_BYTES, &file.digest());
         truncated.truncate(truncated.len() - 10);
         // Status 12 is `malformed` and status 6 is `conflict`.
-        let offers: [(&str, Vec<u8>, u8); 5] = [
+        let offers: [(&str, Vec<u8>, u8); 9] = [
             (
                 "an offer with an empty name",
                 offer_fields(b"", FILE_BYTES, &file.digest()),
@@ -2762,6 +2762,26 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
                 6,
             ),
             ("an offer whose stream ends early", truncated, 12),
+            (
+                "an offer with a separator in its name",
+                offer_fields(b"a/b", FILE_BYTES, &file.digest()),
+                12,
+            ),
+            (
+                "an offer with a drive designator in its name",
+                offer_fields(b"C:file", FILE_BYTES, &file.digest()),
+                12,
+            ),
+            (
+                "an offer named `..`",
+                offer_fields(b"..", FILE_BYTES, &file.digest()),
+                12,
+            ),
+            (
+                "an offer with a NUL in its name",
+                offer_fields(b"a\0b", FILE_BYTES, &file.digest()),
+                12,
+            ),
         ];
         for (what, bytes, want) in offers {
             let answer =
@@ -2778,13 +2798,13 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
         // added a byte or a write to it.
         if holding.writes() != writes {
             return Err(format!(
-                "the sink was written {} times for five offers it could not take, after {writes}",
+                "the sink was written {} times for offers it could not take, after {writes}",
                 holding.writes()
             ));
         }
         if holding.held_bytes(&from, &name) != held {
             return Err(format!(
-                "the sink holds {} bytes of `{name}` after five offers it could not take, not \
+                "the sink holds {} bytes of `{name}` after offers it could not take, not \
                  the {held} it held",
                 holding.held_bytes(&from, &name)
             ));
@@ -3419,11 +3439,12 @@ pub(crate) fn a_clean_stream_end_at_a_slow_sink_is_a_store_failure() -> Result<(
     })
 }
 
-/// A receiving machine with no sink refuses at the floor, and one with no right at the right.
+/// A receiving machine with no sink refuses at the floor, whatever its own rows say.
 ///
-/// The two answers are different steps, which is what "no sink is never the same as no right"
-/// means: a product that has nowhere to put a file says so behind the permission, and a peer
-/// without the permission never reaches the product's floor at all.
+/// The supply is this machine's fact about itself and is asked before the row's standing: a machine
+/// that has nowhere to put a file answers at the floor whether the permission is live, never
+/// granted or withdrawn — "no sink" and "no right" are different steps, and the supply is the one
+/// that answers first.
 pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -3468,8 +3489,8 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
                  offer a product with no sink refused"
             ));
         }
-        // The same machine, with the permission withdrawn: the right is what refuses it now,
-        // one step before the floor.
+        // The same machine, with the permission withdrawn: the floor is still the answer, because
+        // the machine's inability is asked before the row and the row cannot change it.
         duo.receiver
             .rights()?
             .withdraw(
@@ -3482,11 +3503,12 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
         let second = Generated::new("a-file-with-no-right.bin", FILE_BYTES);
         let transfer = offer(&duo, &second)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
-        failed(state, TransferFailure::Refused { step: Step::Right })?;
+        failed(state, TransferFailure::Refused { step: Step::Floor })?;
         let after = refusals(&duo.receiver)?;
         if after != recorded + 1 {
             return Err(format!(
-                "the log holds {after} refusals after one floor refusal and one at the right"
+                "the log holds {after} refusals after one floor refusal and one for a row this \
+                 machine cannot serve"
             ));
         }
         Ok(())
@@ -4422,12 +4444,386 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
     })
 }
 
-/// An allowed transfer is recorded before it starts, and the record is the peer's own part.
+/// The bytes the shipped sink's unfinished place holds now, whoever's transfer each one is.
+fn place_bytes(received: &Received) -> Result<u64, String> {
+    let mut total = 0u64;
+    for entry in
+        fs::read_dir(received.dir().join(UNFINISHED_DIR)).map_err(|error| error.to_string())?
+    {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let length = fs::metadata(entry.path())
+            .map_err(|error| error.to_string())?
+            .len();
+        total = total.saturating_add(length);
+    }
+    Ok(total)
+}
+
+/// A resume is the same transfer and does not spend a start, but it has a rate of its own: a
+/// peer that loops resumes is told to wait, a fresh offer after the loop still takes a start, and
+/// a transfer that reconnects over a flaky link is not throttled.
+pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let hashing = Store::hashing();
+        let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
+        let rate_duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
+        allow_files(&rate_duo)?;
+        // Two sources that stall every read, so no byte moves and both transfers stay running
+        // while the pair drops and comes back; the receiving side waits on the streams, which is
+        // where it sees the pair go away. Each drop resumes both, so the rate is reached in half
+        // the rounds a single transfer would need — inside the window the rate is counted over.
+        let first = Generated::new("a-resumed-loop-one.bin", HUNDRED_MEBIBYTES);
+        first.stall_every(1);
+        let second = Generated::new("a-resumed-loop-two.bin", HUNDRED_MEBIBYTES);
+        second.stall_every(1);
+        let names = [first.name().clone(), second.name().clone()];
+        let peer = rate_duo.receiver.fingerprint();
+        let transfers = rate_duo.sending.transfers()?;
+        let one = offer(&rate_duo, &first)?;
+        let two = offer(&rate_duo, &second)?;
+        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+            names.iter().all(|name| {
+                matches!(
+                    incoming_state(&rate_duo, name),
+                    Ok(Some(TransferState::Running { .. }))
+                )
+            })
+        })
+        .await
+        .map_err(|why| {
+            format!(
+                "{why}: the first offers read `{:?}` and `{:?}`",
+                incoming_state(&rate_duo, &names[0]),
+                incoming_state(&rate_duo, &names[1])
+            )
+        })?;
+        let mut resumed = 0u32;
+        let mut throttled = None;
+        for round in 0..MAX_TRANSFER_RESUMES + 2 {
+            if !rate_duo.sending.managed.connections.disconnect(&peer) {
+                return Err("the pair had no live connection to close".to_owned());
+            }
+            advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+                names.iter().all(|name| {
+                    matches!(
+                        incoming_state(&rate_duo, name),
+                        Ok(Some(TransferState::Waiting))
+                    )
+                })
+            })
+            .await
+            .map_err(|why| {
+                format!(
+                    "round {round}: {why}: the transfers read `{:?}` and `{:?}`",
+                    incoming_state(&rate_duo, &names[0]),
+                    incoming_state(&rate_duo, &names[1])
+                )
+            })?;
+            resumed += 2;
+            advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+                names.iter().all(|name| {
+                    matches!(
+                        incoming_state(&rate_duo, name),
+                        Ok(Some(TransferState::Running { .. }))
+                    )
+                }) || matches!(one.state(), TransferState::Throttled { .. })
+                    || matches!(two.state(), TransferState::Throttled { .. })
+            })
+            .await
+            .map_err(|why| {
+                format!(
+                    "round {round}: {why}: the transfers read `{:?}` and `{:?}`, the senders                      `{:?}` and `{:?}`",
+                    incoming_state(&rate_duo, &names[0]),
+                    incoming_state(&rate_duo, &names[1]),
+                    one.state(),
+                    two.state()
+                )
+            })?;
+            if let TransferState::Throttled { retry_after } = one.state() {
+                throttled = Some(retry_after);
+                break;
+            }
+            if let TransferState::Throttled { retry_after } = two.state() {
+                throttled = Some(retry_after);
+                break;
+            }
+            if one.state().is_over() || two.state().is_over() {
+                return Err(format!(
+                    "round {round}: a transfer ended `{:?}`/`{:?}` instead of resuming",
+                    one.state(),
+                    two.state()
+                ));
+            }
+            if resumed > MAX_TRANSFER_RESUMES + 2 {
+                return Err(format!(
+                    "the resume loop charged {resumed} resumes and was never told to wait,                      after {:?} of virtual time",
+                    sim.clock().elapsed()
+                ));
+            }
+        }
+        if resumed < MAX_TRANSFER_RESUMES {
+            return Err(format!(
+                "the throttle was reached after {resumed} resumes, before the rate's \
+                 {MAX_TRANSFER_RESUMES}"
+            ));
+        }
+        let retry_after = throttled.ok_or("the resume loop was never told to wait")?;
+        if retry_after == Duration::ZERO || retry_after > TRANSFER_START_WINDOW {
+            return Err(format!(
+                "the resume rate told the product to wait `{retry_after:?}`, not inside the \
+                 {TRANSFER_START_WINDOW:?} window"
+            ));
+        }
+        // The two throttled transfers give their places back, so the fresh offer is judged by
+        // the start window and not by this machine's own count.
+        one.stop();
+        two.stop();
+        // The receiving machine's person stops what is left of the two, so its own count of
+        // running transfers is free for the fresh offer.
+        let arriving = rate_duo.arriving.transfers()?;
+        for name in &names {
+            arriving.stop_incoming(&rate_duo.sender.fingerprint(), name);
+        }
+        sim.clock().advance(Duration::from_secs(2)).await;
+        // The loop spent no start: a fresh name is still a start the window has.
+        let fresh = Generated::new("a-fresh-start.bin", FILE_BYTES);
+        fresh.stall_every(1);
+        let fresh_name = fresh.name().clone();
+        let transfer = transfer::send(
+            transfers,
+            &rate_duo.sending.managed.connections,
+            &rate_duo.sending.managed.endpoint,
+            &peer,
+            fresh.offering(),
+        )
+        .map_err(|error| format!("a fresh offer was refused locally: {error}"))?;
+        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+            matches!(
+                incoming_state(&rate_duo, &fresh_name),
+                Ok(Some(TransferState::Running { .. }))
+            ) || transfer.state().is_over()
+        })
+        .await
+        .map_err(|why| {
+            format!(
+                "{why}: a fresh offer after the loop reads `{:?}`",
+                transfer.state()
+            )
+        })?;
+        if transfer.state().is_over() {
+            return Err(format!(
+                "a fresh offer after the resume loop ended `{:?}`, not running",
+                transfer.state()
+            ));
+        }
+        // A transfer that drops and comes back is not throttled by its own resumes.
+        let received = Received::open(sim.place("flaky"), Unfinished::Remove)?;
+        let flaky = Generated::new("a-flaky.bin", LONG_BYTES);
+        flaky.stall_every(1);
+        let flaky_duo = duo(
+            &sim,
+            &beacon,
+            Files::sending(),
+            Files::taking(received.sink()),
+        )
+        .await?;
+        allow_files(&flaky_duo)?;
+        let transfer = offer(&flaky_duo, &flaky)?;
+        for round in 0..2 {
+            let before = place_bytes(&received)?;
+            advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+                place_bytes(&received).is_ok_and(|now| now > before)
+            })
+            .await
+            .map_err(|why| {
+                format!(
+                    "round {round}: {why}: the place holds {:?} and the transfer reads `{:?}`",
+                    received.unfinished(),
+                    transfer.state()
+                )
+            })?;
+            sim.link().silence(flaky_duo.receiver.addr());
+            if !flaky_duo
+                .arriving
+                .managed
+                .connections
+                .disconnect(&flaky_duo.sender.fingerprint())
+            {
+                return Err("the pair had no live connection to close".to_owned());
+            }
+            advance_until(&sim, BUDGET, Duration::from_secs(1), || {
+                matches!(transfer.state(), TransferState::Waiting)
+            })
+            .await
+            .map_err(|why| {
+                format!(
+                    "round {round}: {why}: the transfer reads `{:?}`",
+                    transfer.state()
+                )
+            })?;
+            if matches!(transfer.state(), TransferState::Throttled { .. }) {
+                return Err(format!(
+                    "round {round}: the reconnect throttled the transfer"
+                ));
+            }
+            sim.link().resume(flaky_duo.receiver.addr());
+        }
+        flaky.stall_every(0);
+        let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
+        ended(state, TransferState::Finished { bytes: LONG_BYTES })
+    })
+}
+
+/// The shipped sink's unfinished place is bounded: an offer that would take it past
+/// [`MAX_UNFINISHED_BYTES`] is refused with the unfinished limit before a byte moves, nothing
+/// already kept is evicted, and a resume of a file the place already holds is not counted twice.
+pub(crate) fn the_unfinished_place_is_bounded() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let received = Received::open(sim.place("received"), Unfinished::Keep)?;
+        let file = Generated::new(FILE_NAME, LONG_BYTES);
+        file.stall_every(1);
+        let duo = duo(
+            &sim,
+            &beacon,
+            Files::sending(),
+            Files::taking(received.sink()),
+        )
+        .await?;
+        allow_files(&duo)?;
+        // Interrupt the file in the middle, so the place holds bytes of this very name.
+        let transfer = offer(&duo, &file)?;
+        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+            !received.unfinished().is_empty()
+        })
+        .await
+        .map_err(|why| {
+            format!(
+                "{why}: the place holds {:?} and the transfer reads `{:?}`",
+                received.unfinished(),
+                transfer.state()
+            )
+        })?;
+        sim.link().silence(duo.receiver.addr());
+        if !duo
+            .arriving
+            .managed
+            .connections
+            .disconnect(&duo.sender.fingerprint())
+        {
+            return Err("the pair had no live connection to close".to_owned());
+        }
+        advance_until(&sim, BUDGET, Duration::from_secs(1), || {
+            matches!(transfer.state(), TransferState::Waiting)
+        })
+        .await
+        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        transfer.stop();
+        advance_until(&sim, BUDGET, Duration::from_secs(1), || {
+            transfer.state() == TransferState::Stopped
+        })
+        .await
+        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        let kept = unfinished_bytes(&received)?;
+        if kept == 0 || kept >= LONG_BYTES {
+            return Err(format!(
+                "the place holds {kept} bytes of a {LONG_BYTES}-byte file: the case did not                  interrupt a transfer in the middle"
+            ));
+        }
+        // A filler takes the place to one byte short of its bound, so an offer of a file the
+        // place does not hold would pass it.
+        let filler = received.dir().join(UNFINISHED_DIR).join("filler");
+        let fill = MAX_UNFINISHED_BYTES - LONG_BYTES - kept + 1;
+        fs::File::create(&filler)
+            .map_err(|error| error.to_string())?
+            .set_len(fill)
+            .map_err(|error| error.to_string())?;
+        let before = place_bytes(&received)?;
+        sim.link().resume(duo.receiver.addr());
+        // A fresh name's offer is refused before a byte moves.
+        let other = Generated::new("another-report.pdf", LONG_BYTES);
+        let refused = offer(&duo, &other)?;
+        let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &refused).await?;
+        failed(
+            state,
+            TransferFailure::Limit {
+                which: TransferLimit::Unfinished,
+                retry_after: None,
+            },
+        )?;
+        if received
+            .names()
+            .iter()
+            .any(|held| held == other.name().as_str())
+        {
+            return Err("a refused offer published its file anyway".to_owned());
+        }
+        if place_bytes(&received)? != before {
+            return Err(format!(
+                "a refused offer changed the place from {before} to {} bytes",
+                place_bytes(&received)?
+            ));
+        }
+        if !filler.exists() {
+            return Err("a refused offer evicted what the place already held".to_owned());
+        }
+        // The name the place already holds resumes, because the bytes it has are not counted
+        // twice: the offer would leave the place at the bound, not past it.
+        file.stall_every(0);
+        let again = offer(&duo, &file)?;
+        let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &again).await?;
+        ended(state, TransferState::Finished { bytes: LONG_BYTES })?;
+        let want = file.bytes(0, usize::try_from(LONG_BYTES).expect("half a mebibyte"));
+        if received.read(FILE_NAME).as_deref() != Some(want.as_slice()) {
+            return Err("the resumed file did not arrive byte-exact".to_owned());
+        }
+        if !filler.exists() || place_bytes(&received)? != fill {
+            return Err(
+                "finishing the resumed file disturbed what the place already held".to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// A product's source and sink are its own code: a panic in either ends the transfer as the
+/// failure it is, and the machine's service survives to move the next file.
+pub(crate) fn a_panicking_source_or_sink_ends_the_transfer() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let hashing = Store::hashing();
+        let sink: Arc<dyn Sink + Send + Sync> = hashing.clone();
+        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
+        allow_files(&duo)?;
+        // A sink that panics is this machine's store failing, not a completed transfer.
+        hashing.panic_on_held();
+        let file = Generated::new("a-panicking-sink.bin", FILE_BYTES);
+        let transfer = offer(&duo, &file)?;
+        let state = drive_transfer(&sim, BUDGET, &transfer).await?;
+        failed(state, TransferFailure::StoreFailed)?;
+        // A source that panics is this machine's source being unreadable, and the handle does
+        // not stay waiting for ever.
+        let panicking = Generated::new("a-panicking-source.bin", FILE_BYTES);
+        panicking.panic_at(0);
+        let transfer = offer(&duo, &panicking)?;
+        let state = drive_transfer(&sim, BUDGET, &transfer).await?;
+        failed(state, TransferFailure::SourceUnreadable)?;
+        // The machine's service survives both: the next file arrives byte-exact.
+        let file = Generated::new("a-report-after-a-panic.pdf", FILE_BYTES);
+        let transfer = offer(&duo, &file)?;
+        let state = drive_transfer(&sim, BUDGET, &transfer).await?;
+        ended(state, TransferState::Finished { bytes: FILE_BYTES })
+    })
+}
+
+/// An allowed transfer is recorded before it starts.
 ///
 /// One entry, naming the pair, the permission, the name's bytes, the length, the digest, the
-/// issuer and the term. It is peer-driven, which the case shows by behaviour rather than by
-/// asking the crate: the log's part for peer-driven acts is filled to the room kept for a
-/// person, and a person's grant still lands.
+/// issuer and the term, written before the first byte moves.
 pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -4504,9 +4900,7 @@ pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), S
                 "the entry names a term of {expires_at:?} for a right granted with none"
             ));
         }
-        // The entry is peer-driven: the log's part for a peer's acts is full, and a person's
-        // grant still lands on its own.
-        fill_log(&duo.receiver, MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES)?;
+        // A person's grant still lands beside the transfer's own entry.
         let granted_at = NOW.plus(Duration::from_secs(1));
         duo.receiver
             .rights()?
@@ -4517,35 +4911,30 @@ pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), S
                 None,
                 granted_at,
             )
-            .map_err(|error| {
-                format!(
-                    "a person's grant did not land with the log's part for a peer full: {error}"
-                )
-            })?;
+            .map_err(|error| error.to_string())?;
         let entries = duo
             .receiver
             .audit()?
             .entries()
             .map_err(|error| error.to_string())?;
-        let landed = entries.iter().any(|entry| {
+        if !entries.iter().any(|entry| {
             entry.at == granted_at
                 && matches!(
                     &entry.act,
                     Act::Granted { capability, .. } if *capability == Capability::WORK
                 )
-        });
-        if !landed {
-            return Err("a person's grant left no entry in the room kept for it".to_owned());
+        }) {
+            return Err("a person's grant left no entry of its own".to_owned());
         }
         Ok(())
     })
 }
 
-/// A transfer the receiving machine cannot record is not run.
+/// A transfer whose authorisation cannot be written is not run.
 ///
-/// The log's part for peer-driven acts is full to the room kept for a person, and the next
-/// offer cannot be written. The receiving machine answers `not recorded` and runs nothing: the
-/// sender ends naming its own side's record, and the sink is never written.
+/// The receiving machine's log cannot be written at all, and the next offer cannot be recorded.
+/// The receiving machine answers `not recorded` and runs nothing: the sender ends naming its own
+/// side's record, and the sink is never written.
 pub(crate) fn a_transfer_that_cannot_be_recorded_is_not_run() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -4558,9 +4947,11 @@ pub(crate) fn a_transfer_that_cannot_be_recorded_is_not_run() -> Result<(), Stri
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        // The last entry is the transfer's own, which is the peer-driven part: filling the log
-        // with copies of it fills exactly the room a peer may use.
-        fill_log(&duo.receiver, MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES)?;
+        // The log's path is a directory, so the authorisation cannot be written at all.
+        duo.receiver
+            .storage()
+            .replace_audit_with_a_directory()
+            .map_err(io_error)?;
         let writes = hashing.writes();
         let next = Generated::new("a-second.bin", FILE_BYTES);
         let blocked = offer(&duo, &next)?;
@@ -6134,13 +6525,13 @@ pub(crate) fn a_directory_sink_receives_the_file() -> Result<(), String> {
     })
 }
 
-/// A name that is not one bare file name is refused at the sink's first write.
+/// A name that is not one bare file name is refused, and nothing reaches the directory.
 ///
 /// The names are the shapes a sender could use to reach outside the directory or at a device: a
-/// separator, a drive letter, a trailing dot or space, and the names Windows reserves in any case
-/// and before any extension. Each is refused when the sink is first asked to write it, so the
-/// sender ends `store failed`, and neither the directory nor the parent an escape would land in
-/// gains a file.
+/// separator, a drive designator, `.` and `..` are the name's own refusal, so no offer is made for
+/// them. A trailing dot or space, and the names Windows reserves in any case and before any
+/// extension, are the sink's rule: the offer is made, the sender ends `store failed`, and neither
+/// the directory nor the parent an escape would land in gains a file.
 pub(crate) fn a_name_that_is_not_a_bare_name_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -6154,11 +6545,43 @@ pub(crate) fn a_name_that_is_not_a_bare_name_is_refused() -> Result<(), String> 
         )
         .await?;
         allow_files(&duo)?;
-        let names = [
+        // A name a path could be read from never becomes a name at all: a separator, a drive
+        // designator, and the two names a directory itself answers to.
+        for name in [
             "../escape",
             "a/b",
             "a\\b",
+            "a/b/c",
+            "..\\escape",
             "C:file",
+            "C:\\file",
+            "D:",
+            ".",
+            "..",
+        ] {
+            match TransferName::new(name) {
+                Err(TransferNameError::NotOneComponent) => {}
+                other => {
+                    return Err(format!(
+                        "`{name}` was not refused as a path: {:?}",
+                        other.map(|name| name.as_str().to_owned())
+                    ));
+                }
+            }
+        }
+        // A NUL is a control character, so the label rule refuses it before the path rule is
+        // asked: a name is never bytes a filesystem would stop at.
+        match TransferName::new("a\0b") {
+            Err(TransferNameError::Label(_)) => {}
+            other => {
+                return Err(format!(
+                    "a name holding a NUL was not refused as a label: {:?}",
+                    other.map(|name| name.as_str().to_owned())
+                ));
+            }
+        }
+        // The sink's own rule refuses the rest at its first write.
+        let names = [
             "trailing.",
             "trailing ",
             "CON",
@@ -6429,7 +6852,7 @@ pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result
             published.push((name, file.digest()));
         }
         let (first, _) = &published[0];
-        let held = sink.held(&peer, first);
+        let held = sink.held(&peer, first, SMALL_BYTES);
         if held.taken || held.bytes != 0 {
             return Err(format!(
                 "the sink does not accept `{first}`, the first of {} published names: it holds \
@@ -6455,7 +6878,7 @@ pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result
         // finds, so it refuses the same name at the offer instead of accepting an upload it
         // cannot keep.
         let fresh = Received::open(received.dir().to_owned(), Unfinished::Remove)?;
-        if !fresh.sink().held(&peer, first).taken {
+        if !fresh.sink().held(&peer, first, SMALL_BYTES).taken {
             return Err(format!(
                 "a sink that has published nothing does not refuse `{first}` at the offer"
             ));
@@ -6463,7 +6886,7 @@ pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result
         let (last, digest) = published
             .last()
             .expect("the loop published at least one file");
-        let held = sink.held(&peer, last);
+        let held = sink.held(&peer, last, SMALL_BYTES);
         if held.taken || held.bytes != SMALL_BYTES || held.toward != Some(*digest) {
             return Err(format!(
                 "the sink forgot `{last}` as well as `{first}`: it holds {held:?}"
@@ -8550,9 +8973,10 @@ pub(crate) fn a_decision_outlives_its_round() -> Result<(), String> {
 /// The sink's directory and the files it publishes are private to the account.
 ///
 /// A directory the sink creates is 0700 and its unfinished place is 0700; a file it publishes is
-/// 0600. A directory another account can read is refused when the sink is built, with the
-/// directory named, and is left at the mode it was found in — never repaired. A link at the path
-/// is refused as a link, so received files cannot be made to land anywhere else.
+/// 0600. A directory another account can *write* in is refused when the sink is built, with the
+/// directory named, and is left at the mode it was found in — never repaired; one another account
+/// can only read is accepted, because reading takes no file away. A link at the path is refused as
+/// a link, so received files cannot be made to land anywhere else.
 #[cfg(unix)]
 pub(crate) fn the_sink_directory_is_private() -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
@@ -8594,25 +9018,32 @@ pub(crate) fn the_sink_directory_is_private() -> Result<(), String> {
         if mode != 0o600 {
             return Err(format!("the published file has mode {mode:o}, not 0600"));
         }
-        // A directory another account can read is refused, named, and left as it was found.
+        // A directory another account can write in is refused, named, and left as it was found.
         let open = sim.place("open");
         fs::create_dir(&open).map_err(io_error)?;
-        fs::set_permissions(&open, fs::Permissions::from_mode(0o755)).map_err(io_error)?;
+        fs::set_permissions(&open, fs::Permissions::from_mode(0o775)).map_err(io_error)?;
         let named = open.display().to_string();
         match Received::open(open.clone(), Unfinished::Remove) {
             Err(why) if why.contains(&named) => {}
             Err(why) => {
                 return Err(format!(
-                    "an open directory was refused as `{why}`, which does not name it"
+                    "a writable directory was refused as `{why}`, which does not name it"
                 ));
             }
-            Ok(_) => return Err("a directory another account can read was accepted".to_owned()),
+            Ok(_) => return Err("a directory another account can write in was accepted".to_owned()),
         }
         let mode = mode_of(&open)?;
-        if mode != 0o755 {
+        if mode != 0o775 {
             return Err(format!(
-                "a refused directory was repaired to mode {mode:o}, not left at 0755"
+                "a refused directory was repaired to mode {mode:o}, not left at 0775"
             ));
+        }
+        // One another account can only read is accepted: reading takes no file away.
+        let readable = sim.place("readable");
+        fs::create_dir(&readable).map_err(io_error)?;
+        fs::set_permissions(&readable, fs::Permissions::from_mode(0o755)).map_err(io_error)?;
+        if Received::open(readable, Unfinished::Remove).is_err() {
+            return Err("a directory another account can only read was refused".to_owned());
         }
         // A link at the path is refused as a link, whatever it points at.
         let link = sim.place("linked");

@@ -12,7 +12,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::{Beacon, Refusal as BeaconRefusal, Response};
-use mahbot_peers::internals::peer::tunnel::{TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER};
+use mahbot_peers::internals::peer::tunnel::{
+    TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
+};
 use mahbot_peers::internals::peer::{
     ConnectFailure, Connections, Recovery as DialRecovery, Route, StopCause,
 };
@@ -22,6 +24,8 @@ use mahbot_peers::peer::{
     TransferState, TunnelReason, Want,
 };
 use quinn::Connection;
+
+use mahbot_beacon::server::{TUNNEL_CREDIT_BYTES, TUNNEL_HOLD};
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
@@ -1114,6 +1118,135 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
         })
         .await
         .map_err(|spent| format!("the pair did not come back on a fresh tunnel: {spent}"))??;
+        Ok(())
+    })
+}
+
+/// A carried place that earns no hold is spent: a tunnel that carries nothing for
+/// [`TUNNEL_HOLD`] is reset, the pair reads the place running out rather than a pair failure,
+/// and its recovery dials again on a fresh tunnel.
+///
+/// The pair's keep-alives travel through the tunnel as real bytes, but they never reach
+/// [`TUNNEL_CREDIT_BYTES`], so they do not pay for the place: that is the whole point of the
+/// charge.
+pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let pair = tunnelled(&sim, &beacon).await?;
+        pair.assert_tunnelled()?;
+        // Nothing is carried that could earn a hold: the place runs out after `TUNNEL_HOLD`.
+        within(&sim, TUNNEL_HOLD + Duration::from_secs(60), async {
+            loop {
+                if pair.left_live.close_reason().is_some()
+                    && pair.right_live.close_reason().is_some()
+                {
+                    return Ok::<(), String>(());
+                }
+                sim.clock().advance(Duration::from_secs(10)).await;
+            }
+        })
+        .await
+        .map_err(|spent| format!("the place never ran out: {spent}"))??;
+        // The loss is the place running out, not a pair failure: the recovery dials again.
+        within(&sim, Duration::from_secs(120), async {
+            loop {
+                if let Some(failure) = mahbot_peers::internals::peer::last_failure(
+                    &pair.left_managed.connections,
+                    &pair.right.fingerprint(),
+                ) && failure.to_string().contains(TUNNEL_EXPIRED_CAUSE)
+                {
+                    return Ok::<String, String>(failure.to_string());
+                }
+                if matches!(
+                    pair.left_managed
+                        .connections
+                        .recovery(&pair.right.fingerprint()),
+                    DialRecovery::Stopped { .. }
+                ) {
+                    return Err(format!(
+                        "the spent place stopped the pair instead of retrying: {:?}",
+                        pair.left_managed
+                            .connections
+                            .recovery(&pair.right.fingerprint())
+                    ));
+                }
+                sim.clock().advance(Duration::from_millis(100)).await;
+            }
+        })
+        .await??;
+        // A fresh tunnel carries the pair again.
+        within(&sim, Duration::from_secs(180), async {
+            loop {
+                if pair
+                    .left_managed
+                    .connections
+                    .route(&pair.right.fingerprint())
+                    == Some(Route::Beacon)
+                {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .map_err(|spent| format!("the pair did not come back on a fresh tunnel: {spent}"))??;
+        Ok(())
+    })
+}
+
+/// A tunnel that carries bytes keeps its place past [`TUNNEL_HOLD`]: every whole
+/// [`TUNNEL_CREDIT_BYTES`] — one transfer chunk — moves the hold on, so a pair that is moving
+/// bytes is not charged away, and the credit is one more hold rather than for ever.
+pub(crate) fn a_tunnel_that_carries_bytes_keeps_its_place() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let pair = tunnelled(&sim, &beacon).await?;
+        pair.assert_tunnelled()?;
+        // Carry a whole credit — one transfer chunk — through the pair. The receiving side's
+        // inbox owns the streams of this connection, so the bytes are not read here: the beacon
+        // copies them into the receiver's own buffer, which is what charges the hold.
+        within(&sim, Duration::from_secs(120), async {
+            let (mut send, _recv) = pair
+                .left_live
+                .open_bi()
+                .await
+                .map_err(|error| format!("the pair opened no stream: {error}"))?;
+            let block = vec![0x44u8; usize::try_from(TUNNEL_CREDIT_BYTES).expect("a chunk")];
+            send.write_all(&block)
+                .await
+                .map_err(|error| format!("the credit did not move: {error}"))?;
+            Ok::<(), String>(())
+        })
+        .await??;
+        // Let the beacon copy the whole credit and charge the hold: at the tunnel's rate a chunk
+        // is a fraction of a second.
+        sim.clock().advance(Duration::from_secs(2)).await;
+        // Past the first hold the place is still held: the chunk earned another one.
+        sim.clock()
+            .advance(TUNNEL_HOLD + Duration::from_secs(10))
+            .await;
+        if pair.left_live.close_reason().is_some() || pair.right_live.close_reason().is_some() {
+            return Err(format!(
+                "the place was charged away {:?} after it earned a hold",
+                TUNNEL_HOLD
+            ));
+        }
+        // And the earned hold is one hold, not for ever: nothing more is carried, so the place
+        // runs out on the next hold.
+        within(&sim, TUNNEL_HOLD + Duration::from_secs(60), async {
+            loop {
+                if pair.left_live.close_reason().is_some()
+                    && pair.right_live.close_reason().is_some()
+                {
+                    return Ok::<(), String>(());
+                }
+                sim.clock().advance(Duration::from_secs(10)).await;
+            }
+        })
+        .await
+        .map_err(|spent| format!("the earned place never ran out: {spent}"))??;
         Ok(())
     })
 }

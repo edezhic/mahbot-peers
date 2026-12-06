@@ -237,6 +237,10 @@ pub const INBOX_FILE: &str = "src/peer/inbox.rs";
 /// The one file that registers the machine and reads what the beacon pushes to it.
 pub const PRESENCE_FILE: &str = "src/peer/presence.rs";
 
+/// The crate's private-file creator on unix: the one place a writable handle is opened, and only
+/// to create a file that is not there.
+pub const UNIX_ACCESS_FILE: &str = "src/identity/access/unix.rs";
+
 /// The module that owns a transfer's name: the one place a name could be read rather than
 /// carried.
 pub const TRANSFER_MODULE: &str = "src/peer/transfer.rs";
@@ -283,6 +287,11 @@ pub const EXEMPT: &[Exemption] = &[
         path: INBOX_FILE,
         exempt_from: &["peer.one_stream_acceptor"],
         reason: "the pair's other stream acceptor: the inbox takes every stream after the binding exchange and decides by the frame's magic which layer it belongs to. It answers `peer.one_acceptor_per_file` with exactly one `accept_bi` call site, and every other invariant scans it like any other source.",
+    },
+    Exemption {
+        path: UNIX_ACCESS_FILE,
+        exempt_from: &["identity.key_is_never_replaced"],
+        reason: "the crate's one private-file creator on unix: it asks the creating call for mode 0600 and `create_new` is the one write it performs, so it never opens a file that is already there. It cannot reach the key by name — `identity.key_file_name_is_one_place` keeps the name in the key file's own module — and every other invariant scans it like any other source.",
     },
 ];
 
@@ -404,7 +413,7 @@ pub const STATIC_LOOKALIKES: &[&str] = &[
 pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         id: "workspace.no_ambient_configuration",
-        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — with one exception: the shipped file sink resolves the directory it was given with `fs::canonicalize`, which reads the working directory for a relative path",
+        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — with two exceptions: the shipped file sink resolves the directory it was given with `fs::canonicalize` when it is opened, and the access rule resolves the storage root once when it judges it, each of which reads the working directory for a relative path",
         scope: &[],
         control: r#"let root = std::env::var("MAHBOT_ROOT").unwrap();"#,
         check: no_ambient_configuration,
@@ -446,7 +455,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "identity.key_is_never_replaced",
-        claim: "no shipped source removes a directory, copies a path or calls `fs::rename` — any can take the key with the path it lives in or clone the identity; the peer record's publish renames a temporary file of its own into place through `tempfile`, which moves no key and replaces no file but the record it just wrote; and no source of the identity module truncates, deletes, copies onto or overwrites the key file: the one write path publishes a new file beside it, and a publish that would clobber an existing key is not on this list",
+        claim: "no shipped source removes a directory, copies a path or calls `fs::rename` — any can take the key with the path it lives in or clone the identity; the peer record's and the audit log's publishes rename a temporary file of their own into place through `tempfile`, which moves no key and replaces no file but the record or the log they just wrote; and no source of the identity module outside its access module truncates, deletes, copies onto or overwrites the key file: the one write path publishes a new file beside it, and a publish that would clobber an existing key is not on this list. The access module is where a private file is created, which needs a writable handle, and it cannot reach the key by name",
         scope: SHIPPED_SCOPE,
         control: "std::fs::remove_dir_all(&root)?;",
         check: no_key_replacement,
@@ -748,6 +757,9 @@ fn no_key_replacement(source: &Source) -> Vec<Finding> {
     // Removing a directory, copying a path or renaming a path can take the key with
     // it, wherever it happens: these judge every shipped source.
     let mut findings = forbidden(source, &["remove_dir", "fs::copy", "fs::rename"]);
+    // The one file that creates the crate's private files on unix needs a writable handle, and
+    // answers this invariant through the exemption table rather than a skip here: `create_new`
+    // never opens what is already there, and the exemption is proved by the summary check.
     if !in_scope(IDENTITY_SCOPE, &source.path) {
         return findings;
     }
@@ -843,10 +855,11 @@ fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
     let mut findings = forbidden(source, &elsewhere);
     let found = occurrences(source, allowed);
     if source.path == KEY_MINT_SOURCE {
-        // A stored key is rebuilt from its seed and a new one is minted from fresh material:
-        // exactly two pair constructions, and exactly one draw of randomness.
+        // A stored key is rebuilt from its seed and a new one is minted from fresh material, and
+        // both expand it through the module's one construction: exactly one pair construction, and
+        // exactly one draw of randomness.
         match found.as_slice() {
-            [_, _] => {}
+            [_] => {}
             [] => findings.push(Finding {
                 path: KEY_MINT_SOURCE.to_owned(),
                 line: 1,
@@ -856,7 +869,8 @@ fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
                 path: KEY_MINT_SOURCE.to_owned(),
                 line: *second,
                 detail: format!(
-                    "the key's module builds a key pair {} times; a rebuild and a mint are two",
+                    "the key's module builds a key pair {} times; every expansion goes through \
+                     one construction",
                     found.len()
                 ),
             }),
@@ -991,8 +1005,8 @@ fn name_is_not_a_path(source: &Source) -> Vec<Finding> {
     forbidden(
         source,
         &[
+            "std::path",
             "Path",
-            "PathBuf",
             "std::fs",
             "fs::",
             "File::",

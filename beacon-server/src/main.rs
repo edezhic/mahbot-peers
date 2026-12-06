@@ -7,8 +7,11 @@
 //! `mahbot-beacon`, and its key file is the peer library's `identity.key`, reached
 //! only through `keyfile::load_or_create` — so the key claims cover it as they cover
 //! a machine's identity: it is never replaced, its name appears in no file here, and
-//! nothing here mints a key. The scan's summary test proves the exemption list is
-//! exactly these three and that each of them is still needed.
+//! nothing here mints a key. The root the command line names is judged by the same
+//! call, before the key is read or created: no account but the owner may create,
+//! remove or rename what is inside it, and one that can is refused rather than given
+//! a key. The scan's summary test proves the exemption list is exactly these three
+//! and that each of them is still needed.
 
 #![warn(clippy::pedantic)]
 #![allow(
@@ -49,10 +52,11 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     };
     // The key is configuration, not state: the protocol never writes it, and a
     // restart must keep the same identity or every client's pin breaks. The rules
-    // are the library's — one create, published only if the name is free, and a
-    // file the rule does not allow is refused rather than used. The beacon's key
-    // is `identity.key` in the directory on the command line, the same name and the
-    // same format as a machine's.
+    // are the library's — the root and the directory that holds it judged before
+    // anything is read or created, one create, published only if the name is free,
+    // and a file the rule does not allow is refused rather than used. The beacon's
+    // key is `identity.key` in the directory on the command line, the same name and
+    // the same format as a machine's.
     let identity = keyfile::load_or_create(&config.root)?;
     println!("identity {}", identity.fingerprint());
     let runtime = tokio::runtime::Builder::new_multi_thread()

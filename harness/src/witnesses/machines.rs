@@ -1,15 +1,202 @@
 //! Machine cases: disjoint roots and identities, isolation, disposal and no
 //! shared state.
 
+use std::fs;
 use std::io;
+use std::path::Path;
 use std::time::Duration;
 
+use mahbot_peers::Transport;
+use mahbot_peers::TransportError;
+use mahbot_peers::internals::peer::KEEPER_SETTLE;
+use mahbot_peers::peer::{Limits, LimitsError, Machine as Seam, MachineError};
+
+use crate::actions::Executions;
 use crate::clock::block_on;
 use crate::invariants as table;
 use crate::machine::{GONE_ROOT, IsolationRefused};
+use crate::runner::{Runner as RigRunner, Supplies};
 use crate::sim::Sim;
 
 use super::support::io_error;
+
+/// What a refused machine must not leave: no key, no log, no records and no store.
+const DURABLE_STATE: &[&str] = &[
+    "identity.key",
+    "audit.log",
+    "audit.lock",
+    "peers",
+    "messages",
+    "actions",
+];
+
+/// Assert `root` holds nothing, naming the durable state if any of it is there.
+fn holds_nothing(root: &Path, what: &str) -> Result<(), String> {
+    for name in DURABLE_STATE {
+        if root.join(name).exists() {
+            return Err(format!("{what} left `{name}` under its root"));
+        }
+    }
+    let left = fs::read_dir(root)
+        .map_err(io_error)?
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(io_error)?;
+    if !left.is_empty() {
+        return Err(format!("{what} left {left:?} under its root"));
+    }
+    Ok(())
+}
+
+/// A machine refused for its limits or its transport is refused before anything is created, so
+/// the root holds no key, no log, no records and no store.
+///
+/// The configuration refusals are the whole of what a machine checks before it writes: a failure
+/// limit that closes every pair from its first read, an attempt lifetime under the second a
+/// comparison needs, an idle timeout QUIC cannot express, one the keeper cannot settle inside,
+/// and a keep-alive that is not shorter than the idle timeout. Each is the typed error naming the
+/// fact, and each leaves the root as it was.
+pub(crate) fn a_refused_machine_leaves_nothing_behind() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let handle = sim.machine().map_err(io_error)?;
+        let executor = Executions::new(sim.clock().runtime());
+        let root = sim.place("refused");
+        fs::create_dir(&root).map_err(io_error)?;
+        let open = |limits: Limits, transport: Transport| {
+            let (config, _) = RigRunner::config(
+                &sim,
+                None,
+                &handle,
+                root.clone(),
+                Supplies::default(),
+                executor.clone(),
+                None,
+                limits,
+                transport,
+            );
+            Seam::open(config)
+        };
+        // A limit of no tolerated failure closes every pair from its first read.
+        match open(
+            Limits {
+                max_failures: 0,
+                ..Limits::default()
+            },
+            Transport::default(),
+        ) {
+            Err(MachineError::Limits(LimitsError::NoFailures)) => {}
+            Ok(_) => {
+                return Err("a machine whose failure limit is zero opened".to_owned());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "a machine whose failure limit is zero was answered {error}"
+                ));
+            }
+        }
+        holds_nothing(&root, "a machine refused for its failure limit")?;
+        // An attempt lifetime under one second expires before a person can compare.
+        match open(
+            Limits {
+                attempt_lifetime: Duration::from_millis(999),
+                ..Limits::default()
+            },
+            Transport::default(),
+        ) {
+            Err(MachineError::Limits(LimitsError::AttemptLifetime { attempt_lifetime }))
+                if attempt_lifetime < Duration::from_secs(1) => {}
+            Ok(_) => {
+                return Err("a machine whose attempt lifetime is under a second opened".to_owned());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "a machine whose attempt lifetime is under a second was answered {error}"
+                ));
+            }
+        }
+        holds_nothing(&root, "a machine refused for its attempt lifetime")?;
+        // An idle timeout that does not fit a QUIC variable integer is one the endpoint cannot
+        // build.
+        match open(
+            Limits::default(),
+            Transport {
+                idle_timeout: Duration::MAX,
+                keep_alive: None,
+            },
+        ) {
+            Err(MachineError::Transport(TransportError::IdleTimeout)) => {}
+            Ok(_) => {
+                return Err("a machine whose idle timeout QUIC cannot express opened".to_owned());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "a machine whose idle timeout QUIC cannot express was answered {error}"
+                ));
+            }
+        }
+        holds_nothing(&root, "a machine refused for its transport")?;
+        // An idle timeout the keeper cannot settle a fresh connection inside is refused by the
+        // same check the manager makes, before the key exists.
+        match open(
+            Limits::default(),
+            Transport {
+                idle_timeout: KEEPER_SETTLE,
+                keep_alive: None,
+            },
+        ) {
+            Err(MachineError::Transport(TransportError::IdleTimeoutTooShort { idle_timeout }))
+                if idle_timeout == KEEPER_SETTLE => {}
+            Ok(_) => {
+                return Err("a machine whose idle timeout is the keeper's window opened".to_owned());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "a machine whose idle timeout is the keeper's window was answered {error}"
+                ));
+            }
+        }
+        holds_nothing(&root, "a machine refused for its idle timeout")?;
+        // A keep-alive that is not shorter than the idle timeout could never fire.
+        let idle = KEEPER_SETTLE + Duration::from_secs(1);
+        match open(
+            Limits::default(),
+            Transport {
+                idle_timeout: idle,
+                keep_alive: Some(idle),
+            },
+        ) {
+            Err(MachineError::Transport(TransportError::KeepAliveNotBelowIdle {
+                keep_alive,
+                idle_timeout,
+            })) if keep_alive == idle && idle_timeout == idle => {}
+            Ok(_) => {
+                return Err("a machine whose keep-alive never fires opened".to_owned());
+            }
+            Err(error) => {
+                return Err(format!(
+                    "a machine whose keep-alive never fires was answered {error}"
+                ));
+            }
+        }
+        holds_nothing(&root, "a machine refused for its keep-alive")?;
+        // The root is intact, so a machine over it opens: the refusals cost nothing.
+        let (config, _) = RigRunner::config(
+            &sim,
+            None,
+            &handle,
+            root.clone(),
+            Supplies::default(),
+            executor,
+            None,
+            Limits::default(),
+            Transport::default(),
+        );
+        Seam::open(config)
+            .map_err(|error| format!("the root was not intact after the refusals: {error}"))?;
+        Ok(())
+    })
+}
 
 pub(crate) fn machines_are_distinct() -> Result<(), String> {
     let sim = Sim::new().map_err(io_error)?;

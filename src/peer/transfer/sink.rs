@@ -13,7 +13,8 @@ use crate::hex;
 use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
 use crate::peer::transfer::{
-    Digest, Held, Settled, Sink, Stored, TRANSFER_CHUNK, TransferName, TransferOutcome,
+    Digest, Held, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_BYTES, Settled, Sink, Stored, TRANSFER_CHUNK,
+    TransferName, TransferOutcome,
 };
 use crate::private;
 
@@ -24,16 +25,37 @@ pub const UNFINISHED_DIR: &str = ".unfinished";
 /// is answered already complete, and bounded like every other memory this crate keeps.
 pub const MAX_PUBLISHED_NAMES: usize = 64;
 
+/// The most bytes the unfinished place may hold: four gibibytes.
+///
+/// [`Unfinished::Keep`] has no other bound, so this is the one that keeps a peer — or a product
+/// that keeps everything — from filling the disk with partials. It is the total of the files in
+/// the place, whoever's transfer each one is, and it is checked when an offer arrives: a file that
+/// would take the place past it is answered
+/// [`TransferLimit::Unfinished`](super::TransferLimit::Unfinished) before a byte moves, and the
+/// sender is told the same class. A person clears the place; nothing already kept is evicted to
+/// make room, because a partial is another transfer's bytes and this sink does not throw work away
+/// behind the product's back.
+pub const MAX_UNFINISHED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+
+// The bound must never make an allowed transfer impossible: the place has to hold every transfer
+// this machine may run at once, each at the largest size a transfer may carry. A bound below that
+// would refuse an offer the transfer layer itself allows, which is a machine that cannot receive.
+const _: () = assert!(
+    MAX_UNFINISHED_BYTES >= MAX_TRANSFER_BYTES * MAX_RUNNING_TRANSFERS as u64,
+    "the unfinished place cannot hold the transfers this machine may run at once"
+);
+
 /// What a [`Directory`] sink does with a file whose transfer ended before a verdict.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Unfinished {
     /// Keep it, so a later offer of that name with the same digest resumes from where it stopped.
     ///
     /// A name the receiving person stopped is answered `stopped` for the existing hold before it
-    /// can be resumed, and one offered with a different digest is a conflict: the bytes are the
-    /// product's to remove from the unfinished place. Nothing here bounds that place either: only
-    /// a resumed offer or a mismatch removes a partial, and every offer walks it to find its own,
-    /// so a product that keeps them must clear it.
+    /// can be resumed, and one offered with a different digest is a conflict: those bytes are the
+    /// product's to remove from the unfinished place. The place is bounded at
+    /// [`MAX_UNFINISHED_BYTES`], counted over every file in it: an offer that would take it past
+    /// the bound is refused at the offer and a person clears the place, and nothing already kept
+    /// is evicted to make room.
     Keep,
     /// Remove it, so the next offer starts from zero. The default.
     #[default]
@@ -148,11 +170,13 @@ impl Published {
 ///
 /// [`Directory`] writes a received file into the directory it was built over, under the name the
 /// sending peer sent, and never over a file that is already there. It is the only place in this
-/// crate where a transfer's name becomes a path, and it accepts nothing but a bare name: one path
-/// component that every target platform could hold, so the same name is accepted or refused
-/// everywhere. Nothing a peer sends can create a file outside the directory, and a name that is
-/// not a bare name is refused when the sink is first asked to write, before a byte reaches the
-/// directory.
+/// crate where a transfer's name becomes a path, and it accepts nothing but a bare name: it starts
+/// from the crate-wide rule — [`TransferName::new`] has already refused a path separator, a drive
+/// designator, a NUL and every other control character, and the names `.` and `..` — and adds what
+/// a filesystem adds on top of it. The result is one path component that every target platform
+/// could hold, so the same name is accepted or refused everywhere. Nothing a peer sends can create
+/// a file outside the directory, and a name that is not a bare name is refused when the sink is
+/// first asked to write, before a byte reaches the directory.
 ///
 /// # The unfinished place
 ///
@@ -168,9 +192,15 @@ impl Published {
 ///
 /// [`Unfinished`] is the product's one choice about an unfinished file, and [`Unfinished::Keep`]
 /// states what keeping costs. [`Unfinished::Remove`], the default, sweeps what a crash left when
-/// the sink is built and drops a transfer that ended before a verdict: the next offer of that
-/// name starts from zero. A transfer whose digest did not match is discarded under both choices,
-/// so no name is left permanently unusable.
+/// the sink is built and drops a transfer that ended before a verdict: the next offer of that name
+/// starts from zero. A transfer whose digest did not match is discarded under both choices, so no
+/// name is left permanently unusable.
+///
+/// A keeping sink's place is bounded at [`MAX_UNFINISHED_BYTES`], counted over the files it holds:
+/// an offer whose file would take it past the bound is answered
+/// [`TransferLimit::Unfinished`](super::TransferLimit::Unfinished) before a byte moves, and a
+/// person clears the place. Nothing already kept is evicted to make room — a partial is another
+/// transfer's bytes — so the answer is a limit, not a quiet eviction.
 ///
 /// # What a repeat is answered
 ///
@@ -289,16 +319,24 @@ impl Directory {
         self.place.join(format!("{}.{toward}", key(peer, name)))
     }
 
-    /// The unfinished file this peer holds for this name: its path, the digest it was assembled
-    /// toward, and how many bytes it holds.
+    /// One walk of the unfinished place: the partial this peer holds for this name, and how many
+    /// bytes the place holds in total.
     ///
-    /// The digest is in the file's name, so finding it needs nothing but the key: that is what
-    /// lets a restart answer an offer with the digest the bytes were assembled toward, which is
-    /// what makes a kept unfinished file resumable instead of a conflict.
-    fn partial(&self, peer: &Fingerprint, name: &TransferName) -> Option<(PathBuf, Digest, u64)> {
+    /// The digest is in the file's name, so finding the partial needs nothing but the key: that is
+    /// what lets a restart answer an offer with the digest the bytes were assembled toward, which
+    /// is what makes a kept unfinished file resumable instead of a conflict. The total is counted
+    /// on the same walk, because the bound on the place is a bound on what an offer would add to
+    /// it, and one walk is all an offer should cost.
+    fn place(&self, peer: &Fingerprint, name: &TransferName) -> Option<Place> {
         let key = key(peer, name);
-        let mut found: Option<(PathBuf, Digest, u64)> = None;
+        let mut partial: Option<(PathBuf, Digest, u64)> = None;
+        let mut bytes = 0u64;
         for entry in fs::read_dir(&self.place).ok()?.flatten() {
+            let path = entry.path();
+            let Some(length) = file_length(&path) else {
+                continue;
+            };
+            bytes = bytes.saturating_add(length);
             let text = entry.file_name();
             let Some(text) = text.to_str() else {
                 continue;
@@ -313,17 +351,19 @@ impl Directory {
             else {
                 continue;
             };
-            let path = entry.path();
-            let Some(length) = file_length(&path) else {
-                continue;
-            };
             // The first by name when a leftover toward another digest exists, so the answer does
             // not depend on the directory's order.
-            if found.as_ref().is_none_or(|(each, _, _)| path < *each) {
-                found = Some((path, digest, length));
+            if partial.as_ref().is_none_or(|(each, _, _)| path < *each) {
+                partial = Some((path, digest, length));
             }
         }
-        found
+        Some(Place { partial, bytes })
+    }
+
+    /// The unfinished file this peer holds for this name: its path, the digest it was assembled
+    /// toward, and how many bytes it holds.
+    fn partial(&self, peer: &Fingerprint, name: &TransferName) -> Option<(PathBuf, Digest, u64)> {
+        self.place(peer, name)?.partial
     }
 
     /// Put a finished file in place under its final name, never over one that is there.
@@ -389,7 +429,7 @@ impl Directory {
 }
 
 impl Sink for Directory {
-    fn held(&self, peer: &Fingerprint, name: &TransferName) -> Held {
+    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64) -> Held {
         let Some(name) = bare(name) else {
             return Held::nothing();
         };
@@ -398,6 +438,7 @@ impl Sink for Directory {
                 bytes: known.length,
                 toward: Some(known.digest),
                 taken: false,
+                full: false,
             };
         }
         if fs::symlink_metadata(self.path_of(name)).is_ok() {
@@ -410,12 +451,27 @@ impl Sink for Directory {
                 Held::taken()
             };
         }
-        self.partial(peer, name.transfer())
-            .map_or_else(Held::nothing, |(_, toward, length)| Held {
-                bytes: length,
+        let Some(place) = self.place(peer, name.transfer()) else {
+            return Held::nothing();
+        };
+        // What the offer would leave in the place: everything it holds now, less the bytes this
+        // name already holds of it — which the offer does not add a second time — plus the whole
+        // file the offer would fill it to. A full place is still reported with what the name
+        // holds, so the layer can answer a conflict first: a name held toward another digest is
+        // not this machine's room to argue about.
+        let already = place.partial.as_ref().map_or(0, |(_, _, held)| *held);
+        let full =
+            place.bytes.saturating_sub(already).saturating_add(length) > MAX_UNFINISHED_BYTES;
+        match place.partial {
+            Some((_, toward, held)) => Held {
+                bytes: held,
                 toward: Some(toward),
                 taken: false,
-            })
+                full,
+            },
+            None if full => Held::full(),
+            None => Held::nothing(),
+        }
     }
 
     fn write(
@@ -433,7 +489,7 @@ impl Sink for Directory {
         // partial another task discarded between a check and the open would otherwise take the
         // chunk at offset 0 of a fresh file.
         let Ok(mut file) =
-            private::append_private(&self.partial_path(peer, name.transfer(), toward))
+            private::open_or_create_private(&self.partial_path(peer, name.transfer(), toward))
         else {
             return Stored::Refused;
         };
@@ -494,8 +550,22 @@ impl<'a> Bare<'a> {
     }
 }
 
-/// Whether `name` is one path component every target platform can hold: the rule [`Directory`]
-/// states, and the list below is its whole content.
+/// What one walk of the unfinished place found.
+struct Place {
+    /// The unfinished file this peer holds for this name: its path, the digest it was assembled
+    /// toward, and how many bytes it holds.
+    partial: Option<(PathBuf, Digest, u64)>,
+    /// Every file in the place, whoever's transfer each one is.
+    bytes: u64,
+}
+
+/// Whether `name` is one path component every target platform can hold.
+///
+/// [`TransferName::new`] has already refused a path separator, a drive designator, a NUL and every
+/// other control character, and the names `.` and `..`, so this starts from the crate-wide rule and
+/// adds what a filesystem adds: the unfinished place's own name, a trailing dot or space, the
+/// characters Windows refuses, and the device names it reserves. The list below is its whole
+/// content.
 fn bare(name: &TransferName) -> Option<Bare<'_>> {
     let text = name.as_str();
     // The unfinished place is refused in any case: a case-insensitive filesystem would otherwise

@@ -768,8 +768,8 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
+        let (main, laptop) = super::rights::paired_to(&sim, &admin)?;
         let rights = main.rights()?;
         let pair = Pair::new(laptop.fingerprint(), &admin);
         let egor = person("egor")?;
@@ -879,8 +879,8 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
 pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
+        let (main, laptop) = super::rights::paired_to(&sim, &admin)?;
         let pair = Pair::new(laptop.fingerprint(), &admin);
         let ask = Question {
             speaker: Speaker::Authenticated(laptop.fingerprint()),

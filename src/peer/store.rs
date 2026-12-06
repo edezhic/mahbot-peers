@@ -378,18 +378,10 @@ pub(crate) fn shared_lock_in(dir: &Path) -> PathBuf {
     dir.join(LOCK)
 }
 
-/// The lock file for one peer, created on the first write.
+/// A lock file, created on the first write: one per peer, and one per directory for a layer whose
+/// files are removed.
 fn lock_file(path: &Path) -> Result<File, Fault> {
-    if let Some(file) = private::open_private(path).map_err(|error| mapped(error, path))? {
-        return Ok(file);
-    }
-    private::create_private(path, ".lock.", b"").map_err(|error| mapped(error, path))?;
-    private::open_private(path)
-        .map_err(|error| mapped(error, path))?
-        .ok_or_else(|| Fault::Io {
-            path: path.to_owned(),
-            source: io::Error::other("the lock file vanished after it was created"),
-        })
+    private::open_or_create_private(path).map_err(|error| mapped(error, path))
 }
 
 /// A private-file refusal, named with the file it is about.

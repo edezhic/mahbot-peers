@@ -14,6 +14,7 @@ use aws_lc_rs::digest;
 use aws_lc_rs::signature::{self, ParsedPublicKey, PqdsaKeyPair};
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::sign::CertifiedKey;
+use zeroize::Zeroize;
 
 use crate::hex;
 
@@ -145,12 +146,29 @@ impl fmt::Display for Fingerprint {
 /// An ML-DSA-44 identity held in memory.
 ///
 /// `Debug` prints the fingerprint only: the private half has no textual form.
+///
+/// # What is wiped, and what is not
+///
+/// The seed this crate holds is wiped when the identity goes away — each clone owns its own copy
+/// of it, so each clone wipes its own on drop. The key pair and the `CertifiedKey` beside it are
+/// the provider's: `aws_lc_rs` owns the expanded private key and frees it when the last `Arc` to
+/// it drops, so there is nothing this crate could wipe there, and the `CertifiedKey` holds that
+/// same pair and the public key and no copy of the seed.
 #[derive(Clone)]
 pub struct Identity {
     public: PublicKey,
     seed: [u8; SEED_LEN],
     pair: Arc<PqdsaKeyPair>,
     certified: Arc<CertifiedKey>,
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        // The seed is this crate's own copy of the private key: the provider expanded it once and
+        // owns the expansion, and the key file holds another copy on disk. This is the one this
+        // crate can wipe, so it does. A clone wipes its own — `Clone` copies the array.
+        self.seed.zeroize();
+    }
 }
 
 impl Identity {
@@ -160,11 +178,13 @@ impl Identity {
     /// disagree is refused rather than used as a different machine, which is what makes a
     /// damaged seed a refusal instead of a silent re-key.
     ///
+    /// `seed` is wiped before this returns, whatever the answer; the identity keeps its own copy,
+    /// which it wipes when it drops.
+    ///
     /// Minting a key is not this function's business — see `keyfile::load_or_create`, which
     /// mints only when there is no key file.
-    pub(crate) fn from_seed(seed: [u8; SEED_LEN], public: &PublicKey) -> Option<Self> {
-        let pair = PqdsaKeyPair::from_seed(&signature::ML_DSA_44_SIGNING, &seed).ok()?;
-        let identity = Self::from_pair(seed, pair)?;
+    pub(crate) fn from_seed(seed: &mut [u8; SEED_LEN], public: &PublicKey) -> Option<Self> {
+        let identity = Self::build(seed)?;
         (&identity.public == public).then_some(identity)
     }
 
@@ -174,27 +194,38 @@ impl Identity {
         use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
         let mut seed = [0u8; SEED_LEN];
-        SystemRandom::new().fill(&mut seed).ok()?;
-        let pair = PqdsaKeyPair::from_seed(&signature::ML_DSA_44_SIGNING, &seed).ok()?;
-        Self::from_pair(seed, pair)
+        if SystemRandom::new().fill(&mut seed).is_err() {
+            seed.zeroize();
+            return None;
+        }
+        Self::build(&mut seed)
     }
 
     /// The one assembly: the seed, the key pair it expands to, and the two forms of the key a
     /// connection needs. The public key is the provider's own encoding of the pair, so this
     /// crate spells no DER of its own.
-    fn from_pair(seed: [u8; SEED_LEN], pair: PqdsaKeyPair) -> Option<Self> {
-        let signer = signer_of(&pair)?;
-        let public = PublicKey::from_spki(signer.public_key()?.as_ref())?;
-        let certified = CertifiedKey::new(
-            vec![CertificateDer::from(public.as_bytes().to_vec())],
-            signer,
-        );
-        Some(Self {
-            public,
-            seed,
-            pair: Arc::new(pair),
-            certified: Arc::new(certified),
-        })
+    ///
+    /// `seed` is wiped on every path: the identity keeps its own copy, which it wipes when it
+    /// drops, and nothing else of it is left.
+    fn build(seed: &mut [u8; SEED_LEN]) -> Option<Self> {
+        let identity = PqdsaKeyPair::from_seed(&signature::ML_DSA_44_SIGNING, seed)
+            .ok()
+            .and_then(|pair| {
+                let signer = signer_of(&pair)?;
+                let public = PublicKey::from_spki(signer.public_key()?.as_ref())?;
+                let certified = CertifiedKey::new(
+                    vec![CertificateDer::from(public.as_bytes().to_vec())],
+                    signer,
+                );
+                Some(Self {
+                    public,
+                    seed: *seed,
+                    pair: Arc::new(pair),
+                    certified: Arc::new(certified),
+                })
+            });
+        seed.zeroize();
+        identity
     }
 
     /// The seed the key file holds: what this identity is rebuilt from.
@@ -243,12 +274,19 @@ impl Identity {
 
 /// The rustls signer for a key pair: the provider's own parser and signer, reached through the
 /// PKCS#8 form the provider itself writes.
+///
+/// The provider's `Document` wipes its own bytes when it drops, but the copy this crate makes of
+/// them is this crate's, and `rustls_pki_types` implements `Zeroize` for it without a `Drop` —
+/// nothing would ever wipe it otherwise. So it is wiped here, as soon as the signer has been built
+/// from it: the signer the provider answers with owns the key it parsed, not a borrow of these
+/// bytes.
 fn signer_of(pair: &PqdsaKeyPair) -> Option<Arc<dyn rustls::sign::SigningKey>> {
     let pkcs8 = pair.to_pkcs8v1().ok()?;
-    rustls::crypto::aws_lc_rs::sign::any_supported_type(&PrivateKeyDer::Pkcs8(
-        PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()),
-    ))
-    .ok()
+    let mut key: PrivateKeyDer<'static> =
+        PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(pkcs8.as_ref().to_vec()));
+    let signer = rustls::crypto::aws_lc_rs::sign::any_supported_type(&key).ok();
+    key.zeroize();
+    signer
 }
 
 impl fmt::Debug for Identity {

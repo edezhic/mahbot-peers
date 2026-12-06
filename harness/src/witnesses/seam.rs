@@ -754,10 +754,11 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
 
 /// A bound machine that takes no message refuses one once, and the far side drops it.
 ///
-/// The receiving machine has a binding and no delivery sink: its own binding names the pair, its
-/// own policy issues the default for it, and the refusal is the machine's own floor and not the
-/// absence of a right. The sender drops its copy and records the drop, and the receiver records the
-/// refusal, once.
+/// The receiving machine has a binding and no delivery sink: its own binding names the pair, and
+/// its own policy issues no default for it, because a machine with nowhere to put a message issues
+/// nothing and does not spend its one act. The refusal is the machine's own inability —
+/// [`Refusal::NotSupplied`], asked before any row's standing — which no person can mend. The sender
+/// drops its copy and records the drop, and the receiver records the refusal, once.
 pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_bound_sinkless().await?;
@@ -777,17 +778,115 @@ pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> 
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.rounds().await;
         pair.refused_once(&envelope, |refusal| {
-            matches!(refusal, Refusal::Floor { .. })
+            matches!(refusal, Refusal::NotSupplied { .. })
         })
+    })
+}
+
+/// A row granted earlier on a machine that had the supply is refused at use on one that has
+/// none, recorded at the floor step and reported on file but not live — and the same machine
+/// still sends its own message, because the supply governs what it can take and never what it may
+/// send.
+///
+/// The receiving machine has a binding and no delivery sink. Its runner refuses to grant the
+/// capability, so the row is granted through a handle that still has one, over the same record:
+/// that is the row a machine that had the supply then leaves behind. At use the decision refuses
+/// it as [`Refusal::NotSupplied`], which no person can mend, and the state lists the row on file
+/// and not among the live ones; the sender's gate is its trust and its pair, so the message it
+/// composes is delivered.
+pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), String> {
+    block_on(async {
+        let pair = SeamPair::registered_bound_sinkless().await?;
+        let left_pair = Pair::of_binding(pair.right.fingerprint(), &binding(LEFT_ASSISTANT)?);
+        pair.ceremony().await?;
+        pair.left_runner.run_peer(&pair.right)?;
+        pair.right_runner.run_peer(&pair.left)?;
+        pair.connected().await?;
+        // A machine with no delivery sink and no row of its own still speaks: taking is what the
+        // supply governs, so its own sending asks for no right it cannot grant.
+        let early = b"no row, and it still speaks";
+        pair.left_runner
+            .machine
+            .send(&pair.right.fingerprint(), NOW, early)
+            .map_err(|error| error.to_string())?;
+        pair.drained(&pair.left_runner, &pair.right).await?;
+        pair.receives(&pair.right_deliveries, &pair.left, early)
+            .await?;
+        // The sink is emptied so the later assertion is about the message sent then; `receives`
+        // above has already checked this one.
+        if pair.right_deliveries.take().len() != 1 {
+            return Err("the sink did not hold the message the sinkless machine sent".to_owned());
+        }
+        // The row a machine that had a delivery sink granted earlier, through a handle that has
+        // one: the runner's own handle has none, and both read the same record.
+        let owner = PersonName::new("owner").map_err(|error| error.to_string())?;
+        pair.left
+            .rights()?
+            .grant(
+                &left_pair,
+                Capability::WRITE,
+                Authority::Person(owner),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        // A message from the pair is refused at use: the row is on file, and this machine has
+        // nowhere to put a message.
+        let envelope = pair
+            .right_runner
+            .machine
+            .send(
+                &pair.left.fingerprint(),
+                NOW,
+                b"a row this machine cannot serve",
+            )
+            .map_err(|error| error.to_string())?;
+        pair.drained(&pair.right_runner, &pair.left).await?;
+        pair.rounds().await;
+        pair.refused_once(&envelope, |refusal| {
+            matches!(refusal, Refusal::NotSupplied { capability } if *capability == Capability::WRITE)
+        })?;
+        // The record still carries what the person granted; the live view does not report it.
+        let on_file = pair
+            .left
+            .rights()?
+            .rights(&left_pair)
+            .map_err(|error| error.to_string())?;
+        if on_file.len() != 1 {
+            return Err(format!(
+                "the row granted earlier is {on_file:?}, not one row on file"
+            ));
+        }
+        let state = pair
+            .left_runner
+            .peer_state(&pair.right)
+            .ok_or("the machine keeps no runner for the peer")?;
+        if state.rights.len() != 1 || !state.live_rights.is_empty() {
+            return Err(format!(
+                "the state reports {} rows on file and {} live for a machine with no delivery sink",
+                state.rights.len(),
+                state.live_rights.len()
+            ));
+        }
+        // The same machine still sends: taking is what the supply governs.
+        let body = b"a machine that takes no message still speaks";
+        pair.left_runner
+            .machine
+            .send(&pair.right.fingerprint(), NOW, body)
+            .map_err(|error| error.to_string())?;
+        pair.drained(&pair.left_runner, &pair.right).await?;
+        pair.receives(&pair.right_deliveries, &pair.left, body)
+            .await
     })
 }
 
 /// A message a sinkless machine refused is never offered again, across the whole retention window.
 ///
 /// The receiving machine has neither a binding nor a delivery sink: the far side's claim names the
-/// pair, its own policy issues the default for that pair, and the refusal is the machine's own floor
-/// and not a sink answering "not now". The sender drops its copy and records the drop, and the
-/// receiver records the refusal, once. The whole retention window is then walked, with a reconnect
+/// pair, its own policy issues no default for it, and the refusal is the machine's own inability —
+/// [`Refusal::NotSupplied`], asked before any row's standing — and not a sink answering "not now".
+/// The sender drops its copy and records the drop,
+/// and the receiver records the refusal, once. The whole retention window is then walked, with a reconnect
 /// after the offer loop's rounds and the runners restarted at the end: the refusal removed the queue
 /// entry both the offer loop and the sweep read, so nothing is offered again, nothing expires, and
 /// neither side records a second entry. This is the slow run's: seventy-two hours of virtual time is
@@ -803,9 +902,10 @@ pub(crate) fn a_refused_message_is_never_offered_again() -> Result<(), String> {
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
-        // The claim names the pair and the default for it is live, so the floor is what refuses and
-        // not the absence of a right.
-        pair.claimed().await?;
+        // The claim names the pair, and no default was issued for it, so the machine's own lack of
+        // a supply is what refuses: the case waits for the claim itself, not for a default that is
+        // never issued.
+        pair.claim().await?;
         let peer = pair.left.fingerprint();
         let envelope = pair
             .right_runner
@@ -814,7 +914,7 @@ pub(crate) fn a_refused_message_is_never_offered_again() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.refused_once(&envelope, |refusal| {
-            matches!(refusal, Refusal::Floor { .. })
+            matches!(refusal, Refusal::NotSupplied { .. })
         })?;
         // The offer loop's poll and the keeper's rounds get their time, and a reconnect is the other
         // window a re-offer could come from.
@@ -840,7 +940,7 @@ pub(crate) fn a_refused_message_is_never_offered_again() -> Result<(), String> {
         pair.connected().await?;
         pair.rounds().await;
         pair.refused_once(&envelope, |refusal| {
-            matches!(refusal, Refusal::Floor { .. })
+            matches!(refusal, Refusal::NotSupplied { .. })
         })?;
         if !pair
             .right_runner
@@ -875,13 +975,14 @@ pub(crate) fn a_refused_message_is_never_offered_again() -> Result<(), String> {
     })
 }
 
-/// A claim-named pair is held to its "write to me" like any other.
+/// A "write to me" a person withdrew stops the peer writing here, and never this machine's own
+/// sending.
 ///
 /// The unbound machine's own policy issued the default for the pair the claim names, and a person
-/// then withdraws it: the queue reports `NoRight` and nothing is offered. Without that check the
-/// queue would report `Ready` and the message would travel under a right this machine's person
-/// withdrew, because the far side's copy of the pair is untouched and its own default is live.
-pub(crate) fn a_withdrawn_write_on_a_claim_named_pair_is_not_ready() -> Result<(), String> {
+/// then withdraws it: the queue still reports `Ready`, the message is offered, and the far side
+/// takes it under its own live default — a row is an inbound grant, so it says nothing about what
+/// the machine that holds it may send.
+pub(crate) fn a_withdrawn_write_does_not_stop_the_sender() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_unbound(Supplies::default()).await?;
         pair.ceremony().await?;
@@ -902,7 +1003,7 @@ pub(crate) fn a_withdrawn_write_on_a_claim_named_pair_is_not_ready() -> Result<(
         let peer = pair.right.fingerprint();
         pair.left_runner
             .machine
-            .send(&peer, NOW, b"withdrawn before this was offered")
+            .send(&peer, NOW, b"offered though the inbound row is gone")
             .map_err(|error| error.to_string())?;
         let state = pair
             .left_runner
@@ -910,29 +1011,14 @@ pub(crate) fn a_withdrawn_write_on_a_claim_named_pair_is_not_ready() -> Result<(
             .messages()
             .state(&peer)
             .map_err(|error| error.to_string())?;
-        if !matches!(
-            state,
-            QueueState::NoRight {
-                refusal: Refusal::RightWithdrawn { .. }
-            }
-        ) {
+        if !matches!(state, QueueState::Ready) {
             return Err(format!(
-                "a claim-named pair whose \"write to me\" was withdrawn reports `{state:?}`"
+                "a sender whose own \"write to me\" was withdrawn reports `{state:?}`, not `ready`"
             ));
         }
         pair.rounds().await;
-        if !pair.right_deliveries.deliveries().is_empty() {
-            return Err("a message was offered under a withdrawn right".to_owned());
-        }
-        if pair
-            .left_runner
-            .machine
-            .messages()
-            .pending(&peer)
-            .map_err(|error| error.to_string())?
-            .is_empty()
-        {
-            return Err("the message left the queue under a withdrawn right".to_owned());
+        if pair.right_deliveries.deliveries().is_empty() {
+            return Err("the peer took no message under its own live \"write to me\"".to_owned());
         }
         Ok(())
     })
@@ -1746,6 +1832,11 @@ pub(crate) fn paths_name_a_backup() -> Result<(), String> {
         Ok(())
     };
     named(mahbot_peers::peer::paths::audit(root), "audit", "audit.log")?;
+    named(
+        mahbot_peers::peer::paths::audit_lock(root),
+        "audit lock",
+        "audit.lock",
+    )?;
     named(mahbot_peers::peer::paths::records(root), "records", "peers")?;
     named(
         mahbot_peers::peer::paths::messages(root),

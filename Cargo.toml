@@ -85,6 +85,10 @@ aws-lc-rs.workspace = true
 # file with mode 0600 on unix. Writing it by hand is where the half-written key
 # would come from.
 tempfile = "3"
+# Wiping this crate's own copies of key material: the identity's seed, the key file's read and
+# encode buffers, and the PKCS#8 copy handed to rustls. Already in the graph through
+# `rustls-pki-types`, so this names the version that is there rather than adding one.
+zeroize = "1.9"
 
 # The account that decides who besides the owner may read the key file —
 # `geteuid`, and `getpwuid_r`/`passwd` to name a uid — plus the open flags that

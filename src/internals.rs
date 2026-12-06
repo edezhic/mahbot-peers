@@ -120,10 +120,12 @@ pub mod peer {
     }
 
     /// The tunnel's synthetic far end, which a case asserts is never dialled and never written to a
-    /// record, and the two causes a tunnel closes the pair's connection with, which a case compares
-    /// against to prove neither side blames the beacon for an end the pair caused.
+    /// record, and the three causes a tunnel closes the pair's connection with, which a case
+    /// compares against to prove the pair blames the beacon only for what the beacon did.
     pub mod tunnel {
-        pub use crate::peer::tunnel::{TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER};
+        pub use crate::peer::tunnel::{
+            TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
+        };
     }
 
     /// The ceremony's internal half, which the rig drives turn by turn.
@@ -303,9 +305,26 @@ pub mod peer {
 
     /// The audit log's constructor, over a root the rig owns.
     pub mod audit {
-        pub use crate::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
+        pub use crate::peer::audit::{MAX_FILE_BYTES, PEER_BUDGET, PERSON_BUDGET, Removed};
 
-        use crate::peer::audit::{AuditError, AuditLog};
+        /// The bytes of a log's header, before its first frame: the same number the crate's own
+        /// `HEADER_BYTES` states in file units.
+        pub const HEADER_LEN: usize = crate::peer::audit::HEADER_LEN;
+
+        /// The largest entry the log writes, and with its length word the least a part may
+        /// budget.
+        pub const MAX_ENTRY_BYTES: u32 = crate::peer::audit::MAX_ENTRY_BYTES;
+
+        use crate::peer::audit::{AuditError, AuditLog, Budgets};
+
+        /// The bytes of a log this build creates with parts of `person` and `peer` bytes, and no
+        /// entry: what a case writes to hand a running machine an empty log.
+        ///
+        /// The header is the crate's own, so a case cannot drift from the layout it is testing.
+        #[must_use]
+        pub fn empty(person: u64, peer: u64) -> Vec<u8> {
+            crate::peer::audit::empty(Budgets { person, peer })
+        }
 
         /// Open the log under `root`, creating it if nothing is there.
         ///
@@ -314,6 +333,20 @@ pub mod peer {
         /// Any [`AuditError`]: a gone root, or a log that is not private or not readable.
         pub fn open(root: &std::path::Path) -> Result<AuditLog, AuditError> {
             AuditLog::open(root)
+        }
+
+        /// Open the log under `root` with parts small enough to fill inside one case, creating
+        /// it with those budgets when nothing is there.
+        ///
+        /// # Errors
+        ///
+        /// Any [`AuditError`], as [`open`] answers them.
+        pub fn open_with(
+            root: &std::path::Path,
+            person: u64,
+            peer: u64,
+        ) -> Result<AuditLog, AuditError> {
+            AuditLog::open_with(root, Budgets { person, peer })
         }
     }
 
@@ -344,7 +377,8 @@ pub mod peer {
         use crate::peer::record::RecordStore;
         use crate::peer::rights::Floor;
 
-        /// Open the message layer over `root`.
+        /// Open the message layer over `root`: `deliveries` is the sink a product declared, or
+        /// `None` for a machine that takes no message.
         ///
         /// # Errors
         ///
@@ -356,18 +390,10 @@ pub mod peer {
             audit: AuditLog,
             floor: Arc<dyn Floor + Send + Sync>,
             moment: Arc<dyn Moment + Send + Sync>,
-            deliveries: Arc<dyn Deliveries + Send + Sync>,
+            deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
             runtime: Arc<dyn Runtime>,
         ) -> Result<Messages, MessageError> {
-            Messages::open(
-                root,
-                records,
-                audit,
-                floor,
-                moment,
-                Some(deliveries),
-                runtime,
-            )
+            Messages::open(root, records, audit, floor, moment, deliveries, runtime)
         }
 
         /// Enqueue one message for `peer`, exactly as the machine runner's verb does.
@@ -441,8 +467,8 @@ pub mod peer {
         use crate::peer::audit::AuditLog;
         use crate::peer::record::RecordStore;
 
-        use crate::peer::rights::Rights;
         use crate::peer::rights::decision::{Decision, Question};
+        use crate::peer::rights::{Rights, Supplies};
 
         /// Decide one question, in the plan's order.
         ///
@@ -491,10 +517,17 @@ pub mod peer {
             rights.end_expired(now)
         }
 
-        /// The decision over `records` and `audit`.
+        /// The decision over `records` and `audit`, serving every capability.
         #[must_use]
         pub fn new(records: RecordStore, audit: AuditLog) -> Rights {
-            Rights::new(records, audit)
+            Rights::new(records, audit, Supplies::ALL)
+        }
+
+        /// The decision over `records` and `audit`, serving none of the three capabilities that
+        /// need a product surface.
+        #[must_use]
+        pub fn unserved(records: RecordStore, audit: AuditLog) -> Rights {
+            Rights::new(records, audit, Supplies::NONE)
         }
 
         /// The log this decision writes to, exactly as the machine runner's verb does.
@@ -518,7 +551,7 @@ pub mod peer {
         use crate::peer::rights::Floor;
         use crate::peer::transfer::{Sink, Transfers};
 
-        /// The transfer layer over `records` and `audit`.
+        /// The transfer layer over `records` and `audit`, serving `sink`.
         #[must_use]
         pub fn open(
             records: RecordStore,
@@ -563,7 +596,7 @@ pub mod peer {
         use crate::peer::rights::Floor;
         use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
 
-        /// The screen layer over `records` and `audit`.
+        /// The screen layer over `records` and `audit`, serving `capture`.
         #[must_use]
         #[expect(
             clippy::too_many_arguments,

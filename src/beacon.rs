@@ -55,8 +55,8 @@ pub use client::{Beacon, Session, Tunnel};
 pub use time::{sleep, timeout};
 #[cfg_attr(not(feature = "internals"), allow(unused_imports))]
 pub use wire::{
-    Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response, TUNNEL_LIMIT_CODE,
-    TUNNEL_PEER_GONE_CODE,
+    Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response,
+    TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE,
 };
 
 /// The beacon's own protocol, distinct from the peer layer's: a connection

@@ -28,11 +28,13 @@
 //! tells the two apart by where it reads them, not by anything in the frame: the answer to an
 //! offer is the first frame on the stream, and a progress word is one that follows a `resume`.
 //!
-//! A start limit that names no delay is still a throttle — one look — because the class is what
-//! the answer means; a peer cannot end a transfer by leaving the field out.
+//! A rate limit that names no delay is still a throttle — one look — because the class is what
+//! the answer means; a peer cannot end a transfer by leaving the field out. The limits that are
+//! not throttles carry no delay at all: this machine's count of running transfers and a full
+//! unfinished place end the transfer, and a number beside either would be one nothing acts on.
 //!
 //! The delay is the one number in either frame that comes from the peer, and it is decoded as the
-//! peer wrote it: what bounds it is the transfer's own rule, applied where a start limit is taken
+//! peer wrote it: what bounds it is the transfer's own rule, applied where a rate limit is taken
 //! as the throttle it means — see [`TRANSFER_THROTTLE_CAP`](crate::peer::TRANSFER_THROTTLE_CAP).
 //!
 //! # Which direction each answer travels
@@ -136,6 +138,10 @@ pub(super) fn encode_offer(name: &TransferName, length: u64, digest: &Digest) ->
 }
 
 /// One offer, from its bytes.
+///
+/// The name is read through [`TransferName::new`], so an offer carrying one this build refuses —
+/// a path separator, a drive designator, a control character, or the name `.` or `..` — is a frame
+/// this build does not read, and the sender is answered `malformed` before the name is used.
 pub(super) fn decode_offer(bytes: &[u8]) -> Option<Offer> {
     let body = body_of(OFFER_MAGIC, bytes)?;
     let mut name = None;
@@ -225,15 +231,18 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
         status::NOT_RECORDED => TransferAnswer::NotRecorded,
         status::LIMIT => {
             let which = limit_of(which?)?;
-            // Only a start limit names a delay: a limit on running transfers is terminal, so a
-            // delay beside it would be a peer's number nothing acts on. The delay a start limit
-            // carries is decoded as the frame has it; bounding it is the transfer's own rule,
-            // applied once, where the limit is taken as the throttle it means.
+            // Only a limit that throttles names a delay: the two rates are waits, so their delay
+            // is read; a count of running transfers and a full unfinished place are terminal, so
+            // a delay beside either would be a peer's number nothing acts on. The delay a rate
+            // limit carries is decoded as the frame has it; bounding it is the transfer's own
+            // rule, applied once, where the limit is taken as the throttle it means.
             TransferAnswer::Limit {
                 which,
                 retry_after: match which {
-                    TransferLimit::Starts => retry_after.map(Duration::from_secs),
-                    TransferLimit::Transfers => None,
+                    TransferLimit::Starts | TransferLimit::Resumes => {
+                        retry_after.map(Duration::from_secs)
+                    }
+                    TransferLimit::Transfers | TransferLimit::Unfinished => None,
                 },
             }
         }
@@ -298,6 +307,8 @@ const fn limit_byte(which: TransferLimit) -> u8 {
     match which {
         TransferLimit::Transfers => 1,
         TransferLimit::Starts => 2,
+        TransferLimit::Resumes => 3,
+        TransferLimit::Unfinished => 4,
     }
 }
 
@@ -305,6 +316,8 @@ fn limit_of(byte: u8) -> Option<TransferLimit> {
     match byte {
         1 => Some(TransferLimit::Transfers),
         2 => Some(TransferLimit::Starts),
+        3 => Some(TransferLimit::Resumes),
+        4 => Some(TransferLimit::Unfinished),
         _ => None,
     }
 }

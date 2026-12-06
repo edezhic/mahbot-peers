@@ -30,6 +30,7 @@ use std::time::Duration;
 
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 
+use crate::identity::access::RootRefusal;
 use crate::identity::{Fingerprint, Identity};
 use crate::net::Transport;
 use crate::peer::access::{Binding, Claim, Label, Right};
@@ -41,10 +42,10 @@ use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages, QueueS
 use crate::peer::moment::Moment;
 use crate::peer::pair::{Opening, Outcome, PairError, Person};
 use crate::peer::presence::{Presence, Registration};
-use crate::peer::record::{Limits, RecordError, RecordStore, Timestamp};
+use crate::peer::record::{Limits, LimitsError, RecordError, RecordStore, Timestamp};
 use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
-use crate::peer::rights::{Floor, Rights, RightsError};
+use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
 use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
 use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
 use crate::peer::transfer::{
@@ -69,6 +70,11 @@ pub struct BeaconConfig {
 /// Everything the product supplies once per machine.
 pub struct MachineConfig {
     /// The storage root. It must exist; the crate never creates it.
+    ///
+    /// No account but the owner may create, remove or rename what is inside it, or inside the
+    /// directory that holds it: [`Machine::open`] refuses such a root — and one that belongs to
+    /// another account — as [`MachineError::Root`], before anything is created. A root that is
+    /// a symbolic link is judged at its target.
     pub root: PathBuf,
     /// The datagram socket the endpoint runs over.
     pub socket: Arc<dyn AsyncUdpSocket>,
@@ -99,7 +105,7 @@ pub struct MachineConfig {
     /// wants received files in one directory names it and writes no receiving code. A product
     /// with its own storage writes its own [`Sink`]. Either way a machine with a sink may grant
     /// [`Capability::PUT_FILES`](crate::peer::Capability::PUT_FILES); a machine without one
-    /// refuses it at its own floor.
+    /// cannot serve it, so the decision refuses the grant.
     pub sink: Option<Arc<dyn Sink + Send + Sync>>,
     /// Where this machine's screen frames come from, when a peer watches its screen.
     pub capture: Option<Arc<dyn Capture + Send + Sync>>,
@@ -112,6 +118,10 @@ pub struct MachineConfig {
     /// The addresses the product knows this machine has.
     pub declared: Vec<SocketAddr>,
     /// The record's attempt limit and attempt lifetime.
+    ///
+    /// Checked by [`Machine::open`] before anything is created: a limit no machine can run
+    /// with — no tolerated failure, or an attempt that expires before a person can compare —
+    /// is refused as [`MachineError::Limits`], and the machine leaves nothing behind.
     pub limits: Limits,
     /// This machine's own connection-level fact: the account, the instance and the assistant a
     /// new pair is bound to. `None` on a machine that hosts no assistant of its own: a finished
@@ -123,6 +133,11 @@ pub struct MachineConfig {
     /// pair that can speak.
     pub binding: Option<Binding>,
     /// The transport the endpoint is built from.
+    ///
+    /// Checked by [`Machine::open`] before anything is created: a transport whose idle timeout
+    /// cannot be expressed, one the keeper cannot settle inside, or one whose keep-alive could
+    /// never fire is refused as [`MachineError::Transport`], and the machine leaves nothing
+    /// behind.
     pub transport: Transport,
 }
 
@@ -142,6 +157,11 @@ impl fmt::Debug for MachineConfig {
 pub enum MachineError {
     /// The key file could not be loaded or minted.
     Identity(crate::identity::keyfile::KeyFileError),
+    /// The storage root, or the directory that holds it, lets an account other than its owner
+    /// create, remove or rename what is inside. Judged before anything is created.
+    Root(RootRefusal),
+    /// The limits the machine was configured with are ones no machine can run with.
+    Limits(LimitsError),
     /// The record store could not be opened or pruned.
     Record(RecordError),
     /// The audit log could not be opened.
@@ -164,6 +184,8 @@ impl fmt::Display for MachineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Identity(error) => error.fmt(f),
+            Self::Root(error) => error.fmt(f),
+            Self::Limits(error) => error.fmt(f),
             Self::Record(error) => error.fmt(f),
             Self::Audit(error) => error.fmt(f),
             Self::Messages(error) => error.fmt(f),
@@ -179,7 +201,18 @@ impl std::error::Error for MachineError {}
 
 impl From<crate::identity::keyfile::KeyFileError> for MachineError {
     fn from(error: crate::identity::keyfile::KeyFileError) -> Self {
-        Self::Identity(error)
+        // The root is judged at the start of the key step, before the key file is read or minted;
+        // its refusal is the root's own, not a fault of the key.
+        match error {
+            crate::identity::keyfile::KeyFileError::Root(refusal) => Self::Root(refusal),
+            other => Self::Identity(other),
+        }
+    }
+}
+
+impl From<LimitsError> for MachineError {
+    fn from(error: LimitsError) -> Self {
+        Self::Limits(error)
     }
 }
 
@@ -342,8 +375,13 @@ pub struct PeerState {
     pub recovery: Recovery,
     /// The last refusal the pair met. A tunnel's stops being it once a direct path carries the pair.
     pub last: Option<Refusal>,
-    /// The rights this pair holds, per assistant, as the record carries them.
+    /// Every row on file for this peer, per assistant, as the record carries them — a row a person
+    /// withdrew, one a term ended and one whose capability this machine cannot serve are all here.
+    /// [`PeerState::live_rights`] is the view of what is live here now.
     pub rights: Vec<Right>,
+    /// The rows that are live here: the same view as [`crate::peer::Rights::live`], over a whole
+    /// peer. [`PeerState::rights`] is every row on file.
+    pub live_rights: Vec<Right>,
     /// What is queued for the peer.
     pub queued: QueueState,
     /// How many messages are waiting to be sent.
@@ -361,6 +399,10 @@ struct Inner {
     store: RecordStore,
     audit: AuditLog,
     rights: Arc<Rights>,
+    /// What this machine can carry out, computed once from the configuration: the delivery sink,
+    /// the file sink and the capture. The decision refuses a capability it cannot serve, and
+    /// [`PeerState::live_rights`] reports only what it can.
+    supplies: Supplies,
     messages: Arc<Messages>,
     actions: Arc<Actions>,
     tools: Arc<Tools>,
@@ -497,8 +539,8 @@ fn open_layers(
     if config.sink.is_some() {
         inbox = inbox.with_transfers(Arc::clone(&transfers));
     }
-    // The screen layer is built even on a machine that cannot capture; what such a machine
-    // answers is `peer::screen`'s to state.
+    // The screen layer is built even on a machine that cannot capture: the decision refuses that
+    // capability, and the layer is what a served view runs on.
     let views = Arc::new(Views::open(
         store.clone(),
         audit.clone(),
@@ -534,13 +576,27 @@ impl Machine {
     ///
     /// # Errors
     ///
-    /// The first refusal from the key file, the records, the log, a layer, the start-up prune or
-    /// rights expiry that was not a fault of the moment, the transport or the connection manager.
-    /// A catalogue that breaks a declaration rule is refused first of all, before anything is
-    /// written. A missing root is refused rather than created.
+    /// The first refusal from the configuration, the root, the key file, the records, the log, a
+    /// layer, the start-up prune or rights expiry that was not a fault of the moment, the
+    /// transport or the connection manager.
+    ///
+    /// Every check that reads nothing but the configuration comes first, before anything is
+    /// written, so a machine refused for one leaves no key, no log and no directory behind:
+    ///
+    /// 1. the declared catalogue ([`MachineError::Catalogue`]);
+    /// 2. the limits ([`MachineError::Limits`]);
+    /// 3. the transport ([`MachineError::Transport`]);
+    /// 4. the storage root and the directory that holds it ([`MachineError::Root`]), judged at
+    ///    the start of the key step — a missing root is refused rather than created, through
+    ///    [`MachineError::Identity`];
+    /// 5. the key, the records, the log, the rights, the layers, the endpoint and the connection
+    ///    manager, in that order.
     pub fn open(config: MachineConfig) -> Result<Arc<Self>, MachineError> {
-        // Before anything is written or bound: a bad catalogue leaves nothing behind.
+        // Before anything is written or bound: a bad catalogue, a limit or a transport leaves
+        // nothing behind.
         config.tools.validate()?;
+        config.limits.validate()?;
+        config.transport.validate()?;
         let identity = crate::identity::keyfile::load_or_create(&config.root)?;
         let store = RecordStore::open(&config.root, config.limits)?;
         let trouble = Arc::new(Mutex::new(None));
@@ -555,7 +611,14 @@ impl Machine {
             }
         }
         let audit = AuditLog::open(&config.root)?;
-        let rights = Arc::new(Rights::new(store.clone(), audit.clone()));
+        // What this machine can carry out, computed once: the decision refuses a capability with
+        // no supply, and the live view reports only what it can serve.
+        let supplies = Supplies {
+            write: config.deliveries.is_some(),
+            put_files: config.sink.is_some(),
+            see_screen: config.capture.is_some(),
+        };
+        let rights = Arc::new(Rights::new(store.clone(), audit.clone(), supplies));
         // A term that passed while the machine was off is marked ended now, so a person's grant
         // cannot outlive its term across a restart.
         if let Err(error) = rights.end_expired(now) {
@@ -612,6 +675,7 @@ impl Machine {
                 store,
                 audit,
                 rights,
+                supplies,
                 messages,
                 actions,
                 tools,
@@ -854,7 +918,9 @@ impl Machine {
         &self.inner.rights
     }
 
-    /// The audit log, as the product reads it.
+    /// The audit log, as the product reads it: `entries()` for what it holds and `removed()` for
+    /// how many entries each part has given way. The peer-driven part is a record of recent
+    /// activity, and how far back it reaches depends on how busy the machine is.
     #[must_use]
     pub fn audit(&self) -> &AuditLog {
         &self.inner.audit
@@ -1032,6 +1098,11 @@ impl Machine {
 
     /// Offer one whole file to `peer`.
     ///
+    /// The name is a [`TransferName`], so a file whose name holds a path separator, a drive
+    /// designator, a NUL or any other control character, or whose name is exactly `.` or `..`,
+    /// cannot be offered at all: [`TransferName::new`] refuses it before there is an offer to
+    /// make. A transfer's name is never a path, whatever sink the receiving machine uses.
+    ///
     /// # Errors
     ///
     /// The transfer layer's refusal, [`TransferError::TooLarge`] when the file is larger than
@@ -1142,9 +1213,16 @@ impl Peer {
                 Looked::Unreadable
             }
         };
-        let rights = match &looked {
-            Looked::Found(record) => record.rights().to_vec(),
-            Looked::Missing | Looked::Unreadable => Vec::new(),
+        let (rights, live_rights) = match &looked {
+            Looked::Found(record) => (
+                record.rights().to_vec(),
+                crate::peer::rights::live_rows(
+                    record.rights().iter(),
+                    inner.supplies,
+                    inner.moment.now(),
+                ),
+            ),
+            Looked::Missing | Looked::Unreadable => (Vec::new(), Vec::new()),
         };
         let (queued, waiting) = match inner.messages.queue(peer) {
             Ok((state, waiting)) => (state, waiting),
@@ -1173,6 +1251,7 @@ impl Peer {
             recovery: public,
             last,
             rights,
+            live_rights,
             queued,
             waiting,
             trouble,

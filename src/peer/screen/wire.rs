@@ -129,7 +129,6 @@ mod end_tag {
 mod status {
     pub const ALLOWED: u8 = 1;
     pub const REFUSED: u8 = 2;
-    pub const NOT_SERVED: u8 = 3;
     pub const NO_SCREEN: u8 = 4;
     pub const LOCKED: u8 = 5;
     pub const NOT_PERMITTED: u8 = 6;
@@ -162,8 +161,6 @@ pub(super) enum Answer {
     Allowed { want: Want },
     /// The rights decision refused, at this step.
     Refused { step: Step },
-    /// The machine has no capture supply.
-    NotServed,
     /// The machine has no screen to capture.
     NoScreen,
     /// The screen is locked.
@@ -200,7 +197,7 @@ pub(super) enum End {
     RightEnded { at: Timestamp },
     /// The pair is bound to another assistant than the one the view was allowed under.
     Rebound,
-    /// The record no longer supports the view; `screen_standing` is where the cases are decided.
+    /// The record no longer supports the view; `standing` is where the cases are decided.
     PairGone,
     /// The screen locked while the view ran.
     Locked,
@@ -254,7 +251,6 @@ pub(super) fn answer(answer: &Answer) -> Vec<u8> {
             tlv::put_short(&mut body, answer_tag::STEP, &[step.as_byte()]);
             status::REFUSED
         }
-        Answer::NotServed => status::NOT_SERVED,
         Answer::NoScreen => status::NO_SCREEN,
         Answer::Locked => status::LOCKED,
         Answer::NotPermitted => status::NOT_PERMITTED,
@@ -297,7 +293,6 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
             },
         },
         status::REFUSED => Answer::Refused { step: step? },
-        status::NOT_SERVED => Answer::NotServed,
         status::NO_SCREEN => Answer::NoScreen,
         status::LOCKED => Answer::Locked,
         status::NOT_PERMITTED => Answer::NotPermitted,

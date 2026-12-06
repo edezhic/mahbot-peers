@@ -88,7 +88,7 @@
 //! the body — the crate does not write a peer's bytes into the log, so what the command
 //! actually was is the product's own record, keyed by the identifier. Nothing is executed
 //! unrecorded: if the entry cannot be written, the action does not run and the sender is told so
-//! with [`ActionAnswer::NotRecorded`]. A log with no room left therefore stops a peer from
+//! with [`ActionAnswer::NotRecorded`]. An entry the log cannot take therefore stops a peer from
 //! acting, visibly and predictably, against an execution nobody recorded.
 //!
 //! # The memory is durable, per peer and bounded
@@ -164,7 +164,7 @@ use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Traffi
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::Refusal;
-use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step};
+use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step, Supplies};
 use crate::peer::stream;
 use crate::peer::tools::{Catalogue, ToolNameError, check_name};
 use crate::peer::window::Windows;
@@ -743,7 +743,9 @@ impl Actions {
     ) -> Result<Self, ActionError> {
         let store = store::ActionStore::open(root)?;
         Ok(Self {
-            rights: Rights::new(records, audit),
+            // "Work on me" is always served: the executor is required and every machine runs
+            // work, so this layer carries no product surface that could be missing.
+            rights: Rights::new(records, audit, Supplies::NONE),
             floor,
             moment,
             executor,
@@ -1077,8 +1079,8 @@ impl Actions {
             Err(error) => return Err(error),
         }
         // The identifier is remembered before the run it describes, so an action that ran is
-        // never missing from the memory. The execution is recorded before the run too: a log
-        // with no room stops the peer from acting rather than letting it act unrecorded.
+        // never missing from the memory. The execution is recorded before the run too: an entry
+        // the log cannot take stops the peer from acting rather than letting it act unrecorded.
         let entry = Entry {
             at: now,
             act: match tool {
@@ -1101,9 +1103,9 @@ impl Actions {
         };
         match self.rights.audit().append(&entry) {
             Ok(()) => {}
-            // Nothing ran, so the identifier is released and the sender is told why. A log with
-            // no room stops the peer from acting; it does not end the service.
-            Err(AuditError::NoRoom { .. } | AuditError::TooLarge { .. }) => {
+            // Nothing ran, so the identifier is released and the sender is told why. An entry the
+            // log cannot take stops the peer from acting; it does not end the service.
+            Err(AuditError::TooLarge { .. }) => {
                 return self
                     .release_then_answer(peer, id, since, ActionAnswer::NotRecorded, send)
                     .await;

@@ -44,22 +44,23 @@
 //! access rule directly: their storage goes through `crate::private`, whose directory and file
 //! rule *is* `identity::access` — the module this crate compiles for both Windows targets. A
 //! queue's and an action memory's privacy on Windows is therefore decided by the code checked
-//! here, reached through `private::create_private_dir`, `private::create_private` (one lock
-//! file per peer's queue or memory) and `private::open_private`, and no second include is
-//! added: the layers depend on `quinn`, `rustls` and `aws-lc-rs`, so their own sources cannot be
-//! checked for a Windows target on a host without the Windows headers. What that leaves
-//! unchecked is the layers' own logic — a queue's framing, an action memory's journal, the
-//! offer, the decision and the inbox's dispatch — which is not platform-specific, and the one
-//! branch `private` takes per platform: `create_private_dir` settles a half-made directory
-//! only where the platform applies the access list after the creation, and the Windows arm of
-//! that is reached by neither this crate nor a case on this host. What it does check is every
-//! access decision either layer makes.
+//! here, reached through `private::create_private_dir` (which creates through
+//! `access::create_private_directory`), `private::open_or_create_private` (one lock file per
+//! peer's queue or memory, created through `access::create_private_file`),
+//! `private::create_private` (a queue or an action memory, published by a rename that never
+//! replaces) and `private::open_private`, and no second include is added: the layers depend on
+//! `quinn`, `rustls` and `aws-lc-rs`, so their own sources cannot be checked for a Windows target
+//! on a host without the Windows headers. What that leaves unchecked is the layers' own logic — a
+//! queue's framing, an action memory's journal, the offer, the decision and the inbox's dispatch —
+//! which is not platform-specific: `private` takes no branch per platform, so every line of it
+//! that reaches an access decision is checked here. What it does check is every access decision
+//! either layer makes.
 //!
 //! The file sink (`peer::transfer::Directory`) is the same case: it holds no `#[cfg(windows)]`
 //! code, and the parts of it that touch the access list — `private::create_private_dir` for its
-//! directory and its `.unfinished` child, `private::append_private` for each unfinished file —
-//! reach the module checked here. The rest of it is the bare-name rule and a hard link, which
-//! are the same on every platform.
+//! directory and its `.unfinished` child, `private::open_or_create_private` for each unfinished
+//! file — reach the module checked here. The rest of it is the bare-name rule and a hard link,
+//! which are the same on every platform.
 // The same lint set the library's root enables, with the same allowances: these are the
 // library's own sources, and this crate is the only one that lints their Windows half.
 #![warn(clippy::pedantic)]

@@ -64,6 +64,14 @@ pub const TUNNEL_LIMIT_CODE: u32 = 1;
 /// reported as a beacon failure.
 pub const TUNNEL_PEER_GONE_CODE: u32 = 2;
 
+/// The QUIC application error a tunnel's streams are reset with when the beacon's place for the
+/// pair ran out: nothing was carried for `TUNNEL_HOLD` and no bytes earned another one.
+///
+/// It is the third code the beacon writes inside a tunnel, beside [`TUNNEL_LIMIT_CODE`] and
+/// [`TUNNEL_PEER_GONE_CODE`]. A reset code is not part of a frame — it rides the transport's own
+/// reset — so nothing negotiates it, and both halves name this one value.
+pub const TUNNEL_EXPIRED_CODE: u32 = 3;
+
 /// The kind byte of every message in the closed set. Requests, answers and
 /// server-initiated pushes occupy separate ranges, so a message sent the wrong
 /// way is an unknown kind rather than a plausible request.

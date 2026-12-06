@@ -115,7 +115,7 @@ use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Unvouc
 use crate::peer::moment::Moment;
 use crate::peer::record::RecordStore;
 use crate::peer::refusal::{Refusal, Step};
-use crate::peer::rights::{Admission, Floor, Rights, RightsError};
+use crate::peer::rights::{Admission, Floor, Rights, RightsError, Supplies};
 use crate::peer::stream;
 use crate::peer::tlv;
 use crate::peer::window::Windows;
@@ -507,7 +507,8 @@ pub enum Listing {
     ///
     /// A request arrives on a connection this machine adopted, so a pair in good standing is
     /// refused at [`Step::Right`] — the sender holds no "work on me", or the one it held was
-    /// withdrawn or ended — or at [`Step::Floor`], when the host refuses. [`Step::Authenticate`]
+    /// withdrawn or ended — or at [`Step::Floor`], when the floor or the machine's own supply
+    /// refuses. [`Step::Authenticate`]
     /// is reached when the record stopped vouching for the pair under the live connection: it went
     /// away, a person withdrew trust, or three failed comparisons closed the pair.
     Refused {
@@ -577,7 +578,9 @@ impl Tools {
         catalogue.validate()?;
         Ok(Self {
             catalogue,
-            rights: Rights::new(records, audit),
+            // A tool call is work, which every machine serves: this layer carries no other
+            // capability and no product surface that could be missing.
+            rights: Rights::new(records, audit, Supplies::NONE),
             floor,
             moment,
             runtime,

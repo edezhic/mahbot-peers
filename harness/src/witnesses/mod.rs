@@ -121,9 +121,23 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         identity::key_file_refuses_other_readers
     ),
     witness!(
+        "a_root_others_can_write_is_refused",
+        [
+            "library.identity.key_file.root_write",
+            "library.identity.key_file.root_holder",
+            "library.identity.key_file.beacon_root"
+        ],
+        identity::a_root_others_can_write_is_refused
+    ),
+    witness!(
         "the_audit_is_written_before_the_record_changes",
         ["library.peer.audit.before_effect"],
         rights::the_audit_is_written_before_the_record_changes
+    ),
+    witness!(
+        "a_read_survives_an_insecure_lock_file",
+        ["library.peer.audit.insecure_lock_read"],
+        rights::a_read_survives_an_insecure_lock_file
     ),
     witness!(
         "unix_account_names_are_exact",
@@ -251,6 +265,11 @@ pub const MACOS_WITNESSES: &[Witness] = &[
         ["library.identity.key_file.root_access_list"],
         identity::key_file_refuses_a_sharing_root
     ),
+    witness!(
+        "a_root_another_account_may_write_in_is_refused",
+        ["library.identity.access.extended_rule"],
+        identity::a_root_another_account_may_write_in_is_refused
+    ),
 ];
 
 /// Nothing on a host without extended access lists; `platform_capabilities` records
@@ -305,9 +324,17 @@ const WITNESSES: &[Witness] = &[
         seam::a_bound_machine_with_no_delivery_sink_refuses_a_message_once
     ),
     witness!(
-        "a_withdrawn_write_on_a_claim_named_pair_is_not_ready",
-        ["library.peer.messages.claim_write_withdrawn"],
-        seam::a_withdrawn_write_on_a_claim_named_pair_is_not_ready
+        "a_sinkless_machine_refuses_at_use_and_still_sends",
+        [
+            "library.peer.rights.not_supplied_at_use",
+            "library.peer.messages.sinkless_can_send"
+        ],
+        seam::a_sinkless_machine_refuses_at_use_and_still_sends
+    ),
+    witness!(
+        "a_withdrawn_write_does_not_stop_the_sender",
+        ["library.peer.messages.write_is_inbound_only"],
+        seam::a_withdrawn_write_does_not_stop_the_sender
     ),
     witness!(
         "a_claim_read_over_an_unreadable_record_is_the_reads_fault",
@@ -606,7 +633,11 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "tunnel_capacity",
-        ["library.beacon.tunnel_capacity"],
+        [
+            "library.beacon.tunnel_capacity",
+            "library.beacon.tunnel_caller_share",
+            "library.beacon.tunnel_share_residual"
+        ],
         beacon::tunnel_capacity
     ),
     witness!(
@@ -896,6 +927,19 @@ const WITNESSES: &[Witness] = &[
         "key_file_refuses_a_broken_key",
         ["library.identity.key_file.malformed"],
         identity::key_file_refuses_a_broken_key
+    ),
+    witness!(
+        "the_root_of_another_account_is_named_without_a_command",
+        ["library.identity.key_file.root_owner_wording"],
+        identity::the_root_of_another_account_is_named_without_a_command
+    ),
+    witness!(
+        "a_refused_machine_leaves_nothing_behind",
+        [
+            "library.identity.key_file.refused_machine_leaves_nothing",
+            "library.peer.record.limits_refused"
+        ],
+        machines::a_refused_machine_leaves_nothing_behind
     ),
     witness!(
         "unix_rule_is_exact",
@@ -1409,6 +1453,36 @@ const WITNESSES: &[Witness] = &[
         rights::the_hosts_floor_refuses_a_granted_right_and_the_grant_stays
     ),
     witness!(
+        "a_grant_the_machine_cannot_serve_writes_nothing",
+        ["library.peer.rights.not_supplied_grant"],
+        rights::a_grant_the_machine_cannot_serve_writes_nothing
+    ),
+    witness!(
+        "a_floor_that_blocks_holds_up_only_its_own_caller",
+        ["library.peer.rights.floor_blocks_one_caller"],
+        rights::a_floor_that_blocks_holds_up_only_its_own_caller
+    ),
+    witness!(
+        "a_floor_that_panics_is_a_refusal_and_the_layer_survives",
+        ["library.peer.rights.floor_broken"],
+        rights::a_floor_that_panics_is_a_refusal_and_the_layer_survives
+    ),
+    witness!(
+        "a_change_while_the_floor_is_asked_wins",
+        ["library.peer.rights.change_while_the_floor_is_asked"],
+        rights::a_change_while_the_floor_is_asked_wins
+    ),
+    witness!(
+        "a_renamed_claim_earns_no_fresh_default",
+        ["library.peer.record.claim_rename_no_default"],
+        rights::a_renamed_claim_earns_no_fresh_default
+    ),
+    witness!(
+        "an_unbound_pair_bound_later_gets_its_default_once",
+        ["library.peer.record.bound_default_once"],
+        rights::an_unbound_pair_bound_later_gets_its_default_once
+    ),
+    witness!(
         "a_peer_attributed_write_is_refused_and_recorded",
         ["library.peer.rights.remote_write"],
         rights::a_peer_attributed_write_is_refused_and_recorded
@@ -1474,6 +1548,11 @@ const WITNESSES: &[Witness] = &[
         rights::a_return_finishes_what_it_started
     ),
     witness!(
+        "a_return_on_an_unserved_machine_owes_the_default",
+        ["library.peer.rights.unserved_return"],
+        rights::a_return_on_an_unserved_machine_owes_the_default
+    ),
+    witness!(
         "a_return_reports_a_still_closed_pair",
         ["library.peer.rights.return_closed"],
         rights::a_return_reports_a_still_closed_pair
@@ -1494,14 +1573,62 @@ const WITNESSES: &[Witness] = &[
         rights::a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged
     ),
     witness!(
-        slow: "a_full_log_keeps_room_for_a_person",
-        ["library.peer.audit.person_room"],
-        rights::a_full_log_keeps_room_for_a_person
+        "a_full_log_makes_room_and_a_peer_keeps_to_its_own",
+        [
+            "library.peer.audit.person_room",
+            "library.peer.audit.peer_fairness",
+            "library.peer.audit.never_jams",
+            "library.peer.audit.no_room_removed"
+        ],
+        rights::a_full_log_makes_room_and_a_peer_keeps_to_its_own
     ),
     witness!(
-        slow: "an_ending_with_no_room_is_answered_without_marking_the_row",
+        "a_log_over_its_cap_is_brought_back_under_it",
+        ["library.peer.audit.over_cap_repaired"],
+        rights::a_log_over_its_cap_is_brought_back_under_it
+    ),
+    witness!(
+        "a_peer_with_no_history_takes_only_what_it_needs",
+        ["library.peer.audit.peer_fallback"],
+        rights::a_peer_with_no_history_takes_only_what_it_needs
+    ),
+    witness!(
+        "a_persons_part_gives_way_only_to_another_persons_act",
+        ["library.peer.audit.person_ring"],
+        rights::a_persons_part_gives_way_only_to_another_persons_act
+    ),
+    witness!(
+        "a_compaction_keeps_the_survivors_in_order",
+        [
+            "library.peer.audit.compaction_order",
+            "library.peer.audit.removed_counts"
+        ],
+        rights::a_compaction_keeps_the_survivors_in_order
+    ),
+    witness!(
+        "a_missing_log_reads_as_empty_and_is_recreated",
+        ["library.peer.audit.missing_is_empty"],
+        rights::a_missing_log_reads_as_empty_and_is_recreated
+    ),
+    witness!(
+        "the_record_and_the_live_view_agree",
+        ["library.peer.rights.live_view"],
+        rights::the_record_and_the_live_view_agree
+    ),
+    witness!(
+        "a_read_survives_a_missing_lock_file",
+        ["library.peer.audit.read_never_refused"],
+        rights::a_read_survives_a_missing_lock_file
+    ),
+    witness!(
+        "a_stale_handle_finds_the_compacted_log",
+        ["library.peer.audit.stale_generation"],
+        rights::a_stale_handle_finds_the_compacted_log
+    ),
+    witness!(
+        "an_ending_is_written_with_the_peer_part_full",
         ["library.peer.audit.ending_room"],
-        rights::an_ending_with_no_room_is_answered_without_marking_the_row
+        rights::an_ending_is_written_with_the_peer_part_full
     ),
     witness!(
         "the_audit_repairs_a_torn_header",
@@ -1532,6 +1659,11 @@ const WITNESSES: &[Witness] = &[
         "the_defaults_already_held_entry_names_the_person",
         ["library.peer.audit.already_held"],
         rights::the_defaults_already_held_entry_names_the_person
+    ),
+    witness!(
+        "the_defaults_acts_are_peer_driven",
+        ["library.peer.audit.default_peer_driven"],
+        rights::the_defaults_acts_are_peer_driven
     ),
     witness!(
         "a_right_for_an_unknown_capability_is_never_satisfied",
@@ -1726,11 +1858,6 @@ const WITNESSES: &[Witness] = &[
         messages::a_replaced_connection_still_carries_messages
     ),
     witness!(
-        "no_write_right_means_no_offer_and_service_resumes",
-        ["library.peer.messages.right"],
-        messages::no_write_right_means_no_offer_and_service_resumes
-    ),
-    witness!(
         "the_hosts_floor_refuses_a_message_and_its_words_stay_local",
         ["library.peer.messages.floor"],
         messages::the_hosts_floor_refuses_a_message_and_its_words_stay_local
@@ -1741,9 +1868,9 @@ const WITNESSES: &[Witness] = &[
         messages::a_refusal_is_final_and_the_queue_moves_on
     ),
     witness!(
-        slow: "a_peer_cannot_fill_the_log_with_refusals",
+        "a_peer_refusal_is_written_beside_a_persons_act",
         ["library.peer.messages.peer_cannot_fill_the_log"],
-        messages::a_peer_cannot_fill_the_log_with_refusals
+        messages::a_peer_refusal_is_written_beside_a_persons_act
     ),
     witness!(
         slow: "a_flood_is_throttled_and_the_sender_is_told",
@@ -2016,11 +2143,10 @@ const WITNESSES: &[Witness] = &[
         actions::rights::an_unknown_kind_is_refused
     ),
     witness!(
-        slow: "an_action_that_cannot_be_recorded_does_not_run",
+        "an_action_that_cannot_be_recorded_does_not_run",
         [
             "library.peer.actions.audit_first",
             "library.peer.actions.audit_full_stops",
-            "library.peer.actions.audit_cap_stops",
             "library.peer.actions.audit_entry",
             "library.peer.actions.audit_no_body"
         ],
@@ -2303,9 +2429,9 @@ const WITNESSES: &[Witness] = &[
         tools::a_tool_call_without_the_right_is_refused_and_does_not_run
     ),
     witness!(
-        slow: "the_tool_rows_stop_at_the_person_reserved_room",
+        "a_tool_row_and_a_refused_listing_are_each_recorded",
         ["library.peer.tools.peer_driven"],
-        tools::the_tool_rows_stop_at_the_person_reserved_room
+        tools::a_tool_row_and_a_refused_listing_are_each_recorded
     ),
     witness!(
         "a_product_declares_tools_and_a_peer_lists_them",
@@ -2502,6 +2628,24 @@ const WITNESSES: &[Witness] = &[
         "a_directory_sink_receives_the_file",
         ["library.peer.transfer.directory"],
         transfers::a_directory_sink_receives_the_file
+    ),
+    witness!(
+        "a_panicking_source_or_sink_ends_the_transfer",
+        [
+            "library.peer.transfer.panicking_source",
+            "library.peer.transfer.panicking_sink"
+        ],
+        transfers::a_panicking_source_or_sink_ends_the_transfer
+    ),
+    witness!(
+        "the_unfinished_place_is_bounded",
+        ["library.peer.transfer.unfinished_bound"],
+        transfers::the_unfinished_place_is_bounded
+    ),
+    witness!(
+        "a_resume_is_rate_limited",
+        ["library.peer.transfer.resume_rate"],
+        transfers::a_resume_is_rate_limited
     ),
     witness!(
         "a_name_that_is_not_a_bare_name_is_refused",
@@ -2744,12 +2888,12 @@ const WITNESSES: &[Witness] = &[
         transfers::a_resume_does_not_count_against_the_start_limit
     ),
     witness!(
-        slow: "an_allowed_transfer_is_recorded_before_it_starts",
+        "an_allowed_transfer_is_recorded_before_it_starts",
         ["library.peer.transfer.audit"],
         transfers::an_allowed_transfer_is_recorded_before_it_starts
     ),
     witness!(
-        slow: "a_transfer_that_cannot_be_recorded_is_not_run",
+        "a_transfer_that_cannot_be_recorded_is_not_run",
         ["library.peer.transfer.not_recorded"],
         transfers::a_transfer_that_cannot_be_recorded_is_not_run
     ),
@@ -3090,6 +3234,16 @@ const WITNESSES: &[Witness] = &[
         tunnel::direct_wins
     ),
     witness!(
+        slow: "a_tunnel_that_earns_nothing_loses_its_place",
+        ["library.peer.tunnel.hold_expires"],
+        tunnel::a_tunnel_that_earns_nothing_loses_its_place
+    ),
+    witness!(
+        slow: "a_tunnel_that_carries_bytes_keeps_its_place",
+        ["library.peer.tunnel.hold_credit"],
+        tunnel::a_tunnel_that_carries_bytes_keeps_its_place
+    ),
+    witness!(
         "a_floor_holds_over_the_tunnel",
         ["library.peer.tunnel.floor"],
         tunnel::a_floor_holds_over_the_tunnel
@@ -3255,9 +3409,9 @@ const WITNESSES: &[Witness] = &[
         screen::a_machine_with_no_screen_leaves_no_entry
     ),
     witness!(
-        "a_machine_with_no_capture_answers_not_served",
-        ["library.peer.screen.not_served"],
-        screen::a_machine_with_no_capture_answers_not_served
+        "a_machine_with_no_capture_is_refused_at_the_floor",
+        ["library.peer.screen.no_capture"],
+        screen::a_machine_with_no_capture_is_refused_at_the_floor
     ),
     witness!(
         "a_start_with_no_connection_fails_at_once",
@@ -3443,7 +3597,7 @@ const WITNESSES: &[Witness] = &[
         screen::a_restart_leaves_no_view_running
     ),
     witness!(
-        slow: "a_view_whose_entry_cannot_be_written_is_refused",
+        "a_view_whose_entry_cannot_be_written_is_refused",
         ["library.peer.screen.unauthorised"],
         screen::a_view_whose_entry_cannot_be_written_is_refused
     ),
@@ -3473,7 +3627,7 @@ const WITNESSES: &[Witness] = &[
         screen::the_watched_persons_stop_ends_the_view
     ),
     witness!(
-        slow: "a_stop_is_recorded_when_the_log_is_full",
+        "a_stop_is_recorded_when_the_log_is_full",
         ["library.peer.screen.stop_full_log"],
         screen::a_stop_is_recorded_when_the_log_is_full
     ),

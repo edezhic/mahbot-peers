@@ -15,8 +15,9 @@ one `Peer` runner per peer a person paired. The public modules are `identity` an
 
 ## What you supply, and what the crate does not do
 
-The library reads no ambient state, with one exception: the shipped file sink resolves the
-directory it was given once, when it is opened. `Machine::open` takes a `MachineConfig`: the
+The library reads no ambient state, with two exceptions: the shipped file sink resolves the
+directory it was given once, when it is opened, and the storage root is resolved once when the
+machine judges it. `Machine::open` takes a `MachineConfig`: the
 storage root, the `quinn::AsyncUdpSocket` and `quinn::Runtime` the endpoint runs over, an optional
 `BeaconConfig { address, pinned }`, the `Moment` every layer records from, the optional
 `Deliveries` inbound messages go to and the `Executor` inbound actions go to, the `Catalogue` of
@@ -30,12 +31,13 @@ builds no runtime and resolves no other path or configuration.
 A machine may host no assistant of its own. `MachineConfig::binding` is then `None`: a finished
 ceremony leaves the pair unbound and invents no assistant, and the far side's claim is what names
 the pair, read with `machine.claim(&peer)` until the product binds this machine to that assistant
-with `machine.rights().bind`. A machine may also take no message: `MachineConfig::deliveries` is
-then `None`, and the messages section says what a peer sees and what the product must not claim
-about such a machine. The root, the socket, the runtime, the `Moment`, the `Executor`, the `Floor`,
-the `Catalogue`, the `Limits`, the `Transport` and the declared addresses are required whatever the
-product hosts; the beacon, the binding, the delivery sink, the file `Source` and `Sink`, the
-screen's `Capture`, `Frames` and `Watcher` may each be absent.
+with `machine.rights().bind`. On a machine with no binding the default is remembered per peer, so
+renaming the far side's assistant earns no fresh default. A machine may also take no message:
+`MachineConfig::deliveries` is then `None`, and the messages section says what a peer sees and what
+the product must not claim about such a machine. The root, the socket, the runtime, the `Moment`,
+the `Executor`, the `Floor`, the `Catalogue`, the `Limits`, the `Transport` and the declared
+addresses are required whatever the product hosts; the beacon, the binding, the delivery sink, the
+file `Source` and `Sink`, the screen's `Capture`, `Frames` and `Watcher` may each be absent.
 
 It mints the machine's key only when the root has none, and never a second one. It never invents an
 account name or label, and never executes a message, an action body or a file: an action goes to
@@ -62,13 +64,28 @@ One root is one machine. Everything this crate keeps durably of its own is under
 - `identity.key` — the machine's post-quantum identity (`peer::paths::identity`).
 - `peers/<64 hex>.record` — the durable peer records, and the one lock file
   `peers/lock` every record write holds across its read and publish.
-- `audit.log` — the append-only record of what happened (`peer::audit`).
+- `audit.log` — the record of what happened, in two parts (`peer::audit`), and
+  `audit.lock`, the one lock file every write to it holds and every read that can: the log is
+  replaced by a compaction, so a descriptor of it is not a lock a second writer can wait on.
 - `messages/` — the queues one machine keeps for a peer, and the receipts of what that peer
   took (`peer::messages`).
 - `actions/` — the executed identifiers and unknown marks (`peer::actions`).
 
-All five are private to the account the product runs as, and the five formats are permanent. A
-transfer, a view of a screen and a catalogue of tools are not a sixth, a seventh and an eighth:
+All of them are private to the account the product runs as, and the five formats are permanent. A
+root another account can write, or one that belongs to another account, is refused before anything
+is created in it: the refusal names the path, the fact and, where the rule appends one, a runnable
+command. The rule is "no account but the owner can create, remove or rename anything inside", and
+the same rule judges the directory that holds the root and every directory this crate creates —
+`peers/`, `messages/`, `actions/` and the file sink's unfinished place alike. The root itself must
+belong to the account the machine runs as; the directory that holds it need not, because what a
+holder owes is only that no other account may write in it. Reading by others is not a refusal,
+because a read bit takes no pair away; the directory that holds the root may be sticky, since in a
+sticky directory only an entry's own owner may remove or rename it, so a scratch root under `/tmp`
+passes. Every file and directory is created with that protection rather than hardened after it —
+the key file, the log, the records, the queues, the action memories and the sink's unfinished
+files alike — so none is reachable by another account for an instant, Windows included.
+
+A transfer, a view of a screen and a catalogue of tools are not a sixth, a seventh and an eighth:
 none adds a format of its own under the root. A transfer and a view each leave an audit entry as
 their authorisation, a view keeps nothing at all — no frame reaches the disk — and the catalogue
 lives in memory for the process's life, so it is not written anywhere.
@@ -107,6 +124,11 @@ crate-internal. A copy of a root is the same machine, so a peer that presents th
 key is refused as a clone — compared by the key's own bytes, never by the digest; deleting the
 root is the only deliberate way to become a new machine.
 
+The crate wipes its own copies of key material when it is done with them: the identity's seed when
+it goes away, the buffers a key file is read into and written out of, and the PKCS-8 copy handed to
+the TLS provider. The key that seed expands to belongs to `aws-lc-rs`, which frees it when the last
+reference to it drops, and is not this crate's to wipe.
+
 ## The machine runner
 
 The endpoint is TLS 1.3 with raw public keys, the peer's public key in place of a certificate
@@ -114,16 +136,20 @@ chain and its digest as the name; `Transport` builds it over the socket and runt
 `MachineConfig`. The key exchange is the hybrid X25519MLKEM768 and it is the only one offered, so
 there is no classical path to fall back to, and ML-DSA-44 is the only signature scheme verified.
 
-`Machine::open` checks the declared catalogue of tools first — a catalogue that breaks a rule fails
-the start before anything is written — then mints or loads the identity, opens the record store, the
-log, the rights, the message, action, tools, transfer and screen layers and the inbox over them,
-builds the endpoint and the connection manager, and prunes expired pairing attempts and ends lapsed
-rights at start-up. A missing root is refused, not created. It builds the beacon registration
-stopped: the registration belongs to `Machine::run`, so a machine that is not running is not
-findable. `Machine::peer` is what hands out one runner per paired peer. The machine runner's own
-cadence prunes expired attempts, expires lapsed rights, sweeps every peer's message queue and
-every listed peer's action memory, including a peer whose runner has ended, and ends every
-transfer that has waited out its pair; a product has no call for any of them.
+`Machine::open` checks everything that reads nothing but the configuration first, before anything is
+written: the declared catalogue of tools — a catalogue that breaks a rule fails the start — the
+`Limits`, which allow at least one failed comparison and an attempt lifetime of at least one
+second, the `Transport`, and the storage root with the directory that holds it, judged at the
+start of the key step. A machine refused for one of them leaves no key, no log and no directory
+behind. Then it mints or loads the identity,
+opens the record store, the log, the rights, the message, action, tools, transfer and screen layers
+and the inbox over them, builds the endpoint and the connection manager, and prunes expired pairing
+attempts and ends lapsed rights at start-up. A missing root is refused, not created. It builds the
+beacon registration stopped: the registration belongs to `Machine::run`, so a machine that is not
+running is not findable. `Machine::peer` is what hands out one runner per paired peer. The machine
+runner's own cadence prunes expired attempts, expires lapsed rights, sweeps every peer's message
+queue and every listed peer's action memory, including a peer whose runner has ended, and ends
+every transfer that has waited out its pair; a product has no call for any of them.
 
 `Machine::run` takes `self: &Arc<Self>` and returns a `'static`, `Send` future that is the accept
 loop and the cadence that prunes expired attempts, expires lapsed rights, sweeps every peer's
@@ -167,8 +193,11 @@ A person's acts are on `machine.rights()`: `grant`, `withdraw`, `withdraw_trust`
 is the act that moves a peer to another assistant, which is a new pair — a person's on a machine
 that hosts one, and the product's on a machine binding itself to the assistant a claim names.
 Rights whose term passed are marked ended by the machine runner's own cadence, and a product has no
-call for it. `withdraw_trust` is the person's act; the peer runner's keeper sees the withdrawal,
-closes the live connection and ends, with no second call from the product.
+call for it. `withdraw_trust` is the person's act that stops contact with a peer: the peer runner's
+keeper sees the withdrawal, closes the live connection and ends, with no second call from the
+product. Withdrawing a *right* is narrower — it stops what the peer may do here, and never what this
+machine may send, because a row is an inbound grant. `machine.rights().rights(&pair)` is every row
+on file for the pair and `machine.rights().live(&pair, now)` is what is live here.
 
 - `machine.pair(opening, person)` runs a ceremony and, on success, binds the peer and issues the
   default, so the pair can speak with no second call — on a machine that has a binding. One that
@@ -179,10 +208,11 @@ closes the live connection and ends, with no second call from the product.
   `machine.invoke(peer, id, name, body)`, `machine.list_tools(peer)`,
   `machine.offer(peer, name, length, digest)` and `machine.view(peer, want)` are the message,
   action, tool, tool-listing, file and screen entries.
-- `machine.audit().entries()` reads the log, and `machine.claim(peer)` the far side's claim.
-- `peer::paths::{records, record, record_lock, audit, messages, message_queue, message_lock,
-  actions, action_memory, action_lock, identity}` names what the crate owns on a root without
-  opening it, for a backup or a repair.
+- `machine.audit().entries()` reads the log, `machine.audit().removed()` says how many entries each
+  of its parts has given way, and `machine.claim(peer)` is the far side's claim.
+- `peer::paths::{records, record, record_lock, audit, audit_lock, messages, message_queue,
+  message_lock, actions, action_memory, action_lock, identity}` names what the crate owns on a root
+  without opening it, for a backup or a repair.
 
 Run `Machine::run` once, and `Peer::run` once for each peer where `machine.peer(&peer)` answers
 `Ok` — not once per entry of `machine.state().peers`, because that list also carries withdrawn and
@@ -204,15 +234,17 @@ round's attempt prune, rights expiry, message sweep or action-memory sweep — a
 what the read itself could not do: a records directory that could not be listed, which is why
 `peers` is then empty. Both are in the same `Refusal` vocabulary and may be `Refusal::Momentary` (a
 fault the runner retries); each is `None` when its own work succeeded. `peer.state()` gives
-`Some(PeerState)` — `link`, `route`, `recovery`, `last`, `rights`, `queued`, `waiting` and
-`trouble` — read
-now, or `None` once the machine is dropped. Its `trouble` is what this machine could not read or
-find for the peer at that instant — a record or a queue it could not read, or `NotPaired` when the
-record has gone — in that same vocabulary. Both are true at the instant they are read: the
-registration while a re-registration is in flight, and the last refusal the pair met — a tunnel's
-stops counting once a direct path carries the pair, because it is then not what is wrong now. A
-machine that hosts no assistant must not be presented as paired to one until the product has bound
-it.
+`Some(PeerState)` — `link`, `route`, `recovery`, `last`, `rights`, `live_rights`, `queued`,
+`waiting` and `trouble` — read now, or `None` once the machine is dropped. Its `rights` is every
+row on file for the peer, the record's own answer; `live_rights` is the subset that is live here —
+a standing of live and a capability this machine can serve — so a row granted on a machine that
+has since lost the supply, one a person withdrew and one a term ended are on file and not live.
+Its `trouble` is what this machine could not read or find for the peer at that instant — a record
+or a queue it could not read, or `NotPaired` when the record has gone — in that same vocabulary.
+Both are true at the instant they are read: the registration while a re-registration is in flight,
+and the last refusal the pair met — a tunnel's stops counting once a direct path carries the pair,
+because it is then not what is wrong now. A machine that hosts no assistant must not be presented
+as paired to one until the product has bound it.
 
 The layer handles (`Messages`, `Actions`, `Transfers`, `Views`, `Rights` and `AuditLog`)
 are public and obtained from the machine. Their constructors are crate-internal, so the seam is
@@ -254,18 +286,56 @@ person makes is over the keys the connections will verify.
 ## Rights
 
 A right is `(peer, assistant, capability, term, issuer, withdrawn)`. The five capabilities and
-the closed list are `peer::access`'s, including what "see the screen" covers; four are served today
-— write to me, work on me, put files on me and see the screen.
+the closed list are `peer::access`'s, including what "see the screen" covers; four are served
+today, each by one supply the product wired: write to me by the delivery sink, put files on me by
+the file sink, see the screen by the capture, and work on me by the executor every machine has.
+"Take files from me" is served by nothing and stays inert. A machine cannot serve what it was not
+given somewhere to carry out: a grant is refused (`RightsError::NotSupplied`), and a row granted
+earlier — on a machine that had the supply then — is refused at use with `Refusal::NotSupplied`,
+recorded, so a machine with no delivery sink never reports a live "write to me" and issues no
+default for it. This is the crate reading its own configuration; a peer's claim still grants
+nothing.
 
 `machine.rights()` is the handle and `peer::rights` the contract: the order of its questions, who
 may write a right, the default a pair comes into being with, what withdrawal and return do, and
-what the audit records. The floor is yours: `Floor` is in `MachineConfig`, is asked after a right
-exists, and can only refuse.
+what the audit records. The floor is yours: `Floor` is in `MachineConfig`, is asked once the
+right the question names is on file and live, and can only refuse. It is asked without the
+machine's act lock, so a floor that blocks
+delays only its own caller and not every peer's decision; one that panics is answered as
+`Refusal::FloorBroken` — a refusal no person can help — and the pair's service survives it; and
+a withdrawal, a vanished record or a rebind that lands while the floor is asked wins over the
+floor's answer, because the record is read again before the answer is used.
 
-`machine.audit()` is the private append-only log, and `machine.audit().entries()` reads it;
-`peer::audit` states what is recorded, the ordering, the torn tail, the cap and the room a person
-keeps below it. Its act codes and refusal codes are closed sets — one per act and one per
-refusal fact — and the log keeps them as bytes.
+`machine.audit()` is the private log, `machine.audit().entries()` reads it, and
+`machine.audit().removed()` says how many entries each part has given way. `peer::audit` states
+what is recorded, the ordering, the torn tail and the bytes. Its act codes and refusal codes are
+closed sets — one per act and one per refusal fact — and the log keeps them as bytes.
+
+The log is one file in two parts, each with its own byte budget inside the file's cap: the person's
+part is `PERSON_BUDGET`, one mebibyte, and holds only the acts a person took, and only another of
+the person's own acts can push one out; the peer-driven part is `PEER_BUDGET`, the rest, and holds
+everything else — what a peer's behaviour caused and what the machine did on its own. A part with
+no room for the entry being written makes room, and the one rewrite a compaction makes is what pays
+for it, holding the log's lock against every other decision while the whole file is read, written
+and flushed: the peer-driven part charges the peer whose behaviour caused the overflow first, out
+of its own history, and stops once a quarter of the part is free, so a peer holding a quarter or
+more pays one rewrite per quarter, a peer holding less pays one rewrite per its own history's worth
+of entries — that history is the room the part is left with — and whatever the entry still needs
+after that comes from the oldest of the part, only as far as the entry needs: a peer holding
+nothing pays one rewrite per entry it writes, and an entry with no peer to charge frees a quarter of
+its part. So a peer that floods spends its own history first, and another peer's activity pays only
+what the flood cannot. A log over the cap its header states is brought back under it by the next
+append, the part over its budget giving way a quarter of it, whatever part that append belongs to.
+What gave way is counted in the file's header, where no eviction can reach it, so `removed()`
+still answers after the flood that caused it. The log can never jam: no peer and no amount of
+ordinary work can make an action, a transfer or a view unrecordable. The peer-driven part is a
+record of recent activity, and how far back it reaches depends on how busy the machine is. Reading
+always works for a log this build wrote, whatever its size, and whatever state the lock file beside
+it is in; a corrupt, foreign or reachable log is still refused; and a missing log is an empty one —
+a person may remove `audit.log` while the machine runs, and the next append creates it again. A
+write keeps the rule: a lock file another account can reach is refused, with the file named and the
+repair that platform's rule appends — `chmod 600` on unix, an `icacls` command on Windows — because
+an account that can open it can hold the lock and stall every decision.
 
 ## What closes
 
@@ -397,29 +467,46 @@ the next attempt after one ends starts with the direct path again. The tunnel te
 address: the endpoints it reports are placeholders, never dialled and never remembered.
 
 When the beacon goes away the pair's connection ends and the state names it:
-`Refusal::TunnelLost { cause }` for a connection the beacon was carrying, or
-`Refusal::BeaconUnreachable { cause }` when the beacon could not be asked. Recovery retries it; it
-is not a permanent stop, and a pair that has a direct path keeps working through a beacon outage.
-With no beacon configured there is no tunnel at all.
+`Refusal::TunnelLost { cause }` for a connection the beacon was carrying — the beacon went away,
+or the place it held for the pair ran out — or `Refusal::BeaconUnreachable { cause }` when the
+beacon could not be asked. Recovery retries it; it is not a permanent stop, and a pair that has a
+direct path keeps working through a beacon outage. With no beacon configured there is no tunnel at
+all.
 
 `Refusal::Tunnel { reason }` is the beacon's answer when it will not carry the pair, and
 `TunnelReason` says why: `NotAsked` (the peer was not asking at the same moment), `AtCapacity` (the
-beacon was carrying or holding as many as it allows — in all, or, for its waiting requests, from
-this machine alone), `Carried` (it already carries this pair's tunnel, so a second request had
-nothing to pair with), `Refused` (it would not accept this machine's consent) or `WrongPeer` (the
-beacon paired this machine with another machine, and the tunnel's own handshake proved a key that is
-not the peer's — the same check a direct address gets). `Refusal::person_can_help`
-is false for every tunnel refusal: a person's act does not make the beacon reachable, make the peer
-ask, or enlarge the beacon's capacity.
+beacon was carrying or holding as many as it allows — in all, or, for its waiting requests and its
+carried places, from this machine alone), `Carried` (it already carries this pair's tunnel, so a
+second request had nothing to pair with), `Refused` (it would not accept this machine's consent) or
+`WrongPeer` (the beacon paired this machine with another machine, and the tunnel's own handshake
+proved a key that is not the peer's — the same check a direct address gets).
+`Refusal::person_can_help` is false for every tunnel refusal: a person's act does not make the
+beacon reachable, make the peer ask, or enlarge the beacon's capacity.
 
 The beacon paces each tunnel at a rate per direction and ends it at a quota per direction. The quota
 is several maximal transfers — four times the largest file the transfer layer allows — so a 1 GiB
 file goes through slowly rather than being refused for being large; a pair that wants more opens a
-fresh tunnel on its next attempt, with a fresh quota. Waiting requests are bounded in all and per
-asking machine, so one machine cannot take the fallback from everyone, and a request whose machine
-has gone is dropped rather than paired, so a peer is never handed streams nobody will answer. A
-tunnel that reaches the quota ends like a beacon that went away, with the limit named in
-`Refusal::TunnelLost`'s cause, and the pair is not stopped.
+fresh tunnel on its next attempt, with a fresh quota. A carried place is freed in exactly three
+ways: either machine's connection to the beacon ends, a direction passes the quota, or the tunnel
+carries nothing for `TUNNEL_HOLD`, 300 seconds. The last is what makes a place cost something,
+because the pair's keep-alives are a few hundred bytes every ten seconds and never pay for it; every
+transfer chunk a tunnel carries — `TUNNEL_CREDIT_BYTES`, 64 KiB — buys another hold, so a pair that
+is moving bytes keeps its place and one that is not spends it. The hold outlasts the peer layer's
+own stall bound, so a transfer that is stalled — a sink answering "not now", a source that has
+produced nothing for the whole of its bound — is never charged away underneath itself. The stall
+bound is a bound on no progress at all, not on a chunk per hold, so a transfer that is merely slow —
+moving less than a chunk per hold, below about 218 bytes a second — does spend its place. A pair
+that loses its place sees the tunnel lost and is dialled again by the recovery it already has, and a
+transfer resumes from the offset the receiving machine states, so what it loses is time rather than
+bytes.
+Waiting requests are bounded in all and per asking machine, and carried places at
+`MAX_CARRIED_PER_CALLER`, 16 for each identity a place joins — the side that asked first as much as
+the one that asked second — so one machine cannot take the fallback from everyone; a
+request whose machine has gone is dropped rather than paired, so a peer is never handed streams
+nobody will answer. The share is per identity, not per machine: a party that mints enough identities
+can still take every carried place, and what the share stops is one machine doing it alone with the
+one key it has. A tunnel that reaches the quota ends like a beacon that went away, with the limit
+named in `Refusal::TunnelLost`'s cause, and the pair is not stopped.
 
 Whichever end of a tunnel goes first closes the other: the beacon going away closes the pair's
 connection at once rather than at the transport's idle timeout, and the pair's connection ending
@@ -450,6 +537,7 @@ receipt is, when one is written and what its moment means.
 `Deliveries` is optional and the two answers are different. A `deliver` that answers `false` is
 "not now": the crate keeps the message and offers it again. A machine built with no `Deliveries` at
 all cannot take one ever: `peer::messages` states what it answers instead and what a peer then does.
+Sending needs no such supply, so a machine that can take no message still composes and offers them.
 
 A pair is named by this machine's binding or by the far side's claim, and
 `QueueState::WaitingForPair` states the one case a message waits in. A pair of two machines that each
@@ -492,17 +580,31 @@ the length and the SHA-256 the file must have; `machine.offer` is the offer, `ma
 the handle, and `peer::transfer` states what each must answer. A file is at most
 `MAX_TRANSFER_BYTES`, one gibibyte, enforced on both sides before a byte moves.
 
+A transfer's name is never a path. A separator, a bare `.` or `..`, a NUL or another control
+character, or a drive designator is refused when the offer is made, so a product cannot offer a
+file whose name holds one whatever sink it uses, and an offer that arrives with such a name is
+refused when it is received, before the name is used. A peer may start at most
+`MAX_TRANSFER_STARTS` transfers per `TRANSFER_START_WINDOW`, and a resume has its own rate in the
+same window — it is what makes this machine reread the record, re-check the binding and walk the
+sink's unfinished place — and still does not spend a start.
+
 Receiving needs a `Sink`. `peer::transfer::Directory` is the one this crate ships: a product names
 one directory and received files land there, private to the account, under a name that is one bare
 file name and never over a file that is already there. The product chooses once what becomes of a
 file left unfinished — keep it, so a later offer resumes from where it stopped, or remove it,
-which is the default. A product with its own storage writes its own `Sink`, and `peer::transfer`
-states what it must answer: its `held`, `write` and `assembled`, and `ended`, which says how every
-transfer it wrote into ended. `Held::taken` is what the sink already holds under an offered name. A
-transfer layer
-opened with no sink refuses `PUT_FILES` at its own floor, and a machine built with no sink leaves
-that layer out of its inbox, so an offer it receives is answered as a message this build cannot
-read. A product with no sink must not grant `Capability::PUT_FILES`.
+which is the default — and a keeping sink's unfinished place is bounded at `MAX_UNFINISHED_BYTES`,
+four gibibytes: an offer whose file would take it past that is refused as
+`TransferLimit::Unfinished`, a typed refusal a person acts on by clearing the place, and nothing
+already kept is evicted to make room. A product with its own storage writes its own `Sink`, and
+`peer::transfer` states what it must answer: its `held`, `write` and `assembled`, and `ended`,
+which says how every transfer it wrote into ended. `Held::taken` is what the sink already holds
+under an offered name.
+
+A panicking `Source` is answered as `TransferFailure::SourceUnreadable` and a panicking `Sink` as
+`TransferFailure::StoreFailed`, neither taking the machine's loop down. A machine with no sink
+cannot serve `PUT_FILES`: the grant is refused, and the machine leaves the transfer layer out of
+its inbox, so an offer it receives is answered as a message this build cannot read rather than by
+a layer that could not store it.
 
 ## The screen
 
@@ -535,15 +637,17 @@ ends a view — a frame already in flight may still arrive after it, and the pro
 The right is the watched machine's and the library decides it there, in the plan's order; the
 viewer asks no local rights question and cannot answer one for the far side. The right is
 `Capability::SEE_SCREEN`, whose own doc states what it covers and that this build serves
-watching only; a machine with no capture supply must not grant it, in the same way a machine
-with no file sink must not grant "put files on me".
+watching only; a machine with no capture supply cannot grant it, in the same way a machine with no
+file sink cannot grant "put files on me" — the grant is refused, and a row granted earlier is
+refused at use with a recorded `Refusal::NotSupplied`, which the viewer reads as a refusal at the
+floor step.
 
 ## Two processes on one root
 
 A self-update can leave two processes on one root, so the promise is about what is written, not
-what is live. Nothing durable is lost or corrupted: the record lock and each queue's or memory's
-lock keep every write whole, a pairing is never dropped, an action never runs twice, a message is
-never delivered twice or lost from the queue, and the key is never replaced.
+what is live. Nothing durable is lost or corrupted: the record lock, the log's lock file and each
+queue's or memory's lock keep every write whole, a pairing is never dropped, an action never runs
+twice, a message is never delivered twice or lost from the queue, and the key is never replaced.
 
 Not promised: that a live connection survives, that the machine is continuously findable, that the
 two do not displace each other's beacon registration, or that both accept at once. The connection
@@ -563,7 +667,8 @@ target/debug/mahbot-beacon-server \
 ```
 
 The key is the beacon's identity and lives there as `identity.key` — the same name, format and
-privacy rule as a machine's, created once and never replaced. It is printed at start as a
+privacy rule as a machine's, its directory judged the way a storage root is before the key is read
+or created. It is created once and never replaced. It is printed at start as a
 fingerprint — 64 lowercase hex characters, the digest of its post-quantum public key — and that
 is the key the product pins. A key file that is not this build's is refused; deleting the root and
 starting the server once is how it becomes a new beacon — the same deliberate act that makes any
@@ -574,11 +679,12 @@ The server also carries tunnels. Its state stays in memory: one map of registrat
 requests waiting for their peer, one of the tunnels it carries, and — beside the registry rather than
 in it — the streams of the requests still waiting, which are the server's and not a fact about a
 pair. The bounds on those — the consent
-window, the carried and waiting caps, and the per-direction rate and quota — are `beacon/src/core.rs`'s
-and `beacon/src/server.rs`'s to state, and this file does not restate their values. It never holds
-the bytes it forwards: it copies one direction each way, paced, and frees a pair's slot when neither
-direction is moving any more. The beacon speaks protocol version 1: an introduction push carries
-the sender's 1334-byte public key beside a 2420-byte signature.
+window, the carried and waiting caps, the hold a carried place is charged for, and the per-direction
+rate and quota — are `beacon/src/core.rs`'s and `beacon/src/server.rs`'s to state. It never holds
+the bytes it forwards: it copies one direction each way, paced, and frees a pair's slot when either
+machine's connection to it ends, when a direction passes its quota, or when the tunnel carries
+nothing for the hold. The beacon speaks protocol version 1: an introduction push carries the
+sender's 1334-byte public key beside a 2420-byte signature.
 
 ## Building and testing
 
@@ -604,10 +710,10 @@ so a case that gets stuck costs a bound and a message rather than the whole roun
 costs more than that per-case budget is named the same way.
 
 A case whose cost is work at the size of what it proves — a screen driven through its lifecycle,
-a log filled to its cap and the room kept for a person, a hundred mebibytes moved or a resume
-counted, minutes of virtual time walked through the keeper, the dial and the ceremony — is not in
-the standard run. It is still recorded in the inventory and still witnessed; it belongs to the
-slow run, which is started on purpose:
+a log filled to its cap and a torn tail cut before the cap is judged, a hundred mebibytes moved
+or a resume counted, minutes of virtual time walked through the keeper, the dial and the ceremony
+— is not in the standard run. It is still recorded in the inventory and still witnessed; it
+belongs to the slow run, which is started on purpose:
 
 ```sh
 cargo test -p mahbot-peers-harness --test summary -- --ignored
@@ -664,8 +770,11 @@ rather than its own copy. No runtime feature is enabled on `quinn` in the librar
 the beacon library: the library is handed a runtime and a socket by its caller, so it adds no
 executor, socket or timer driver to a consumer's graph. Only the beacon server's binary enables
 `quinn/runtime-tokio`. (`quinn` still depends on `tokio` for synchronization; what is absent is
-the runtime.) Three dependencies are the private files': `tempfile`, `libc` on unix and
-`windows-sys` on Windows, and the identity's scheme, the digests that name a machine and the
+the runtime.) Four dependencies are the private files': `tempfile`, `zeroize`, `libc` on unix and
+`windows-sys` on Windows. `zeroize` wipes this crate's own copies of key material — the
+identity's seed, the key file's read and encode buffers and the PKCS-8 copy handed to the TLS
+provider — and is already in the graph through `rustls-pki-types`, so it names a version that is
+there rather than adding a crate. The identity's scheme, the digests that name a machine and the
 randomness a key, a nonce and a message id come from are all `aws-lc-rs`, so one C crypto library
 is in a consumer's graph. The tunnel adds no dependency: it is the same `quinn` endpoint running
 over a stream the beacon paired, on the same `quinn`/`rustls` line.

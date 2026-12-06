@@ -118,6 +118,12 @@ impl Collected {
         self.lock().clone()
     }
 
+    /// Everything delivered so far, leaving the sink empty: a case that looks at it twice.
+    #[must_use]
+    pub fn take(&self) -> Vec<Delivery> {
+        std::mem::take(&mut *self.lock())
+    }
+
     /// How many messages have been delivered.
     #[must_use]
     pub fn len(&self) -> usize {

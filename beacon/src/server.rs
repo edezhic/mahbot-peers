@@ -19,21 +19,39 @@
 //!
 //! A tunnel is one stream of each machine, paired, with the beacon copying bytes
 //! between them: the pair's own encrypted QUIC connection, which the beacon cannot
-//! read. What bounds it is [`TUNNEL_RATE`] per direction and [`TUNNEL_QUOTA`] per
+//! read. What bounds it is [`TUNNEL_RATE`] per direction, [`TUNNEL_QUOTA`] per
 //! direction — a rate so one pair cannot take the beacon's link, and a quota larger
 //! than the largest transfer the peer layer allows, so no transfer is refused for
-//! being large. A tunnel that stops moving bytes is not the beacon's problem: the
-//! pair's own transfer layer abandons it under its stall rule. The cap on carried
-//! tunnels is [`crate::core::MAX_TUNNELS`], on waiting requests in all
-//! [`crate::core::MAX_PENDING_TUNNELS`] and per asking machine
-//! [`crate::core::MAX_PENDING_PER_CALLER`]; a request waits at most
+//! being large — and [`TUNNEL_HOLD`], the time a place is held without the tunnel
+//! carrying bytes. A carried place is free again in exactly three ways: either
+//! machine's connection to the beacon ends, a direction passes [`TUNNEL_QUOTA`], or
+//! the tunnel carries nothing for [`TUNNEL_HOLD`]. The last is what makes a place
+//! cost something. It used to cost nothing: the pair's keep-alives — a few hundred
+//! bytes every ten seconds — travel through the tunnel as real bytes, so a quiet pair
+//! kept its place for as long as it kept its connection, at no charge to itself and at
+//! the cost of the place to everyone else. Every [`TUNNEL_CREDIT_BYTES`] a tunnel
+//! actually carries now extends its hold by another [`TUNNEL_HOLD`], so a pair that is
+//! moving bytes keeps its place and a pair that is not spends it; the keep-alives alone
+//! never reach the credit, which is the point.
+//!
+//! A transfer that is stalled is never charged away underneath itself: the hold outlasts the peer
+//! layer's own stall bound, as the assertion below pins. A slow transfer is not so protected —
+//! [`TUNNEL_CREDIT_BYTES`] states which ones spend their place — and when one does, its connection
+//! drops, its recovery dials again, and it resumes from the offset the receiving machine states, so
+//! what it loses is time and not bytes.
+//!
+//! The cap on carried tunnels is [`crate::core::MAX_TUNNELS`], on waiting requests in
+//! all [`crate::core::MAX_PENDING_TUNNELS`] and per asking identity
+//! [`crate::core::MAX_PENDING_PER_CALLER`], and on the carried places one identity may be
+//! a side of [`crate::core::MAX_CARRIED_PER_CALLER`]; a request waits at most
 //! [`crate::core::TUNNEL_CONSENT`] for its peer, and ends sooner when the machine that asked has
-//! gone. A carried tunnel keeps its place for as long as the pair's own connection lives — the
-//! pair's keep-alives keep it moving, so it is never idle in the transport's sense — which makes
-//! the cap a cap on pairs carried at once and not on requests served. The two tunnel caps sit
-//! inside [`DEFAULT_MAX_CONNECTIONS`]: a waiting request is one machine's connection and a carried
-//! tunnel is two, so both caps at once come to 768 connections — 512 requests and 128 pairs — which
-//! the beacon's 1024 serves, leaving room for the machines that are only registered.
+//! gone. A carried tunnel keeps its place while the pair's connection lives, while it carries
+//! less than its quota and while it keeps carrying bytes — so the cap is a cap on pairs carried
+//! at once, and a place is not held for ever by a pair that has stopped using it. The two tunnel
+//! caps sit inside [`DEFAULT_MAX_CONNECTIONS`]: a waiting request is one machine's connection and
+//! a carried tunnel is two, so both caps at once come to 768 connections — 512 requests and 128
+//! pairs — which the beacon's 1024 serves, leaving room for the machines that are only
+//! registered.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -46,8 +64,8 @@ use mahbot_peers::identity::{PeerId, PublicKey};
 use mahbot_peers::internals::beacon::timeout;
 use mahbot_peers::internals::beacon::wire;
 use mahbot_peers::internals::beacon::{
-    BeaconError, Frame, Refusal, Request, Response, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE,
-    TUNNEL_STREAM_WINDOW, sleep,
+    BeaconError, Frame, Refusal, Request, Response, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE,
+    TUNNEL_PEER_GONE_CODE, TUNNEL_STREAM_WINDOW, sleep,
 };
 use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 use rustls::pki_types::CertificateDer;
@@ -111,6 +129,46 @@ const _: () = assert!(
 /// The most a tunnel may send at once after a quiet spell: one second of [`TUNNEL_RATE`]. The
 /// pacing is a token bucket, so an idle tunnel cannot bank credit and then spend it.
 const TUNNEL_BURST: Duration = Duration::from_secs(1);
+
+/// How long a carried place is held without the tunnel carrying bytes.
+///
+/// A place used to be free to hold: it lived as long as the pair's connection, and the pair's
+/// keep-alives — a few hundred bytes every ten seconds — travel through the tunnel as real
+/// bytes, so a quiet pair held a place for ever at no cost to itself and at the cost of the place
+/// to every pair that needed the fallback. The hold is what a place costs in time: a tunnel that
+/// carries nothing for it is reset and its place goes back.
+pub const TUNNEL_HOLD: Duration = Duration::from_secs(300);
+
+/// How many bytes a tunnel must carry to earn another [`TUNNEL_HOLD`]: every whole chunk
+/// actually carried extends the hold, counted from the bytes that earned it.
+///
+/// It is what separates a pair that is using its place from one that is only keeping it:
+/// keep-alives alone are a few hundred bytes every ten seconds and never reach a chunk. The stall
+/// bound the peer layer holds a transfer to is a bound on no progress at all, not on a chunk per
+/// hold, so a transfer moving less than one chunk per [`TUNNEL_HOLD`] — below about 218 bytes a
+/// second — does spend its place and is dialled again; it resumes from the offset the receiving
+/// machine states, so it loses time and no bytes.
+pub const TUNNEL_CREDIT_BYTES: u64 = mahbot_peers::internals::peer::TRANSFER_CHUNK as u64;
+
+// One hold's credit is no more than the progress one stall bound allows, and the hold outlasts that
+// bound: a transfer that moves a chunk within every stall bound earns the next hold before this one
+// runs out, and one that stalls for the whole of its bound is never charged away at all. A transfer
+// slower than that does spend its place; TUNNEL_CREDIT_BYTES states which ones do.
+const _: () = assert!(
+    TUNNEL_HOLD.as_secs() > mahbot_peers::internals::peer::TRANSFER_STALL.as_secs()
+        && TUNNEL_CREDIT_BYTES * mahbot_peers::internals::peer::TRANSFER_STALL.as_secs()
+            <= (mahbot_peers::internals::peer::TRANSFER_CHUNK as u64) * TUNNEL_HOLD.as_secs(),
+    "a tunnel's hold is shorter than the peer layer's stall bound, or one hold's credit is more \
+     than the progress one stall bound allows"
+);
+
+// The same rule for one action: a request waits at most its budget for an outcome, and a request
+// is a few frames rather than a stream of bytes, so the hold must outlast the whole budget or an
+// action that is merely slow would be cut off by the beacon rather than by its own bound.
+const _: () = assert!(
+    TUNNEL_HOLD.as_secs() > mahbot_peers::internals::peer::ACTION_BUDGET.as_secs(),
+    "a tunnel's hold is shorter than one action's budget: a slow action would lose its place"
+);
 
 /// The beacon, bound to one endpoint, one runtime and one clock.
 pub struct BeaconServer {
@@ -442,8 +500,9 @@ async fn wait(
 /// caller wrote and `theirs.0` is where the peer reads it, and the other direction is
 /// the same pair the other way round. `carried` is the registry's own record of the two
 /// connections, handed back to it when the tunnel ends. Both answers are written before a byte is
-/// copied, and both directions are paced and bounded by [`TUNNEL_RATE`] and [`TUNNEL_QUOTA`]. The
-/// beacon reads nothing it copies: the bytes are the pair's own encrypted connection.
+/// copied, and both directions are paced and bounded by [`TUNNEL_RATE`] and [`TUNNEL_QUOTA`] and
+/// charged against the one [`Hold`] they share. The beacon reads nothing it copies: the bytes are
+/// the pair's own encrypted connection.
 async fn tunnel(
     shared: &Arc<Shared>,
     key: (PeerId, PeerId),
@@ -473,12 +532,15 @@ async fn tunnel(
         lock(&shared.registry).tunnel_ended(key, carried);
         return;
     }
-    // Both directions run in this task, so the pair's slot is freed only when neither is
-    // moving bytes any more: a fresh tunnel for the same pair cannot overlap the old one's
-    // last direction.
+    // Both directions run in this task, so the pair's slot is freed only when both have ended —
+    // by their machines, by the quota, or by the hold running out — and a fresh tunnel for the
+    // same pair cannot overlap the old one's last direction.
     let now = shared.runtime.now();
     let rate = shared.tunnel_rate.load(Ordering::Relaxed);
     let quota = shared.tunnel_quota.load(Ordering::Relaxed);
+    // One hold for both directions: the place belongs to the pair, not to a direction, so a byte
+    // carried either way pays for it.
+    let hold = Mutex::new(Hold::new(now));
     both(
         copy(
             Arc::clone(&shared.runtime),
@@ -486,6 +548,7 @@ async fn tunnel(
             mine_send,
             Budget::new(now, quota, rate),
             rate,
+            &hold,
         ),
         copy(
             Arc::clone(&shared.runtime),
@@ -493,6 +556,7 @@ async fn tunnel(
             their_send,
             Budget::new(now, quota, rate),
             rate,
+            &hold,
         ),
     )
     .await;
@@ -504,7 +568,9 @@ async fn tunnel(
 /// A direction that hits the beacon's byte limit resets the stream with the limit's code and
 /// stops the writer's stream with it, which is how each end learns the limit rather than a
 /// dead link; a direction whose machine goes away says so with [`TUNNEL_PEER_GONE_CODE`], so the
-/// side that survives does not name the beacon for an end the pair caused. Nothing else is said:
+/// side that survives does not name the beacon for an end the pair caused; and a tunnel whose
+/// hold ran out resets both streams with [`TUNNEL_EXPIRED_CODE`], so the pair learns that its
+/// place is gone rather than waiting for bytes that will not come. Nothing else is said:
 /// the beacon writes no bytes of its own inside a tunnel, and the connection is left to close
 /// when the pair's own does.
 async fn both(first: impl Future<Output = ()>, second: impl Future<Output = ()>) {
@@ -561,37 +627,103 @@ impl Budget {
     }
 }
 
-/// Copy one direction, pacing it and stopping at the quota.
+/// What one carried place has left before the beacon charges it away, for both directions.
+///
+/// The deadline is the injected runtime's instant, never a clock read here, so a test moves the
+/// hold by moving time. Bytes are what pay for it: every [`TUNNEL_CREDIT_BYTES`] the tunnel
+/// actually carries moves the deadline a whole [`TUNNEL_HOLD`] further on, so the holds a pair has
+/// are the ones its bytes earned, and a tunnel that carries nothing earns none.
+struct Hold {
+    /// The instant the place is charged away unless the tunnel carries more bytes.
+    deadline: std::time::Instant,
+    /// Bytes carried since the last whole [`TUNNEL_CREDIT_BYTES`] was earned.
+    carried: u64,
+}
+
+impl Hold {
+    fn new(now: std::time::Instant) -> Self {
+        Self {
+            deadline: now + TUNNEL_HOLD,
+            carried: 0,
+        }
+    }
+
+    /// How long the place is still held, measured from `now`.
+    fn remaining(&self, now: std::time::Instant) -> Duration {
+        self.deadline.saturating_duration_since(now)
+    }
+
+    /// Charge `bytes` the tunnel carried, extending the hold by one [`TUNNEL_HOLD`] for each whole
+    /// [`TUNNEL_CREDIT_BYTES`] they complete.
+    fn charge(&mut self, now: std::time::Instant, bytes: u64) {
+        self.carried = self.carried.saturating_add(bytes);
+        while self.carried >= TUNNEL_CREDIT_BYTES {
+            self.carried -= TUNNEL_CREDIT_BYTES;
+            self.deadline = self.deadline.max(now) + TUNNEL_HOLD;
+        }
+    }
+}
+
+/// Copy one direction, pacing it, stopping at the quota and charged against the pair's hold.
 ///
 /// The pacing is a token bucket refilled by [`TUNNEL_RATE`], so a tunnel's average is the rate
 /// and a burst of one second is the most it may send at once: an idle tunnel cannot bank an
-/// hour of credit and then spend it.
+/// hour of credit and then spend it. Each read waits at most what the hold has left, and a wait
+/// that ends is read against the hold again before the place is charged away — the other
+/// direction may have paid for it in the meantime — so a tunnel that carries nothing for a whole
+/// hold is reset with [`TUNNEL_EXPIRED_CODE`] rather than sitting on its place.
 async fn copy(
     runtime: Arc<dyn Runtime>,
     mut from: RecvStream,
     mut to: SendStream,
     mut budget: Budget,
     rate: u64,
+    hold: &Mutex<Hold>,
 ) {
     let rate = rate.max(1);
     let mut buffer = vec![0u8; 16 * 1024];
     loop {
-        let read = match from.read(&mut buffer).await {
-            Ok(Some(read)) => read,
+        let left = lock(hold).remaining(runtime.now());
+        // A read that is ready in the instant the hold runs out would copy its bytes and keep the
+        // place alive on a trickle that never earns a hold, so a hold with nothing left is charged
+        // before the read: no hold, no bytes.
+        let read = if left.is_zero() {
+            None
+        } else {
+            timeout(&*runtime, left, from.read(&mut buffer)).await
+        };
+        let read = match read {
+            Some(Ok(Some(read))) => read,
             // The machine at this end finished writing: the far side reads the end of the bytes
             // and nothing else.
-            Ok(None) => {
+            Some(Ok(None)) => {
                 let _ = to.finish();
                 return;
             }
             // It went away instead. The other direction's stream says so with its own code, so
             // the side that survives does not read this as the beacon going away.
-            Err(_) => {
+            Some(Err(_)) => {
                 let _ = to.reset(quinn::VarInt::from_u32(TUNNEL_PEER_GONE_CODE));
+                return;
+            }
+            // The wait ended with no bytes, and the hold may have run out. The other direction can
+            // have paid for another hold while this one waited — a transfer that only sends
+            // extends the place from the side that is moving — so the hold is read again before
+            // the place is charged away.
+            None => {
+                if !lock(hold).remaining(runtime.now()).is_zero() {
+                    continue;
+                }
+                // Nothing was carried for the whole hold, so the beacon stops carrying the pair
+                // and both streams say which end this is: the pair knows its place is gone rather
+                // than waiting for bytes that will not come.
+                let _ = to.reset(quinn::VarInt::from_u32(TUNNEL_EXPIRED_CODE));
+                let _ = from.stop(quinn::VarInt::from_u32(TUNNEL_EXPIRED_CODE));
                 return;
             }
         };
         let read = u64::try_from(read).unwrap_or(u64::MAX);
+        lock(hold).charge(runtime.now(), read);
         if read > budget.remaining {
             // The quota is spent: reset both ends so neither side waits for bytes
             // that will not come, and let the peer name the limit.

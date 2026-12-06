@@ -284,7 +284,7 @@ impl Root {
             audit,
             floor,
             moment,
-            deliveries,
+            Some(deliveries),
             runtime,
         )
         .map_err(|error| error.to_string())
@@ -541,6 +541,12 @@ impl Root {
     /// than the cap's refusal.
     pub(crate) fn replace_audit_with_a_directory(&self) -> io::Result<()> {
         self.replace_with_a_directory(&self.audit_name()?)
+    }
+
+    /// Remove the audit log, as a person deleting the file under a running machine does.
+    pub(crate) fn remove_audit(&self) -> io::Result<()> {
+        self.ensure_alive()?;
+        fs::remove_file(self.resolve(&self.audit_name()?)?)
     }
 
     /// Put the audit log back after [`Self::replace_audit_with_a_directory`].

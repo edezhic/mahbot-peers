@@ -85,14 +85,17 @@
 //! is the one write on the caller's thread: [`Views::stop`] is a product's synchronous call, and
 //! the entry it appends blocks that caller until it lands.
 //!
-//! # The right, and "not served"
+//! # The right
 //!
 //! The right is [`Capability::SEE_SCREEN`](crate::peer::Capability::SEE_SCREEN), which states
-//! what it covers and that this build serves watching only. This layer adds one answer of its
-//! own: once the right and the floor have allowed the view, a machine with no capture supply
-//! answers [`ViewRefusal::NotServed`] instead of serving it. The capability comes from the
-//! rights decision and never from a request, which is what the
-//! `screen.capability_from_the_layer` invariant keeps true.
+//! what it covers and that this build serves watching only. A machine with no capture supply
+//! cannot serve it: the rights decision refuses the grant, and refuses a row granted earlier at use
+//! with [`Refusal::NotSupplied`](crate::peer::Refusal::NotSupplied), which is the recorded refusal
+//! the viewer reads as [`ViewRefusal::Refused`] at the floor step. The layer reads the same
+//! capture field the decision does, so a machine that never had one is refused there and the
+//! answer a viewer sees is the decision's. The capability comes from the rights decision and
+//! never from a request, which is what the `screen.capability_from_the_layer` invariant keeps
+//! true.
 //!
 //! # What it is not
 //!
@@ -124,7 +127,7 @@ use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordStore, Timestamp};
 use crate::peer::refusal::Step;
-use crate::peer::rights::{Admission, Floor, Recheck, Rights, RightsError};
+use crate::peer::rights::{Admission, Floor, Recheck, Rights, RightsError, Supplies};
 use crate::peer::stream;
 use crate::peer::window::Windows;
 
@@ -541,14 +544,11 @@ pub enum ViewRefusal {
     NotConnected,
     /// This machine was built with nowhere to put a frame.
     NoSink,
-    /// The watched machine's rights refused, at this step: who you are, the right, or the
-    /// machine's own floor.
+    /// The watched machine's rights refused, at this step: who you are, the right, or the floor.
     Refused {
         /// The step that refused.
         step: Step,
     },
-    /// The watched machine has no capture supply.
-    NotServed,
     /// The watched machine has no screen to capture.
     NoScreen,
     /// The watched machine's screen is locked.
@@ -589,7 +589,6 @@ impl fmt::Display for ViewRefusal {
             Self::NotConnected => f.write_str("the pair has no live connection"),
             Self::NoSink => f.write_str("this machine has nowhere to put a frame"),
             Self::Refused { step } => write!(f, "the watched machine refused at {step}"),
-            Self::NotServed => f.write_str("the watched machine cannot show its screen"),
             Self::NoScreen => f.write_str("the watched machine has no screen"),
             Self::Locked => f.write_str("the watched machine's screen is locked"),
             Self::NotPermitted => f.write_str("the watched machine may not capture"),
@@ -970,10 +969,12 @@ impl Views {
     ///
     /// The records and the log must be built from the **same** storage root, and the floor and the
     /// moment must be the ones every other layer was given: a floor that differs would allow a
-    /// view and refuse a file in one place and not the other. The capture supply is the watched
-    /// machine's; `None` is a machine that cannot show its screen, which answers
-    /// [`ViewRefusal::NotServed`] once the right and the floor have allowed the view. The frame
-    /// sink and the watcher are the viewer's and the watched machine's product surfaces.
+    /// view and refuse a file in one place and not the other. `capture` is the watched machine's
+    /// supply, and `None` there is a machine that cannot serve "see the screen" — the rights
+    /// decision refuses the grant, and refuses a row granted earlier at use with
+    /// [`Refusal::NotSupplied`](crate::peer::Refusal::NotSupplied), which is the recorded refusal
+    /// the viewer reads as [`ViewRefusal::Refused`] at the floor step. The frame sink and the
+    /// watcher are the viewer's and the watched machine's product surfaces.
     #[must_use]
     #[expect(
         clippy::too_many_arguments,
@@ -990,7 +991,17 @@ impl Views {
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         Self {
-            rights: Rights::new(records, audit),
+            // The capture this layer was handed is what serves "see the screen": a machine without
+            // one is refused the grant. The machine's own `Rights` is built from the same field,
+            // so the grant and the use agree.
+            rights: Rights::new(
+                records,
+                audit,
+                Supplies {
+                    see_screen: capture.is_some(),
+                    ..Supplies::NONE
+                },
+            ),
             floor,
             moment,
             capture,
@@ -1205,7 +1216,6 @@ impl Views {
                 recv,
             ),
             Answer::Refused { step } => return Err(ViewRefusal::Refused { step }),
-            Answer::NotServed => return Err(ViewRefusal::NotServed),
             Answer::NoScreen => return Err(ViewRefusal::NoScreen),
             Answer::Locked => return Err(ViewRefusal::Locked),
             Answer::NotPermitted => return Err(ViewRefusal::NotPermitted),
@@ -1396,9 +1406,12 @@ impl Views {
                 }));
             }
         };
-        let Some(capture) = self.capture.clone() else {
-            return Ok(Claimed::refused(Answer::NotServed));
-        };
+        // The decision refuses a capability this machine cannot serve, and the supply it reads is
+        // this same field, so an allowed admission is a machine with a capture.
+        let capture = self
+            .capture
+            .clone()
+            .expect("a view is allowed only when this machine has a capture");
         // The pre-flight never prompts. A supply that panics in it has no answer to give — the
         // machine may well have a screen — so the refusal names the failure and not a screen the
         // watched machine never said it lacked: a product's panic must not take the pair's runner

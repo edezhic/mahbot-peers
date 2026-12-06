@@ -1096,7 +1096,8 @@ impl Connections {
     ///
     /// # Errors
     ///
-    /// [`TransportError::IdleTimeoutTooShort`] when `transport`'s idle timeout is not
+    /// The same checks `Transport::validate` makes, which `Machine::open` runs before it writes
+    /// anything: [`TransportError::IdleTimeoutTooShort`] when `transport`'s idle timeout is not
     /// longer than [`KEEPER_SETTLE`] — the module's *A quiet pair* note says why — and
     /// [`TransportError::KeepAliveNotBelowIdle`] when its keep-alive is not shorter than
     /// its idle timeout, so it could never fire. Each check reads this machine's transport
@@ -1111,19 +1112,7 @@ impl Connections {
         runtime: Arc<dyn Runtime>,
         transport: &Transport,
     ) -> Result<Self, TransportError> {
-        if transport.idle_timeout <= KEEPER_SETTLE {
-            return Err(TransportError::IdleTimeoutTooShort {
-                idle_timeout: transport.idle_timeout,
-            });
-        }
-        if let Some(keep_alive) = transport.keep_alive
-            && keep_alive >= transport.idle_timeout
-        {
-            return Err(TransportError::KeepAliveNotBelowIdle {
-                keep_alive,
-                idle_timeout: transport.idle_timeout,
-            });
-        }
+        transport.validate()?;
         Ok(Self {
             me: me.fingerprint(),
             identity: me.clone(),

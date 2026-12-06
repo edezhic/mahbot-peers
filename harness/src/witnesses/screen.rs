@@ -17,7 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::internals::peer::TRUST_POLL;
-use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
+use mahbot_peers::internals::peer::audit::MAX_FILE_BYTES;
 use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, ActionKind, Authority, Available, Binding, Capability,
     Capture, Captured, Deliveries, Direction, Frames, Instance, Label, MAX_FRAME_BYTES,
@@ -41,7 +41,9 @@ use crate::sim::{Sim, within};
 use crate::transfers::{Generated, Store};
 
 use super::connection::Managed;
-use super::rights::{fill_log, person};
+use super::rights::{
+    AUDIT_HEADER, LEAST_PART, SMALL_LOG_BYTES, empty_log, fill_log, person, small_log,
+};
 use super::support::{binding, field, io_error, wait_live};
 
 /// How long a case waits for the fact it expects, in virtual time: a view's own pace is seconds,
@@ -676,17 +678,19 @@ pub(crate) fn a_machine_with_no_screen_leaves_no_entry() -> Result<(), String> {
 // The refusals a start answers
 // ---------------------------------------------------------------------------
 
-/// A machine with the right and no capture supply answers that it cannot show its screen — its
-/// own answer, not a rights refusal — and leaves no allowed view.
-pub(crate) fn a_machine_with_no_capture_answers_not_served() -> Result<(), String> {
+/// A machine that never had a capture is refused by its own rights decision: the recorded
+/// `not supplied` reaches the viewer as a refusal at the floor step, and nothing of the screen is
+/// recorded.
+pub(crate) fn a_machine_with_no_capture_is_refused_at_the_floor() -> Result<(), String> {
     block_on(async {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), Supplies::default()).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
         let refusal = start_view(&duo, ASK).await?.err();
-        if refusal != Some(ViewRefusal::NotServed) {
+        if refusal != Some(ViewRefusal::Refused { step: Step::Floor }) {
             return Err(format!(
-                "a machine with no capture supply was answered {refusal:?}, not that it is not served"
+                "a machine with no capture supply was answered {refusal:?}, not a refusal at the \
+                 floor"
             ));
         }
         let acts = duo.entries(duo.right())?;
@@ -2323,18 +2327,21 @@ pub(crate) fn a_restart_leaves_no_view_running() -> Result<(), String> {
 // The answers a start cannot get
 // ---------------------------------------------------------------------------
 
-/// With the peer-driven part of the watched machine's log full, the entry an allowed view writes
-/// cannot be made: the start answers `Unauthorised`, no frame is captured and no `ScreenAllowed`
-/// entry is written.
+/// With the watched machine's log unwritable, the entry an allowed view writes cannot be made:
+/// the start answers `Unauthorised`, no frame is captured and no `ScreenAllowed` entry is
+/// written; with the log back, the same start runs a view.
 pub(crate) fn a_view_whose_entry_cannot_be_written_is_refused() -> Result<(), String> {
     block_on(async {
         let reel = showing();
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        // The bytes a peer may fill are full to the room a person keeps, so the act that would
-        // authorise the view has nowhere to land.
-        fill_log(duo.right(), MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES)?;
+        // The log's path is a directory, so the act that would authorise the view cannot be
+        // written at all.
+        duo.right()
+            .storage()
+            .replace_audit_with_a_directory()
+            .map_err(io_error)?;
         let refusal = start_view(&duo, ASK).await?.err();
         if refusal != Some(ViewRefusal::Unauthorised) {
             return Err(format!(
@@ -2348,13 +2355,34 @@ pub(crate) fn a_view_whose_entry_cannot_be_written_is_refused() -> Result<(), St
                 reel.captures()
             ));
         }
-        let acts = duo.entries(duo.right())?;
-        if let Some(act) = acts
-            .iter()
-            .find(|act| matches!(act, Act::ScreenAllowed { .. }))
-        {
-            return Err(format!("a view that could not be authorised wrote {act:?}"));
+        // The log is a directory while the refusal is answered, so what it would have held is
+        // read once it is back: an entry the refused start wrote would be there beside the one
+        // the authorised start writes.
+        duo.right()
+            .storage()
+            .restore_audit(&empty_log())
+            .map_err(io_error)?;
+        let view = start_view(&duo, ASK)
+            .await?
+            .map_err(|refusal| format!("the start with the log back was refused: {refusal}"))?;
+        until(
+            duo.sim(),
+            "the watched machine never showed the view the log was restored for",
+            || duo.right_runner().machine.views().running().len() == 1,
+        )
+        .await?;
+        let allowed = duo
+            .entries(duo.right())?
+            .into_iter()
+            .filter(|act| matches!(act, Act::ScreenAllowed { .. }))
+            .count();
+        if allowed != 1 {
+            return Err(format!(
+                "the log holds {allowed} allowed views after one start it could not record and \
+                 one it could"
+            ));
         }
+        drop(view);
         Ok(())
     })
 }
@@ -2981,15 +3009,16 @@ pub(crate) fn the_watched_persons_stop_ends_the_view() -> Result<(), String> {
     })
 }
 
-/// A person's stop is written even when the part of the log a peer may fill is full: the entry
-/// lands in the room kept for a person, the view ends as `StoppedByWatch`, and the file stays
-/// under its cap.
+/// A person's stop is written whatever the peer-driven part of the log holds: the entry lands in
+/// the person's own part, the view ends as `StoppedByWatch`, and neither part gives anything away.
 pub(crate) fn a_stop_is_recorded_when_the_log_is_full() -> Result<(), String> {
     block_on(async {
         let reel = showing();
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
+        // A log whose parts are small enough to fill here rather than with sixteen mebibytes.
+        small_log(duo.right())?;
         let view = start_view(&duo, ASK)
             .await?
             .map_err(|refusal| format!("the view was refused: {refusal}"))?;
@@ -2999,10 +3028,21 @@ pub(crate) fn a_stop_is_recorded_when_the_log_is_full() -> Result<(), String> {
             || duo.right_runner().machine.views().running().len() == 1,
         )
         .await?;
-        // The bytes a peer may fill are full to the room a person keeps, so the stop's entry has
-        // nowhere to land but that room.
-        fill_log(duo.right(), MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES)?;
+        // The view's own entry is the last one, and it is peer-driven: the fill repeats it until
+        // that part has no room left.
+        fill_log(duo.right(), SMALL_LOG_BYTES)?;
+        let held = duo
+            .right()
+            .audit()?
+            .removed()
+            .map_err(|error| error.to_string())?;
         let before = duo.right().storage().read_audit().map_err(io_error)?.len() as u64;
+        if before <= AUDIT_HEADER as u64 + LEAST_PART {
+            return Err(format!(
+                "the fill left {before} bytes, less than the header and the part a peer may \
+                 fill, so nothing was proved"
+            ));
+        }
         if !duo
             .right_runner()
             .machine
@@ -3022,7 +3062,7 @@ pub(crate) fn a_stop_is_recorded_when_the_log_is_full() -> Result<(), String> {
         };
         if view.state() != ended {
             return Err(format!(
-                "a stop with the peer's room full ended the view as {:?}, not {ended:?}",
+                "a stop with the peer's part full ended the view as {:?}, not {ended:?}",
                 view.state()
             ));
         }
@@ -3033,24 +3073,25 @@ pub(crate) fn a_stop_is_recorded_when_the_log_is_full() -> Result<(), String> {
             .count();
         if stops != 1 {
             return Err(format!(
-                "a stop with the peer's room full was recorded {stops} times, not once"
+                "a stop with the peer's part full was recorded {stops} times, not once"
             ));
         }
-        let after = duo.right().storage().read_audit().map_err(io_error)?.len() as u64;
-        if after > MAX_FILE_BYTES {
-            return Err("the person's stop took the log past its cap".to_owned());
-        }
-        // The premise, measured rather than assumed: the room left below the reserve was smaller
-        // than the entry the stop wrote, so an entry that size could not have landed there at all.
-        // A field added to either act, or a shorter person's name, breaks this line rather than
-        // leaving the case proving nothing.
-        let room = (MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES).saturating_sub(before);
-        let written = after.saturating_sub(before);
-        if room >= written {
+        let after = duo
+            .right()
+            .audit()?
+            .removed()
+            .map_err(|error| error.to_string())?;
+        if after != held {
             return Err(format!(
-                "the filled log left {room} bytes below the reserve and the stop's entry is \
-                 {written}, so a peer-driven entry would have fitted: nothing was proved"
+                "the stop made the log give up entries: {held:?} before it, {after:?} after"
             ));
+        }
+        let size = duo.right().storage().read_audit().map_err(io_error)?.len() as u64;
+        if size <= before {
+            return Err("the stop wrote no entry of its own".to_owned());
+        }
+        if size > MAX_FILE_BYTES {
+            return Err("the person's stop took the log past its cap".to_owned());
         }
         Ok(())
     })

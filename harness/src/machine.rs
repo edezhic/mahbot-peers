@@ -223,7 +223,10 @@ impl Machine {
 
     /// This machine's rights: its records and its audit log.
     ///
-    /// The decision and the record of it therefore come from one root.
+    /// The decision and the record of it therefore come from one root. It serves every
+    /// capability: this handle names no surface of its own, and a case that witnesses a machine
+    /// missing one builds that layer through the constructor below, which threads what the case
+    /// gave it.
     ///
     /// # Errors
     ///
@@ -591,6 +594,15 @@ impl<'a> Storage<'a> {
     /// The filesystem's refusal.
     pub fn restore_audit(&self, bytes: &[u8]) -> io::Result<()> {
         self.root.restore_audit(bytes)
+    }
+
+    /// Remove the audit log, as a person deleting the file under a running machine does.
+    ///
+    /// # Errors
+    ///
+    /// The filesystem's refusal.
+    pub fn remove_audit(&self) -> io::Result<()> {
+        self.root.remove_audit()
     }
 
     /// Give `peer`'s record a mode, as an installation whose root was never hardened

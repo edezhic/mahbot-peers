@@ -6,9 +6,10 @@
 //! Everything the peer layer records exists to answer `Rights::decide`, in the
 //! plan's order and no other: authenticate, right, the floor. The answer
 //! names either the right that allowed it or the step and the reason that refused,
-//! and a reason is one of six: not authenticated, the machine is not trusted, no
-//! right for this pair, the right was withdrawn, the right ended, or the floor
-//! refused it. Each refusal belongs to exactly one step, so none can be
+//! and a reason is one of these: not authenticated, the machine is not trusted, no
+//! right for this pair, the right was withdrawn, the right ended, the machine has no
+//! supply for it, or the floor refused it — and [`Refusal::FloorBroken`] when the floor
+//! panicked while it was asked. Each refusal belongs to exactly one step, so none can be
 //! reported as another's; [`Refusal::step`] is the one place that mapping lives.
 //!
 //! Nothing executes here. The decision is an answer; whatever asked the question acts
@@ -27,17 +28,37 @@
 //! ended, and it renews nothing; a right a person withdrew or one that ended stays
 //! on file, and its presence is what stops the default acting again. The default is
 //! not reachable through [`Rights::grant`]: its two moments are
-//! `Rights::on_acquaintance` (and [`Rights::bind`]) and [`Rights::restore_trust`].
+//! `Rights::on_acquaintance` (and [`Rights::bind`]) and [`Rights::restore_trust`]. A machine
+//! given nowhere to put a message issues no default at all, and does not mark its one act
+//! spent: a machine restarted with a delivery sink still grants "write to me". A right says what the
+//! peer may do here and never what this machine may do: the sender's question is `Rights::writing`,
+//! and it reads no row.
+//!
+//! # What this machine can serve
+//!
+//! A capability is granted, and exercised, only when this machine was given somewhere to carry it
+//! out: a delivery sink for "write to me", a file sink for "put files on me", a capture for "see
+//! the screen" (`Supplies`). The crate reads its own configuration for that — the three supplies
+//! the product handed [`Machine::open`](crate::peer::Machine::open) — and nothing else: it is this
+//! machine's fact about itself and not a claim about the peer, and a peer's claim still grants
+//! nothing. A grant this machine cannot serve is refused before anything is written
+//! ([`RightsError::NotSupplied`]), and a right granted earlier — on a machine that had the supply
+//! then — is refused at use with [`Refusal::NotSupplied`], recorded like every other refusal.
 //!
 //! # The floor
 //!
-//! The floor is this machine's standing say over what it will allow at all. It is
-//! applied after a right exists and can only refuse what the right already gives,
-//! never add. A refusal at the floor is not a withdrawal: the right stays on file
-//! and simply does not reach past the floor, and both facts are written down.
+//! The floor is this machine's standing say over what it will allow at all. It is asked once the
+//! question's right is on file and live, and can only refuse what the right already gives, never
+//! add; a capability this machine cannot serve is answered at the floor's step before any row is
+//! looked at ([`Refusal::NotSupplied`]). A refusal at the floor is not a withdrawal: the right
+//! stays on file and simply does not reach past the floor, and both facts are written down.
 //!
-//! The floor asked is the caller's policy wrapped with the refusals this machine's own
-//! configuration makes.
+//! The floor is asked with no act lock held, so a floor that blocks delays only its own caller
+//! rather than every peer's decision, and a floor that panics is answered as
+//! [`Refusal::FloorBroken`] — a refusal no person can help — instead of poisoning the lock every
+//! later decision needs. A change to the right that lands while the floor is being asked wins
+//! over the floor's answer: the record is read again before the answer is used, and a withdrawal,
+//! an ending or a rebind is the answer.
 //!
 //! # A fresh answer, never a stale one
 //!
@@ -55,15 +76,15 @@
 //! taken before the entry, so an act that cannot have it is refused before anything is
 //! written: `Busy` is answered only by a writer that holds the records longer than a publish
 //! takes, and a records directory that has gone away is a fault of the moment, retried rather
-//! than recorded. A log with no room left for a person's act refuses the act before it lands.
-//! The entries a peer causes by asking can be caused again and again, so the log keeps room
-//! below its cap for a person's acts: a peer-driven entry that finds no room there is
-//! answered without one — a refusal changes nothing, and an ending is a fact of the clock
-//! whether or not its row records it — while a person's own acts may use the whole file, as
-//! [`crate::peer::audit`] states. A peer therefore cannot fill the log and take away the acts
-//! that stop it.
+//! than recorded. A log that cannot take a person's act refuses the act before it lands.
+//! The entries a peer causes by asking can be caused again and again, so the log keeps them in a
+//! part of its own, with a budget the person's part cannot take: a peer that floods the log
+//! pushes its own earlier entries out and never a person's, and a person's own acts have room
+//! whatever the peers do, as [`crate::peer::audit`] states. A peer therefore cannot fill the log
+//! and take away the acts that stop it.
 
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -145,10 +166,10 @@ pub(crate) use decision::{Decision, Question, Speaker};
 
 /// Whether this machine may speak to a peer now, and as which pair.
 ///
-/// The sender's side of the decision: `Rights::writing` answers it from the record alone.
-/// It is not [`Decision`], because the floor is not applied here — the floor is what this
-/// machine allows others to do, not what it may do — and because the answer names the pair
-/// a message would travel under. The message layer's own question; a product asks
+/// The sender's side of the decision: `Rights::writing` answers it from the record alone. It is not
+/// [`Decision`], because the floor is not applied here — the floor is what this machine allows
+/// others to do, not what it may do — and because the answer names the pair a message would travel
+/// under. The message layer's own question; a product asks
 /// [`crate::peer::messages::Messages::state`] instead, which is this answer for a queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Writing {
@@ -160,8 +181,6 @@ pub(crate) enum Writing {
     Unbound,
     /// The machine is not trusted: no pairing, a closed pair, or a withdrawn trust.
     Untrusted,
-    /// The record is trusted, but the pair holds no live "write to me".
-    Refused(Refusal),
 }
 
 /// Which of the rights layer's questions a refusal is answering: a listing, or anything else.
@@ -210,13 +229,13 @@ pub(crate) enum Admission {
     Refused(Refusal),
 }
 
-/// Whether the right a running view was allowed under still stands, as the screen layer's
-/// re-check answers it.
+/// Whether the right a decision was made under still stands, as a fresh read answers it.
 ///
-/// A closed set, and the screen tells the viewer which one ended the view, so the viewer's product
-/// shows it without a sentence from the far side. Every cause has its own class except
-/// [`Self::Gone`], which gathers the ones a viewer cannot tell apart: a record that no longer
-/// supports the view, however it stopped doing so.
+/// A closed set. The screen tells the viewer which one ended a view, so the viewer's product shows
+/// it without a sentence from the far side, and the rights decision answers a change that landed
+/// while the floor was being asked in the same words. Every cause has its own class except
+/// [`Self::Gone`], which gathers the ones a reader cannot tell apart: a record that no longer
+/// supports the right, however it stopped doing so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Recheck {
     /// The right still stands.
@@ -233,8 +252,8 @@ pub(crate) enum Recheck {
     },
     /// The record names another pair now: this machine is bound to another assistant.
     Rebound,
-    /// The record no longer supports the view, however it stopped doing so; `screen_standing` is
-    /// where the cases are decided.
+    /// The record no longer supports the right, however it stopped doing so; `standing` is where
+    /// the cases are decided.
     Gone,
 }
 
@@ -243,6 +262,10 @@ pub(crate) enum Recheck {
 /// The crate never decides what the host's policy says: the product supplies it, and it can only
 /// refuse what a right already gives — `None` keeps the right, `Some(reason)` refuses it in the
 /// host's own words — and a refusal is not a withdrawal.
+///
+/// The floor is asked with no lock held, so a floor that blocks delays only the caller it was
+/// asked for, and it is asked inside a catch: a floor that panics is answered as
+/// [`Refusal::FloorBroken`] and the pair's service goes on.
 pub trait Floor {
     /// `None` when the floor keeps what the right gives, the host's own words when it
     /// does not.
@@ -269,73 +292,67 @@ impl Floor for NoFloor {
     }
 }
 
-/// A machine's own floor over the caller's: the caller's policy, plus the one refusal this
-/// machine makes for a capability it was given nowhere to carry out.
+/// What this machine can carry out: one supply per capability that needs one.
 ///
-/// The product states what it supplied and never the refusal, so the crate does not read a
-/// product's configuration as a rights fact; [`crate::peer::messages::Deliveries`] says what
-/// that absence means to a peer.
-pub(crate) struct Ingress {
-    floor: Arc<dyn Floor + Send + Sync>,
-    /// The capability this machine supplied nowhere to carry out, and the refusal in its words.
-    missing: Option<(Capability, &'static str)>,
+/// Three capabilities are served by a product's supply and two are not. "Write to me" needs a
+/// delivery sink, "put files on me" a file sink and "see the screen" a capture; "work on me" is
+/// always served, because [`MachineConfig::executor`](crate::peer::MachineConfig::executor) is
+/// required and every machine runs work; and "take files from me" is always served because
+/// nothing serves it and the rule deliberately does not apply to it. A capability byte this build
+/// does not know is served too: a right for one grants nothing, so it needs no supply.
+///
+/// The crate reads its own configuration for this — the three supplies the product handed
+/// [`Machine::open`](crate::peer::Machine::open) — and nothing else. It is this machine's fact
+/// about itself, never a claim about the peer, and a peer's claim still grants nothing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Supplies {
+    /// The delivery sink: whether this machine can take a message.
+    pub(crate) write: bool,
+    /// The file sink: whether a peer's file can land here.
+    pub(crate) put_files: bool,
+    /// The capture: whether this machine can show its screen.
+    pub(crate) see_screen: bool,
 }
 
-impl Ingress {
-    /// `floor`, with "put files on me" refused unless this machine has somewhere to put a file.
-    pub(crate) fn files(floor: Arc<dyn Floor + Send + Sync>, supplied: bool) -> Self {
-        Self::new(
-            floor,
-            supplied,
-            Capability::PUT_FILES,
-            "this machine has nowhere to put a file",
-        )
-    }
+impl Supplies {
+    /// Every capability supplied: the machine a product wired every surface into.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) const ALL: Self = Self {
+        write: true,
+        put_files: true,
+        see_screen: true,
+    };
 
-    /// `floor`, with "write to me" refused unless this machine has somewhere to put a message.
-    pub(crate) fn messages(floor: Arc<dyn Floor + Send + Sync>, supplied: bool) -> Self {
-        Self::new(
-            floor,
-            supplied,
-            Capability::WRITE,
-            "this machine has nowhere to put a message",
-        )
-    }
+    /// None of the three supplies a product surface gives. A layer whose capability is served
+    /// without one — the executor is required, and "take files from me" is served by nothing —
+    /// states this, and a machine with no delivery sink, file sink or capture is the same value.
+    pub(crate) const NONE: Self = Self {
+        write: false,
+        put_files: false,
+        see_screen: false,
+    };
 
-    fn new(
-        floor: Arc<dyn Floor + Send + Sync>,
-        supplied: bool,
-        capability: Capability,
-        words: &'static str,
-    ) -> Self {
-        Self {
-            floor,
-            missing: (!supplied).then_some((capability, words)),
+    /// Whether this machine can carry `capability` out.
+    #[must_use]
+    pub(crate) const fn serves(self, capability: Capability) -> bool {
+        match capability {
+            Capability::WRITE => self.write,
+            Capability::PUT_FILES => self.put_files,
+            Capability::SEE_SCREEN => self.see_screen,
+            // `WORK` is always served, because `MachineConfig::executor` is required; `TAKE_FILES`
+            // is always served because nothing serves it and the rule deliberately does not apply
+            // to it; and a capability this build does not know grants nothing, so it needs no
+            // supply either.
+            _ => true,
         }
-    }
-}
-
-impl Floor for Ingress {
-    fn refuses(&self, pair: &Pair, capability: Capability) -> Option<String> {
-        if let Some((missing, words)) = self.missing
-            && missing == capability
-        {
-            return Some(words.to_owned());
-        }
-        self.floor.refuses(pair, capability)
     }
 }
 
 /// What a return from a withdrawn trust left standing.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Restored {
-    /// The right the return left the pair with, when it left one.
-    ///
-    /// `None` means the pair's "write to me" row was stopped — withdrawn or ended — so
-    /// the default re-created nothing and the pair holds no live right. A live row a
-    /// person wrote is answered as issued: it is the right the pair has, and the
-    /// default added nothing to it.
-    pub issued: Option<Right>,
+    /// What the default's one act did for the pair.
+    pub default: DefaultAct,
     /// The pairing attempt lock, when it still closes the pair after the return.
     ///
     /// The lock is a separate person act — [`Rights::clear_attempt_lock`] — so a
@@ -344,6 +361,24 @@ pub struct Restored {
     /// pair; an unfinished attempt is not reported, because it stops a new ceremony
     /// until it expires and never a right.
     pub closed: Option<Closed>,
+}
+
+/// What the default's one act did for a pair a person brought back, which the returned
+/// [`Restored`] states rather than leaving to a `None`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum DefaultAct {
+    /// The pair holds this right now: this act created it, or it was already on file — a person's
+    /// row, or the default's own from a crash before its marker was written. The right's issuer
+    /// says whose row it is; the log's [`GrantKind`] says whether this act made it.
+    Held(Right),
+    /// The pair's "write to me" was withdrawn or its term ended: the default never re-creates what
+    /// a person stopped or what a term ended.
+    Stopped,
+    /// The default had already acted for this pair before, so it did nothing now.
+    Spent,
+    /// This machine serves no "write to me": nothing was issued and the default's one act is still
+    /// owed, so a return on a machine that has a delivery sink finishes it.
+    Unserved,
 }
 
 /// A pairing attempt lock that still closes a pair.
@@ -365,6 +400,9 @@ pub struct Closed {
 pub struct Rights {
     records: RecordStore,
     audit: AuditLog,
+    /// What this machine can carry out, fixed for this handle's life: a capability with no supply
+    /// is refused when it is granted and again when it is used.
+    supplies: Supplies,
     /// The act lock: one act — a check and the writes it leads to — at a time for one
     /// `Rights` and its clones, so two callers of one value cannot interleave a
     /// default's check with a person's grant. Two `Rights` built separately over one
@@ -375,15 +413,18 @@ pub struct Rights {
 }
 
 impl Rights {
-    /// Build the decision over a record and the log that records it.
+    /// Build the decision over a record, the log that records it, and what this machine can
+    /// serve.
     ///
     /// Crate-internal: a product gets its rights from the machine runner, which is the one
-    /// handle whose withdrawal closes the pair. The rig builds one over a store it already has.
+    /// handle whose withdrawal closes the pair, and which computes the supplies from its own
+    /// configuration. The rig builds one over a store it already has.
     #[must_use]
-    pub(crate) fn new(records: RecordStore, audit: AuditLog) -> Self {
+    pub(crate) fn new(records: RecordStore, audit: AuditLog, supplies: Supplies) -> Self {
         Self {
             records,
             audit,
+            supplies,
             acts: Arc::new(Mutex::new(())),
         }
     }
@@ -400,12 +441,10 @@ impl Rights {
 
     /// Decide the one question, in the plan's order.
     ///
-    /// A refusal is appended to the log before it is returned — unless the log's room
-    /// for a person's acts is all that is left, in which case the refusal is answered
-    /// without an entry: nothing changed, and a peer must not be able to fill the log
-    /// and take away the acts that stop it. An allowance is not appended: it changes
-    /// nothing, and the act that follows it is the caller's to record with the right it
-    /// names.
+    /// A refusal is appended to the log before it is returned; an entry the log refuses for its
+    /// size is answered without one, because nothing changed and the answer does not depend on the
+    /// record of it. An allowance is not appended: it changes nothing, and the act that follows it
+    /// is the caller's to record with the right it names.
     ///
     /// The pair the question names must be the pair this machine decided, when it
     /// decided one: a machine bound to another assistant is that pair, and the rows
@@ -426,11 +465,16 @@ impl Rights {
 
     /// Whether this machine may speak to `peer` now, and as which pair.
     ///
-    /// The sender's question, answered from one fresh read of the record. The record must be
-    /// trusted, and the pair it names — the binding's when this machine decided one, the claim's
-    /// otherwise — must hold a live "write to me". Only a pair nothing has named is
-    /// [`Writing::Unbound`]; [`crate::peer::messages::QueueState::WaitingForPair`] states which
-    /// pairs those are.
+    /// The sender's question, answered from one fresh read of the record: the record must be
+    /// trusted, and it must name a pair — the binding's when this machine decided one, the claim's
+    /// otherwise. Only a pair nothing has named is [`Writing::Unbound`];
+    /// [`crate::peer::messages::QueueState::WaitingForPair`] states which pairs those are.
+    ///
+    /// Nothing else is asked, on any machine: a row is an inbound grant, saying what the peer may do
+    /// here, and never a permission this machine needs in order to speak. A pair's "write to me"
+    /// withdrawn or ended stops the peer writing here — the receiver's decision refuses it — and
+    /// changes nothing about this machine's own sending. The person's act that stops contact with a
+    /// peer is [`Self::withdraw_trust`], which closes the pair and ends the peer's runner.
     ///
     /// Nothing is written and nothing is recorded — the answer changes no state, and the entry that
     /// matters is the receiver's.
@@ -438,11 +482,7 @@ impl Rights {
     /// # Errors
     ///
     /// The record's own refusal.
-    pub(crate) fn writing(
-        &self,
-        peer: &Fingerprint,
-        now: Timestamp,
-    ) -> Result<Writing, RightsError> {
+    pub(crate) fn writing(&self, peer: &Fingerprint) -> Result<Writing, RightsError> {
         let Some(record) = self.records.reread(peer)? else {
             return Ok(Writing::Untrusted);
         };
@@ -452,16 +492,7 @@ impl Rights {
         let Some(pair) = record.pair() else {
             return Ok(Writing::Unbound);
         };
-        let Some(right) = record.right(&pair, Capability::WRITE) else {
-            return Ok(Writing::Refused(Refusal::NoRight {
-                capability: Capability::WRITE,
-            }));
-        };
-        Ok(match right.standing(now) {
-            Standing::Live => Writing::Allowed(pair),
-            Standing::Withdrawn(at) => Writing::Refused(Refusal::RightWithdrawn { at }),
-            Standing::Ended(at) => Writing::Refused(Refusal::RightEnded { at }),
-        })
+        Ok(Writing::Allowed(pair))
     }
 
     /// The receiver's question: may a message from `peer` be taken now?
@@ -571,25 +602,28 @@ impl Rights {
         self.admission(peer, Capability::SEE_SCREEN, floor, now, Asked::Act)
     }
 
-    /// Whether the right a running view was allowed under still stands.
+    /// Whether the right a decision was made under still stands, read fresh.
     ///
     /// The screen layer asks this on the keeper's five-second round, wherever the view is
     /// waiting — between captures, while a frame waits for the viewer's acknowledgement, and at
     /// the top of every pass — because a view is a live picture of a person's screen and the
-    /// right that allows it must stop it rather than the next request.
+    /// right that allows it must stop it rather than the next request. The decision asks it after
+    /// the floor has answered, so a withdrawal, an ending or a rebind that landed while the floor
+    /// was being asked wins over the floor's answer.
     ///
     /// The pair is re-derived from the record the way [`Self::admission`] derives it, so a machine
-    /// bound to another assistant is a different pair and the view allowed under the old one is
+    /// bound to another assistant is a different pair and the right allowed under the old one is
     /// over. Nothing is written and nothing is refused: an ending is the decision's to record when
-    /// the next question meets it, and this only answers what the screen must do now.
+    /// the next question meets it, and this only answers what the caller must do now.
     ///
     /// # Errors
     ///
     /// The record's own refusal.
-    pub(crate) fn screen_standing(
+    pub(crate) fn standing(
         &self,
         peer: &Fingerprint,
         pair: &Pair,
+        capability: Capability,
         now: Timestamp,
     ) -> Result<Recheck, RightsError> {
         let Some(record) = self.records.reread(peer)? else {
@@ -604,7 +638,7 @@ impl Rights {
             Some(_) => return Ok(Recheck::Rebound),
             None => return Ok(Recheck::Gone),
         }
-        let Some(right) = record.right(pair, Capability::SEE_SCREEN) else {
+        let Some(right) = record.right(pair, capability) else {
             return Ok(Recheck::Gone);
         };
         Ok(match right.standing(now) {
@@ -612,6 +646,23 @@ impl Rights {
             Standing::Withdrawn(at) => Recheck::Withdrawn { at },
             Standing::Ended(at) => Recheck::Ended { at },
         })
+    }
+
+    /// The screen's own re-check: whether the pair still holds a live "see the screen" right.
+    ///
+    /// The layer names no capability of its own, which is what keeps a view's request from
+    /// selecting one; see [`Self::standing`] for the answer.
+    ///
+    /// # Errors
+    ///
+    /// The record's own refusal.
+    pub(crate) fn screen_standing(
+        &self,
+        peer: &Fingerprint,
+        pair: &Pair,
+        now: Timestamp,
+    ) -> Result<Recheck, RightsError> {
+        self.standing(peer, pair, Capability::SEE_SCREEN, now)
     }
 
     /// The one admission every service asks: a fresh record, the pair it names, the decision.
@@ -659,7 +710,7 @@ impl Rights {
         now: Timestamp,
         asked: Asked,
     ) -> Result<Decision, RightsError> {
-        let _acts = self.acts();
+        let acts = self.acts();
         let pair = &question.pair;
         let authenticated = match question.speaker {
             Speaker::Authenticated(peer) => peer == *pair.peer(),
@@ -688,6 +739,20 @@ impl Rights {
                 asked,
             );
         }
+        // What this machine cannot carry out is the answer before anything the row says: a row may
+        // be live, withdrawn, ended or absent, and none of it binds where the machine has nowhere to
+        // put a message, a file or a screen. It is the floor step's answer — no person's act gives a
+        // machine a supply it lacks — and it is recorded like every other refusal.
+        if !self.supplies.serves(question.capability) {
+            return self.refuse(
+                question,
+                Refusal::NotSupplied {
+                    capability: question.capability,
+                },
+                now,
+                asked,
+            );
+        }
         let Some(right) = record.right(pair, question.capability).cloned() else {
             return self.refuse(
                 question,
@@ -710,18 +775,55 @@ impl Rights {
                 return self.refuse(question, Refusal::RightEnded { at }, now, asked);
             }
         }
-        if let Some(reason) = floor.refuses(pair, question.capability) {
-            return self.refuse(question, Refusal::Floor { reason }, now, asked);
+        // The floor is asked with no act lock held: a floor that blocks delays only its own
+        // caller rather than every peer's decision, and a floor that panics is answered as a
+        // refusal instead of poisoning the lock every later decision needs.
+        drop(acts);
+        let answer = panic::catch_unwind(AssertUnwindSafe(|| {
+            floor.refuses(pair, question.capability)
+        }));
+        let _acts = self.acts();
+        // A change to the right that landed while the floor was being asked wins over the floor's
+        // answer: the record is read again, and a withdrawal, an ending, a rebind or a record that
+        // no longer supports the pair is the answer.
+        match self.standing(pair.peer(), pair, question.capability, now)? {
+            Recheck::Holds => {}
+            Recheck::Withdrawn { at } => {
+                return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked);
+            }
+            Recheck::Ended { at } => {
+                self.note_ending(pair, question.capability, now).map(drop)?;
+                return self.refuse(question, Refusal::RightEnded { at }, now, asked);
+            }
+            // Another assistant is this machine's pair now, or the record stopped supporting the
+            // pair altogether: either way the question's pair holds no right to reach the floor
+            // with.
+            Recheck::Rebound | Recheck::Gone => {
+                return self.refuse(
+                    question,
+                    Refusal::NoRight {
+                        capability: question.capability,
+                    },
+                    now,
+                    asked,
+                );
+            }
         }
-        Ok(Decision::Allowed { right })
+        match answer {
+            Ok(None) => Ok(Decision::Allowed { right }),
+            Ok(Some(reason)) => self.refuse(question, Refusal::Floor { reason }, now, asked),
+            Err(_) => self.refuse(question, Refusal::FloorBroken, now, asked),
+        }
     }
 
     /// Write the refusal down and answer it.
     ///
-    /// A log with no room left in the part a peer may fill answers the same refusal
-    /// without an entry: a refusal changes nothing, so the answer does not depend on
-    /// the record of it, and a peer that keeps asking must not be able to take the
-    /// room a person's own acts need.
+    /// A refusal the log cannot frame — an entry past the log's own entry cap — is answered
+    /// anyway: nothing changes when a question is refused, so the answer does not depend on the
+    /// record of it. Every other fault of the log is the log's and is propagated, so a refusal
+    /// nobody could record is not silently answered as if it had been. A peer that keeps asking
+    /// cannot take away a person's acts — the log's peer-driven part evicts the asking peer's own
+    /// entries to make room, never a person's.
     ///
     /// A request that arrives with no record for the pair never reaches here: there is no pair
     /// to record against, so no row is written and the refusal is answered as it stands.
@@ -759,10 +861,14 @@ impl Rights {
     /// refuses it while the machine is bound to another assistant; a move back to that assistant
     /// resumes the pair's rows.
     ///
+    /// A capability this machine has no supply for is refused before anything is written, as
+    /// [`RightsError::NotSupplied`]: no row, no entry, nothing changed.
+    ///
     /// # Errors
     ///
     /// [`RightsError::Write`] for a write attributed to a peer — the one refusal a
-    /// peer's word always gets — and the record's and the log's own errors.
+    /// peer's word always gets — [`RightsError::NotSupplied`] for a capability this machine
+    /// cannot serve, and the record's and the log's own errors.
     pub fn grant(
         &self,
         pair: &Pair,
@@ -779,6 +885,9 @@ impl Rights {
                 Err(refusal.into())
             }
             Authority::Person(person) => {
+                if !self.supplies.serves(capability) {
+                    return Err(RightsError::NotSupplied { capability });
+                }
                 self.write(pair, capability, Issuer::Person(person), term, now)
             }
         }
@@ -831,25 +940,26 @@ impl Rights {
     ///
     /// This is the default's whole policy: one capability, once per pair, and again
     /// only when a person returns the machine from a withdrawn trust — which removes
-    /// the rows and the marker, so the pair comes into being again. A row a person
-    /// already wrote is left as it stands: a live one is answered as the pair's, and a
-    /// stopped one is answered with `None`, because the default never re-creates what
-    /// a person withdrew or what a term ended.
-    fn issue_default(&self, pair: &Pair, now: Timestamp) -> Result<Option<Right>, RightsError> {
+    /// the rows and the marker, so the pair comes into being again. A row already on file
+    /// is left as it stands — a person's, or the default's own from a crash before its
+    /// marker: a live one is answered as the pair's, and a stopped one is answered as
+    /// stopped, because the default never re-creates what a person withdrew or what a term
+    /// ended.
+    ///
+    /// A machine with nowhere to put a message issues nothing and does not mark its one act
+    /// spent: the right is still owed, so a machine restarted with a delivery sink grants it.
+    fn issue_default(&self, pair: &Pair, now: Timestamp) -> Result<DefaultAct, RightsError> {
+        if !self.supplies.serves(Capability::WRITE) {
+            return Ok(DefaultAct::Unserved);
+        }
         let record = self.paired(pair.peer())?;
         if record.default_spent(pair).is_some() {
-            return Ok(None);
+            return Ok(DefaultAct::Spent);
         }
-        // A row a person already wrote is left as it stands: the default has nothing
-        // to add. A live one is the pair's "write to me" and is answered as issued; a
-        // stopped one is not re-created, and the answer is `None` — the pair holds no
-        // live right, and the marker still records that the default's one act is spent.
-        let (right, kind, issued) = match record.right(pair, Capability::WRITE) {
-            Some(existing) => (
-                existing.clone(),
-                GrantKind::AlreadyHeld,
-                existing.standing(now) == Standing::Live,
-            ),
+        // A row already on file is left as it stands — `DefaultAct::Held` says what the pair then
+        // holds — and the marker records the default's one act as spent either way.
+        let (right, kind) = match record.right(pair, Capability::WRITE) {
+            Some(existing) => (existing.clone(), GrantKind::AlreadyHeld),
             None => (
                 Right::new(
                     pair.assistant().clone(),
@@ -858,8 +968,11 @@ impl Rights {
                     Issuer::Default,
                 ),
                 GrantKind::Created,
-                true,
             ),
+        };
+        let acted = match right.standing(now) {
+            Standing::Live => DefaultAct::Held(right.clone()),
+            Standing::Withdrawn(_) | Standing::Ended(_) => DefaultAct::Stopped,
         };
         // The lock, then the entry, then the two writes: the default's one act is its right and
         // its marker, and the entry that records it is written before either can land.
@@ -881,7 +994,7 @@ impl Rights {
             locked.put_right(right.clone())?;
         }
         locked.mark_default(pair, now)?;
-        Ok(issued.then_some(right))
+        Ok(acted)
     }
 
     /// Issue the default for a pair that has just come into being.
@@ -891,8 +1004,9 @@ impl Rights {
     /// ([`Self::bind`] is the product's, and the ceremony's bind issues the default itself). A
     /// product has no call here: the runner is the one path. The pair is the binding's whenever
     /// this machine decided one, and the caller's otherwise — the other side of a connection,
-    /// where the pair comes from the claim. `None` means the default already acted for the pair, so
-    /// nothing was written and nothing was recorded: the default never acts again.
+    /// where the pair comes from the claim. `None` means nothing was issued now: the default
+    /// already acted for the pair, the pair's row was stopped, or this machine serves no
+    /// "write to me" and its one act is still owed.
     pub(crate) fn on_acquaintance(
         &self,
         pair: &Pair,
@@ -900,7 +1014,7 @@ impl Rights {
     ) -> Result<Option<Right>, RightsError> {
         let _acts = self.acts();
         let pair = decided_pair(&self.paired(pair.peer())?, pair);
-        self.issue_default(&pair, now)
+        Ok(issued(self.issue_default(&pair, now)?))
     }
 
     /// Decide the connection level for `peer`, and issue the default for the pair
@@ -919,7 +1033,7 @@ impl Rights {
         let pair = Pair::of_binding(*peer, &binding);
         self.paired(peer)?;
         self.records.set_binding(peer, binding)?;
-        self.issue_default(&pair, now)
+        Ok(issued(self.issue_default(&pair, now)?))
     }
 
     /// A person withdraws a right. The next question about it is refused, with no new
@@ -1051,6 +1165,14 @@ impl Rights {
     /// issuer: the default when the default created the right, the person when a row
     /// that person already wrote is reused.
     ///
+    /// [`Restored::default`] says which of these happened rather than leaving a `None` to mean
+    /// several: [`DefaultAct::Held`] for a right the pair holds now — one this act created, or one
+    /// already on file — [`DefaultAct::Stopped`] for a row a person withdrew or a term ended,
+    /// [`DefaultAct::Spent`] for a pair the default had already acted for, and
+    /// [`DefaultAct::Unserved`] for a machine that serves no "write to me". Nothing is marked in
+    /// the last case, so the default's one act is still owed and the same call on a machine that
+    /// has a delivery sink finishes it.
+    ///
     /// # What still stands
     ///
     /// The pairing attempt lock is a separate person act, so the return does not
@@ -1089,14 +1211,14 @@ impl Rights {
         } else if record.default_spent(&pair).is_some() {
             return Err(RightsError::NotWithdrawn { peer: *pair.peer() });
         }
-        let issued = self.issue_default(&pair, now)?;
+        let default = self.issue_default(&pair, now)?;
         let record = self.existing(pair.peer())?;
         let limits = self.records.limits();
         let closed = (record.failures() >= limits.max_failures).then_some(Closed {
             failures: record.failures(),
             max_failures: limits.max_failures,
         });
-        Ok(Restored { issued, closed })
+        Ok(Restored { default, closed })
     }
 
     /// A person clears the pairing attempt lock: the failures and any unfinished
@@ -1132,10 +1254,10 @@ impl Rights {
     /// walks the records directory, not this handle's loaded copy, so a record another process on
     /// the same root wrote has its lapsed rights ended here too. One peer the sweep cannot read
     /// does not stop it for the rest: the first refusal is answered after every other peer has been
-    /// tried, as [`crate::peer::RecordStore::prune_expired`] answers its own. An ending the log has
-    /// no room for, or one whose record has gone before the row could be marked, is not counted:
-    /// the first still refuses because its term passed, and the second has no record left to
-    /// carry the row.
+    /// tried, as [`crate::peer::RecordStore::prune_expired`] answers its own. An ending whose
+    /// record has gone before the row could be marked is not counted, because there is no record
+    /// left to carry the row; the ending itself is written whatever the log holds, so it never
+    /// refuses for want of room.
     pub(crate) fn end_expired(&self, now: Timestamp) -> Result<usize, RightsError> {
         let _acts = self.acts();
         let mut ended = 0;
@@ -1178,15 +1300,26 @@ impl Rights {
         }
     }
 
-    /// The rights on file for one pair, read fresh.
+    /// Every row on file for one pair, read fresh.
     ///
-    /// This is what a person is shown when the product lists what a machine may do here:
-    /// the rows as the record holds them, with their issuers, terms and standings.
+    /// This is the record's answer and not a statement about what is live: the rows as the record
+    /// holds them, with their issuers, terms and standings — including a row a person withdrew or a
+    /// term ended, and one whose capability this machine cannot serve. [`Self::live`] is the view of
+    /// what the pair may do here now.
     pub fn rights(&self, pair: &Pair) -> Result<Vec<Right>, RightsError> {
         Ok(self
             .records
             .reread(pair.peer())?
             .map(|record| record.rights_of(pair).cloned().collect())
+            .unwrap_or_default())
+    }
+
+    /// The rows of one pair that are live for this machine, read fresh: `live_rows` is the rule.
+    pub fn live(&self, pair: &Pair, now: Timestamp) -> Result<Vec<Right>, RightsError> {
+        Ok(self
+            .records
+            .reread(pair.peer())?
+            .map(|record| live_rows(record.rights_of(pair), self.supplies, now))
             .unwrap_or_default())
     }
 
@@ -1216,7 +1349,7 @@ impl Rights {
             .map(|binding| Pair::of_binding(*peer, binding)))
     }
 
-    /// Write a refused write down; a log with no room for it changes nothing, because
+    /// Write a refused write down; a log that cannot take the entry changes nothing, because
     /// the refusal is the answer either way.
     fn refuse_write(
         &self,
@@ -1238,12 +1371,12 @@ impl Rights {
 
     /// Append a peer-driven entry, answering whether the log took it.
     ///
-    /// A log with no room in the part a peer may fill is nothing to record rather than a
-    /// failure: a refusal is answered either way, and an ending is a fact of the clock.
+    /// An entry the log refuses for its size is nothing to record rather than a failure: a refusal
+    /// is answered either way, and an ending is a fact of the clock.
     fn record_softly(&self, entry: &Entry) -> Result<bool, RightsError> {
         match self.audit.append(entry) {
             Ok(()) => Ok(true),
-            Err(AuditError::NoRoom { .. } | AuditError::TooLarge { .. }) => Ok(false),
+            Err(AuditError::TooLarge { .. }) => Ok(false),
             Err(error) => Err(error.into()),
         }
     }
@@ -1251,13 +1384,13 @@ impl Rights {
     /// Write down an ending a question or a sweep noticed: the lock, the entry, the row.
     ///
     /// The entry comes before the row, like every other act: a crash may leave an ending the row
-    /// does not show, never a row whose ending nobody recorded. A log with no room for the entry
-    /// leaves the row unmarked — the right refuses either way, because its term passed — and a
+    /// does not show, never a row whose ending nobody recorded. An entry the log cannot take leaves
+    /// the row unmarked — the right refuses either way, because its term passed — and a
     /// lock another writer holds this instant defers both to the next question, because a fact
     /// and its report are written together or not at all.
     ///
-    /// Answers whether the row was stamped ended: `false` is one it did not mark — the log had no
-    /// room for the entry, so neither the entry nor the row is written; another writer held the
+    /// Answers whether the row was stamped ended: `false` is one it did not mark — the log did not
+    /// take the entry, so neither the entry nor the row is written; another writer held the
     /// lock, so both are deferred; or the record no longer carries a row that stands ended, where
     /// neither the entry nor the row is written — which a sweep must not count.
     fn note_ending(
@@ -1322,6 +1455,31 @@ fn decided_pair(record: &PeerRecord, pair: &Pair) -> Pair {
     )
 }
 
+/// The rows that are live for this machine: a standing of live and a capability it can serve.
+///
+/// The one rule behind [`Rights::live`] and [`crate::peer::PeerState::live_rights`], so the two
+/// surfaces cannot answer differently about one record.
+pub(crate) fn live_rows<'a>(
+    rows: impl Iterator<Item = &'a Right>,
+    supplies: Supplies,
+    now: Timestamp,
+) -> Vec<Right> {
+    rows.filter(|right| supplies.serves(right.capability()))
+        .filter(|right| matches!(right.standing(now), Standing::Live))
+        .cloned()
+        .collect()
+}
+
+/// The right a default act left the pair holding, when it left one: what the two callers that
+/// answer a right — [`Rights::bind`] and [`Rights::on_acquaintance`] — report, while
+/// [`Rights::restore_trust`] answers the whole [`DefaultAct`].
+fn issued(act: DefaultAct) -> Option<Right> {
+    match act {
+        DefaultAct::Held(right) => Some(right),
+        DefaultAct::Stopped | DefaultAct::Spent | DefaultAct::Unserved => None,
+    }
+}
+
 /// Why a write or a question could not be answered.
 #[derive(Debug)]
 pub enum RightsError {
@@ -1339,6 +1497,13 @@ pub enum RightsError {
     Write(WriteRefusal),
     /// There is no such right on file to withdraw.
     NoSuchRight { pair: Pair, capability: Capability },
+    /// The machine has no supply for it: a person's act cannot change it.
+    ///
+    /// Nothing was written and nothing recorded, deliberately: the log records what happened between
+    /// a pair, and this is a fact about this machine's own configuration — a grant the product
+    /// wired nothing for, not an authorisation event about the peer. A write a peer attempted is
+    /// recorded, because that one is about the pair; this one is not.
+    NotSupplied { capability: Capability },
 }
 
 impl RightsError {
@@ -1349,7 +1514,8 @@ impl RightsError {
     /// across the crate: the two refusals this layer carries ([`Self::Record`], [`Self::Audit`])
     /// defer exactly when the refusal inside them does, and every decision it makes itself — a
     /// pair that is not paired, a trust that is withdrawn or was never withdrawn, a write it
-    /// refused, a right it holds no row for — is not deferrable.
+    /// refused, a right it holds no row for, a capability this machine cannot serve — is not
+    /// deferrable.
     #[must_use]
     pub fn deferrable(&self) -> bool {
         match self {
@@ -1358,7 +1524,8 @@ impl RightsError {
             Self::Refused(_)
             | Self::NotWithdrawn { .. }
             | Self::Write(_)
-            | Self::NoSuchRight { .. } => false,
+            | Self::NoSuchRight { .. }
+            | Self::NotSupplied { .. } => false,
         }
     }
 }
@@ -1380,6 +1547,10 @@ impl fmt::Display for RightsError {
                 pair.peer(),
                 pair.assistant()
             ),
+            Self::NotSupplied { capability } => write!(
+                f,
+                "the machine has no supply for {capability}: a person's act cannot change it"
+            ),
         }
     }
 }
@@ -1392,7 +1563,8 @@ impl std::error::Error for RightsError {
             Self::Refused(_)
             | Self::NotWithdrawn { .. }
             | Self::Write(_)
-            | Self::NoSuchRight { .. } => None,
+            | Self::NoSuchRight { .. }
+            | Self::NotSupplied { .. } => None,
         }
     }
 }
@@ -1420,6 +1592,7 @@ impl fmt::Debug for Rights {
         f.debug_struct("Rights")
             .field("records", &self.records)
             .field("audit", &self.audit)
+            .field("supplies", &self.supplies)
             .finish_non_exhaustive()
     }
 }

@@ -72,6 +72,52 @@ impl Runner {
         executor: Arc<dyn Executor + Send + Sync>,
         binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
+        let transport = Transport {
+            idle_timeout: machine.transport.idle_timeout,
+            keep_alive: machine.transport.keep_alive,
+        };
+        let (config, moment) = Self::config(
+            sim,
+            beacon,
+            machine,
+            machine.root.path().to_owned(),
+            supplies,
+            executor,
+            binding,
+            Limits::default(),
+            transport,
+        );
+        let machine = Seam::open(config).map_err(|error| error.to_string())?;
+        Ok(Arc::new(Self {
+            machine,
+            moment,
+            endings: Mutex::new(Vec::new()),
+            machine_task: Mutex::new(None),
+        }))
+    }
+
+    /// The configuration a runner is built from, with the root, the limits and the transport the
+    /// caller names.
+    ///
+    /// A case that has to refuse a machine before it exists — a root another account can write, a
+    /// limit no machine can run with, a transport the endpoint cannot build — builds the
+    /// configuration here and calls `Machine::open` itself, because a refused machine has no
+    /// runner to hold. The moment is answered with it, for the runner a machine that opens becomes.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per machine fact a case has to vary, as MachineConfig has one per field"
+    )]
+    pub fn config(
+        sim: &Sim,
+        beacon: Option<&TestBeacon>,
+        machine: &Machine,
+        root: std::path::PathBuf,
+        supplies: Supplies,
+        executor: Arc<dyn Executor + Send + Sync>,
+        binding: Option<Binding>,
+        limits: Limits,
+        transport: Transport,
+    ) -> (MachineConfig, Arc<SimMoment>) {
         let Supplies {
             floor,
             deliveries,
@@ -84,7 +130,7 @@ impl Runner {
         } = supplies;
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
         let config = MachineConfig {
-            root: machine.root.path().to_owned(),
+            root,
             socket: Arc::clone(&machine.socket) as Arc<dyn AsyncUdpSocket>,
             runtime: sim.clock().runtime(),
             beacon: beacon.map(|beacon| BeaconConfig {
@@ -101,21 +147,12 @@ impl Runner {
             watcher,
             floor,
             declared: vec![machine.addr()],
-            limits: Limits::default(),
+            limits,
             binding,
-            transport: Transport {
-                idle_timeout: machine.transport.idle_timeout,
-                keep_alive: machine.transport.keep_alive,
-            },
+            transport,
             tools,
         };
-        let machine = Seam::open(config).map_err(|error| error.to_string())?;
-        Ok(Arc::new(Self {
-            machine,
-            moment,
-            endings: Mutex::new(Vec::new()),
-            machine_task: Mutex::new(None),
-        }))
+        (config, moment)
     }
 
     /// The machine's state, read now.

@@ -125,6 +125,39 @@ impl Default for Transport {
 }
 
 impl Transport {
+    /// Check the parts of this transport that need no identity, no socket and no runtime.
+    ///
+    /// Every refusal a transport can be judged by is here, so a machine can refuse one it cannot
+    /// use before it writes anything: `Machine::open` calls this before the storage root is judged,
+    /// and [`crate::peer::connect::Connections::new`] calls it again, because a manager can be built
+    /// without a machine — the harness does. What [`Self::endpoint`] can still report is the socket,
+    /// the identity and the TLS configuration it is handed, which are not this value's.
+    ///
+    /// # Errors
+    ///
+    /// [`TransportError::IdleTimeout`] when the idle timeout does not fit a QUIC variable
+    /// integer, [`TransportError::IdleTimeoutTooShort`] when it is not longer than
+    /// [`KEEPER_SETTLE`](crate::peer::connect::KEEPER_SETTLE) — the window the keeper judges a
+    /// fresh connection by — and [`TransportError::KeepAliveNotBelowIdle`] when the keep-alive is
+    /// not shorter than the idle timeout, so it could never fire.
+    pub(crate) fn validate(&self) -> Result<(), TransportError> {
+        IdleTimeout::try_from(self.idle_timeout).map_err(|_| TransportError::IdleTimeout)?;
+        if self.idle_timeout <= crate::peer::connect::KEEPER_SETTLE {
+            return Err(TransportError::IdleTimeoutTooShort {
+                idle_timeout: self.idle_timeout,
+            });
+        }
+        if let Some(keep_alive) = self.keep_alive
+            && keep_alive >= self.idle_timeout
+        {
+            return Err(TransportError::KeepAliveNotBelowIdle {
+                keep_alive,
+                idle_timeout: self.idle_timeout,
+            });
+        }
+        Ok(())
+    }
+
     /// Build an endpoint that both accepts and initiates connections, pinned to
     /// `policy` in both directions.
     ///

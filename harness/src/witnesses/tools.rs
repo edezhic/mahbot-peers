@@ -27,7 +27,6 @@
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
 use mahbot_peers::internals::peer::tools::ANSWER_BYTES;
 use mahbot_peers::internals::peer::{
     Act, ActionAnswer, ActionError, ActionId, ActionKind, Authority, Capability, Catalogue,
@@ -45,7 +44,7 @@ use crate::messages::{NOW, wait_for};
 use crate::sim::{Sim, within};
 
 use super::actions::{ACTION_MAGIC, ACTION_VERSION, LONG, id, offer_bytes, ran_with};
-use super::rights::{fill_log, label, person};
+use super::rights::{label, person};
 use super::support::{
     Ready, connected, field, holds_bytes, io_error, offer_frame, pair, ready_with_catalogue,
     ready_with_catalogue_without_tunnel, wait_live,
@@ -1709,54 +1708,71 @@ pub(crate) fn a_tool_call_without_the_right_is_refused_and_does_not_run() -> Res
     })
 }
 
-/// The tool rows are peer-driven: they stop at the part of the log a peer may fill, so a peer's
-/// tool calls can never take the room kept for a person's own acts.
+/// A tool's rows are its own: the execution and the refused listing are each recorded.
 ///
-/// With that room full, an authorised tool call cannot be recorded: it does not run and is
-/// answered not-recorded. A person's withdrawal still lands, and a refused listing is still
-/// answered but writes no row of its own.
-pub(crate) fn the_tool_rows_stop_at_the_person_reserved_room() -> Result<(), String> {
+/// An authorised tool call is recorded as a `tool executed` row and runs, a person's withdrawal
+/// lands beside it, and a listing the record refuses is recorded as a listing refusal rather than
+/// answered and forgotten.
+pub(crate) fn a_tool_row_and_a_refused_listing_are_each_recorded() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let catalogue = Catalogue::new(vec![Tool::new("read-file", "read one file")]);
         let ready = ready_with_catalogue(&sim, &beacon, Arc::new(NoFloor), catalogue).await?;
-        let pair = grant_work(&ready.main, &ready.laptop, &label("admin")?)?;
+        let admin = label("admin")?;
+        let pair = grant_work(&ready.main, &ready.laptop, &admin)?;
         ready.main_messages.executions.run(b"done");
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        fill_log(&ready.main, MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES)?;
-        let filled = recorded(&ready.main)?;
-        let unrecorded = within(&sim, LONG, invoke(&ready, id(1), "read-file", b"body")).await??;
-        if unrecorded != ActionAnswer::NotRecorded {
+        let ran = within(&sim, LONG, invoke(&ready, id(1), "read-file", b"body")).await??;
+        if !ran_with(&ran, b"done") {
             return Err(format!(
-                "a tool call with no room to record it was answered `{unrecorded:?}`, not \
-                 not-recorded"
+                "an authorised tool call was answered `{ran:?}`, not a run"
             ));
         }
-        if ready.main_messages.executions.count() != 0 {
-            return Err("an unrecorded tool call was handed to the machine's own code".to_owned());
+        if ready.main_messages.executions.count() != 1 {
+            return Err("the tool call was not handed to the machine's own code".to_owned());
         }
-        if recorded(&ready.main)? != filled {
-            return Err("an unrecorded tool call wrote a row past the peer's room".to_owned());
+        let entries = ready
+            .main
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?;
+        if !entries.iter().any(|entry| {
+            matches!(
+                &entry.act,
+                Act::ToolExecuted { capability, .. } if *capability == Capability::WORK
+            )
+        }) {
+            return Err("the tool call wrote no `tool executed` row of its own".to_owned());
         }
-        // A person's act still lands in the room the log keeps for it.
+        // A person's withdrawal lands beside it, and the refused listing is a row too.
         withdraw_work(&ready.main, &pair)?;
-        let withdrawn = recorded(&ready.main)?;
-        if withdrawn <= filled {
-            return Err("a person's withdrawal was not written into the reserved room".to_owned());
-        }
         let refused = within(&sim, LONG, list(&ready)).await??;
         if refused != (Listing::Refused { step: Step::Right }) {
             return Err(format!(
                 "a refused listing was answered `{refused:?}`, not a refusal at the right"
             ));
         }
-        if recorded(&ready.main)? != withdrawn {
-            return Err(
-                "a refused listing wrote a row into the room kept for a person's acts".to_owned(),
-            );
+        let entries = ready
+            .main
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?;
+        if !entries.iter().any(|entry| {
+            matches!(
+                &entry.act,
+                Act::ListingRefused { capability, .. } if *capability == Capability::WORK
+            )
+        }) {
+            return Err("the refused listing was answered and left no row".to_owned());
+        }
+        if !entries
+            .iter()
+            .any(|entry| matches!(&entry.act, Act::Withdrawn { .. }))
+        {
+            return Err("the person's withdrawal left no row".to_owned());
         }
         Ok(())
     })

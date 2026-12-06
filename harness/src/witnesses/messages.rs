@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::peer::MAX_MESSAGES_BYTES;
-use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
+use mahbot_peers::internals::peer::audit::MAX_FILE_BYTES;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
     Act, Answer, Authority, Capability, Decision, DropReason, Dropped, EXCHANGE_BUDGET, Envelope,
@@ -38,7 +38,7 @@ use crate::messages::{Messaging, NOW, wait_for, wait_for_state};
 use crate::sim::{Sim, within};
 
 use super::connection::{Managed, closing_peer};
-use super::rights::{fill_log, label, paired_machines, person};
+use super::rights::{label, paired_machines, person};
 use super::support::{
     Ready, binding, counted_dial, field, holds_bytes, io_error, keep_findable, main_binding,
     offer_frame, pair, ready, single_ending, spawn_keeper, wait_live,
@@ -3180,91 +3180,6 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
     })
 }
 
-/// A message is offered only under the pair's live write right: with the right withdrawn
-/// the queue says so and nothing is sent, and service resumes when the right is given
-/// back.
-pub(crate) fn no_write_right_means_no_offer_and_service_resumes() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let connected = ready(&sim, &beacon, true, Arc::new(NoFloor)).await?;
-        let admin = label("admin")?;
-        let pair = pair(&connected.laptop, &admin);
-        let owner = person("owner")?;
-        connected
-            .main
-            .rights()?
-            .withdraw(&pair, Capability::WRITE, owner.clone(), NOW)
-            .map_err(|error| error.to_string())?;
-        let bodies: [&[u8]; 2] = [b"the first", b"the second"];
-        for body in bodies {
-            messages::send(
-                &connected.main_messages.messages,
-                &connected.laptop.fingerprint(),
-                NOW,
-                body,
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        let state = connected
-            .main_messages
-            .messages
-            .state(&connected.laptop.fingerprint())
-            .map_err(|error| error.to_string())?;
-        if !matches!(state, QueueState::NoRight { .. }) {
-            return Err(format!(
-                "a queue whose pair's write right was withdrawn reports `{state:?}`, not `no right`"
-            ));
-        }
-        sim.clock().advance(Duration::from_secs(5)).await;
-        if !connected.laptop_messages.collected.is_empty() {
-            return Err(format!(
-                "{} messages were offered under a withdrawn right",
-                connected.laptop_messages.collected.len()
-            ));
-        }
-        if connected
-            .main_messages
-            .messages
-            .pending(&connected.laptop.fingerprint())
-            .map_err(|error| error.to_string())?
-            .len()
-            != bodies.len()
-        {
-            return Err("a withdrawn right dropped a message instead of holding it".to_owned());
-        }
-        // A person gives it back, and the service resumes on its own.
-        connected
-            .main
-            .rights()?
-            .grant(
-                &pair,
-                Capability::WRITE,
-                Authority::Person(owner),
-                None,
-                NOW,
-            )
-            .map_err(|error| error.to_string())?;
-        let delivered = wait_for(
-            &sim,
-            &connected.laptop_messages.collected,
-            bodies.len(),
-            Duration::from_secs(120),
-        )
-        .await?;
-        if delivered[0].body != bodies[0] || delivered[1].body != bodies[1] {
-            return Err("the messages arrived out of order after the right came back".to_owned());
-        }
-        Ok(())
-    })
-}
-
 /// A refusal is final: the receiver records it, the sender records it and drops its copy,
 /// the queue moves on, and a later message is delivered with the gap the refusals left.
 pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> {
@@ -3408,11 +3323,12 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
     })
 }
 
-/// A peer cannot fill the log with refusals: with the part of the receiver's log a peer may
-/// fill already full, a message its rights refuse is still answered and still dropped at
-/// the sender, and the receiver's log takes neither an entry nor a byte past the room kept
-/// for a person's own acts.
-pub(crate) fn a_peer_cannot_fill_the_log_with_refusals() -> Result<(), String> {
+/// A peer's refusal is written into the receiver's log beside the person's own acts.
+///
+/// The receiver's decision refuses the message, and the refusal is recorded as that peer's act
+/// while the person's withdrawal stays where it was: the message is still answered and still
+/// dropped at the sender, and nothing reaches the receiver's caller.
+pub(crate) fn a_peer_refusal_is_written_beside_a_persons_act() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
@@ -3426,15 +3342,12 @@ pub(crate) fn a_peer_cannot_fill_the_log_with_refusals() -> Result<(), String> {
             .rights()?
             .withdraw(&pair, Capability::WRITE, person("owner")?, NOW)
             .map_err(|error| error.to_string())?;
-        // The log is filled to the point where the part a peer may fill is gone: the
-        // refusal the offer causes has no room, and the file stays under its cap.
-        fill_log(&connected.main, MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES)?;
-        let entries_before = connected
-            .main
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?
-            .len();
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
@@ -3442,13 +3355,6 @@ pub(crate) fn a_peer_cannot_fill_the_log_with_refusals() -> Result<(), String> {
             b"refused, and answered anyway",
         )
         .map_err(|error| error.to_string())?;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
-        // The answer is still given: the sender records the refusal and drops its copy.
         wait_for_state(
             &sim,
             &connected.laptop_messages.messages,
@@ -3457,6 +3363,10 @@ pub(crate) fn a_peer_cannot_fill_the_log_with_refusals() -> Result<(), String> {
             Duration::from_secs(120),
         )
         .await?;
+        if !connected.main_messages.collected.is_empty() {
+            return Err("a refused message reached the receiver's caller".to_owned());
+        }
+        // The answer is still given: the sender records the refusal and drops its copy.
         let refused_here = connected
             .laptop
             .audit()?
@@ -3470,21 +3380,41 @@ pub(crate) fn a_peer_cannot_fill_the_log_with_refusals() -> Result<(), String> {
         }) {
             return Err("the sender recorded no refusal of the message".to_owned());
         }
-        if !connected.main_messages.collected.is_empty() {
-            return Err("a refused message reached the receiver's caller".to_owned());
-        }
-        // The receiver's log took nothing: no entry for the refusal, and no byte past the
-        // room its own acts keep.
-        let entries_after = connected
+        // The receiver wrote the refusal, and the person's withdrawal is still there.
+        let entries = connected
             .main
             .audit()?
             .entries()
-            .map_err(|error| error.to_string())?
-            .len();
-        if entries_after != entries_before {
+            .map_err(|error| error.to_string())?;
+        let refusals = entries
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    &entry.act,
+                    Act::Refused { pair: named, capability, .. }
+                        if *named == pair && *capability == Capability::WRITE
+                )
+            })
+            .count();
+        if refusals != 1 {
             return Err(format!(
-                "the receiver's log took the refusal: {entries_after} entries, not \
-                 {entries_before}"
+                "the receiver's log holds {refusals} refusals of one message, not one"
+            ));
+        }
+        if !entries.iter().any(|entry| {
+            matches!(&entry.act, Act::Withdrawn { capability, .. } if *capability == Capability::WRITE)
+        }) {
+            return Err("the receiver's log lost the person's withdrawal".to_owned());
+        }
+        let removed = connected
+            .main
+            .audit()?
+            .removed()
+            .map_err(|error| error.to_string())?;
+        if removed.person != 0 {
+            return Err(format!(
+                "a peer's refusal counted {} of a person's acts as given way",
+                removed.person
             ));
         }
         let size = connected
@@ -3493,11 +3423,8 @@ pub(crate) fn a_peer_cannot_fill_the_log_with_refusals() -> Result<(), String> {
             .read_audit()
             .map_err(io_error)?
             .len() as u64;
-        if size > MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES {
-            return Err(format!(
-                "the receiver's log grew to {size} bytes, past the {} kept for a person",
-                MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES
-            ));
+        if size > MAX_FILE_BYTES {
+            return Err(format!("the receiver's log grew to {size} bytes"));
         }
         Ok(())
     })

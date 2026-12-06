@@ -88,10 +88,14 @@
 //!
 //! # A machine that takes no message
 //!
-//! A product with no delivery sink supplies no [`Deliveries`]: the machine then refuses "write to
-//! me" at its own floor, so the far side drops the message once and records the refusal rather than
-//! offering it again. Which pairs a message waits for and which it is refused on is the queue
-//! state's own statement: [`QueueState`].
+//! A product with no delivery sink supplies no [`Deliveries`], and the machine then has no supply
+//! for "write to me": no default right is issued on acquaintance, the rights decision refuses the
+//! grant, and it refuses a row granted earlier at use with [`Refusal::NotSupplied`] — recorded like
+//! every other refusal, and answered before the row's own standing, because a machine that cannot
+//! take a message is the fact that binds — so the far side drops the message once and records the
+//! refusal rather than offering it again. What a machine may send is a different question, answered
+//! where it is decided, by `Rights::writing`. Which pairs a message waits for is the queue state's
+//! own statement: [`QueueState`].
 //!
 //! # Retention and throttling
 //!
@@ -113,8 +117,8 @@
 //! so a flooding peer is slowed without its connection being closed and without the receiver
 //! doing work it can avoid. The window is in memory only: a restart forgets it, which costs at
 //! most one window's worth of offers. A refusal a peer does cause is written in the log's part
-//! for peer-driven acts, which stops at its reserve, so a flood cannot take the room a person's
-//! own acts need.
+//! for peer-driven acts, where it pushes that peer's own earlier entries out rather than a
+//! person's, so a flood cannot take the room a person's own acts need.
 //!
 //! # What it is not
 //!
@@ -166,7 +170,7 @@ use crate::peer::messages::store::{MessageStore, Outcome};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::recovery::ConnectFailure;
-use crate::peer::rights::{Admission, Floor, Ingress, Refusal, Rights, RightsError, Writing};
+use crate::peer::rights::{Admission, Floor, Refusal, Rights, RightsError, Supplies, Writing};
 use crate::peer::stream::{self, ReadFault};
 use crate::peer::sweep::Due;
 use crate::peer::window::Windows;
@@ -489,8 +493,7 @@ pub enum QueueState {
     Empty,
     /// There is something queued, but there is no pair this machine can offer it under yet: neither
     /// this machine's binding nor the far side's claim has named one. A withdrawn or closed peer is
-    /// [`Self::Untrusted`] instead, and a pair one of them names is [`Self::NoRight`] when it holds
-    /// no live "write to me" — a pair that can be named never waits.
+    /// [`Self::Untrusted`] instead — a pair that can be named never waits.
     ///
     /// The far side's next connection carrying its fact ends the state, because the claim then
     /// names the pair. A far side that sends no fact leaves the message waiting until a person or
@@ -499,18 +502,15 @@ pub enum QueueState {
     WaitingForPair,
     /// There is something queued, but this machine does not trust the peer.
     Untrusted,
-    /// There is something queued, but the pair holds no live "write to me": none on file, one
-    /// withdrawn, or one whose term ended.
-    NoRight {
-        /// The decision's refusal.
-        refusal: Refusal,
-    },
     /// The receiver asked this machine to wait.
     Throttled {
         /// When the wait ends.
         until: Timestamp,
     },
     /// There is something queued and it may be offered now.
+    ///
+    /// The queue's answer says nothing about what the pair holds for "write to me": the receiver's
+    /// own decision refuses a message it will not take.
     Ready,
 }
 
@@ -576,7 +576,9 @@ impl Messages {
     /// The records and the log are the caller's handles — build them over the same root —
     /// and the decision is built from them here. The floor, the clock, the optional delivery sink
     /// and the runtime are injected: this crate has no runtime of its own, and the layer needs one
-    /// to measure its waits and to answer a peer through the inbox.
+    /// to measure its waits and to answer a peer through the inbox. The delivery sink is what
+    /// serves "write to me": `None` is a machine that takes no message, and the decision refuses
+    /// that capability.
     ///
     /// # Errors
     ///
@@ -592,9 +594,17 @@ impl Messages {
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self, MessageError> {
         let store = MessageStore::open(root)?;
-        let rights = Rights::new(records, audit);
-        let floor: Arc<dyn Floor + Send + Sync> =
-            Arc::new(Ingress::messages(floor, deliveries.is_some()));
+        // The delivery sink this layer was handed is what serves "write to me": a machine without
+        // one takes no message. The machine's own `Rights` is built from the same field, so the
+        // grant and the use agree.
+        let rights = Rights::new(
+            records,
+            audit,
+            Supplies {
+                write: deliveries.is_some(),
+                ..Supplies::NONE
+            },
+        );
         Ok(Self {
             rights,
             floor,
@@ -693,7 +703,7 @@ impl Messages {
         // answered by the record's word rather than the queue's contents; the queue is still
         // read, because "nothing to say" outranks "not allowed".
         let now = self.moment.now();
-        let writing = self.rights.writing(peer, now)?;
+        let writing = self.rights.writing(peer)?;
         let depth = self.store.pending(peer)?.len();
         if depth == 0 {
             return Ok((QueueState::Empty, 0));
@@ -705,7 +715,6 @@ impl Messages {
             },
             Writing::Unbound => QueueState::WaitingForPair,
             Writing::Untrusted => QueueState::Untrusted,
-            Writing::Refused(refusal) => QueueState::NoRight { refusal },
         };
         Ok((state, depth))
     }
@@ -822,7 +831,7 @@ impl Messages {
             // this machine's record or log refusing, which is the same refusal class as a queue
             // that cannot be read, so it leaves this round like any other and whoever started
             // the service decides whether it is retried.
-            let writing = self.rights.writing(&peer, now)?;
+            let writing = self.rights.writing(&peer)?;
             if !matches!(writing, Writing::Allowed(_)) {
                 sleep(&*self.runtime, MESSAGE_POLL).await;
                 continue;
@@ -1011,8 +1020,8 @@ impl Messages {
         };
         match self.rights.may_take_message(peer, &*self.floor, now) {
             Ok(Admission::Allowed { .. }) => {
-                // `open` builds the floor from this same option, so a sink is here exactly when
-                // the floor would have refused: an allowed take always has one.
+                // The decision refuses a machine with no supply for "write to me", so a sink is
+                // here exactly when a take is allowed: an allowed take always has one.
                 let deliveries = self
                     .deliveries
                     .as_ref()

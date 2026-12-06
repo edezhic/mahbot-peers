@@ -90,11 +90,10 @@
 //! # What this state is not
 //!
 //! It is not an audit entry. The audit answers who allowed what, and a connection retry is
-//! nobody's decision: filling the log with them would drown it and would let a refusing
-//! peer exhaust the room kept for a person. Retrying is *visible* — [`Recovery`] is
-//! readable at any time through `Connections::recovery` — and it is not
-//! durable: a restart begins a fresh episode, which is the same answer a durable state
-//! would give and one fewer thing that can be wrong on disk.
+//! nobody's decision: filling the log with them would drown the record of what was allowed.
+//! Retrying is *visible* — [`Recovery`] is readable at any time through `Connections::recovery`
+//! — and it is not durable: a restart begins a fresh episode, which is the same answer a durable
+//! state would give and one fewer thing that can be wrong on disk.
 
 use std::fmt;
 use std::net::SocketAddr;

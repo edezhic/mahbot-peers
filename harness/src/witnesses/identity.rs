@@ -8,7 +8,8 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mahbot_peers::identity::access::{
-    Account, Dacl, DaclEntry, Entry, Insecurity, Object, acl_refusal, dacl_refusal, unix_refusal,
+    Account, Dacl, DaclEntry, Entry, Insecurity, Object, RootRefusal, acl_refusal, dacl_refusal,
+    unix_refusal,
 };
 use mahbot_peers::identity::{FINGERPRINT_LEN, Fingerprint};
 use mahbot_peers::internals::identity::SIGNATURE_LEN;
@@ -18,6 +19,13 @@ use mahbot_peers::peer::paths;
 
 use crate::root;
 use crate::witnesses::support::temp_root;
+
+/// Every right a Windows access mask can carry: the mask a full-control entry has.
+///
+/// The rig builds entries whose mask only has to say what the entry grants, and the
+/// numbers are the platform's own rather than a value taken from a crate this host does
+/// not compile.
+const EVERY_RIGHT: u32 = 0x001F_01FF;
 
 /// The message a refusal about the key file prints, with the path every pin quotes and
 /// every command in it must name.
@@ -410,6 +418,169 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
     }
 }
 
+/// A storage root another account can write in is refused before anything is created, and one
+/// it can only read is accepted: writing is what lets that account delete the key or a record,
+/// reading takes no pair away.
+///
+/// The directory that holds the root is judged too, with the sticky allowance: in a sticky
+/// holder only an entry's own owner may remove or rename it, so a scratch root under `/tmp`
+/// passes, while a holder any account may write in is refused and named with the one command
+/// that repairs it. The holder's ownership is not judged: `/tmp` belongs to root. The beacon's
+/// entry point loads its key through the same call, so the same refusal is what a beacon started
+/// over such a root answers.
+#[cfg(unix)]
+pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
+    let holder = temp_root()?;
+    set_mode(holder.path(), 0o700)?;
+    let root = holder.path().join("root");
+    fs::create_dir(&root).map_err(|error| error.to_string())?;
+    set_mode(&root, 0o775)?;
+    let refusal = match keyfile::load_or_create(&root) {
+        Err(error @ KeyFileError::Root(_)) => error,
+        other => {
+            return Err(format!(
+                "a root group or other accounts can write in was not refused: {other:?}"
+            ));
+        }
+    };
+    match &refusal {
+        KeyFileError::Root(RootRefusal {
+            path,
+            object: Object::Directory,
+            reason:
+                Insecurity::Mode {
+                    mode: 0o775,
+                    object: Object::Directory,
+                },
+        }) if *path == root => {}
+        other => {
+            return Err(format!(
+                "a root group or other accounts can write in was refused as {other:?}"
+            ));
+        }
+    }
+    let message = refusal.to_string();
+    let command = format!("chmod 700 '{}'", root.display());
+    if !message.starts_with(&format!(
+        "the storage root {} is not private: ",
+        root.display()
+    )) || !message
+        .contains("group or other permission bits let another account write in it (mode 0775)")
+        || !message.contains(&command)
+    {
+        return Err(format!(
+            "the refusal about a writable root does not name it, the fact and `{command}`: \
+             `{message}`"
+        ));
+    }
+    let left = fs::read_dir(&root)
+        .map_err(|error| error.to_string())?
+        .count();
+    if left != 0 {
+        return Err(format!(
+            "a refused root holds {left} entries; nothing may be created in it"
+        ));
+    }
+    // Being readable is not a refusal: a root at 0755 is accepted and the key is created.
+    set_mode(&root, 0o755)?;
+    let identity = load(&root)?;
+    if fs::read_dir(&root)
+        .map_err(|error| error.to_string())?
+        .count()
+        != 1
+    {
+        return Err("an accepted root did not gain exactly the key file".to_owned());
+    }
+
+    // The directory that holds the root is judged as a holder: one any account may write in is
+    // refused, naming that directory because it is the one the command has to change.
+    set_mode(&root, 0o700)?;
+    // The refusal names the directory the platform reports, which is the resolved one.
+    let holder_path = fs::canonicalize(holder.path()).map_err(|error| error.to_string())?;
+    set_mode(holder.path(), 0o777)?;
+    let refusal = match keyfile::load_or_create(&root) {
+        Err(error @ KeyFileError::Root(_)) => error,
+        other => {
+            return Err(format!(
+                "a root held by a directory any account can write in was not refused: {other:?}"
+            ));
+        }
+    };
+    match &refusal {
+        KeyFileError::Root(RootRefusal {
+            path,
+            object: Object::Holder,
+            reason:
+                Insecurity::Mode {
+                    mode: 0o777,
+                    object: Object::Holder,
+                },
+        }) if *path == holder_path => {}
+        other => {
+            return Err(format!(
+                "a writable holder was refused as {other:?}, not as the directory that holds it"
+            ));
+        }
+    }
+    let message = refusal.to_string();
+    let command = format!("chmod go-w '{}'", holder_path.display());
+    if !message.starts_with(&format!(
+        "the directory that holds the storage root {} is not private: ",
+        holder_path.display()
+    )) || !message.contains("an account other than its owner may create, remove or rename")
+        || !message.contains(&command)
+    {
+        return Err(format!(
+            "the refusal about a writable holder does not name it, the fact and `{command}`: \
+             `{message}`"
+        ));
+    }
+    // A sticky holder is accepted: only an entry's own owner may remove or rename what is in it,
+    // which is what a scratch root under `/tmp` has.
+    set_mode(holder.path(), 0o1777)?;
+    if load(&root)?.fingerprint() != identity.fingerprint() {
+        return Err(
+            "a root under a sticky holder did not read back as the same machine".to_owned(),
+        );
+    }
+    Ok(())
+}
+
+/// A root another account owns is refused with that fact and no command: handing it back is a
+/// command for the account the product runs as, which the process that found the root is not.
+///
+/// The state — a directory owned by a second account — needs root to produce, so the rule and
+/// the message are witnessed here as data, and `library.identity.key_file.root_owner` records
+/// the state as unproducible with the procedure that produces it.
+pub(crate) fn the_root_of_another_account_is_named_without_a_command() -> Result<(), String> {
+    let (me, other) = (501, 502);
+    match unix_refusal(0o700, other, me, Object::Directory) {
+        Some(Insecurity::Owner { owner, me: found }) if owner == other && found == me => {}
+        found => {
+            return Err(format!(
+                "a root owned by another account was answered {found:?}"
+            ));
+        }
+    }
+    let message = KeyFileError::Root(RootRefusal {
+        path: Path::new("/root").to_owned(),
+        object: Object::Directory,
+        reason: Insecurity::Owner { owner: other, me },
+    })
+    .to_string();
+    if !message.starts_with("the storage root /root is not private: it belongs to account ")
+        || !message.contains("not to account ")
+        || message.contains("chmod")
+        || message.contains("chown")
+        || message.contains("icacls")
+    {
+        return Err(format!(
+            "the refusal about another account's root reads `{message}`, not the fact alone"
+        ));
+    }
+    Ok(())
+}
+
 /// The unix rule, decided on facts nothing else can supply: bits, and two accounts.
 ///
 /// Pinned here, because these are decided as data on every host: the mode message with
@@ -434,17 +605,45 @@ pub(crate) fn unix_rule_is_exact() -> Result<(), String> {
         Some(Insecurity::Owner { owner, me: found }) if owner == me + 1 && found == me => {}
         other => return Err(format!("another owner was not refused as one: {other:?}")),
     }
-    // A directory must also keep the owner's read and search bits: 0400 passes the
-    // file rule and then cannot be listed at all.
+    // A directory is judged by what another account could do to it: a group or other
+    // *write* bit is a refusal, and reading is not. It must also keep the owner's read
+    // and search bits: 0400 passes the file rule and then cannot be listed at all.
+    if unix_refusal(0o755, me, me, Object::Directory).is_some() {
+        return Err("a directory another account may read was refused".to_owned());
+    }
+    match unix_refusal(0o775, me, me, Object::Directory) {
+        Some(Insecurity::Mode {
+            mode: 0o775,
+            object: Object::Directory,
+        }) => {}
+        other => return Err(format!("a writable directory was answered {other:?}")),
+    }
     match unix_refusal(0o400, me, me, Object::Directory) {
         Some(Insecurity::Mode {
             mode: 0o400,
-            directory: true,
+            object: Object::Directory,
         }) => {}
         other => return Err(format!("an unsearchable directory was answered {other:?}")),
     }
     if unix_refusal(0o700, me, me, Object::Directory).is_some() {
         return Err("an owner-only directory was refused".to_owned());
+    }
+    // The directory that holds a storage root is the same rule with the sticky bit
+    // accepted: only an entry's own owner may remove or rename it there.
+    if unix_refusal(0o1777, me, me, Object::Holder).is_some() {
+        return Err("a sticky directory that holds a storage root was refused".to_owned());
+    }
+    // A holder need not belong to this account: `/tmp` belongs to root, and what a holder owes is
+    // only that no other account may write in it.
+    if unix_refusal(0o1777, me + 1, me, Object::Holder).is_some() {
+        return Err("a sticky holder owned by another account was refused".to_owned());
+    }
+    match unix_refusal(0o777, me, me, Object::Holder) {
+        Some(Insecurity::Mode {
+            mode: 0o777,
+            object: Object::Holder,
+        }) => {}
+        other => return Err(format!("a writable holder was answered {other:?}")),
     }
     // The messages are the ones the docs quote. The quoting follows the cause, not the
     // host: a unix mode is repaired by `chmod`, so it is a POSIX argument wherever the
@@ -454,7 +653,7 @@ pub(crate) fn unix_rule_is_exact() -> Result<(), String> {
             "the mode refusal",
             Insecurity::Mode {
                 mode: 0o644,
-                directory: false,
+                object: Object::File,
             },
             "/key is not private: group or other permission bits are set (mode 0644); \
              chmod 600 '/key'",
@@ -462,12 +661,20 @@ pub(crate) fn unix_rule_is_exact() -> Result<(), String> {
         (
             "the directory-mode refusal",
             Insecurity::Mode {
-                mode: 0o755,
-                directory: true,
+                mode: 0o775,
+                object: Object::Directory,
             },
-            "/key is not private: its mode 0755 is not owner-only read, write and search: \
-             group or other bits are set, or the owner cannot read and search it; \
-             chmod 700 '/key'",
+            "/key is not private: group or other permission bits let another account write in \
+             it (mode 0775); chmod 700 '/key'",
+        ),
+        (
+            "the holder's refusal",
+            Insecurity::Mode {
+                mode: 0o777,
+                object: Object::Holder,
+            },
+            "/key is not private: an account other than its owner may create, remove or rename \
+             what is inside it (mode 0777); chmod go-w '/key'",
         ),
         (
             "the symbolic-link refusal",
@@ -493,8 +700,8 @@ pub(crate) fn unix_rule_is_exact() -> Result<(), String> {
     )?;
     root_clause(
         Insecurity::Mode {
-            mode: 0o755,
-            directory: true,
+            mode: 0o775,
+            object: Object::Directory,
         },
         "the directory is what has to change",
     )?;
@@ -542,31 +749,30 @@ pub(crate) fn unix_account_names_are_exact() -> Result<(), String> {
 }
 
 /// The macOS rule: a deny entry narrows, the owner's own entry is theirs, and any
-/// other allow entry is a refusal. Its message is pinned here too: the rule is decided
-/// as data on every host, and the command it appends is a `chmod` wherever that is.
+/// other allow entry is a refusal for a file. A directory is judged by what another account could
+/// do to it, so there an entry that grants only read is accepted and one that grants write is
+/// refused. Both messages are pinned here too: the rule is decided as data on every host, and the
+/// command it appends is a `chmod` wherever that is.
 pub(crate) fn extended_access_rule_is_exact() -> Result<(), String> {
-    let deny = Entry {
-        allows: false,
-        owner: false,
+    let entry = |allows, owner, writes| Entry {
+        allows,
+        owner,
+        writes,
     };
-    let mine = Entry {
-        allows: true,
-        owner: true,
-    };
-    let theirs = Entry {
-        allows: true,
-        owner: false,
-    };
-    if acl_refusal(&[]).is_some()
-        || acl_refusal(&[deny]).is_some()
-        || acl_refusal(&[mine]).is_some()
+    let deny = entry(false, false, true);
+    let mine = entry(true, true, true);
+    let read = entry(true, false, false);
+    let theirs = entry(true, false, true);
+    if acl_refusal(&[], Object::File).is_some()
+        || acl_refusal(&[deny], Object::File).is_some()
+        || acl_refusal(&[mine], Object::File).is_some()
     {
         return Err("an access list that keeps the file to its owner was refused".to_owned());
     }
     // A deny entry narrows, the owner's own entry is theirs, an allow entry for
     // anyone else is a refusal.
-    let reason =
-        acl_refusal(&[mine, theirs]).ok_or("an allow entry for another account was accepted")?;
+    let reason = acl_refusal(&[mine, theirs], Object::File)
+        .ok_or("an allow entry for another account was accepted")?;
     let printed = refusal(reason);
     let expected = "/key is not private: extended access entries allow an account other than the \
                     owner; chmod -N '/key'";
@@ -574,6 +780,28 @@ pub(crate) fn extended_access_rule_is_exact() -> Result<(), String> {
         return Err(format!(
             "the extended-entry refusal reads `{printed}`, not `{expected}`"
         ));
+    }
+    // A directory another account can read but not write is accepted, as the mode rule accepts
+    // one; a write grant is refused with the directory's own words.
+    for object in [Object::Directory, Object::Holder] {
+        if acl_refusal(&[mine, read], object).is_some() {
+            return Err(format!(
+                "a read-only extended entry was refused about {object:?}"
+            ));
+        }
+        let reason = acl_refusal(&[read, theirs], object).ok_or_else(|| {
+            format!("a write grant for another account was accepted about {object:?}")
+        })?;
+        // The path is the helper's, not a directory's: the fact and the command are what this
+        // pins.
+        let printed = refusal(reason);
+        let expected = "/key is not private: extended access entries let an account other than \
+                        the owner write in the directory; chmod -N '/key'";
+        if printed != expected {
+            return Err(format!(
+                "the directory's extended-entry refusal reads `{printed}`, not `{expected}`"
+            ));
+        }
     }
     Ok(())
 }
@@ -586,6 +814,10 @@ pub(crate) fn extended_access_rule_is_exact() -> Result<(), String> {
 pub(crate) fn windows_dacl_rule_is_exact() -> Result<(), String> {
     let allow = |account: Account| DaclEntry {
         allows: true,
+        // Every right the platform names: the file's rule refuses an allow entry that
+        // names another account whatever it grants, and the directory's refuses one that
+        // carries write access.
+        mask: EVERY_RIGHT,
         account: Some(account),
     };
     let allowed = Dacl {
@@ -608,6 +840,7 @@ pub(crate) fn windows_dacl_rule_is_exact() -> Result<(), String> {
     let narrowed = Dacl {
         entries: vec![DaclEntry {
             allows: false,
+            mask: EVERY_RIGHT,
             account: Some(Account::Other("DOMAIN\\someone".to_owned())),
         }],
         ..allowed.clone()
@@ -660,6 +893,7 @@ pub(crate) fn windows_dacl_rule_is_exact() -> Result<(), String> {
             Dacl {
                 entries: vec![DaclEntry {
                     allows: true,
+                    mask: EVERY_RIGHT,
                     account: None,
                 }],
                 ..allowed.clone()
@@ -961,11 +1195,15 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
     acl::inherit_read_for_everyone(parent.path())?;
     let root = parent.path().join("sharing");
     fs::create_dir(&root).map_err(|error| error.to_string())?;
+    // A root that lets another account *read* is accepted: reading takes no pair away. What
+    // refuses is the new key file inheriting that entry, because a file's rule allows no access
+    // but the owner's.
     let refusal = match keyfile::load_or_create(&root) {
         Err(error @ KeyFileError::RootNotPrivate { .. }) => error,
         other => {
             return Err(format!(
-                "a root that hands its list to a new key file was not refused as one: {other:?}"
+                "a root that hands its list to another account was not refused at the create: \
+                 {other:?}"
             ));
         }
     };
@@ -984,9 +1222,10 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
     // unlike the key file a refusal is usually about.
     let message = refusal.to_string();
     let command = format!("chmod -N '{}'", root.display());
-    if !message.contains(&root.display().to_string())
-        || !message.contains("the directory is what has to change")
-        || !message.contains(&command)
+    if !message.starts_with(&format!(
+        "the storage root {} gives a new key file an access that is not private: ",
+        root.display()
+    )) || !message.contains(&command)
     {
         return Err(format!(
             "the sharing-root refusal does not name the root and its repair `{command}`: \
@@ -1004,9 +1243,80 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
     // Clearing that root's list is the fix, and the machine then exists and reads
     // back as one: the refusal cost nothing.
     acl::clear(&root)?;
+    // The directory that holds the root is judged too, so its list is part of the repair.
+    acl::clear(parent.path())?;
     let identity = load(&root)?;
     if load(&root)?.fingerprint() != identity.fingerprint() {
         return Err("the root gave two identities once its list was cleared".to_owned());
+    }
+    Ok(())
+}
+
+/// The storage root's own extended list is judged by what it lets another account do: an entry that
+/// grants only read is accepted, and one that lets another account write in the root is refused
+/// with the directory's own words.
+///
+/// macOS only: the state is an extended access entry on the root, which no mode can express and no
+/// other platform here has. The rule is decided as data by `extended_access_rule_is_exact`; this
+/// case proves that the reader feeding it reads a real directory's list.
+#[cfg(target_os = "macos")]
+pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), String> {
+    let holder = temp_root()?;
+    let root = holder.path().join("root");
+    fs::create_dir(&root).map_err(|error| error.to_string())?;
+    set_mode(&root, 0o700)?;
+    // Reading takes no pair away: an entry that grants only read is accepted, and the machine
+    // exists.
+    acl::set(
+        &root,
+        acl::Entry {
+            allows: true,
+            everyone: true,
+        },
+    )?;
+    let identity = load(&root)?;
+    // The same directory, with an entry that grants write: the root is refused before its key is
+    // read.
+    acl::write_for_everyone(&root)?;
+    let refusal = match keyfile::load_or_create(&root) {
+        Err(error @ KeyFileError::Root(_)) => error,
+        other => {
+            return Err(format!(
+                "a root another account may write in was answered {other:?}"
+            ));
+        }
+    };
+    match &refusal {
+        KeyFileError::Root(RootRefusal {
+            path,
+            object: Object::Directory,
+            reason: Insecurity::AccessList { detail, .. },
+        }) if *path == root
+            && detail
+                == "extended access entries let an account other than the owner write in the \
+                    directory" => {}
+        other => {
+            return Err(format!(
+                "the root's write entry was refused as {other:?}, not as the directory's own fact"
+            ));
+        }
+    }
+    let message = refusal.to_string();
+    let command = format!("chmod -N '{}'", root.display());
+    if !message.starts_with(&format!(
+        "the storage root {} is not private: ",
+        root.display()
+    )) || !message.contains(&command)
+    {
+        return Err(format!(
+            "the refusal does not name the root and its repair `{command}`: `{message}`"
+        ));
+    }
+    // Clearing the list is the fix, and the machine reads back as the one it was: the refusal
+    // itself cost nothing, and the key was neither replaced nor re-minted.
+    acl::clear(&root)?;
+    if load(&root)?.fingerprint() != identity.fingerprint() {
+        return Err("the root gave another machine once its list was cleared".to_owned());
     }
     Ok(())
 }
@@ -1270,6 +1580,15 @@ mod acl {
         let qualifier = qualifier(true)?;
         install(path, 1, "setting an inheritable access entry", |acl| {
             add_entry(acl, ACL_EXTENDED_ALLOW, ACL_READ_DATA, &qualifier, true)
+        })
+    }
+
+    /// Install a list of one entry on `path` that lets everyone write in it, replacing any list it
+    /// had: `chmod -N path` then `chmod +a 'everyone allow write' path`.
+    pub(super) fn write_for_everyone(path: &Path) -> Result<(), String> {
+        let qualifier = qualifier(true)?;
+        install(path, 1, "setting a write entry", |acl| {
+            add_entry(acl, ACL_EXTENDED_ALLOW, ACL_WRITE_DATA, &qualifier, false)
         })
     }
 

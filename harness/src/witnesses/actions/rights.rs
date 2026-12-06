@@ -1,7 +1,7 @@
 //! Action cases about the right: the refusal that names its step and is not remembered, the
 //! decline that is not a repeat and is answered even when the memory cannot release it, the pair
 //! that is not ready, the pair that is closed, the body that chooses nothing, the kind this build
-//! does not know, the log with no room, and the second process on the root.
+//! does not know, the log that cannot be written, and the second process on the root.
 //!
 //! Every case runs over the simulated link and the injected clock, and every execution is read
 //! from the [`Executions`] rig the machine's layer was built with. Nothing here opens a socket
@@ -13,7 +13,6 @@
 //! a term or a window, so the simulation's own time is only what an await costs.
 
 use mahbot_peers::internals::peer::actions;
-use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
 use mahbot_peers::internals::peer::{
     Act, ActionAnswer, ActionError, ActionId, ActionKind, Authority, Capability, Limits, NoFloor,
     Step,
@@ -25,7 +24,7 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::sim::Sim;
 
-use super::super::rights::{fill_log, label, person};
+use super::super::rights::{empty_log, label, person};
 use super::super::support::{
     connected, field, holds_bytes, io_error, pair, single_ending, wait_live,
 };
@@ -33,12 +32,6 @@ use super::{
     ACTION_MAGIC, ACTION_VERSION, NOW, PROMPT, bind_and_grant, id, offer_bytes, ran_with, ready,
     request,
 };
-
-/// The bytes an audit log opens with, as `src/peer/audit.rs` spells them.
-const AUDIT_MAGIC: &[u8] = b"mahbot-peer-audit";
-
-/// The log version this build writes.
-const AUDIT_VERSION: u8 = 1;
 
 /// A refusal names the step that refused it and is not remembered: the same operation, under the
 /// same identifier, runs once the right is back.
@@ -495,9 +488,10 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
     })
 }
 
-/// An execution that cannot be recorded does not run and is not remembered, whether the room
-/// kept for a person is full or the file's own cap is; with the log's room back the same
-/// identifiers run, and an entry names the run without carrying the body.
+/// An execution that cannot be recorded does not run and is not remembered: with the log's file
+/// replaced by something that cannot be written, the layer answers `not recorded`, the machine's
+/// own code is never handed the body and no ending arrives; with the log back the same identifier
+/// runs, and the entry names the run without carrying the body.
 pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -508,12 +502,18 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
         let body = b"body-that-is-never-logged";
-        // The part of the log a peer may fill is full: there is no room for the entry.
-        fill_log(&ready.main, MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES)?;
+        // The log's path is a directory, so the entry that authorises the run cannot be written:
+        // a part that is full makes room for itself now, so this is the one state left in which
+        // an action cannot be recorded.
+        ready
+            .main
+            .storage()
+            .replace_audit_with_a_directory()
+            .map_err(io_error)?;
         let unrecorded = request(&ready, id(1), body).await?;
         if unrecorded != ActionAnswer::NotRecorded {
             return Err(format!(
-                "an action with no room to record it was answered `{unrecorded:?}`, not \
+                "an action whose entry cannot be written was answered `{unrecorded:?}`, not \
                  not-recorded"
             ));
         }
@@ -523,50 +523,29 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
                 "an unrecorded action was handed to the machine's code {ran} times, not none"
             ));
         }
-        // The file itself full — a person's own acts can fill it — is the same refusal, and
-        // still not a fault: the service stays up.
-        fill_log(&ready.main, MAX_FILE_BYTES)?;
-        let capped = request(&ready, id(2), body).await?;
-        if capped != ActionAnswer::NotRecorded {
-            return Err(format!(
-                "an action that would pass the log's cap was answered `{capped:?}`, not \
-                 not-recorded"
-            ));
-        }
-        let ran = ready.main_messages.executions.count();
-        if ran != 0 {
-            return Err(format!(
-                "an action that would pass the log's cap was handed to the machine's code, \
-                 making {ran} runs, not none"
-            ));
-        }
-        // A full log is not a fault: no ending arrives, and the service answers once the log is
-        // back.
+        // A log that cannot be written is not a fault that ends the service: no ending arrives,
+        // and the same future answers once the log is back.
         if single_ending(&sim, &ready.main_messages, PROMPT)
             .await
             .is_ok()
         {
-            return Err("a full log ended the service".to_owned());
+            return Err("a log that cannot be written ended the service".to_owned());
         }
-        // A fresh, empty log: both operations run, because nothing was remembered for either.
-        let mut empty = AUDIT_MAGIC.to_vec();
-        empty.push(AUDIT_VERSION);
-        ready.main.storage().write_audit(&empty).map_err(io_error)?;
+        // The log back, empty: the operation runs, because nothing was remembered for it.
+        ready
+            .main
+            .storage()
+            .restore_audit(&empty_log())
+            .map_err(io_error)?;
         let first = request(&ready, id(1), body).await?;
         if !ran_with(&first, b"ok") {
             return Err(format!(
-                "the same action with room to record it was answered `{first:?}`, not a run"
-            ));
-        }
-        let second = request(&ready, id(2), body).await?;
-        if !ran_with(&second, b"ok") {
-            return Err(format!(
-                "the action that would have passed the cap was answered `{second:?}`, not a run"
+                "the same action with a log to record it was answered `{first:?}`, not a run"
             ));
         }
         let ran = ready.main_messages.executions.count();
-        if ran != 2 {
-            return Err(format!("the two actions were run {ran} times, not twice"));
+        if ran != 1 {
+            return Err(format!("the action was run {ran} times, not once"));
         }
         let entries = ready
             .main
@@ -577,29 +556,27 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
             .iter()
             .filter(|entry| matches!(entry.act, Act::ActionExecuted { .. }))
             .collect();
-        if executed.len() != 2 {
+        let [execution] = &executed[..] else {
             return Err(format!(
-                "the log holds {} executed actions, not two",
+                "the log holds {} executed actions, not one",
                 executed.len()
             ));
+        };
+        let Act::ActionExecuted {
+            capability,
+            id: named_id,
+            ..
+        } = &execution.act
+        else {
+            return Err("the entry is not an executed action".to_owned());
+        };
+        if *capability != Capability::WORK {
+            return Err(format!(
+                "an execution was recorded under `{capability}`, not the right it ran under"
+            ));
         }
-        for execution in executed {
-            let Act::ActionExecuted {
-                capability,
-                id: named_id,
-                ..
-            } = &execution.act
-            else {
-                return Err("the entry is not an executed action".to_owned());
-            };
-            if *capability != Capability::WORK {
-                return Err(format!(
-                    "an execution was recorded under `{capability}`, not the right it ran under"
-                ));
-            }
-            if *named_id != *id(1).as_bytes() && *named_id != *id(2).as_bytes() {
-                return Err("an execution was recorded under another identifier".to_owned());
-            }
+        if *named_id != *id(1).as_bytes() {
+            return Err("an execution was recorded under another identifier".to_owned());
         }
         let raw = ready.main.storage().read_audit().map_err(io_error)?;
         if holds_bytes(&raw, body) {

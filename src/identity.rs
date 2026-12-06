@@ -20,7 +20,7 @@
 //! `keyfile::load_or_create`. The crate has no generator on its surface, so no caller can
 //! mint a fresh identity on every start by accident.
 
-/// Who may reach the key file, and the rules that decide it.
+/// Who may reach the key file and the storage root, and the rules that decide it.
 pub mod access;
 /// The key itself, declared once: what a default build and the rig's build share.
 ///
@@ -48,3 +48,5 @@ pub use key::{Identity, PeerId, PublicKey};
 #[cfg(not(feature = "internals"))]
 pub(crate) use key::{Identity, PeerId, PublicKey};
 pub use keyfile::{KeyFileError, Malformed};
+// The storage root's own refusal, which `MachineError` names beside the key file's.
+pub use access::RootRefusal;

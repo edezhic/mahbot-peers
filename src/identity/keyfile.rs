@@ -52,6 +52,14 @@
 //!   override: it happens before a key is minted, names the root and what has to
 //!   change, and appends a command only for two access-list causes — a macOS entry or
 //!   an inherited Windows list.
+//! - The storage root is judged before anything is created in it. No account but the
+//!   owner may create, remove or rename what is inside the root, or inside the directory
+//!   that holds it: a root another account can write is one where that account can delete
+//!   the key, which is a new identity and every pair gone, or a record, which is a silent
+//!   un-pairing. [`KeyFileError::Root`] is that refusal, and it names the directory and the
+//!   fact, with the command the fact has. A root that is a symbolic link is resolved and its
+//!   target judged, because a product's root may legitimately be a link; a root that is
+//!   missing, or is not a directory, is [`KeyFileError::RootMissing`] and is never created.
 //! - A copy of a storage root is the same identity. That is how a restored backup
 //!   keeps its machine, and it is also a clone: the transport refuses a peer that
 //!   presents this machine's own key, which the transport refuses as `OwnIdentity`.
@@ -60,15 +68,26 @@
 //!   which is the documented "the key is gone, so this is a new machine" case, not
 //!   a replacement of one key by another.
 //!
-//! The root arrives from outside and is never resolved here: this module reads no
-//! configuration and no ambient state. The root must exist; it is not created.
+//! The root arrives from outside: this module reads no configuration and no ambient state.
+//! It is resolved only so that a root which is a link is judged at its target, and it must
+//! exist; it is not created.
+//!
+//! # What is wiped
+//!
+//! The container holds the seed, so the two buffers this module builds it in — the bytes a key
+//! file was read into, and the bytes written out when one is created — are wiped as soon as they
+//! have been used, whatever the outcome. The identity itself wipes its own seed when it goes away
+//! ([`Identity`]'s `Drop`), and the provider owns the key that seed expands to, so nothing else
+//! here is this crate's to wipe.
 
 use std::fmt;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
+use zeroize::Zeroize;
+
 use super::Identity;
-use super::access::Insecurity;
+use super::access::{self, Insecurity, RootRefusal};
 use super::key::{PUBLIC_KEY_LEN, PublicKey, SEED_LEN};
 use crate::private;
 
@@ -105,17 +124,23 @@ pub fn file_in(root: &Path) -> PathBuf {
 
 /// Load the identity stored under `root`, creating it if nothing is there.
 ///
+/// The root, and the directory that holds it, are judged before anything is created: a root
+/// another account can write is one where that account can delete the key, which is a new
+/// identity and every pair gone.
+///
 /// # Errors
 ///
-/// Any [`KeyFileError`]: the file is reachable by another account, it holds
-/// something that is not a key, or it could not be read or created. A refusal
-/// never writes a key of its own.
+/// Any [`KeyFileError`]: the root or the directory that holds it is reachable by another
+/// account ([`KeyFileError::Root`]), the file is reachable by another account, it holds
+/// something that is not a key, or it could not be read or created. A refusal never writes a
+/// key of its own.
 pub(crate) fn load_or_create(root: &Path) -> Result<Identity, KeyFileError> {
     if !root.is_dir() {
         return Err(KeyFileError::RootMissing {
             path: root.to_owned(),
         });
     }
+    access::judge_root(root).map_err(KeyFileError::Root)?;
     let path = file_in(root);
     match read(&path)? {
         Some(identity) => Ok(identity),
@@ -130,6 +155,13 @@ pub enum KeyFileError {
     /// here: a mistyped or deleted root must fail loudly instead of minting a new
     /// identity under a path that is not this machine's.
     RootMissing { path: PathBuf },
+    /// The storage root, or the directory that holds it, lets an account other than its
+    /// owner create, remove or rename what is inside, or is not that account's at all.
+    /// Judged before anything is created, so nothing was read and no key was minted.
+    ///
+    /// `crate::identity::access` states the rule, and the refusal names the directory and
+    /// the fact, with the command the fact has.
+    Root(RootRefusal),
     /// An existing key file is reachable by an account the rule does not allow. Distinct
     /// from a missing file and from a malformed one: this is a refusal, not an
     /// absence.
@@ -199,6 +231,7 @@ impl fmt::Display for KeyFileError {
                 "{}: the storage root does not exist or is not a directory; it is never created",
                 path.display()
             ),
+            Self::Root(refusal) => refusal.fmt(f),
             Self::Insecure { path, reason } => {
                 write!(f, "{} is not private: {reason}", path.display())?;
                 // The message is the one an operator acts on, so the command names
@@ -287,6 +320,7 @@ impl std::error::Error for KeyFileError {
         match self {
             Self::Io { source, .. } => Some(source),
             Self::RootMissing { .. }
+            | Self::Root(_)
             | Self::Insecure { .. }
             | Self::RootNotPrivate { .. }
             | Self::Malformed { .. } => None,
@@ -312,7 +346,7 @@ fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
             });
         }
     };
-    let (bytes, length) =
+    let (mut bytes, length) =
         private::read_capped(file, MAX_BYTES).map_err(|source| KeyFileError::Io {
             path: path.to_owned(),
             source,
@@ -327,7 +361,13 @@ fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
     let found = length.map_or(bytes.len(), |length| {
         usize::try_from(length).unwrap_or(usize::MAX)
     });
-    match decode(&bytes) {
+    let decoded = decode(&bytes);
+    // The container carries the seed, so the buffer it was read into is this crate's to wipe: it
+    // is wiped here, as soon as it has been read, whatever the outcome. What is left to a
+    // dependency is nothing — the seed inside the `Identity` a good file yields has its own
+    // `Drop`, and the provider owns the key it expands to.
+    bytes.zeroize();
+    match decoded {
         Decoded::Key(identity) => Ok(Some(identity)),
         Decoded::Mismatched => Err(KeyFileError::Malformed {
             path: path.to_owned(),
@@ -396,13 +436,15 @@ fn decode(bytes: &[u8]) -> Decoded {
     if rest.len() > SEED_LEN + PUBLIC_KEY_LEN {
         return Decoded::Foreign;
     }
-    let Ok(seed) = <[u8; SEED_LEN]>::try_from(&rest[..SEED_LEN]) else {
-        return Decoded::Foreign;
-    };
     let Some(public) = PublicKey::from_spki(&rest[SEED_LEN..]) else {
         return Decoded::DamagedKey;
     };
-    match Identity::from_seed(seed, &public) {
+    // The length checks above make this exact: `rest` is the seed and the public key, no more.
+    // `from_seed` wipes it, whatever the answer.
+    let mut seed: [u8; SEED_LEN] = rest[..SEED_LEN]
+        .try_into()
+        .expect("the key file's length was checked");
+    match Identity::from_seed(&mut seed, &public) {
         Some(identity) => Decoded::Key(identity),
         None => Decoded::Mismatched,
     }
@@ -428,8 +470,16 @@ fn create(root: &Path) -> Result<Identity, KeyFileError> {
     // private exists, even in memory, until the file it would live in is known to
     // be one only the accounts the rule allows can read.
     let identity = mint(&path)?;
-    temp.write_all(&encode(&identity)).map_err(io_error)?;
-    temp.as_file().sync_all().map_err(io_error)?;
+    // The container carries the seed, so the buffer it is built in is this crate's to wipe: it is
+    // wiped once it has been written and flushed, whether or not either succeeded. What is left to
+    // a dependency is the copy the temporary file holds on disk — that is the key file itself.
+    let mut container = encode(&identity);
+    let written = temp
+        .write_all(&container)
+        .map_err(io_error)
+        .and_then(|()| temp.as_file().sync_all().map_err(io_error));
+    container.zeroize();
+    written?;
     match temp.persist_noclobber(&path) {
         Ok(_) => Ok(identity),
         // A racing creator published first. Its key is the identity of this root;

@@ -73,6 +73,8 @@ pub struct Generated {
     end_at: AtomicU64,
     /// The offset at or past which reads answer [`Read::Failed`].
     fail_at: AtomicU64,
+    /// The offset at or past which reads panic, as a product's own source can.
+    panic_at: AtomicU64,
 }
 
 impl Generated {
@@ -102,6 +104,7 @@ impl Generated {
             waited: AtomicUsize::new(0),
             end_at: AtomicU64::new(u64::MAX),
             fail_at: AtomicU64::new(u64::MAX),
+            panic_at: AtomicU64::new(u64::MAX),
         })
     }
 
@@ -176,6 +179,12 @@ impl Generated {
     pub fn fail_at(&self, offset: u64) {
         self.fail_at.store(offset, Ordering::SeqCst);
     }
+
+    /// Panic at or past `offset`, as a product's own source can: the crate catches it and
+    /// answers the transfer, rather than the task taking the machine's service with it.
+    pub fn panic_at(&self, offset: u64) {
+        self.panic_at.store(offset, Ordering::SeqCst);
+    }
 }
 
 impl Source for Generated {
@@ -193,6 +202,9 @@ impl Source for Generated {
                 return Read::NotNow;
             }
             self.waited.store(0, Ordering::SeqCst);
+        }
+        if offset >= self.panic_at.load(Ordering::SeqCst) {
+            panic!("the case's source was told to panic");
         }
         if offset >= self.fail_at.load(Ordering::SeqCst) {
             return Read::Failed;
@@ -264,6 +276,8 @@ pub struct Store {
     /// Whether [`Sink::assembled`] answers "cannot say", as a product that holds the bytes but
     /// cannot tell what they are does.
     silent: AtomicBool,
+    /// Whether [`Sink::held`] panics, as a product's own sink can.
+    panics: AtomicBool,
     files: Mutex<BTreeMap<(PeerId, TransferName), Assembled>>,
     /// Every outcome the crate told this sink, in the order it told them.
     outcomes: Mutex<Vec<(PeerId, TransferName, TransferOutcome)>>,
@@ -299,6 +313,7 @@ impl Store {
             held_asks: AtomicUsize::new(0),
             forgotten: AtomicBool::new(false),
             silent: AtomicBool::new(false),
+            panics: AtomicBool::new(false),
             files: Mutex::new(BTreeMap::new()),
             outcomes: Mutex::new(Vec::new()),
             unpublishable: AtomicBool::new(false),
@@ -352,6 +367,13 @@ impl Store {
     /// Take bytes again.
     pub fn start_accepting(&self) {
         self.accepting.store(true, Ordering::SeqCst);
+    }
+
+    /// Panic once when asked what this sink holds, as a product's own sink can: the crate
+    /// answers the offer `store failed` rather than the task taking the machine's service with
+    /// it.
+    pub fn panic_on_held(&self) {
+        self.panics.store(true, Ordering::SeqCst);
     }
 
     /// Answer [`Stored::Refused`], as a product whose disk is full does.
@@ -454,7 +476,10 @@ impl Store {
 }
 
 impl Sink for Store {
-    fn held(&self, peer: &PeerId, name: &TransferName) -> Held {
+    fn held(&self, peer: &PeerId, name: &TransferName, _length: u64) -> Held {
+        if self.panics.swap(false, Ordering::SeqCst) {
+            panic!("the case's sink was told to panic");
+        }
         self.held_asks.fetch_add(1, Ordering::SeqCst);
         self.lock()
             .get(&(*peer, name.clone()))
@@ -463,6 +488,9 @@ impl Sink for Store {
                 bytes: held.count,
                 toward: (!self.forgotten.load(Ordering::SeqCst)).then_some(held.toward),
                 taken: false,
+                // A sink that keeps what it is handed keeps nothing between transfers, so the
+                // place it writes into always has room for one more.
+                full: false,
             })
     }
 

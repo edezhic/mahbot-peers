@@ -1,4 +1,4 @@
-//! Who may reach the key file.
+//! Who may reach the key file, and who may change what a directory holds.
 //!
 //! The rule is one sentence — nobody but the owner, and on Windows the two system
 //! accounts a backup needs — but the facts that decide it come from three different
@@ -6,6 +6,15 @@
 //! DACL. Each platform reader gathers facts and a pure rule answers, so the decision
 //! itself is compiled and witnessed on every host, and only the reading is bound to
 //! its platform.
+//!
+//! The same module owns the rule for a directory, and the storage root is one: no
+//! account but the owner may create, remove or rename anything inside it. A root
+//! another account can write is a root where that account can delete the key — a new
+//! identity, and every pair gone — or a record, which is a silent un-pairing. The
+//! rule judges the root (`judge_root`) and the directory that holds it, and it is
+//! the one `create_private_file` and `create_private_directory` carry into the
+//! creating call itself, so nothing this crate creates is ever reachable by another
+//! account for an instant.
 //!
 //! # What a refusal says
 //!
@@ -57,19 +66,33 @@
 //! | Refusal | Platform | What it says | What it appends |
 //! | --- | --- | --- | --- |
 //! | `Mode`, file | unix | group or other permission bits are set (mode 0644) | `chmod 600 '<path>'` |
-//! | `Mode`, directory | unix | group or other bits are set, or the owner cannot read and search it (mode 0755) | `chmod 700 '<path>'` |
+//! | `Mode`, directory | unix | group or other permission bits let another account write in it (mode 0775) | `chmod 700 '<path>'` |
+//! | `Mode`, holder | unix | an account other than its owner may create, remove or rename what is inside it (mode 0777) | `chmod go-w '<path>'` |
 //! | `Owner` | unix | it belongs to account `<owner>`, not to account `<me>`, each with the login name and number the platform reports | nothing; the hand-back is in the bullets below |
 //! | `ForeignOwner` | Windows | it belongs to `Administrators`, which may rewrite the list | `icacls "<path>" /setowner "%USERNAME%"` |
 //! | `Unowned` | Windows | it has no owner at all, so no account can be named as owning it | `icacls "<path>" /setowner "%USERNAME%"` |
 //! | `Symlink` | unix, Windows | it is a symbolic link, which is never followed | nothing; the object is replaced, as the bullets below say |
 //! | `NotRegular` | unix, Windows | it is not a regular file | nothing; the object is replaced, as the bullets below say |
 //! | `AccessList`, macOS entry | macOS | extended access entries allow an account other than the owner | `chmod -N '<path>'` |
+//! | `AccessList`, macOS write | macOS | extended access entries let an account other than the owner write in the directory | `chmod -N '<path>'` |
+//! | `AccessList`, unreadable | unix, Windows | its access could not be read: `<the platform's error>` | nothing; the account that runs the product must be able to read it |
 //! | `AccessList`, inherited | Windows | its access list is inherited from the directory | `icacls "<path>" /inheritance:r /grant:r "%USERNAME%":F` |
 //! | `AccessList`, no list | Windows | it carries no access list at all, so every account is allowed | nothing; the bullets below give the two calls |
 //! | `AccessList`, fourth account | Windows | it allows `Everyone`, which is not the owner, SYSTEM or Administrators | nothing; the bullets below give the call |
 //! | `AccessList`, unattributable entry | Windows | it has an access entry this reader cannot attribute to an account, which may allow an account that is not the owner, SYSTEM or Administrators | nothing; the bullets below give the two calls |
 //!
-//! The four Windows access-list shapes and the macOS one each have their own fact.
+//! The four Windows access-list shapes and the two macOS ones each have their own fact.
+//! A directory's list is judged by
+//! [`dacl_writes_refusal`](crate::identity::access::dacl_writes_refusal) rather than by
+//! [`dacl_refusal`](crate::identity::access::dacl_refusal), and a macOS directory by
+//! [`acl_refusal`](crate::identity::access::acl_refusal) with the object it is judging, so both
+//! speak the same shapes
+//! with the write words: an inherited list that lets another account write in the directory
+//! is refused with the same `icacls` call, a named account is refused only when its entry
+//! carries write access, and an unattributable entry only when it does. A list that grants
+//! another account read and nothing else is accepted there: reading takes no pair away.
+//! A list the process cannot read at all is refused rather than accepted, by either rule: a
+//! list it cannot see may be the one that lets another account in.
 //! The repairs the rule does not append are given once below, each with what it
 //! depends on:
 //!
@@ -96,16 +119,31 @@
 //!   mints a key file where a regular file belongs. It is not appended because what is
 //!   there is not the key, and deleting it is the operator's decision.
 //!
-//! A storage root is refused with its own message rather than the file's:
-//! `the storage root <root> gives a new key file an access that is not private: `, then
-//! the same fact, then `; no key was written, and ` and one of three tails: `the
-//! directory is what has to change`, `the account the new file belongs to is what has
-//! to change` when the ownership is the cause, or `the ownership of the new file is
-//! what has to change` when there is no owner. Only two causes have a command the
-//! message appends: a macOS entry and an inherited Windows list, each with the same
-//! call the file's message carries. The other causes name what has to change
-//! instead, because no single command built from the root restores the state
-//! the rule requires of the fact: a mode is repaired by `chmod 600`, which on a
+//! A storage root is judged before anything is created in it, by `judge_root`, and
+//! refused with [`RootRefusal`]: `the storage root <path> is not private: `, or
+//! `the directory that holds the storage root <path> is not private: ` when the holder is
+//! the one at fault, then the fact, then the command the fact has, where it has one. The
+//! root is judged as a
+//! [`Object::Directory`](crate::identity::access::Object) and the directory that holds it as an
+//! [`Object::Holder`](crate::identity::access::Object), so
+//! the mode, holder and access-list rows of the table above are the ones its message
+//! can carry. A root that is a symbolic link is resolved first, because a product's
+//! root may legitimately be a link and the target is the directory a key file is
+//! created in. A refusal about the directory that holds the root names that directory,
+//! because it is the one the command has to change; one about the root names the root as
+//! it was given.
+//!
+//! A root that gives a *new key file* an access the file's own mode cannot override is
+//! refused later, by the create itself, with the message of
+//! `KeyFileError::RootNotPrivate`: `the storage root <root> gives a new key file an
+//! access that is not private: `, then the same fact, then `; no key was written, and `
+//! and one of three tails: `the directory is what has to change`, `the account the new
+//! file belongs to is what has to change` when the ownership is the cause, or `the
+//! ownership of the new file is what has to change` when there is no owner. Only two
+//! causes have a command that message appends: a macOS entry and an inherited Windows
+//! list, each with the same call the file's message carries. The other causes name what
+//! has to change instead, because no single command built from the root restores the
+//! state the rule requires of the fact: a mode is repaired by `chmod 600`, which on a
 //! directory would strip the traverse bit — and the new key file's own mode is pinned
 //! before it is read back, so a mode that reached past the owner came from the
 //! filesystem under it, and what has to change is that. An owner is a fact about the
@@ -120,21 +158,33 @@
 //! carries `%USERNAME%` for the account that runs the product.
 //!
 //! Refusing too much is the safe direction — a key file that only its owner can read
-//! is accepted, and so is one that is stricter still. A directory is stricter in a
-//! different direction: it must keep the owner's read and search bits, because
-//! without them its records cannot be listed at all, so a directory is judged by
-//! [`Object::Directory`](crate::identity::access::Object) rather than as a file.
+//! is accepted, and so is one that is stricter still. A directory is judged in a
+//! different direction: what it must not have is a group or other *write* bit, because
+//! a write bit is what lets another account create, remove or rename what is inside,
+//! and what it must keep is the owner's read and search bits, because without them its
+//! records cannot be listed at all. Reading by others is not a refusal: it takes no
+//! pair away. So a directory is judged by
+//! [`Object::Directory`](crate::identity::access::Object) rather than as a file,
+//! and the directory that holds a storage root by
+//! [`Object::Holder`](crate::identity::access::Object), which additionally
+//! accepts a sticky directory: in a sticky directory only an entry's own owner may
+//! remove or rename it, so a scratch root under `/tmp` (mode 1777) is safe to hold a
+//! root. The allowance never reaches the root itself — another account could still
+//! create an entry inside a sticky root. The holder also need not belong to the account
+//! the machine runs as: a `/tmp` owned by root is the normal case, and what the holder
+//! owes is that no other account may write in it, not that this account owns it.
 //!
 //! The rules — [`unix_refusal`](crate::identity::access::unix_refusal),
 //! [`acl_refusal`](crate::identity::access::acl_refusal),
-//! [`dacl_refusal`](crate::identity::access::dacl_refusal) and the plain types they
-//! take — are public on purpose: the harness decides them as data on every host, so
-//! a rule bound to a platform nothing here runs is still witnessed where it can be.
-//! That exposure is part of this crate's surface, like `tls`'s refusal type.
+//! [`dacl_refusal`](crate::identity::access::dacl_refusal),
+//! [`dacl_writes_refusal`](crate::identity::access::dacl_writes_refusal) and the plain
+//! types they take — are public on purpose: the harness decides them as data on every
+//! host, so a rule bound to a platform nothing here runs is still witnessed where it
+//! can be. That exposure is part of this crate's surface, like `tls`'s refusal type.
 
 use std::fmt;
 use std::fs::File;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 mod unix;
@@ -152,16 +202,20 @@ mod windows;
 /// together — the table in the module documentation is the exact wording of both.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Insecurity {
-    /// Group or other permission bits are set. Unix only: a Windows file has no
-    /// mode, and what makes it reachable there is reported as [`Self::AccessList`]
-    /// or [`Self::ForeignOwner`].
+    /// Group or other permission bits let another account change the object: any group or
+    /// other bit on a file, a group or other *write* bit on a directory, or a write bit on
+    /// the directory that holds a storage root without the sticky bit. Unix only: a Windows
+    /// file has no mode, and what makes it reachable there is reported as
+    /// [`Self::AccessList`] or [`Self::ForeignOwner`].
     Mode {
-        /// The permission bits that were found, `0o777`-masked.
+        /// The permission bits that were found, `0o777`-masked (the sticky bit is not part of
+        /// the fact).
         mode: u32,
-        /// Whether the object is a directory. A directory's rule also requires the
-        /// owner's read and search bits, and its repair is `chmod 700` rather than
-        /// `chmod 600`, which would strip the search bit.
-        directory: bool,
+        /// What was judged. A directory's rule also requires the owner's read and search
+        /// bits, and its repair is `chmod 700` rather than `chmod 600`, which would strip
+        /// the search bit; the directory that holds a storage root is repaired by removing
+        /// its group and other write bits, which is what `chmod go-w` does.
+        object: Object,
     },
     /// The file belongs to another account. Unix's spelling, reported with both
     /// accounts: the owner and this process's, each as its login name and number
@@ -178,7 +232,9 @@ pub enum Insecurity {
     /// than for a process the operator started as root.
     ///
     /// Windows reports the same fact as [`Self::ForeignOwner`], because the account
-    /// there is a name rather than a number.
+    /// there is a name rather than a number. The directory that holds a storage root is
+    /// not judged by this fact: a holder owes only that no other account may write in it,
+    /// so who owns it does not matter.
     Owner {
         /// The account that owns the file.
         owner: u32,
@@ -192,7 +248,9 @@ pub enum Insecurity {
     ///
     /// The fact names that account, and the command is
     /// `icacls "<path>" /setowner "%USERNAME%"`; `%USERNAME%` is the account the
-    /// product runs as, so the repair is run in a cmd.exe prompt of that account.
+    /// product runs as, so the repair is run in a cmd.exe prompt of that account. The
+    /// directory that holds a storage root is not judged by this fact: a holder owes only
+    /// that no other account may write in it, so who owns it does not matter.
     ForeignOwner {
         /// The owning account, as the platform names it.
         owner: String,
@@ -213,16 +271,19 @@ pub enum Insecurity {
     /// The platform's own access list grants access past the owner: a macOS extended
     /// allow entry, or a Windows DACL that is absent, inherited from the directory,
     /// names an account outside the owner, `SYSTEM` and `Administrators`, or carries
-    /// an entry this reader cannot attribute to an account.
+    /// an entry this reader cannot attribute to an account. A directory's list is judged
+    /// by what it lets another account write, so there only a write grant is refused. A
+    /// list the process cannot read at all is this shape too: nothing can be said about
+    /// who it lets in, so it is refused rather than accepted.
     ///
-    /// The four Windows shapes and the macOS one have different facts and different
-    /// repairs, given in the module documentation; `detail` is the fact and `remedy`
-    /// is the one command the rule can emit for this cause, if any. The repair of
-    /// every other shape is in the module documentation's bullets, and none of them is
-    /// restated here.
+    /// The four Windows shapes and the two macOS ones have different facts and different
+    /// repairs, given in the module documentation; a list the process cannot read is a shape of
+    /// its own on both platforms. `detail` is the fact and `remedy` is the one command the rule
+    /// can emit for this cause, if any. The repair of every other shape is in the module
+    /// documentation's bullets, and none of them is restated here.
     AccessList {
         /// What the list says, in the platform's own terms, as a predicate about
-        /// the file.
+        /// the file or directory.
         detail: String,
         /// The command the rule can emit for this cause: only the macOS entry and an
         /// inherited Windows list have one, the other shapes' repairs being in the
@@ -247,6 +308,12 @@ pub enum Remedy {
     /// removing inheritance alone can leave a list that grants that account nothing —
     /// empty, when every entry was inherited.
     ProtectWindowsList,
+    /// `chmod go-w '<path>'`: removes the group and other write bits from the directory
+    /// that holds a storage root. The root's own mode cannot repair it — the write bits
+    /// are on the directory above — so this is a command of its own rather than the
+    /// directory's `chmod 700`, which would also take away the holder's search bit and
+    /// with it every account's way into the root.
+    RemoveOthersWrite,
 }
 
 impl Remedy {
@@ -254,7 +321,7 @@ impl Remedy {
     /// one the host printing the message has.
     const fn shell(self) -> Shell {
         match self {
-            Self::ClearExtendedEntries => Shell::Posix,
+            Self::ClearExtendedEntries | Self::RemoveOthersWrite => Shell::Posix,
             Self::ProtectWindowsList => Shell::Cmd,
         }
     }
@@ -267,6 +334,7 @@ impl Remedy {
             Self::ProtectWindowsList => {
                 format!(r#"icacls {path} /inheritance:r /grant:r "%USERNAME%":F"#)
             }
+            Self::RemoveOthersWrite => format!("chmod go-w {path}"),
         }
     }
 }
@@ -299,27 +367,29 @@ impl Shell {
 impl Insecurity {
     /// Write the fact alone, without the remedy.
     ///
-    /// A refusal about a storage root uses this: the object that has to change is the
-    /// root rather than the key file, and the root is named in front of it. The root's
-    /// own message appends the command from [`Self::remedy`] only for an access-list
-    /// cause — about the root, which exists — so a root whose inherited entry reaches
-    /// a new key file still gets `chmod -N`.
+    /// A refusal about a storage root uses this: the object that has to change is the directory
+    /// rather than the key file, and the directory is named in front of the fact. The message
+    /// appends the command from [`Self::remedy`] where the fact has one, as a file's does.
     pub(crate) fn write_fact(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Mode { mode, directory } => {
-                if *directory {
-                    write!(
-                        f,
-                        "its mode {mode:04o} is not owner-only read, write and search: \
-                         group or other bits are set, or the owner cannot read and search it"
-                    )
-                } else {
+            Self::Mode { mode, object } => match object {
+                Object::File => {
                     write!(
                         f,
                         "group or other permission bits are set (mode {mode:04o})"
                     )
                 }
-            }
+                Object::Directory => write!(
+                    f,
+                    "group or other permission bits let another account write in it \
+                     (mode {mode:04o})"
+                ),
+                Object::Holder => write!(
+                    f,
+                    "an account other than its owner may create, remove or rename what is \
+                     inside it (mode {mode:04o})"
+                ),
+            },
             Self::Owner { owner, me } => {
                 write!(
                     f,
@@ -351,9 +421,17 @@ impl Insecurity {
     pub(crate) fn remedy(&self, path: &Path) -> Option<String> {
         match self {
             Self::Mode {
-                directory: true, ..
+                object: Object::File,
+                ..
+            } => Some(format!("chmod 600 {}", Shell::Posix.quote(path))),
+            Self::Mode {
+                object: Object::Directory,
+                ..
             } => Some(format!("chmod 700 {}", Shell::Posix.quote(path))),
-            Self::Mode { .. } => Some(format!("chmod 600 {}", Shell::Posix.quote(path))),
+            Self::Mode {
+                object: Object::Holder,
+                ..
+            } => Some(Remedy::RemoveOthersWrite.command(path)),
             Self::ForeignOwner { .. } | Self::Unowned => Some(format!(
                 r#"icacls {} /setowner "%USERNAME%""#,
                 Shell::Cmd.quote(path)
@@ -434,13 +512,15 @@ pub(crate) fn check(file: &File) -> std::io::Result<Option<Insecurity>> {
 }
 
 /// Check a directory the crate owns — the peer-record and message directories — with the
-/// same owner-only rule as a key file.
+/// directory rule.
 ///
 /// On unix the mode, the owner and (on macOS) the extended list are read from a
 /// descriptor opened without following a link; on Windows the directory's access
-/// list and owner are read from a handle opened for a directory, with the same rule
-/// the key file gets, the Windows allowed set included. A directory another account
-/// can write is refused: it could delete a record, which is a silent un-pairing.
+/// list and owner are read from a handle opened for a directory, with the Windows
+/// allowed set included. What is refused is a group or other write bit, or a Windows
+/// list that lets another account write: such a directory lets that account delete a
+/// record, which is a silent un-pairing. A symbolic link is refused as a link, because
+/// a directory this crate creates must be the directory it thinks it is.
 pub(crate) fn check_directory(dir: &Path) -> std::io::Result<Option<Insecurity>> {
     #[cfg(unix)]
     {
@@ -452,76 +532,242 @@ pub(crate) fn check_directory(dir: &Path) -> std::io::Result<Option<Insecurity>>
     }
 }
 
-/// Give a freshly created key file the access its rule requires.
+/// Check a directory the caller names, following a symbolic link to its target.
 ///
-/// Unix pins the mode on the descriptor; Windows writes its list and the file's owner
-/// by path, because the handle the key file is created through is opened without the
-/// right to change either (see `windows::make_private`). Both run before the key's
-/// bytes are written, so no private half ever sits behind the wrong access.
-#[cfg(unix)]
-pub(crate) fn make_private(file: &File, _path: &Path) -> std::io::Result<()> {
-    unix::make_private(file)
+/// This is [`check_directory`]'s rule without the link refusal: a product's storage root
+/// may legitimately be a link, so the target is what is judged. `object` says which
+/// directory rule applies — [`Object::Directory`] for the root itself,
+/// [`Object::Holder`] for the directory that holds it.
+fn check_following(path: &Path, object: Object) -> std::io::Result<Option<Insecurity>> {
+    #[cfg(unix)]
+    {
+        unix::check_following(path, object)
+    }
+    #[cfg(windows)]
+    {
+        windows::check_following(path, object)
+    }
 }
 
-#[cfg(windows)]
-pub(crate) fn make_private(_file: &File, path: &Path) -> std::io::Result<()> {
-    windows::make_private(path)
-}
-
-/// Give a directory this crate just created the access its rule requires.
+/// The storage root — or the directory that holds it — is one an account other than the owner
+/// can write in, or, for the root itself, one that does not belong to the account the machine
+/// runs as.
 ///
-/// Called before [`check_directory`], which would otherwise refuse what a fresh
-/// directory inherits: Windows creates it with the parent's list, and the rule
-/// accepts only an explicit one.
-#[cfg(unix)]
-pub(crate) fn make_directory_private(dir: &Path) -> std::io::Result<()> {
-    unix::make_directory_private(dir)
+/// `path` is the directory the fact is about — the storage root as it was given, or the
+/// directory that holds it — and `object` says which of the two it is, so the message points at
+/// the right one. The message names the path, so the command the fact has is one an operator can
+/// run as printed.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RootRefusal {
+    /// The directory the refusal is about.
+    pub path: PathBuf,
+    /// Which directory it is: the storage root ([`Object::Directory`]) or the directory that
+    /// holds it ([`Object::Holder`]).
+    pub object: Object,
+    /// What is wrong with it.
+    pub reason: Insecurity,
 }
 
-#[cfg(windows)]
-pub(crate) fn make_directory_private(dir: &Path) -> std::io::Result<()> {
-    windows::make_private(dir)
+impl fmt::Display for RootRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let what = match self.object {
+            Object::Holder => "the directory that holds the storage root",
+            _ => "the storage root",
+        };
+        write!(
+            f,
+            "{what} {} is not private: {}",
+            self.path.display(),
+            self.reason
+        )?;
+        match self.reason.remedy(&self.path) {
+            Some(command) => write!(f, "; {command}"),
+            None => Ok(()),
+        }
+    }
 }
 
-/// What the owner-only rule is judging.
+impl std::error::Error for RootRefusal {}
+
+/// Judge the storage root, and the directory that holds it, before anything is created in
+/// either.
+///
+/// The rule is [`unix_refusal`]'s, or [`dacl_writes_refusal`]'s on Windows: no account but
+/// the owner may create, remove or rename anything inside, and the owner must be the
+/// account this process runs as. A root another account can write is a root where that
+/// account can delete the key — a new identity, and every pair gone — or a record, which is
+/// a silent un-pairing. Being readable by others is not a refusal.
+///
+/// The root is judged as [`Object::Directory`] and the directory that holds it as
+/// [`Object::Holder`], which accepts a sticky directory and does not require the holder to
+/// belong to this account: a scratch root under `/tmp` is held by a directory another account can
+/// write in but not take an entry out of, and is owned by root.
+///
+/// A product's root may legitimately be a symbolic link, so the root is resolved first and
+/// the target is judged. The directory that holds the root is the target's directory: an account
+/// that can create, remove or rename an entry there can replace the root itself — with a directory
+/// of its own, or with nothing — so the holder is judged as well. A directory this crate creates is
+/// judged by [`check_directory`] instead, which refuses a link.
+///
+/// A root that does not exist, or is not a directory, is not a refusal about access: it is
+/// `KeyFileError::RootMissing`, and the caller that needs the root reports it. A directory this
+/// process cannot inspect is a refusal, as [`check_directory`] answers one: nothing can be said
+/// about who it lets in.
+///
+/// # Errors
+///
+/// [`RootRefusal`] naming the directory and the fact.
+pub(crate) fn judge_root(root: &Path) -> Result<(), RootRefusal> {
+    // Resolved first: a link is somebody's choice of directory, and the target is what is judged.
+    let Ok(target) = std::fs::canonicalize(root) else {
+        return Ok(());
+    };
+    if !target.is_dir() {
+        return Ok(());
+    }
+    if let Some(reason) = judged(&target, Object::Directory) {
+        return Err(RootRefusal {
+            path: root.to_owned(),
+            object: Object::Directory,
+            reason,
+        });
+    }
+    if let Some(holder) = target.parent()
+        && let Some(reason) = judged(holder, Object::Holder)
+    {
+        return Err(RootRefusal {
+            path: holder.to_owned(),
+            object: Object::Holder,
+            reason,
+        });
+    }
+    Ok(())
+}
+
+/// The refusal for the directory at `path` judged as `object`, or `None` when it passes.
+///
+/// A directory this process cannot inspect is refused rather than accepted: a list it cannot read
+/// may be the one that lets another account in, and [`check_directory`] answers the same way about
+/// the directories this crate creates.
+fn judged(path: &Path, object: Object) -> Option<Insecurity> {
+    match check_following(path, object) {
+        Ok(reason) => reason,
+        Err(error) => Some(Insecurity::AccessList {
+            detail: format!("its access could not be read: {error}"),
+            remedy: None,
+        }),
+    }
+}
+
+/// Create a file with the rule's protection already on it, from its first instant.
+///
+/// This is the one way this crate creates a file. Unix asks for mode 0600 in the creating
+/// call and pins it on the descriptor again; Windows creates the file with a protected
+/// access list naming the owner, `SYSTEM` and `Administrators` in the creating call itself,
+/// because a file created with the directory's inherited list and hardened afterwards is
+/// reachable by whatever that list allows in between — the window a fourth account reads
+/// the seed through. The caller checks what was created with [`check`], which is the rule's
+/// own verdict on it.
+///
+/// # Errors
+///
+/// The operating system's refusal, or an error reading the account the file belongs to.
+pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
+    #[cfg(unix)]
+    {
+        unix::create_file(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::create_file(path)
+    }
+}
+
+/// Create a directory with the rule's protection already on it, from its first instant.
+///
+/// The directory counterpart of [`create_private_file`]: mode 0700 in the creating call on
+/// unix, and a protected access list in the creating call on Windows. The caller checks it
+/// with [`check_directory`], which would otherwise refuse what a fresh directory inherits.
+///
+/// # Errors
+///
+/// The operating system's refusal, or an error reading the account the directory belongs to.
+pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        unix::create_directory(path)
+    }
+    #[cfg(windows)]
+    {
+        windows::create_directory(path)
+    }
+}
+
+/// What the rule is judging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Object {
     /// A file: owner read and write, nothing for group or other.
     File,
-    /// A directory: owner read, write and search, nothing for group or other. The
-    /// search bit is required as well as the read bit, because a directory without
-    /// it cannot be listed or traversed even by its owner.
+    /// A directory this crate keeps records in, or a storage root: no group or other write
+    /// bit, and the owner's read and search bits. The search bit is required as well as the
+    /// read bit, because a directory without it cannot be listed or traversed even by its
+    /// owner. Reading by others is not a refusal.
     Directory,
+    /// The directory that holds a storage root. The rule is a directory's, with two
+    /// allowances: a sticky directory is accepted, because only an entry's own owner may
+    /// remove or rename it there, and the holder need not belong to this account, because
+    /// what it owes is that no other account may write in it. The allowance never reaches
+    /// the root itself, which is [`Self::Directory`]: another account can still create an
+    /// entry inside a sticky root.
+    Holder,
 }
 
 /// Whether unix mode bits and ownership keep the object to its owner.
 ///
 /// For a file, owner read and write is the intended state; owner-only execute or a
-/// read-only file is stricter and accepted. For a directory, the owner must also be
-/// able to read and search it, or the records inside cannot be listed at all. Group
-/// and other bits are refused whatever they grant: a mode is a summary of many
-/// accounts, and the key is one machine's.
+/// read-only file is stricter and accepted, and any group or other bit is refused: a mode
+/// is a summary of many accounts, and the key is one machine's.
+///
+/// A directory is judged by what another account could *do* to it, not by what it could
+/// read: a group or other write bit lets that account create, remove or rename an entry,
+/// which deletes a record or replaces the key, while a read bit takes nothing away. The
+/// owner must also be able to read and search it, or the records inside cannot be listed
+/// at all. The directory that holds a storage root is the same rule with the sticky bit
+/// accepted and its ownership ignored, since in a sticky directory only an entry's own
+/// owner may remove or rename it — a scratch root under `/tmp` is exactly that, and `/tmp`
+/// belongs to root.
 ///
 /// An object that belongs to another account is [`Insecurity::Owner`], which names
-/// both accounts when the platform printing the message can resolve them. This rule
-/// takes numbers because it is decided as data on every host; the login names are
+/// both accounts when the platform printing the message can resolve them. The one
+/// exception is the directory that holds a storage root ([`Object::Holder`]): it owes
+/// only that no other account may write in it, since the root inside is what the
+/// machine has to keep, so who owns the holder does not matter.
+///
+/// This rule takes numbers because it is decided as data on every host; the login names are
 /// added by the message, where this host can read them.
+///
+/// `mode` is the object's permission bits including the sticky bit (`0o1777`), which the
+/// holder's rule reads; the fact a refusal prints is `0o777`-masked.
 #[must_use]
 // The mask is the rule: group and other bits, and nothing else.
 #[allow(clippy::verbose_bit_mask)]
 pub fn unix_refusal(mode: u32, owner: u32, me: u32, object: Object) -> Option<Insecurity> {
-    let unusable = match object {
-        Object::File => false,
-        // Owner read and search: without both, `read_dir` fails even for the owner.
-        Object::Directory => mode & 0o500 != 0o500,
+    let reachable = match object {
+        Object::File => mode & 0o077 != 0,
+        Object::Directory => mode & 0o022 != 0,
+        // Sticky: the write bits let another account create an entry, but only the entry's
+        // own owner may remove or rename one, so the root itself cannot be taken away.
+        Object::Holder => mode & 0o022 != 0 && mode & 0o1000 == 0,
     };
-    if mode & 0o077 != 0 || unusable {
+    // Owner read and search: without both, `read_dir` fails even for the owner.
+    let unusable = object != Object::File && mode & 0o500 != 0o500;
+    if reachable || unusable {
         return Some(Insecurity::Mode {
             mode: mode & 0o777,
-            directory: object == Object::Directory,
+            object,
         });
     }
-    if owner != me {
+    if object != Object::Holder && owner != me {
         return Some(Insecurity::Owner { owner, me });
     }
     None
@@ -534,26 +780,41 @@ pub struct Entry {
     pub allows: bool,
     /// Whether the entry names the account this process runs as.
     pub owner: bool,
+    /// Whether the entry grants a right that can change what the object holds: on a directory,
+    /// create, remove or rename an entry, or rewrite the list that decides both.
+    pub writes: bool,
 }
 
-/// Whether an extended access list keeps the file to its owner.
+/// Whether an extended access list keeps the object to its owner.
 ///
 /// A deny entry only narrows access and is accepted. An allow entry that names the
 /// account this process runs as is that account's own right and is accepted. Any
-/// other allow entry is refused: the reader maps an entry's UUID to a directory
+/// other allow entry is refused for a file: the reader maps an entry's UUID to a directory
 /// account and compares it with the effective account, so an entry naming a
 /// different account counts, and so does one it cannot attribute — an entry with no
 /// qualifier, or one whose UUID the mapping does not know — since a refusal here costs
 /// an operator one `chmod -N`.
 ///
+/// A directory is judged by what another account could *do* to it, as [`unix_refusal`] and
+/// [`dacl_writes_refusal`] judge one: only an allow entry that grants write is refused, because
+/// reading what is inside takes no pair away. [`Object::Holder`] is judged the same way.
+///
 /// The remedy it reports is macOS's, and this rule is decided on every host as
 /// data; only the macOS reader feeds it in production, so no other host's message
 /// ever advises `chmod -N` about a file.
 #[must_use]
-pub fn acl_refusal(entries: &[Entry]) -> Option<Insecurity> {
-    let reaches = entries.iter().any(|entry| entry.allows && !entry.owner);
+pub fn acl_refusal(entries: &[Entry], object: Object) -> Option<Insecurity> {
+    let reaches = entries
+        .iter()
+        .any(|entry| entry.allows && !entry.owner && (object == Object::File || entry.writes));
     reaches.then(|| Insecurity::AccessList {
-        detail: "extended access entries allow an account other than the owner".to_owned(),
+        detail: match object {
+            Object::File => "extended access entries allow an account other than the owner",
+            _ => {
+                "extended access entries let an account other than the owner write in the directory"
+            }
+        }
+        .to_owned(),
         remedy: Some(Remedy::ClearExtendedEntries),
     })
 }
@@ -581,6 +842,11 @@ pub struct DaclEntry {
     /// parse is recorded as allowing, because reading past it would be the one way a
     /// grant could be hidden.
     pub allows: bool,
+    /// The access rights the entry grants or denies, as the platform's access mask: the
+    /// `FILE_*` and `GENERIC_*` rights, which say whether the entry carries write access.
+    /// An entry whose type the reader does not parse carries every right, since where its
+    /// mask sits is exactly what this reader does not know.
+    pub mask: u32,
     /// The account the entry names, or `None` when the reader cannot attribute it: its
     /// type is one this reader does not parse, or its SID can be neither named nor
     /// spelled, so no account can be named.
@@ -683,6 +949,128 @@ pub fn dacl_refusal(dacl: &Dacl) -> Option<Insecurity> {
         return Some(list(
             "it has an access entry this reader cannot attribute to an account, which may allow \
              an account that is not the owner, SYSTEM or Administrators",
+            None,
+        ));
+    }
+    None
+}
+
+/// The access rights that let an account change what a directory holds: create an entry,
+/// remove or rename one, or change the list that decides both.
+///
+/// The numbers are Windows's own access rights, written out rather than taken from
+/// `windows-sys`, because [`dacl_writes_refusal`] is decided as data on every host and a
+/// host that is not Windows does not compile that crate. `FILE_WRITE_DATA` and
+/// `FILE_APPEND_DATA` are also `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY`, which is what
+/// they mean on a directory.
+const WRITE_RIGHTS: u32 = 0x0000_0002  // FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x0000_0010 // FILE_WRITE_EA
+    | 0x0000_0040 // FILE_DELETE_CHILD
+    | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
+
+/// Whether a DACL keeps the accounts that may write in a directory to the owner and the two
+/// accounts a backup needs.
+///
+/// A directory is judged by a different rule from a file, and the difference is the point:
+/// another account that can *read* what is inside is not a refusal — a record is this
+/// machine's, but a directory readable by others is not a directory another account can
+/// delete a pair from — while a write right is exactly that power. So what is refused is:
+///
+/// - an absent list, which allows every account everything;
+/// - a list still inherited from the parent when it grants write past the owner, `SYSTEM`
+///   and `Administrators` — an inherited list that grants nobody write is not refused,
+///   because the rule is about what another account can do;
+/// - any allow entry for another account that carries write access, and any allow entry
+///   this reader cannot attribute that carries it.
+///
+/// The owner must still be the account this process runs as, for the reason the file's rule
+/// gives: an owner may rewrite the list of what it owns. The one exception is the directory
+/// that holds a storage root ([`Object::Holder`]): it owes only that no other account may write
+/// in it, since the root inside is what the machine has to keep, not the holder.
+///
+/// A refusal carries the command the rule emits for it, and only an inherited list has one:
+/// `icacls "<path>" /inheritance:r /grant:r "%USERNAME%":F`, the same call the file's
+/// inherited-list refusal carries. The other shapes carry none, and the module
+/// documentation gives the repair of each.
+#[must_use]
+pub fn dacl_writes_refusal(object: Object, dacl: &Dacl) -> Option<Insecurity> {
+    let list = |detail: &str, remedy: Option<Remedy>| Insecurity::AccessList {
+        detail: detail.to_owned(),
+        remedy,
+    };
+    let owner = match &dacl.owner {
+        None => return Some(Insecurity::Unowned),
+        Some(Account::Owner) => None,
+        Some(Account::System) => Some("SYSTEM".to_owned()),
+        Some(Account::Administrators) => Some("Administrators".to_owned()),
+        Some(Account::Other(name)) => Some(name.clone()),
+    };
+    // A holder owes only that no other account may write in it; the root inside is what the
+    // machine has to keep, so who owns the holder does not matter.
+    if let Some(owner) = owner
+        && object != Object::Holder
+    {
+        return Some(Insecurity::ForeignOwner { owner });
+    }
+    if !dacl.present {
+        return Some(list(
+            "it carries no access list at all, so every account is allowed",
+            None,
+        ));
+    }
+    let writes = |entry: &DaclEntry| entry.allows && entry.mask & WRITE_RIGHTS != 0;
+    let allowed = |entry: &DaclEntry| {
+        matches!(
+            entry.account,
+            Some(Account::Owner | Account::System | Account::Administrators)
+        )
+    };
+    if !dacl.protected
+        && dacl
+            .entries
+            .iter()
+            .filter(|entry| writes(entry))
+            .any(|entry| !allowed(entry))
+    {
+        return Some(list(
+            "its access list is inherited from the directory and lets an account other than the \
+             owner, SYSTEM or Administrators write in it",
+            Some(Remedy::ProtectWindowsList),
+        ));
+    }
+    // A named stranger first: it is the shape an operator can act on with a single
+    // `/remove:g`, and naming it is more useful than reporting an entry beside it.
+    if let Some(name) = dacl
+        .entries
+        .iter()
+        .filter(|entry| writes(entry))
+        .find_map(|entry| match &entry.account {
+            Some(Account::Other(name)) => Some(name),
+            _ => None,
+        })
+    {
+        return Some(list(
+            &format!(
+                "it allows `{name}`, which is not the owner, SYSTEM or Administrators, to write \
+                 in it"
+            ),
+            None,
+        ));
+    }
+    if dacl
+        .entries
+        .iter()
+        .any(|entry| writes(entry) && entry.account.is_none())
+    {
+        return Some(list(
+            "it has an access entry this reader cannot attribute to an account, which may let an \
+             account that is not the owner, SYSTEM or Administrators write in it",
             None,
         ));
     }

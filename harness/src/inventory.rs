@@ -923,6 +923,20 @@ fn platform_capabilities() -> Vec<Capability> {
             MACOS_ROOT_HOW,
         )
     };
+    let audit_lock_read = if cfg!(unix) {
+        Capability::witnessed(
+            "library.peer.audit.insecure_lock_read",
+            AUDIT_LOCK_READ_CLAIM,
+        )
+        .with_procedure(AUDIT_LOCK_READ_HOW)
+    } else {
+        Capability::unproducible(
+            "library.peer.audit.insecure_lock_read",
+            AUDIT_LOCK_READ_CLAIM,
+            "the case is unix-only: the state is a mode bit, which this host has none of, and no case here builds an access list that lets another account read one file",
+            AUDIT_LOCK_READ_HOW,
+        )
+    };
     let unix_names = if cfg!(unix) {
         Capability::witnessed(
             "library.identity.access.unix_account_names",
@@ -1104,11 +1118,52 @@ fn platform_capabilities() -> Vec<Capability> {
             ACTIONS_UNTRACED_HOW,
         )
     };
+    let root_write = host_dependent(
+        "library.identity.key_file.root_write",
+        ROOT_WRITE_CLAIM,
+        "the case sets a mode on the storage root: this host has no mode bits, and the access-list states a root can carry instead are recorded by `library.identity.key_file.windows_dacl`",
+        ROOT_MODE_HOW,
+    );
+    let root_holder = host_dependent(
+        "library.identity.key_file.root_holder",
+        ROOT_HOLDER_CLAIM,
+        "the case sets a mode on the directory that holds the storage root: this host has no mode bits, and the access-list states a directory can carry instead are recorded by `library.peer.record.windows_dacl`",
+        ROOT_MODE_HOW,
+    );
+    let beacon_root = host_dependent(
+        "library.identity.key_file.beacon_root",
+        BEACON_ROOT_CLAIM,
+        "the case sets a mode on the key directory the beacon's entry point loads: this host has no mode bits, and the access-list states a root can carry instead are recorded by `library.identity.key_file.windows_dacl`",
+        ROOT_MODE_HOW,
+    );
+    let root_owner = Capability::unproducible(
+        "library.identity.key_file.root_owner",
+        ROOT_OWNER_CLAIM,
+        "the case needs a directory owned by a second account, and the suite runs as one unprivileged account that spawns no process; the rule and the message are witnessed as data by `library.identity.key_file.root_owner_wording`, and the same fact for the key file is `library.identity.key_file.foreign_owner`",
+        ROOT_OWNER_HOW,
+    );
     vec![
         insecure_file,
         extended_acl,
         root_access_list,
         unix_names,
+        root_write,
+        root_holder,
+        beacon_root,
+        root_owner,
+        audit_lock_read,
+        Capability::unproducible(
+            "library.identity.key_file.windows_create_protected",
+            WINDOWS_CREATE_PROTECTED_CLAIM,
+            "the observation is a Windows creating call's security descriptor and the absence of a later hardening call: this host has no Windows API, no Process Monitor and no Windows file system, and the harness's own Windows reader and writer are only type-checked by `windows-check`",
+            WINDOWS_CREATE_PROTECTED_HOW,
+        ),
+        Capability::unproducible(
+            "library.identity.key_file.buffer_wiped",
+            BUFFER_WIPED_CLAIM,
+            BUFFER_WIPED_WHY,
+            BUFFER_WIPED_HOW,
+        ),
         peer_record_insecure,
         peer_record_insecure_dir,
         sink_private,
@@ -1233,10 +1288,10 @@ const PEER_RECORD_INSECURE_CLAIM: &str = "a peer record whose mode lets group or
 const PEER_RECORD_INSECURE_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_readers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 644` on that record file in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 600` on the same file in the same scratch root makes the same store open and the pairing readable.";
 
 /// The claim about the directory the shipped file sink receives into.
-const SINK_PRIVATE_CLAIM: &str = "the shipped sink creates its directory and its unfinished place private to the account and publishes received files private too; a directory another account can read is refused when the sink is built, with the directory named and the mode left as it was found, and a link at the path is refused as a link";
+const SINK_PRIVATE_CLAIM: &str = "the shipped sink creates its directory and its unfinished place private to the account and publishes received files private too; a directory another account can write in is refused when the sink is built, with the directory named and the mode left as it was found, one another account can only read is accepted, and a link at the path is refused as a link";
 
 /// What a host that can produce [`SINK_PRIVATE_CLAIM`] does.
-const SINK_PRIVATE_HOW: &str = "In a scratch root, run the case `the_sink_directory_is_private` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens a `Directory` over a path that does not exist and reads both the directory and `.unfinished` — each is 0700 — then receives one file and reads its mode, 0600. It makes another directory with `chmod 755` in the same scratch root and opens a `Directory` over it, which refuses with `SinkError::Insecure` naming that directory and leaves its mode at 0755; a symbolic link at a third path in the same scratch root is refused too. On Windows, grant `Everyone` read on the directory and open a `Directory` over it, which refuses with the same error class.";
+const SINK_PRIVATE_HOW: &str = "In a scratch root, run the case `the_sink_directory_is_private` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens a `Directory` over a path that does not exist and reads both the directory and `.unfinished` — each is 0700 — then receives one file and reads its mode, 0600. It makes another directory with `chmod 775` in the same scratch root and opens a `Directory` over it, which refuses with `SinkError::Insecure` naming that directory and leaves its mode at 0775, and one with `chmod 755`, which it opens; a symbolic link at a third path in the same scratch root is refused too. On Windows, grant `Everyone` write on the directory and open a `Directory` over it, which refuses with the same error class.";
 
 /// The claim about the records directory itself being writable by another account.
 const PEER_RECORD_INSECURE_DIR_CLAIM: &str = "a peer-record directory whose mode lets group or other write it is refused as insecure, distinct from unreadable and from malformed, and never becomes trust";
@@ -1267,12 +1322,32 @@ const PEER_RECORD_SYMLINK_HOW: &str = "In a scratch root, run the case `peer_rec
 /// not part of it: that file state needs a second account and is its own entry.
 const INSECURE_FILE_CLAIM: &str = "a key file that group or other permission bits reach, a symbolic link in its place, a directory in its place and a link a key would be written through are each refused and left byte for byte as they were, while an owner-only mode, including a read-only one, is accepted";
 
-/// The claim about a macOS extended access list on an existing key file, the same
-/// on every host.
+/// The claim about reading a log whose lock file another account can reach.
+const AUDIT_LOCK_READ_CLAIM: &str = "a read of the log answers when the lock file beside it is reachable by another account — the read goes unlocked rather than refusing — while a log another account can reach is still refused, so the tolerance is the lock file's and not the privacy rule's";
+
+/// What a host that can produce [`AUDIT_LOCK_READ_CLAIM`] does.
+const AUDIT_LOCK_READ_HOW: &str = "In a scratch root, run the case `a_read_survives_an_insecure_lock_file` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one refusal into the log, `chmod 644` on `audit.lock` and reads the log, which answers the entry; it then `chmod 644` on `audit.log` itself, and the same read refuses with `is not private`.";
+
+/// The claim about a macOS extended access list on an existing key file, the same on every host.
 const EXTENDED_ACL_CLAIM: &str = "the macOS reader refuses a 0600 key file that carries an extended access entry allowing an account other than its owner, and accepts a deny entry and the owner's own entry";
 
 /// The claim about a storage root whose access list a new key file inherits.
 const ROOT_ACCESS_LIST_CLAIM: &str = "a storage root whose access list a new key file inherits is refused before a key is minted, with the root named and nothing left behind, and clearing that list gives the root an identity";
+
+/// The claim about a storage root another account can write in.
+const ROOT_WRITE_CLAIM: &str = "a storage root whose group or other write bit is set is refused before anything is created, naming the root, the fact and a runnable `chmod 700` with the root's path, while a root at 0755 that others can only read is accepted and gains exactly the key file";
+
+/// The claim about the directory that holds a storage root.
+const ROOT_HOLDER_CLAIM: &str = "the directory that holds a storage root is judged too: one any account can write in is refused, naming that directory and `chmod go-w` with its path, while a sticky holder such as a temporary directory (mode 1777) is accepted";
+
+/// The claim about the beacon's key directory.
+const BEACON_ROOT_CLAIM: &str = "the key directory the beacon's entry point loads is the same call a machine's storage root takes, so a beacon started over a root another account can write in is refused before its key is read or created";
+
+/// The claim about a root owned by another account.
+const ROOT_OWNER_CLAIM: &str = "a storage root owned by another account is refused by the rule with the fact alone — the owner and this process's account, by name and number where the platform resolves them — and no command, because handing it back is a command for the account the product runs as";
+
+/// The claim about the wording of a root owned by another account.
+const ROOT_OWNER_WORDING_CLAIM: &str = "the rule that judges a storage root answers another account's ownership as the fact alone, and its refusal names the root and both accounts without appending a command";
 
 /// The claim about the order of an act's two writes.
 const AUDIT_BEFORE_EFFECT_CLAIM: &str = "a grant is appended to the log before the record changes, so a record write that fails leaves the act recorded and the right unwritten, never the reverse";
@@ -1390,6 +1465,55 @@ macro_rules! stop_and_clean {
 // root the product uses. The inventory check refuses a procedure that leaves an
 // unfilled `<placeholder>`, quotes a repair that ends in `it` instead of naming the
 // file, or changes a key file without saying its root is a scratch one.
+/// The claim about a Windows file created with its final protected list.
+const WINDOWS_CREATE_PROTECTED_CLAIM: &str = "a file the library creates on Windows is created with its final protected access list in the creating call itself — the owner, SYSTEM and Administrators — and is never hardened after it exists, so there is no instant in which a fourth account can read the bytes";
+
+/// What a Windows host that can watch the creating call does.
+const WINDOWS_CREATE_PROTECTED_HOW: &str = concat!(
+    "On a Windows host, where the harness's Windows half would run if it could build there. ",
+    build_once!(),
+    "(1) A scratch root, never the product's own: `set root=%TEMP%\\peers-scratch`, `mkdir \"%root%\"` and `set key=%root%\\identity.key`. ",
+    "(2) Start Process Monitor with a filter on the path `%key%` for the operations `CreateFile`, `SetSecurityInfo` and `SetNamedSecurityInfo`. ",
+    "(3) Run `target\\debug\\mahbot-beacon-server.exe --listen 127.0.0.1:0 --root \"%root%\"`: it prints `identity …`. In the trace, the `CreateFile` that makes `identity.key` carries the protected list naming the owner, SYSTEM and Administrators, and no `SetSecurityInfo` or `SetNamedSecurityInfo` follows it — the file never exists with the directory's inherited list, not even for an instant. ",
+    "(4) `icacls \"%key%\"` shows the protected list, and the server command prints the same `identity …` line again; a file created without that list is refused as inherited by `library.identity.key_file.windows_dacl`. ",
+    "Ctrl-C, then `rmdir /s /q \"%root%\"`.",
+);
+
+/// The claim about the buffers that hold key material.
+const BUFFER_WIPED_CLAIM: &str = "the buffers that hold a key file's bytes — the bytes a key file is read into and the bytes written out when one is created — are wiped as soon as they have been used, whatever the outcome, and the identity wipes its own seed when it goes away";
+
+/// Why a case cannot observe a wipe.
+const BUFFER_WIPED_WHY: &str = "the wipe is a write to memory the library has already released: no safe code in the rig can read a buffer after the library has dropped it, and a case that looked at freed memory would be reading another allocation's bytes. The fact is not observable from a case at all";
+
+/// How a host that can watch memory produces it.
+const BUFFER_WIPED_HOW: &str = "Read the source: the key file's reader wipes the bytes it read as soon as they have been decoded, and its creator wipes the container once it has been written and flushed, whatever the outcome; the identity wipes its own seed when it goes away, and the mechanism is the `zeroize` crate. A host that can observe memory runs the beacon binary under a memory sanitiser or a debugger with a watchpoint on the buffer's address, and sees the bytes zeroed before the allocation is freed; this workspace's suite has no such observer, and the claim is recorded as unproducible rather than pretended.";
+
+/// What a host that can put a storage root, or the directory that holds it, into a mode another
+/// account can write through does.
+const ROOT_MODE_HOW: &str = concat!(
+    "On a unix host, where `cargo test -p mahbot-peers-harness` runs the case `a_root_others_can_write_is_refused` itself. ",
+    build_once!(),
+    loopback_port!(),
+    "(1) A scratch root of its own, never the product's: `root=\"$(mktemp -d)/root\"` and `mkdir -p \"$root\"`, then `chmod 755 \"$root\"` — another account may read it and not write in it. ",
+    "(2) Run `target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"`: it prints `identity …`; stop it with Ctrl-C, and `ls -A \"$root\"` holds exactly `identity.key`. ",
+    "(3) `chmod 775 \"$root\"`, then the same command: it must refuse, naming that root, saying group or other permission bits let another account write in it (mode 0775), and appending `chmod 700` with the root's path; `ls -A \"$root\"` still holds only the key from (2). ",
+    "(4) `chmod 700 \"$root\"` and `chmod 777 \"$(dirname \"$root\")\"`, then the same command: it must refuse, naming the directory that holds the root, saying an account other than its owner may create, remove or rename what is inside it, and appending `chmod go-w` with that directory's path. ",
+    "(5) `chmod 1777 \"$(dirname \"$root\")\"`, the sticky mode a temporary directory has, then the same command again: it prints the same `identity …` line, because in a sticky directory only an entry's own owner may remove or rename it. ",
+    "Ctrl-C, then `chmod 700 \"$(dirname \"$root\")\"` and `rm -rf \"$(dirname \"$root\")\"`.",
+);
+
+/// What a host that can give a storage root to a second account does.
+const ROOT_OWNER_HOW: &str = concat!(
+    "On a unix host with a second account, run the shell as the account the product runs as and use `sudo` only for the ownership step: this suite runs as one unprivileged account and spawns no process, so it never produces a directory owned by another. ",
+    build_once!(),
+    loopback_port!(),
+    "(1) A scratch root, never the product's own: `root=\"$(mktemp -d)/root\"` and `mkdir -p \"$root\"`. ",
+    "(2) Run `target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"` and stop it with Ctrl-C: it prints `identity …` and `ls -A \"$root\"` holds exactly `identity.key`. ",
+    "(3) `sudo chown nobody \"$root\"` gives the root itself to a second account. With that owner, run `sudo target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"`: the loader must refuse, naming the root and both accounts — `nobody` and the account that runs the process — appending no command, because handing the root back is a command for the account the product runs as rather than for the root-run process that found it; nothing is written. ",
+    "(4) `sudo chown \"$(id -un)\" \"$root\"`, then the same command without `sudo` prints the same `identity …` line as (2). ",
+    "Ctrl-C, then `rm -rf \"$(dirname \"$root\")\"`.",
+);
+
 const UNIX_MODE_HOW: &str = concat!(
     "On a unix host, where `cargo test -p mahbot-peers-harness` runs the case `key_file_refuses_other_readers` itself. ",
     build_once!(),
@@ -1585,7 +1709,15 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.tunnel_capacity",
-        "with `MAX_TUNNELS` tunnels carried, a further pair whose two sides both ask is refused as full, and the refusal leaves the carried tunnels and the one pending request exactly as they were",
+        "one identity may be a side of at most `MAX_CARRIED_PER_CALLER` carried tunnels, whichever side it asked from: the pairing past its share is answered as the beacon having no room while the other side's request stays waiting, another caller still gets a place, and a party that mints enough identities can still take every carried place — the share stops one machine with the one key it has, which is the honest residual",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_caller_share",
+        "the carried places are charged to both identities a place joins, not to the beacon and not to the one that asked second: an identity that asks first for its share of peers is charged the same way, and the pairing past its share is refused `TunnelFull` while the other side's request is left waiting rather than carried",
+    ),
+    Capability::witnessed(
+        "library.beacon.tunnel_share_residual",
+        "the share is of identities, not of machines: a party that mints enough keys fills every carried place with pairs of its own, and a fresh pair is then refused as full",
     ),
     Capability::witnessed(
         "library.beacon.tunnel_self_pair",
@@ -2093,6 +2225,30 @@ const CAPABILITIES: &[Capability] = &[
         "the host's floor refuses a right that exists without withdrawing it, is recorded as a refusal rather than a withdrawal, keeps a right it does not name, and cannot add a right the pair never held",
     ),
     Capability::witnessed(
+        "library.peer.rights.not_supplied_grant",
+        "a person's grant of a capability this machine cannot carry out is refused as `RightsError::NotSupplied` before anything is written — no row and no log entry — for each of the three supplies (no delivery sink, no file sink, no capture), while `work on me` is always served because the executor is required and `take files from me` is always served because nothing serves it and the rule deliberately does not apply",
+    ),
+    Capability::witnessed(
+        "library.peer.rights.not_supplied_at_use",
+        "a right granted earlier on a machine that had the supply is refused at use on one that has none, as `Refusal::NotSupplied` at the floor step — decided before the row's own standing, so a withdrawn or ended row never hides the machine's inability — recorded like every other refusal, and reported by the machine's state as a row on file that is not live",
+    ),
+    Capability::witnessed(
+        "library.peer.rights.live_view",
+        "one rule answers what a pair holds, under two names: `Rights::rights` is every row on file — a live one, one a person withdrew, one a term ended, one whose capability this machine cannot serve — and `Rights::live` is the subset that is live here, so a withdrawn row stays on file and is not live, while a live one is in both",
+    ),
+    Capability::witnessed(
+        "library.peer.rights.floor_blocks_one_caller",
+        "the floor is asked with no act lock held, so a floor that blocks delays only its own caller: another peer's decision completes while the first is inside the floor",
+    ),
+    Capability::witnessed(
+        "library.peer.rights.floor_broken",
+        "a floor that panics is answered as `Refusal::FloorBroken` — the floor step, which no person can mend — the refusal is recorded, and the layer survives: the next decision on the same value is allowed and the act lock was never poisoned",
+    ),
+    Capability::witnessed(
+        "library.peer.rights.change_while_the_floor_is_asked",
+        "a withdrawal, a rebind or a record that vanishes while the floor is being asked wins over the floor's answer: the record is read again, and the answer is the withdrawal's moment, the right step's want of a right for a rebind, and the right step's want of a right for a record that is gone",
+    ),
+    Capability::witnessed(
         "library.peer.rights.remote_write",
         "a write attributed to a peer is refused as a remote authority before it changes anything, leaves no right on file, and is recorded as a refused write naming the peer",
     ),
@@ -2145,6 +2301,10 @@ const CAPABILITIES: &[Capability] = &[
         "a call that finds the trust back and the default not yet issued finishes the act instead of reporting that it is over, and only a return whose default has acted answers that there is nothing to restore; the state a return that failed after clearing the trust is in has the same record shape",
     ),
     Capability::witnessed(
+        "library.peer.rights.unserved_return",
+        "a return on a machine that serves no \"write to me\" answers `DefaultAct::Unserved` and marks nothing, so the default's one act is still owed and a return through a handle that does serve it issues the default afterwards — the act is finished, not lost",
+    ),
+    Capability::witnessed(
         "library.peer.rights.return_closed",
         "a return from a withdrawal on a machine whose pairing attempt lock is also closed issues the default and reports the lock it left standing, rather than answering a right the machine cannot use; the second, separate act reopens it",
     ),
@@ -2158,7 +2318,51 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.audit.person_room",
-        "the bytes below the log's cap that are kept for a person's acts are not available to a peer's refusals: with the part a peer may fill full, a refusal is answered without an entry and the log stays under its cap, while a person's withdrawal is written and takes effect",
+        "the log's two parts have their own byte budgets inside the file's cap, and neither takes a byte of the other's: with the peer-driven part full, a refusal is written by giving that part's own older entries away, a second peer's activity and every person's act stay, and a person's grant is written whatever that part holds",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.peer_fairness",
+        "the peer-driven part evicts the entries written by the peer whose behaviour caused the overflow before any other, and takes from the rest of the part only when that peer has nothing left, and only as far as the entry needs: a flood pushes its own evidence out first, the file stays inside its cap, and what gave way is counted in the header",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.peer_fallback",
+        "a peer whose overflow the part cannot charge to its own history takes only what its entry needs: with the peer-driven part at its budget and filled by another peer's entries, the oldest give way only as far as the new entry needs, not a quarter of the part's budget, no person's act gives way, and the entry that caused it is written",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.person_ring",
+        "the person's part is a ring only a person's own act may push an entry out of: a peer's refusal written into a full peer-driven part gives away nothing of a person's, and a person's next act makes room in their own part and counts it",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.removed_counts",
+        "what gave way is counted in the header, which no frame and no eviction can reach: `removed()` answers how many entries each part has given way over the log's life, and `entries()` answers what is left",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.read_never_refused",
+        "a read of the log is not refused by an absent lock file: the log is read unlocked and answers, and the next write creates the lock file again",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.compaction_order",
+        "a compaction publishes the survivors of the frames it read in their own order under the lock file beside the log, so a log that made room reads back as the entries it kept, oldest first, followed by the one it made room for",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.never_jams",
+        "the log can never jam: a part with no room for the entry being written makes room, so no peer's flood and no amount of ordinary work can make an action, a transfer or a view unrecordable, and an append never fails for want of room",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.no_room_removed",
+        "there is no `NoRoom` refusal left to answer: a log that is full of a part's entries is not a log that cannot take one, and the only refusals an append makes are about a file that cannot be read, cannot be written, or is not this build's",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.over_cap_repaired",
+        "a log another hand left over the cap its header states is brought back under it by the next append, whatever part that append belongs to: the part over its budget gives way, a quarter of it, and the entry being written lands, so the file never creeps on to a read that would refuse it and no person's act is among the candidates",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.missing_is_empty",
+        "a log that is not there is an empty one: reading it answers no entries and nothing given away, the next act creates the file again with a header of its own, and a log another handle created after a deletion — the same generation zero, framed differently — is walked from its header rather than from the boundary a stale cache remembers, so a stale cache costs a walk and never an entry or a refusal, and the append lands in the file that is there",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.stale_generation",
+        "a handle whose cache describes the log before another compacted it is told so by the header's generation: its next append walks the log that is there and lands after the survivors instead of over them",
     ),
     Capability::witnessed(
         "library.peer.audit.torn_tail_past_cap",
@@ -2166,7 +2370,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.audit.ending_room",
-        "a question that notices an ending when the log has no room left for the entries a peer causes answers the ending at the right step, writes no entry and leaves the row unmarked — the term passed, so the right refuses either way — and the sweep over every pair counts only the rows it marked ended",
+        "a question that notices an ending with the peer-driven part full writes the ending anyway, marks the row with the moment it names and counts what gave way; the sweep over every pair then counts nothing for that row, because a row and its entry are written together or not at all",
     ),
     Capability::unproducible(
         "library.peer.audit.private_on_create",
@@ -2199,12 +2403,24 @@ const CAPABILITIES: &[Capability] = &[
         "a default that finds the pair already holds the capability a person granted records the grant as already held, naming that person and that person's term, and leaves the row on file unchanged",
     ),
     Capability::witnessed(
+        "library.peer.audit.default_peer_driven",
+        "the grant the default issues on acquaintance and the marker that the pair already held the right are peer-driven: on a full peer-driven part each makes room in that part, the person's part gives nothing away for a person's act beside them, and the person's act is still in the log afterwards",
+    ),
+    Capability::witnessed(
         "library.peer.record.ending_without_term",
         "a right field that names an ending and no term is refused as that field, naming the missing term, so no row the decision reads is without the moment its refusal reports",
     ),
     Capability::witnessed(
         "library.peer.record.unknown_capability",
         "a right for a capability this build does not know is kept out of the pair's rights and satisfies no question, and a later rewrite of the record writes the field back untouched",
+    ),
+    Capability::witnessed(
+        "library.peer.record.claim_rename_no_default",
+        "an unbound pair's default marker is filed under the peer, not the assistant: a far side that renames its assistant after a person withdrew \"write to me\" earns no fresh default, the withdrawn row stays the pair's only row, and the renamed pair holds nothing",
+    ),
+    Capability::witnessed(
+        "library.peer.record.bound_default_once",
+        "an unbound pair bound later gets the bound pair's default exactly once: the per-peer marker neither blocks it nor grants a second row on top of it, and the unbound pair's row is left as it was",
     ),
     Capability::witnessed(
         "library.peer.access.claim_newest",
@@ -2469,8 +2685,8 @@ const CAPABILITIES: &[Capability] = &[
         "the sender is the transport's attested peer; a body's claim about its author is text",
     ),
     Capability::witnessed(
-        "library.peer.messages.right",
-        "a message is offered only under the pair's live write right, and service resumes when it is given",
+        "library.peer.messages.write_is_inbound_only",
+        "a \"write to me\" row is an inbound grant and never a permission to send: a machine whose own row a person withdrew still reports `Ready` and still offers, and the peer takes the message under its own live row",
     ),
     Capability::witnessed(
         "library.peer.messages.floor",
@@ -2478,15 +2694,15 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.messages.no_delivery_sink",
-        "a machine with a binding and no delivery sink refuses \"write to me\" at its own floor even though its own policy issued the right, so the far side drops the message once and records the refusal, and the receiver records it once",
+        "a machine with a binding and no delivery sink issues no default for the pair, because a machine with nowhere to put a message issues nothing and spends nothing, so a message to it is refused as `Refusal::NotSupplied` — this machine's own inability, asked before the row's standing — and the far side drops it once and records the refusal while the receiver records it once",
+    ),
+    Capability::witnessed(
+        "library.peer.messages.sinkless_can_send",
+        "a machine with no delivery sink still sends: taking is what the supply governs, so a message it composes is offered and taken by a peer that has one, while the message the peer sends it is refused at use as `Refusal::NotSupplied`",
     ),
     Capability::witnessed(
         "library.peer.messages.no_delivery_sink_across_retention",
         "a message a sinkless machine refused is never offered again: across the whole retention window, with a reconnect, the sender records one drop and the receiver one refusal, the queue stays empty and the sender's sweep expires nothing — witnessed on a machine that hosts no assistant, where the far side's claim names the pair",
-    ),
-    Capability::witnessed(
-        "library.peer.messages.claim_write_withdrawn",
-        "a pair the far side's claim names is held to its \"write to me\": with the right withdrawn the queue reports `NoRight` and nothing is offered, rather than reporting `Ready` and sending the message under a right this machine's person withdrew",
     ),
     Capability::witnessed(
         "library.peer.messages.refusal_is_final",
@@ -2494,7 +2710,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.messages.peer_cannot_fill_the_log",
-        "a peer's refusals stop at the log's room kept for a person's acts, so a peer cannot fill the log, and the message is still answered",
+        "a peer's refusal is written into the receiver's log as that peer's own act, beside the person's acts already there: the message is still answered and still dropped at the sender, nothing reaches the receiver's caller, and a person's withdrawal is neither removed nor counted as given way",
     ),
     Capability::witnessed(
         "library.peer.messages.unreadable_answered",
@@ -2683,16 +2899,12 @@ const CAPABILITIES: &[Capability] = &[
         "an action a person asks for against a peer that is not there is answered with the pair's own failure — `Connect` naming the peer and what the dial met — rather than a bare `unprepared`, and the ask makes one dial rather than a dial a second, so the wait is the retry policy's pace",
     ),
     Capability::witnessed(
-        "library.peer.actions.audit_cap_stops",
-        "a log at its own file cap — not merely past the room kept for a person — also stops the peer from acting, answers `not recorded`, and leaves the service up",
-    ),
-    Capability::witnessed(
         "library.peer.actions.audit_first",
         "the execution is recorded before it runs, and an action that cannot be recorded does not run",
     ),
     Capability::witnessed(
         "library.peer.actions.audit_full_stops",
-        "a log with no room left for a peer's act stops the peer from acting visibly, and the identifier is not remembered for an execution that did not run",
+        "a log that cannot be written — its path not the log at all — stops the peer from acting visibly: the sender hears `not recorded`, the identifier is not remembered for an execution that did not run, and the service keeps serving the pair",
     ),
     Capability::witnessed(
         "library.peer.actions.audit_entry",
@@ -2926,7 +3138,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.tools.peer_driven",
-        "the tool execution and refused-listing rows are peer-driven: with the part of the log a peer may fill full, an authorised tool call is answered not-recorded and does not run, a person's withdrawal still lands in the reserved room, and a refused listing is answered without writing a row there",
+        "a tool execution is recorded as a `tool executed` row and runs, a person's withdrawal lands beside it, and a listing the record refuses is recorded as a listing refusal rather than answered and forgotten",
     ),
     Capability::witnessed(
         "library.peer.tools.seam_declared",
@@ -3137,6 +3349,18 @@ const CAPABILITIES: &[Capability] = &[
         "one root is one identity: two loads agree, a copy of the root gives the same identity back, and deleting the root is the only deliberate way to become a new machine",
     ),
     Capability::witnessed(
+        "library.identity.key_file.root_owner_wording",
+        ROOT_OWNER_WORDING_CLAIM,
+    ),
+    Capability::witnessed(
+        "library.identity.key_file.refused_machine_leaves_nothing",
+        "a machine refused for its limits or its transport is refused before anything is created, so its root holds no `identity.key`, no `audit.log`, no `peers/`, no `messages/` and no `actions/` — and the same root opens a machine once the configuration is one a machine can run with",
+    ),
+    Capability::witnessed(
+        "library.peer.record.limits_refused",
+        "a limit no machine can run with is refused with the typed error naming the fact: a failure limit of zero, which would close every pair from its first read, and an attempt lifetime under the second a comparison needs",
+    ),
+    Capability::witnessed(
         "library.identity.key_file.created_once",
         "two creators racing on one root end with one identity, the key is published atomically so no reader ever observes a partial file, and the root is left holding nothing but the key — a crash between writing and publishing can leave only a `.identity.key.*` temporary, holding the same private half under the access the key file was about to be given",
     ),
@@ -3146,11 +3370,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.identity.access.unix_rule",
-        "the unix rule refuses group and other bits before ownership, accepts owner-only modes including read-only, refuses another owner as ownership, and reports the more useful of the two facts when both hold; the mode refusal — with the directory's own repair, `chmod 700`, and a file's `chmod 600` — the two shapes both readers refuse (a symbolic link and a non-regular file) and the storage root's unix clauses print the documented wording on every host",
+        "the unix rule refuses group and other bits on a file before ownership and accepts owner-only modes including read-only, refuses a directory another account may write in or one its owner cannot read and search, accepts a sticky directory that holds a storage root, refuses another owner as ownership, and reports the more useful of the two facts when both hold; the mode refusals — a file's `chmod 600`, a directory's `chmod 700` and the holder's `chmod go-w` — the two shapes both readers refuse (a symbolic link and a non-regular file) and the storage root's unix clauses print the documented wording on every host",
     ),
     Capability::witnessed(
         "library.identity.access.extended_rule",
-        "the extended-access-list rule accepts a deny entry and an allow entry naming the owner, and refuses any other allow entry",
+        "the extended-access-list rule accepts a deny entry and an allow entry naming the owner, and refuses any other allow entry for a file; a directory is judged by what another account could do to it, so there an entry that grants only read is accepted and one that grants write is refused with the directory's own words; on macOS the reader that feeds the rule reads a real directory's list, so a storage root carrying a read entry is accepted and one carrying a write entry is refused, naming the root and `chmod -N`",
     ),
     Capability::witnessed(
         "library.identity.access.dacl_rule",
@@ -3314,7 +3538,23 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.transfer.bare_name",
-        "a transfer name that is not one bare file name — a separator, a drive letter, a trailing dot or space, or a device name Windows reserves in any case and before any extension — is refused at the sink's first write, so the sender ends `store failed` and neither the directory nor the parent an escape would land in gains a file",
+        "a transfer name that is not one bare file name is refused: a separator, a drive designator or the name `.` or `..` is refused as a path when the name is read, a NUL and every other control character by the label rule, and a trailing dot or space or a device name Windows reserves in any case and before any extension at the sink's first write — so the sender ends `store failed` and neither the directory nor the parent an escape would land in gains a file",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.resume_rate",
+        "a resume is the same transfer and does not spend a start, but it has a rate of its own: a peer that loops resumes is answered with a wait naming the resume rate and a delay inside the window, a fresh offer after the loop still takes a start, and a transfer that reconnects twice over a flaky link is not throttled and finishes",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.unfinished_bound",
+        "the shipped sink's unfinished place is bounded: an offer that would take it past `MAX_UNFINISHED_BYTES` is refused with `TransferFailure::Limit { which: Unfinished }` before a byte moves, nothing already kept is evicted, and a resume of a file the place already holds is not counted twice — it finishes byte-exact",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.panicking_source",
+        "a product's source that panics ends the transfer as `SourceUnreadable` rather than leaving the handle waiting for ever, and the machine's service survives: the next file arrives",
+    ),
+    Capability::witnessed(
+        "library.peer.transfer.panicking_sink",
+        "a product's sink that panics ends the transfer as `StoreFailed`, never as a completed transfer, and the machine's service survives: the next file arrives",
     ),
     Capability::witnessed(
         "library.peer.transfer.crash_left",
@@ -3442,7 +3682,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.transfer.malformed_offer",
-        "an offer with an empty name, one of no length, one shorter than the bytes the sink already holds under that name and one whose stream ends before the body it states are each answered `malformed`, an offer of different content under a held name is answered `conflict`, nothing is appended to the sink, and a shorter file the sending machine's own layer offers under a held name ends the sender `malformed` — its own answer, never `not understood`",
+        "an offer with an empty name, one whose name is a path (a separator, a drive designator, `.`, `..` or a NUL), one of no length, one shorter than the bytes the sink already holds under that name and one whose stream ends before the body it states are each answered `malformed`, an offer of different content under a held name is answered `conflict`, nothing is appended to the sink, and a shorter file the sending machine's own layer offers under a held name ends the sender `malformed` — its own answer, never `not understood`",
     ),
     Capability::witnessed(
         "library.peer.transfer.unknown_answer",
@@ -3506,11 +3746,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.transfer.audit",
-        "a transfer that is about to move bytes writes exactly one `transfer allowed` entry naming the pair, the permission, the name's bytes, the length, the digest, the issuer and the term, on the log's peer-driven part, so a person's grant still lands when that part is full",
+        "a transfer that is about to move bytes writes exactly one `transfer allowed` entry naming the pair, the permission, the name's bytes, the length, the digest, the issuer and the term, before the first byte moves, and a person's grant lands beside it",
     ),
     Capability::witnessed(
         "library.peer.transfer.not_recorded",
-        "a transfer whose authorisation cannot be written is not run: the sender ends `not recorded` and the receiving machine's sink is never written",
+        "a full peer-driven part is not an authorisation that cannot be written — the transfer's entry makes room and the file still arrives — while a log that cannot be written is: the sender ends `not recorded` and the receiving machine's sink is never written",
     ),
     Capability::witnessed(
         "library.peer.transfer.carried",
@@ -3731,6 +3971,14 @@ const CAPABILITIES: &[Capability] = &[
         "a beacon that pairs this machine with a machine it never asked for cannot make it adopt that machine: the tunnel's own handshake proves a key that is not the peer's, the pairing is refused as the tunnel's wrong-key answer, and no connection is adopted for either peer",
     ),
     Capability::witnessed(
+        "library.peer.tunnel.hold_expires",
+        "a carried place that earns no hold is spent: a tunnel that carries nothing for `TUNNEL_HOLD` is reset, the pair reads the beacon's place running out rather than a pair failure, and its recovery dials again on a fresh tunnel",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.hold_credit",
+        "a tunnel that carries bytes keeps its place past `TUNNEL_HOLD`: every whole `TUNNEL_CREDIT_BYTES` it carries moves the hold on, so a pair that is moving bytes is not charged away, and the credit is one more hold rather than for ever",
+    ),
+    Capability::witnessed(
         "library.peer.tunnel.limit_is_named",
         "a tunnel that passes the beacon's byte limit ends: the pair's connection closes, the pair is not stopped and keeps dialling, and the next dial brings it back on a fresh tunnel because the quota is per tunnel and not per pair; the limit's own code is the beacon's message on the stream, which `library.beacon.tunnel_limits` proves at the beacon",
     ),
@@ -3832,7 +4080,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.seam.peer_state",
-        "the peer's state shows the link, the recovery — `Connected` while live and a `Waiting` with the named moment it waits for and the last refusal while the peer is away — the rights the pair holds per assistant, and how much is waiting to be sent",
+        "the peer's state shows the link, the recovery — `Connected` while live and a `Waiting` with the named moment it waits for and the last refusal while the peer is away — the rights the pair holds per assistant with which of them are live here, and how much is waiting to be sent",
     ),
     Capability::witnessed(
         "library.peer.seam.one_vocabulary",
@@ -3927,8 +4175,8 @@ const CAPABILITIES: &[Capability] = &[
         "a machine whose screen is locked, that has no screen, or that the platform refuses to let capture answers `Locked`, `NoScreen` or `NotPermitted` once the right is there, and leaves no allowed view in the log",
     ),
     Capability::witnessed(
-        "library.peer.screen.not_served",
-        "a machine built with no capture supply answers `NotServed` — its own answer, not a rights refusal — and leaves no allowed view",
+        "library.peer.screen.no_capture",
+        "a machine that never had a capture supply is refused by its own rights decision — the recorded `not supplied` reaches the viewer as a refusal at the floor step — and no allowed view is left",
     ),
     Capability::witnessed(
         "library.peer.screen.not_connected",
@@ -4028,7 +4276,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.screen.unauthorised",
-        "with the peer-driven part of the watched machine's log full, the entry an allowed view writes cannot be made: the start answers `Unauthorised`, no frame is captured and no `ScreenAllowed` entry is written",
+        "with the watched machine's log unwritable, the entry an allowed view writes cannot be made: the start answers `Unauthorised`, no frame is captured and no `ScreenAllowed` entry is written, and the same start runs a view once the log is back",
     ),
     Capability::witnessed(
         "library.peer.screen.silent",
@@ -4048,7 +4296,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.screen.stop_full_log",
-        "a person's stop of a view is written even when the part of the log a peer may fill is full: the entry lands in the room kept for a person, the view ends as `StoppedByWatch`, and the file stays under its cap",
+        "a person's stop of a view is written even when the peer-driven part of the log is full: the entry lands in the person's own part, neither part gives anything away for it, the view ends as `StoppedByWatch`, and the file stays under its cap",
     ),
     Capability::witnessed(
         "library.peer.screen.stop_nothing",

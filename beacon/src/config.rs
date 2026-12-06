@@ -4,7 +4,8 @@
 //! arguments and hands them here, which keeps the exempted surface — the part that
 //! really touches the environment — down to the calls themselves. The key file is
 //! not here at all: its format, its one create and its privacy rule are the
-//! library's, the same ones a machine's identity uses.
+//! library's, the same ones a machine's identity uses — and so is the rule that
+//! judges the root the key lives in, which [`USAGE`] states for the operator.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -25,7 +26,12 @@ usage: mahbot-beacon-server --listen ADDRESS --root DIR
                      file follows: mode 0600 on unix; on Windows a protected
                      access list naming the account the process runs as,
                      SYSTEM and Administrators, with that account as the
-                     file's owner. The directory must already exist
+                     file's owner. The directory must already exist, and no
+                     account but its owner may create, remove or rename what
+                     is inside it — nor inside the directory that holds it.
+                     A root another account can write is refused before the
+                     key is read or created, as is a root that belongs to
+                     another account
 
 The key is the beacon's identity, not its state: clients pin it, so it must
 survive a restart. Registrations do not — they live in memory and nowhere else.

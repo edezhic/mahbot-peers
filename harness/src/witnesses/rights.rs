@@ -6,23 +6,28 @@
 //! a socket or starts a process; a claim that needs a real network or a real Windows
 //! host is in the capability inventory as unproducible, with what would produce it.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Barrier, Mutex};
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::peer::audit::{MAX_FILE_BYTES, RESERVED_FOR_PERSON_BYTES};
+use mahbot_peers::internals::peer::audit::{
+    MAX_ENTRY_BYTES, MAX_FILE_BYTES, PEER_BUDGET, PERSON_BUDGET,
+};
 use mahbot_peers::internals::peer::rights;
 use mahbot_peers::internals::peer::{
     Act, AuditError, Authority, Capability, Claim, Decision, Entry, GrantKind, Issuer, Label,
     NoFloor, Pair, PersonName, Question, RecordError, Refusal, Rights, RightsError, Speaker,
     Standing, Step, Timestamp, WriteRefusal,
 };
+use mahbot_peers::peer::{AuditLog, DefaultAct, Restored};
 
 use crate::clock::block_on;
 use crate::machine::Machine;
 use crate::sim::{Sim, within};
 
 use super::peer::NOW;
-use super::support::{field, io_error, main_binding, pair};
+use super::support::{binding, field, io_error, main_binding, pair};
 
 /// The assistant a case declares. The product's guest declaration changes no decision
 /// the crate makes, so the crate keeps the name alone; see `peer::access::Binding`.
@@ -62,6 +67,16 @@ fn rights_on_file(
     rights.rights(pair).map_err(|error| error.to_string())
 }
 
+/// The right a return left the pair holding, or a sentence saying what it did instead.
+fn default_right(returned: &Restored) -> Result<mahbot_peers::internals::peer::Right, String> {
+    match &returned.default {
+        DefaultAct::Held(right) => Ok(right.clone()),
+        other => Err(format!(
+            "the return did `{other:?}` instead of leaving the pair a right"
+        )),
+    }
+}
+
 /// The one right for a capability, or a failure naming what is there.
 fn only_right(
     rights: &Rights,
@@ -72,6 +87,18 @@ fn only_right(
         .into_iter()
         .find(|right| right.capability() == capability)
         .ok_or_else(|| format!("no `{capability}` right is on file"))
+}
+
+/// Two machines a person already paired, with `main` bound to `assistant`.
+///
+/// A machine that has decided its pair is the one whose record names it: a record with neither a
+/// binding nor a claim names no pair, and a decision about a pair nothing named cannot confirm it.
+pub(super) fn paired_to(sim: &Sim, assistant: &Label) -> Result<(Machine, Machine), String> {
+    let (main, laptop) = paired_machines(sim)?;
+    main.rights()?
+        .bind(&laptop.fingerprint(), main_binding(assistant)?, NOW)
+        .map_err(|error| error.to_string())?;
+    Ok((main, laptop))
 }
 
 /// Two machines a person already paired, each remembering the other's address.
@@ -418,8 +445,12 @@ pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
     })
 }
 
-/// The default never acts twice: a second acquaintance issues nothing, and a right a
-/// person withdrew stays withdrawn instead of being re-created.
+/// The default acts once for a pair, and a new assistant is a new pair.
+///
+/// A machine's binding is its decision about the pair, so the product's verb for a new pair issues
+/// the default there; a second acquaintance for the same pair does nothing, a person's withdrawal
+/// is never re-created, and a machine bound to another assistant starts from that pair's own
+/// default.
 pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -427,7 +458,8 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
         let guest = label("guest")?;
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
+        rights
+            .bind(&laptop.fingerprint(), main_binding(&guest)?, NOW)
             .map_err(|error| error.to_string())?
             .ok_or("the default did not act for a new pair")?;
         if mahbot_peers::internals::peer::rights::on_acquaintance(
@@ -469,10 +501,12 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
             return Err("the withdrawn right did not stay on file as withdrawn".to_owned());
         }
         // The other way a right stops: a person gives the default's right a term, and
-        // the default does not re-create it when the term passes.
+        // the default does not re-create it when the term passes. Another assistant is another
+        // pair, so its default is its own.
         let other = label("other")?;
         let other_pair = Pair::new(laptop.fingerprint(), &other);
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &other_pair, NOW)
+        rights
+            .bind(&laptop.fingerprint(), main_binding(&other)?, NOW)
             .map_err(|error| error.to_string())?
             .ok_or("the default did not act for a second new pair")?;
         rights
@@ -582,8 +616,8 @@ pub(crate) fn a_guest_assistant_gets_the_default_and_a_person_may_widen_it() -> 
 pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
@@ -660,8 +694,8 @@ pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String
 pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
@@ -823,8 +857,8 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
 pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
@@ -905,6 +939,500 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
             return Err(format!(
                 "a capability with no right refused as {no_right}, not for want of a right"
             ));
+        }
+        Ok(())
+    })
+}
+
+/// A person's grant of a capability this machine cannot carry out is refused with the typed
+/// error, and nothing is written: no row and no entry.
+///
+/// The three supplies are the delivery sink, the file sink and the capture. "Work on me" is
+/// always served, because the executor is required, and "take files from me" is always served
+/// because nothing serves it and the rule deliberately does not apply to it.
+pub(crate) fn a_grant_the_machine_cannot_serve_writes_nothing() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let pair = pair(&laptop, &guest);
+        let rights = rights::unserved(main.records(), main.audit()?);
+        let egor = person("egor")?;
+        let entries_before = acts(&rights)?.len();
+        for capability in [
+            Capability::WRITE,
+            Capability::PUT_FILES,
+            Capability::SEE_SCREEN,
+        ] {
+            match rights.grant(
+                &pair,
+                capability,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            ) {
+                Err(RightsError::NotSupplied { capability: named }) if named == capability => {}
+                other => {
+                    return Err(format!(
+                        "a grant of `{capability}` this machine cannot serve was answered \
+                         {other:?}"
+                    ));
+                }
+            }
+            if !rights_on_file(&rights, &pair)?.is_empty() {
+                return Err(format!(
+                    "a refused grant of `{capability}` left a row on file"
+                ));
+            }
+            if acts(&rights)?.len() != entries_before {
+                return Err(format!(
+                    "a refused grant of `{capability}` wrote a log entry"
+                ));
+            }
+        }
+        // "Work on me" is always served: the executor is required and every machine runs work.
+        rights
+            .grant(
+                &pair,
+                Capability::WORK,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            )
+            .map_err(|error| format!("a grant of `work on me` was refused: {error}"))?;
+        // "Take files from me" is always served: nothing serves it and the rule does not apply.
+        rights
+            .grant(
+                &pair,
+                Capability::TAKE_FILES,
+                Authority::Person(egor),
+                None,
+                NOW,
+            )
+            .map_err(|error| format!("a grant of `take files from me` was refused: {error}"))?;
+        let rows = rights_on_file(&rights, &pair)?;
+        if rows.len() != 2 {
+            return Err(format!(
+                "the two served capabilities left {} rows, not two: {rows:?}",
+                rows.len()
+            ));
+        }
+        if acts(&rights)?.len() != entries_before + 2 {
+            return Err("the two served grants did not write one entry each".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A floor that blocks delays only its own caller: another peer's decision completes while the
+/// first is inside the floor, because the floor is asked with no act lock held.
+pub(crate) fn a_floor_that_blocks_holds_up_only_its_own_caller() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let main = sim.machine().map_err(io_error)?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        for peer in [&first, &second] {
+            for (machine, other) in [(&main, peer), (peer, &main)] {
+                machine
+                    .records()
+                    .record_pairing(other.identity.public_key(), NOW)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
+        let rights = Arc::new(main.rights()?);
+        let admin = label("admin")?;
+        rights
+            .bind(&first.fingerprint(), main_binding(&admin)?, NOW)
+            .map_err(|error| error.to_string())?;
+        rights
+            .bind(&second.fingerprint(), main_binding(&admin)?, NOW)
+            .map_err(|error| error.to_string())?;
+        let first_pair = pair(&first, &admin);
+        let second_pair = pair(&second, &admin);
+        // The floor holds the first pair inside it until the case lets it go.
+        let blocked = first_pair.clone();
+        let entered = Arc::new(Barrier::new(2));
+        let release = Arc::new(Barrier::new(2));
+        let finished = Arc::new(Barrier::new(2));
+        let (floor_entered, floor_release) = (Arc::clone(&entered), Arc::clone(&release));
+        let floor = Arc::new(move |pair: &Pair, _: Capability| -> Option<String> {
+            if *pair == blocked {
+                floor_entered.wait();
+                floor_release.wait();
+            }
+            None
+        });
+        let outcome = Arc::new(Mutex::new(None));
+        let blocked_question = Question {
+            speaker: Speaker::Authenticated(first.fingerprint()),
+            pair: first_pair,
+            capability: Capability::WRITE,
+        };
+        let worker = {
+            let rights = Arc::clone(&rights);
+            let floor = Arc::clone(&floor);
+            let outcome = Arc::clone(&outcome);
+            let finished = Arc::clone(&finished);
+            std::thread::spawn(move || {
+                let decision = rights::decide(&rights, &blocked_question, &*floor, NOW)
+                    .map(|decision| decision.allowed().is_some())
+                    .map_err(|error| error.to_string());
+                *outcome.lock().expect("the case's outcome is not poisoned") = Some(decision);
+                finished.wait();
+            })
+        };
+        // The first decision is inside the floor now, and holds nothing the second one needs.
+        entered.wait();
+        let second_decision = rights::decide(
+            &rights,
+            &Question {
+                speaker: Speaker::Authenticated(second.fingerprint()),
+                pair: second_pair,
+                capability: Capability::WRITE,
+            },
+            &*floor,
+            NOW,
+        )
+        .map_err(|error| error.to_string())?;
+        if second_decision.allowed().is_none() {
+            return Err(format!(
+                "another peer's decision was refused while the floor was blocked: {second_decision:?}"
+            ));
+        }
+        release.wait();
+        finished.wait();
+        worker
+            .join()
+            .map_err(|_| "the blocked decision's thread panicked".to_owned())?;
+        let blocked_outcome = outcome
+            .lock()
+            .expect("the case's outcome is not poisoned")
+            .take();
+        match blocked_outcome {
+            Some(Ok(true)) => Ok(()),
+            other => Err(format!(
+                "the decision that was blocked inside the floor answered {other:?}"
+            )),
+        }
+    })
+}
+
+/// A floor that panics is answered as a refusal no person can help, and the layer survives it:
+/// the next decision on the same layer works, and the act lock was never poisoned.
+pub(crate) fn a_floor_that_panics_is_a_refusal_and_the_layer_survives() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
+        let rights = main.rights()?;
+        let armed = AtomicBool::new(true);
+        let floor = move |_: &Pair, _: Capability| -> Option<String> {
+            if armed.swap(false, Ordering::SeqCst) {
+                panic!("the case's floor was told to panic");
+            }
+            None
+        };
+        let refusal = refused(
+            rights::decide(
+                &rights,
+                &question(&laptop, &guest, Capability::WRITE),
+                &floor,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        if refusal != Refusal::FloorBroken {
+            return Err(format!(
+                "a floor that panicked refused as {refusal}, not as broken"
+            ));
+        }
+        if refusal.step() != Step::Floor {
+            return Err(format!(
+                "a broken floor refused at step `{}`",
+                refusal.step()
+            ));
+        }
+        if refusal.person_can_help() {
+            return Err("a broken floor's refusal is reported as one a person can help".to_owned());
+        }
+        if !acts(&rights)?.iter().any(|entry| {
+            matches!(
+                &entry.act,
+                Act::Refused {
+                    refusal: Refusal::FloorBroken,
+                    ..
+                }
+            )
+        }) {
+            return Err("the broken floor's refusal is not in the log".to_owned());
+        }
+        // The same layer answers the next decision: the lock the floor was asked without is
+        // not poisoned, and the pair's right still stands.
+        let decision = rights::decide(
+            &rights,
+            &question(&laptop, &guest, Capability::WRITE),
+            &floor,
+            NOW,
+        )
+        .map_err(|error| format!("the layer did not survive the panic: {error}"))?;
+        if decision.allowed().is_none() {
+            return Err(format!(
+                "the decision after a broken floor was refused: {decision:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A withdrawal, a rebind or a record that vanishes while the floor is being asked wins over
+/// the floor's answer: the record is read again before the answer is used.
+pub(crate) fn a_change_while_the_floor_is_asked_wins() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
+        let rights = Arc::new(main.rights()?);
+        let pair = pair(&laptop, &guest);
+        let egor = person("egor")?;
+        // A person's withdrawal lands while the floor is asked.
+        let withdrawing = {
+            let rights = Arc::clone(&rights);
+            let pair = pair.clone();
+            let egor = egor.clone();
+            move |_: &Pair, _: Capability| -> Option<String> {
+                rights
+                    .withdraw(&pair, Capability::WRITE, egor.clone(), NOW)
+                    .map(drop)
+                    .ok();
+                None
+            }
+        };
+        let refusal = refused(
+            rights::decide(
+                &rights,
+                &question(&laptop, &guest, Capability::WRITE),
+                &withdrawing,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        match refusal {
+            Refusal::RightWithdrawn { at } if at == NOW => {}
+            other => {
+                return Err(format!(
+                    "a withdrawal that landed inside the floor was answered {other}"
+                ));
+            }
+        }
+        // The right comes back, and a rebind lands while the floor is asked.
+        rights
+            .grant(
+                &pair,
+                Capability::WRITE,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let other_assistant = label("other")?;
+        let rebinding = {
+            let rights = Arc::clone(&rights);
+            let peer = laptop.fingerprint();
+            let binding = main_binding(&other_assistant)?;
+            move |_: &Pair, _: Capability| -> Option<String> {
+                rights.bind(&peer, binding.clone(), NOW).map(drop).ok();
+                None
+            }
+        };
+        let refusal = refused(
+            rights::decide(
+                &rights,
+                &question(&laptop, &guest, Capability::WRITE),
+                &rebinding,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        if refusal
+            != (Refusal::NoRight {
+                capability: Capability::WRITE,
+            })
+        {
+            return Err(format!(
+                "a rebind that landed inside the floor was answered {refusal}"
+            ));
+        }
+        // The record is put back, the right granted again, and the record vanishes while the
+        // floor is asked.
+        rights
+            .bind(&laptop.fingerprint(), main_binding(&guest)?, NOW)
+            .map_err(|error| error.to_string())?;
+        rights
+            .grant(&pair, Capability::WRITE, Authority::Person(egor), None, NOW)
+            .map_err(|error| error.to_string())?;
+        let root = main.root.clone();
+        let vanishing = {
+            let peer = laptop.fingerprint();
+            move |_: &Pair, _: Capability| -> Option<String> {
+                root.remove_record(&peer).ok();
+                None
+            }
+        };
+        let refusal = refused(
+            rights::decide(
+                &rights,
+                &question(&laptop, &guest, Capability::WRITE),
+                &vanishing,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        if refusal
+            != (Refusal::NoRight {
+                capability: Capability::WRITE,
+            })
+        {
+            return Err(format!(
+                "a record that vanished inside the floor was answered {refusal}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// An unbound pair's default is filed under the peer, not the assistant: a far side that
+/// renames its assistant earns no fresh "write to me", and a withdrawal stands.
+pub(crate) fn a_renamed_claim_earns_no_fresh_default() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let admin = label("admin")?;
+        let other = label("other")?;
+        let store = laptop.records();
+        let peer = main.fingerprint();
+        store
+            .record_claim(
+                &peer,
+                &main_binding(&admin)?
+                    .fact()
+                    .encode()
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        let rights = laptop.rights()?;
+        let admin_pair = pair(&main, &admin);
+        let issued = rights::on_acquaintance(&rights, &admin_pair, NOW)
+            .map_err(|error| error.to_string())?
+            .ok_or("the unbound pair's default was not issued")?;
+        if issued.capability() != Capability::WRITE {
+            return Err(format!(
+                "the unbound pair's default issued `{}`",
+                issued.capability()
+            ));
+        }
+        let at = NOW.plus(Duration::from_secs(1));
+        rights
+            .withdraw(&admin_pair, Capability::WRITE, person("egor")?, at)
+            .map_err(|error| error.to_string())?;
+        // The far side renames its assistant: a newer claim naming another assistant.
+        store
+            .record_claim(
+                &peer,
+                &main_binding(&other)?
+                    .fact()
+                    .encode()
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        let other_pair = pair(&main, &other);
+        if rights::on_acquaintance(&rights, &other_pair, NOW.plus(Duration::from_secs(2)))
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("a renamed claim earned a fresh default".to_owned());
+        }
+        let rows = rights_on_file(&rights, &admin_pair)?;
+        if rows.len() != 1 || rows[0].withdrawn_at() != Some(at) {
+            return Err(format!(
+                "the withdrawn default is {rows:?}, not one row withdrawn at {at}"
+            ));
+        }
+        if !rights_on_file(&rights, &other_pair)?.is_empty() {
+            return Err("the renamed pair holds a right it was never granted".to_owned());
+        }
+        // The marker is the peer's, whatever assistant the claim names.
+        let record = store.get(&peer).ok_or("the claim left no record")?;
+        if record.default_spent(&other_pair).is_none() {
+            return Err("the default's marker is not filed under the peer".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// An unbound pair bound later gets the bound pair's default once: the per-peer marker neither
+/// blocks it nor grants a second row on top of it.
+pub(crate) fn an_unbound_pair_bound_later_gets_its_default_once() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let admin = label("admin")?;
+        let store = laptop.records();
+        let peer = main.fingerprint();
+        store
+            .record_claim(
+                &peer,
+                &main_binding(&guest)?
+                    .fact()
+                    .encode()
+                    .map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        let rights = laptop.rights()?;
+        let guest_pair = pair(&main, &guest);
+        rights::on_acquaintance(&rights, &guest_pair, NOW)
+            .map_err(|error| error.to_string())?
+            .ok_or("the unbound pair's default was not issued")?;
+        // The machine binds the peer to another assistant: a new pair, whose default is issued
+        // even though the per-peer marker is spent.
+        let issued = rights
+            .bind(
+                &peer,
+                main_binding(&admin)?,
+                NOW.plus(Duration::from_secs(1)),
+            )
+            .map_err(|error| error.to_string())?
+            .ok_or("the bound pair's default was not issued")?;
+        if issued.capability() != Capability::WRITE || issued.issuer() != &Issuer::Default {
+            return Err(format!(
+                "the bound pair's default issued `{}` by `{}`",
+                issued.capability(),
+                issued.issuer()
+            ));
+        }
+        let admin_pair = pair(&main, &admin);
+        let rows = rights_on_file(&rights, &admin_pair)?;
+        if rows.len() != 1 {
+            return Err(format!(
+                "the bound pair's default left {} rows, not one",
+                rows.len()
+            ));
+        }
+        // The marker under the bound pair is what stops a second act; the per-peer marker does
+        // not add anything.
+        if rights::on_acquaintance(&rights, &admin_pair, NOW.plus(Duration::from_secs(2)))
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Err("the bound pair's default acted twice".to_owned());
+        }
+        if rights_on_file(&rights, &admin_pair)?.len() != 1 {
+            return Err("a second acquaintance added a row to the bound pair".to_owned());
+        }
+        // The unbound pair's row is untouched: the bound default neither replaced nor merged it.
+        if rights_on_file(&rights, &guest_pair)?.len() != 1 {
+            return Err("binding the peer changed the unbound pair's row".to_owned());
         }
         Ok(())
     })
@@ -1074,8 +1602,17 @@ pub(crate) fn an_unauthenticated_question_is_refused() -> Result<(), String> {
 pub(crate) fn rights_survive_a_restart_of_both_machines() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
+        // The other side has decided its pair too, or its own record names none.
+        laptop
+            .rights()?
+            .bind(
+                &main.fingerprint(),
+                binding("laptop-account", "laptop-instance", &guest)?,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
         let egor = person("egor")?;
         let pair_main = pair(&laptop, &guest);
         let pair_laptop = pair(&main, &guest);
@@ -1236,14 +1773,13 @@ pub(crate) fn restoring_trust_reissues_only_the_default() -> Result<(), String> 
         let at = NOW.plus(Duration::from_secs(1));
         let returned = rights
             .restore_trust(&pair, egor.clone(), at)
-            .map_err(|error| error.to_string())?
-            .issued
-            .ok_or("the return did not reissue the default")?;
-        if returned.capability() != Capability::WRITE || returned.issuer() != &Issuer::Default {
+            .map_err(|error| error.to_string())?;
+        let issued = default_right(&returned)?;
+        if issued.capability() != Capability::WRITE || issued.issuer() != &Issuer::Default {
             return Err(format!(
                 "the return reissued `{}` by `{}`, not `write to me` by the default",
-                returned.capability(),
-                returned.issuer()
+                issued.capability(),
+                issued.issuer()
             ));
         }
         let file = rights_on_file(&rights, &pair)?;
@@ -1342,9 +1878,7 @@ pub(crate) fn a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_
         let returned = rights
             .restore_trust(&pair, egor.clone(), at)
             .map_err(|error| error.to_string())?;
-        let issued = returned
-            .issued
-            .ok_or("the return did not reissue the default")?;
+        let issued = default_right(&returned)?;
         if issued.capability() != Capability::WRITE || issued.issuer() != &Issuer::Default {
             return Err(format!(
                 "the return reissued `{}` by `{}`, not `write to me` by the default",
@@ -1601,7 +2135,8 @@ pub(crate) fn the_audit_is_private_to_the_account() -> Result<(), String> {
 pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
         let stranger = sim.machine().map_err(io_error)?;
         let guest = label("guest")?;
         let rights = main.rights()?;
@@ -2358,19 +2893,18 @@ pub(crate) fn restoring_trust_issues_the_default_for_the_binding_pair() -> Resul
         let at = NOW.plus(Duration::from_secs(1));
         let returned = rights
             .restore_trust(&pair_beta, egor.clone(), at)
-            .map_err(|error| error.to_string())?
-            .issued
-            .ok_or("the return did not reissue the default")?;
-        if returned.assistant() != &alpha {
+            .map_err(|error| error.to_string())?;
+        let issued = default_right(&returned)?;
+        if issued.assistant() != &alpha {
             return Err(format!(
                 "the returned default is for `{}`, not the binding's `{alpha}`",
-                returned.assistant()
+                issued.assistant()
             ));
         }
-        if returned.capability() != Capability::WRITE {
+        if issued.capability() != Capability::WRITE {
             return Err(format!(
                 "the return reissued `{}`, not `write to me`",
-                returned.capability()
+                issued.capability()
             ));
         }
         if !rights_on_file(&rights, &pair_beta)?.is_empty() {
@@ -2502,6 +3036,118 @@ pub(crate) fn the_defaults_already_held_entry_names_the_person() -> Result<(), S
                 "the row on file is `{}` expiring {:?}, not the person's",
                 row.issuer(),
                 row.expires_at()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The default's own acts are peer-driven: the grant it issues on acquaintance and the marker that
+/// the pair already held the right make room in the peer-driven part and never touch the person's,
+/// so a machine's history of acquaintances can never push out an act a person took.
+pub(crate) fn the_defaults_acts_are_peer_driven() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, first) = paired_machines(&sim)?;
+        small_log(&main)?;
+        let rights = main.rights()?;
+        let log = main.audit()?;
+        let admin = label("admin")?;
+        let egor = person("egor")?;
+        let first_pair = pair(&first, &admin);
+        // One peer-driven entry for the fill to repeat: the default's grant for the first pair.
+        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &first_pair, NOW)
+            .map_err(|error| error.to_string())?
+            .ok_or("the default issued nothing for a new pair")?;
+        fill_log(&main, SMALL_LOG_BYTES)?;
+        // A person's act has the person's part to itself: nothing gives way for it.
+        rights
+            .grant(
+                &first_pair,
+                Capability::WORK,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let after_person = log.removed().map_err(|error| error.to_string())?;
+        if after_person != mahbot_peers::internals::peer::audit::Removed::default() {
+            return Err(format!(
+                "a person's act made room for itself in another part: {after_person:?}"
+            ));
+        }
+        // A third pair, whose right a person writes first: the default records that pair as
+        // already holding it rather than issuing one.
+        let third = sim.machine().map_err(io_error)?;
+        main.records()
+            .record_pairing(third.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let third_pair = pair(&third, &admin);
+        rights
+            .grant(
+                &third_pair,
+                Capability::WRITE,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        // The default's grant for a second pair belongs to the peer-driven part, which is full:
+        // the entry makes room there and the person's part is untouched.
+        let second = sim.machine().map_err(io_error)?;
+        main.records()
+            .record_pairing(second.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let second_pair = pair(&second, &admin);
+        let at = NOW.plus(Duration::from_secs(1));
+        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &second_pair, at)
+            .map_err(|error| error.to_string())?
+            .ok_or("the default issued nothing for the second pair")?;
+        let after_grant = log.removed().map_err(|error| error.to_string())?;
+        if after_grant.peer == 0 || after_grant.person != 0 {
+            return Err(format!(
+                "the default's grant made room {after_grant:?}, not in the peer-driven part alone"
+            ));
+        }
+        // The marker that the pair already held the right is peer-driven too.
+        fill_log(&main, SMALL_LOG_BYTES)?;
+        let returned = mahbot_peers::internals::peer::rights::on_acquaintance(
+            &rights,
+            &third_pair,
+            at.plus(Duration::from_secs(1)),
+        )
+        .map_err(|error| error.to_string())?;
+        if returned.is_none() {
+            return Err(
+                "the default answered nothing for a pair that already held the right".to_owned(),
+            );
+        }
+        let after_marker = log.removed().map_err(|error| error.to_string())?;
+        if after_marker.peer <= after_grant.peer || after_marker.person != 0 {
+            return Err(format!(
+                "the default's already-held marker made room {after_marker:?}, not in the \
+                 peer-driven part alone"
+            ));
+        }
+        // Every act a person took is still there after all of it.
+        let entries = acts(&rights)?;
+        let held = entries
+            .iter()
+            .filter(|entry| {
+                // A person's act, not the default's marker naming that person as issuer.
+                matches!(
+                    &entry.act,
+                    Act::Granted {
+                        issuer: Issuer::Person(who),
+                        kind: GrantKind::Created | GrantKind::Widened | GrantKind::Restored,
+                        ..
+                    } if *who == egor
+                )
+            })
+            .count();
+        if held != 2 {
+            return Err(format!(
+                "the default's own acts left {held} of the person's two grants in the log"
             ));
         }
         Ok(())
@@ -2681,12 +3327,21 @@ pub(crate) fn an_audit_field_with_bytes_after_its_label_keeps_its_code() -> Resu
 }
 
 // ---------------------------------------------------------------------------
-// The log's room, the return, and the attempt lock
+// The log's two parts, the return, and the attempt lock
 // ---------------------------------------------------------------------------
 
-/// The log's header: the magic and the version byte. A case that walks the frames
-/// itself starts after it.
-const AUDIT_HEADER: usize = b"mahbot-peer-audit".len() + 1;
+/// The log's fixed header: the magic, the version byte, the generation, the two counters of
+/// entries that gave way, the two parts' byte budgets and the reserved bytes.
+pub(super) const AUDIT_HEADER: usize = mahbot_peers::internals::peer::audit::HEADER_LEN;
+
+/// The smallest budget a part of the log may have: one whole entry and its length word.
+///
+/// The header refuses a part smaller than this, so a case that wants a part filled by a handful
+/// of entries rather than by sixteen mebibytes names it.
+pub(super) const LEAST_PART: u64 = MAX_ENTRY_BYTES as u64 + 4;
+
+/// The bytes a log whose two parts are both [`LEAST_PART`] holds: the header and both parts.
+pub(super) const SMALL_LOG_BYTES: u64 = AUDIT_HEADER as u64 + 2 * LEAST_PART;
 
 /// The last entry frame in a log's bytes: its length word and its body.
 fn last_frame(bytes: &[u8]) -> Result<&[u8], String> {
@@ -2707,10 +3362,10 @@ fn last_frame(bytes: &[u8]) -> Result<&[u8], String> {
 
 /// Fill the log with copies of its last entry until one more would pass `target`.
 ///
-/// The copies are whole entries, so the log stays a log; the caller leaves a peer-driven
-/// entry last when the fill is about the room kept for a person's acts. The file is
-/// written through the machine's own storage handle, so the case stays inside the root
-/// the rig confines it to.
+/// The copies are whole entries, so the log stays a log, and an entry's part is what its act
+/// says: the caller leaves a peer-driven entry last when the fill is about that part, and a
+/// person's act last when it is about the person's. The file is written through the machine's own
+/// storage handle, so the case stays inside the root the rig confines it to.
 pub(super) fn fill_log(machine: &Machine, target: u64) -> Result<(), String> {
     let storage = machine.storage();
     let whole = storage.read_audit().map_err(io_error)?;
@@ -2722,19 +3377,75 @@ pub(super) fn fill_log(machine: &Machine, target: u64) -> Result<(), String> {
     storage.write_audit(&filled).map_err(io_error)
 }
 
-/// A peer's refusals stop at the room the log keeps for a person, and a person's acts
-/// do not: with the part a peer may fill full, a refusal is still answered without an
-/// entry, while a withdrawal is written, takes effect, and keeps the file under its cap.
-pub(crate) fn a_full_log_keeps_room_for_a_person() -> Result<(), String> {
+/// A log holding a whole header and nothing else, with the crate's own budgets: what a case
+/// writes to hand a running machine an empty log.
+pub(super) fn empty_log() -> Vec<u8> {
+    mahbot_peers::internals::peer::audit::empty(PERSON_BUDGET, PEER_BUDGET)
+}
+
+/// Give `machine`'s log the smallest parts the format allows.
+///
+/// A log states its own budgets in its header, and every handle that opens it afterwards honours
+/// them, so this is the seam a case uses instead of filling sixteen mebibytes: the log is removed
+/// and created again, because the create is the one call that writes a header.
+pub(super) fn small_log(machine: &Machine) -> Result<(), String> {
+    match machine.storage().remove_audit() {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.to_string()),
+    }
+    mahbot_peers::internals::peer::audit::open_with(machine.root.path(), LEAST_PART, LEAST_PART)
+        .map(|_| ())
+        .map_err(|error| error.to_string())
+}
+
+/// One refusal from `peer`, written into `machine`'s log, so the peer-driven part holds an entry
+/// of its own.
+///
+/// `capability` must be one the pair holds no row for, or the decision would allow it and write
+/// nothing: the refusal is the entry the caller wants.
+pub(super) fn refuse_one(
+    machine: &Machine,
+    peer: &Machine,
+    assistant: &Label,
+    capability: Capability,
+) -> Result<(), String> {
+    match mahbot_peers::internals::peer::rights::decide(
+        &machine.rights()?,
+        &question(peer, assistant, capability),
+        &NoFloor,
+        NOW,
+    )
+    .map_err(|error| error.to_string())?
+    {
+        Decision::Refused { .. } => Ok(()),
+        Decision::Allowed { right } => Err(format!(
+            "the pair was allowed `{}`, so the refusal the log was to hold was never written",
+            right.capability()
+        )),
+    }
+}
+
+/// A log whose peer-driven part is full makes room for the next refusal, and gives away only the
+/// entries of the peer that caused the overflow: a second peer's activity and every person's act
+/// stay, and what gave way is counted in the header.
+pub(crate) fn a_full_log_makes_room_and_a_peer_keeps_to_its_own() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
+        let other = sim.machine().map_err(io_error)?;
+        main.records()
+            .record_pairing(other.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
         let guest = label("guest")?;
         let pair = pair(&laptop, &guest);
+        let others = super::support::pair(&other, &guest);
         let egor = person("egor")?;
         let at = NOW;
+        small_log(&main)?;
         let rights = main.rights()?;
-        // The right a person will withdraw, and one refusal to fill the log with.
+        // A person's grant, a refusal from another peer, and the refusal whose copies will fill
+        // the part: the last entry is the peer-driven one the fill repeats.
         rights
             .grant(
                 &pair,
@@ -2744,93 +3455,738 @@ pub(crate) fn a_full_log_keeps_room_for_a_person() -> Result<(), String> {
                 at,
             )
             .map_err(|error| error.to_string())?;
-        let refusal = refused(
-            mahbot_peers::internals::peer::rights::decide(
-                &rights,
-                &question(&laptop, &guest, Capability::SEE_SCREEN),
-                &NoFloor,
-                at,
-            )
-            .map_err(|error| error.to_string())?,
-        )?;
-        if refusal.step() != Step::Right {
-            return Err(format!("the refusal came from `{}`", refusal.step()));
-        }
-        fill_log(&main, MAX_FILE_BYTES - RESERVED_FOR_PERSON_BYTES)?;
-
-        // A fresh handle sees the filled log. A refusal is still answered — and is not
-        // written, because the peer's room is full.
+        refuse_one(&main, &other, &guest, Capability::WORK)?;
+        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
         let log = main.audit()?;
-        let rights = mahbot_peers::internals::peer::rights::new(main.records(), log.clone());
-        let before = log.entries().map_err(|error| error.to_string())?.len();
-        let refused_again = refused(
-            mahbot_peers::internals::peer::rights::decide(
-                &rights,
-                &question(&laptop, &guest, Capability::SEE_SCREEN),
-                &NoFloor,
-                at,
-            )
-            .map_err(|error| error.to_string())?,
-        )?;
-        if refused_again.step() != Step::Right {
-            return Err("a refusal with no room in the log was not answered".to_owned());
+        let held = log.removed().map_err(|error| error.to_string())?;
+        if held != (mahbot_peers::internals::peer::audit::Removed::default()) {
+            return Err(format!("a log that has given nothing away reads {held:?}"));
         }
-        let after = log.entries().map_err(|error| error.to_string())?;
-        if after.len() != before {
+        fill_log(&main, SMALL_LOG_BYTES)?;
+        // The flood: one more refusal from the same peer. Its part has no room, so the log makes
+        // some, evicting that peer's own older entries first.
+        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+        let removed = log.removed().map_err(|error| error.to_string())?;
+        if removed.peer == 0 {
+            return Err(
+                "a refusal that made room in the peer-driven part counted nothing".to_owned(),
+            );
+        }
+        if removed.person != 0 {
             return Err(format!(
-                "a refusal with no room in the log was written anyway: {} entries, not {before}",
-                after.len()
+                "a peer's flood pushed {} of a person's acts out of the log",
+                removed.person
             ));
         }
-
-        // A person's withdrawal lands in the reserved room, and the decision refuses
-        // with it at once.
-        let withdrawn_at = at.plus(Duration::from_secs(1));
-        rights
-            .withdraw(&pair, Capability::WORK, egor, withdrawn_at)
-            .map_err(|error| error.to_string())?;
         let entries = log.entries().map_err(|error| error.to_string())?;
-        holds(
-            &entries,
-            withdrawn_at,
-            "a withdrawal by egor",
-            |act| matches!(act, Act::Withdrawn { capability, .. } if *capability == Capability::WORK),
-        )?;
-        if (main.storage().read_audit().map_err(io_error)?.len() as u64) > MAX_FILE_BYTES {
-            return Err("the person's act took the log past its cap".to_owned());
-        }
-        let refusal = refused(
-            mahbot_peers::internals::peer::rights::decide(
-                &rights,
-                &question(&laptop, &guest, Capability::WORK),
-                &NoFloor,
-                withdrawn_at,
-            )
-            .map_err(|error| error.to_string())?,
-        )?;
-        if refusal != (Refusal::RightWithdrawn { at: withdrawn_at }) {
+        let Some(last) = entries.last() else {
+            return Err("the log holds no entry after the refusal that made room".to_owned());
+        };
+        if !matches!(&last.act, Act::Refused { pair: named, .. } if *named == pair) {
             return Err(format!(
-                "the withdrawn right answered {refusal}, not the withdrawal"
+                "the entry the refusal that made room wrote is {:?}, not that refusal",
+                last.act
+            ));
+        }
+        if !entries.iter().any(|entry| {
+            matches!(
+                &entry.act,
+                Act::Refused { pair: named, .. } if *named == others
+            )
+        }) {
+            return Err(
+                "the peer that caused the overflow took another peer's refusal with it".to_owned(),
+            );
+        }
+        if !entries.iter().any(|entry| {
+            matches!(
+                &entry.act,
+                Act::Granted { capability, .. } if *capability == Capability::WORK
+            )
+        }) {
+            return Err("the peer's flood took a person's grant with it".to_owned());
+        }
+        if (main.storage().read_audit().map_err(io_error)?.len() as u64) > SMALL_LOG_BYTES {
+            return Err("the flood took the log past the cap its header states".to_owned());
+        }
+        // A person's act is written whatever the peer-driven part holds, and the person's part
+        // gives nothing away for it: nothing of the flood reached it in the first place.
+        let granted_at = at.plus(Duration::from_secs(1));
+        rights
+            .grant(
+                &pair,
+                Capability::TAKE_FILES,
+                Authority::Person(egor),
+                None,
+                granted_at,
+            )
+            .map_err(|error| error.to_string())?;
+        let after = log.removed().map_err(|error| error.to_string())?;
+        if after.person != 0 {
+            return Err(format!(
+                "a person's own act pushed {} of their acts out of the log",
+                after.person
+            ));
+        }
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        if !entries
+            .iter()
+            .any(|entry| entry.at == granted_at && matches!(&entry.act, Act::Granted { .. }))
+        {
+            return Err("a person's grant with the peer-driven part full left no entry".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A log another hand left over the cap its header states is brought back under it by the next
+/// append, whatever part that append belongs to: the peer-driven part is over its budget while the
+/// person's has room, so a person's act alone would never make the log fit its own cap again, and
+/// the file would creep on until a read refused every action, transfer and view.
+pub(crate) fn a_log_over_its_cap_is_brought_back_under_it() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let pair = pair(&laptop, &guest);
+        let egor = person("egor")?;
+        small_log(&main)?;
+        let rights = main.rights()?;
+        // A person's grant, and a refusal whose frame is what the fill repeats: the fill grows the
+        // peer-driven part only, so the person's part keeps the room its next act needs.
+        rights
+            .grant(
+                &pair,
+                Capability::WORK,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+        let log = main.audit()?;
+        fill_log(&main, SMALL_LOG_BYTES + LEAST_PART)?;
+        let over = main.storage().read_audit().map_err(io_error)?.len() as u64;
+        if over <= SMALL_LOG_BYTES {
+            return Err(format!(
+                "the fill left the log at {over} bytes, not over the {SMALL_LOG_BYTES} its header \
+                 states"
+            ));
+        }
+        // A person's act: the person's part has room, and the log is over its cap all the same.
+        let granted_at = NOW.plus(Duration::from_secs(1));
+        rights
+            .grant(
+                &pair,
+                Capability::TAKE_FILES,
+                Authority::Person(egor),
+                None,
+                granted_at,
+            )
+            .map_err(|error| error.to_string())?;
+        let after = main.storage().read_audit().map_err(io_error)?.len() as u64;
+        if after > SMALL_LOG_BYTES {
+            return Err(format!(
+                "the log is {after} bytes after an append, past the {SMALL_LOG_BYTES} its header \
+                 states"
+            ));
+        }
+        let removed = log.removed().map_err(|error| error.to_string())?;
+        if removed.peer == 0 {
+            return Err("bringing the log back under its cap counted nothing given way".to_owned());
+        }
+        if removed.person != 0 {
+            return Err(format!(
+                "bringing the log back under its cap pushed {} of a person's acts out",
+                removed.person
+            ));
+        }
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        if !entries
+            .iter()
+            .any(|entry| entry.at == granted_at && matches!(&entry.act, Act::Granted { .. }))
+        {
+            return Err("the person's act that made room left no entry".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A peer with no history of its own takes only what its entry needs: with the peer-driven part
+/// at its budget and filled by another peer, the oldest give way only as far as the new entry
+/// needs, not a quarter of the part's budget.
+pub(crate) fn a_peer_with_no_history_takes_only_what_it_needs() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let other = sim.machine().map_err(io_error)?;
+        main.records()
+            .record_pairing(other.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let guest = label("guest")?;
+        small_log(&main)?;
+        // The part is filled by one peer's refusals, up to its budget, so the entry that overflows
+        // it needs one more entry's room.
+        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+        fill_log(&main, AUDIT_HEADER as u64 + LEAST_PART)?;
+        let log = main.audit()?;
+        if log.removed().map_err(|error| error.to_string())?
+            != mahbot_peers::internals::peer::audit::Removed::default()
+        {
+            return Err("the fill gave entries away without an append".to_owned());
+        }
+        let filled = log.entries().map_err(|error| error.to_string())?.len();
+        // A peer with no entry in the log overflows it.
+        refuse_one(&main, &other, &guest, Capability::SEE_SCREEN)?;
+        let removed = log.removed().map_err(|error| error.to_string())?;
+        if removed.person != 0 {
+            return Err(format!(
+                "a peer's overflow took {} of a person's acts",
+                removed.person
+            ));
+        }
+        // A quarter of the budget would be about a quarter of the entries the fill wrote; this
+        // entry needed one, or two if the two peers' entries are framed differently.
+        if removed.peer == 0 || removed.peer > 2 {
+            return Err(format!(
+                "a peer with no history of its own pushed {} of the {filled} entries the other \
+                 peer wrote out for one entry of its own",
+                removed.peer
+            ));
+        }
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        if !entries.iter().any(|entry| {
+            matches!(&entry.act, Act::Refused { pair: named, .. } if *named == pair(&other, &guest))
+        }) {
+            return Err("the overflow left no entry for the peer that caused it".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// The person's part gives way only to another of the person's own acts: a peer's refusal with
+/// that part full is written into the peer-driven part and evicts nothing of the person's, while
+/// a person's next grant does make room there — and counts it.
+pub(crate) fn a_persons_part_gives_way_only_to_another_persons_act() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let pair = pair(&laptop, &guest);
+        let egor = person("egor")?;
+        small_log(&main)?;
+        let rights = main.rights()?;
+        rights
+            .grant(
+                &pair,
+                Capability::WORK,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let log = main.audit()?;
+        // The fill repeats the person's grant, so it is the person's part that is full.
+        fill_log(&main, SMALL_LOG_BYTES)?;
+        let filled = log.entries().map_err(|error| error.to_string())?.len();
+        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+        let held = log.removed().map_err(|error| error.to_string())?;
+        if held.person != 0 {
+            return Err(format!(
+                "a peer's refusal pushed {} of a person's acts out of the log",
+                held.person
+            ));
+        }
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        if entries.len() != filled + 1 {
+            return Err(format!(
+                "the log holds {} entries after one refusal and a person's part that was full, \
+                 not {}",
+                entries.len(),
+                filled + 1
+            ));
+        }
+        // The person's own act makes room in the person's part, and counts what gave way.
+        rights
+            .grant(
+                &pair,
+                Capability::TAKE_FILES,
+                Authority::Person(egor),
+                None,
+                NOW.plus(Duration::from_secs(1)),
+            )
+            .map_err(|error| error.to_string())?;
+        let after = log.removed().map_err(|error| error.to_string())?;
+        if after.person == 0 {
+            return Err(
+                "a person's act with their part full counted nothing as given way".to_owned(),
+            );
+        }
+        if after.peer != held.peer {
+            return Err(format!(
+                "a person's act pushed {} of the peer-driven part out of the log",
+                after.peer - held.peer
+            ));
+        }
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        if !entries.iter().any(|entry| {
+            matches!(
+                &entry.act,
+                Act::Granted { capability, .. } if *capability == Capability::TAKE_FILES
+            )
+        }) {
+            return Err("the person's grant that made room was not written".to_owned());
+        }
+        if !entries
+            .iter()
+            .any(|entry| matches!(&entry.act, Act::Refused { .. }))
+        {
+            return Err("the person's act took the peer's refusal with it".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A compaction keeps the entries that survive in the order they were written, and the header
+/// counts exactly what gave way: the peer-driven part is a ring that loses its oldest entries
+/// first, and a person's act is not among them.
+pub(crate) fn a_compaction_keeps_the_survivors_in_order() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let pair = pair(&laptop, &guest);
+        small_log(&main)?;
+        let rights = main.rights()?;
+        rights
+            .grant(
+                &pair,
+                Capability::WORK,
+                Authority::Person(person("egor")?),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let log = main.audit()?;
+        // Refusals at their own moments, until the peer-driven part has overflowed: the budget is
+        // the smallest the format allows, so a few hundred entries fill it.
+        let mut written = 0u64;
+        let mut compacted = false;
+        for second in 1..=1_000u64 {
+            let at = NOW.plus(Duration::from_secs(second));
+            refused(
+                mahbot_peers::internals::peer::rights::decide(
+                    &rights,
+                    &question(&laptop, &guest, Capability::SEE_SCREEN),
+                    &NoFloor,
+                    at,
+                )
+                .map_err(|error| error.to_string())?,
+            )?;
+            written += 1;
+            if log.removed().map_err(|error| error.to_string())?.peer > 0 {
+                compacted = true;
+                break;
+            }
+        }
+        if !compacted {
+            return Err(format!(
+                "the peer-driven part took {written} refusals without ever making room"
+            ));
+        }
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        let times: Vec<Timestamp> = entries.iter().map(|entry| entry.at).collect();
+        if times.windows(2).any(|pair| pair[1] < pair[0]) {
+            return Err(
+                "the log's entries came back out of the order they were written".to_owned(),
+            );
+        }
+        let Some(first) = entries.first() else {
+            return Err("the compacted log holds no entry".to_owned());
+        };
+        if first.at != NOW || !matches!(&first.act, Act::Granted { .. }) {
+            return Err(format!(
+                "the compacted log opens with {:?} at {}, not the person's grant",
+                first.act, first.at
+            ));
+        }
+        let Some(last) = entries.last() else {
+            return Err("the compacted log holds no entry".to_owned());
+        };
+        if last.at != NOW.plus(Duration::from_secs(written)) {
+            return Err(format!(
+                "the log ends at {}, not at the last refusal's moment",
+                last.at
+            ));
+        }
+        let survived = entries
+            .iter()
+            .filter(|entry| matches!(&entry.act, Act::Refused { .. }))
+            .count() as u64;
+        let removed = log.removed().map_err(|error| error.to_string())?;
+        if removed.peer != written - survived {
+            return Err(format!(
+                "{} refusals gave way, and the header counts {}",
+                written - survived,
+                removed.peer
+            ));
+        }
+        if removed.person != 0 {
+            return Err(format!(
+                "a compaction counted {} of a person's acts as given way",
+                removed.person
+            ));
+        }
+        // The survivors are the newest refusals: the ring loses the oldest first.
+        let oldest = entries
+            .iter()
+            .filter(|entry| matches!(&entry.act, Act::Refused { .. }))
+            .map(|entry| entry.at)
+            .min();
+        if oldest != Some(NOW.plus(Duration::from_secs(written - survived + 1))) {
+            return Err(format!(
+                "the oldest surviving refusal is at {oldest:?}, not the one that follows the {} \
+                 that gave way",
+                removed.peer
             ));
         }
         Ok(())
     })
 }
 
-/// A question that notices an ending when the log has no room left for the entry a peer
-/// causes answers the ending and leaves the row unmarked: the term passed, so the right
-/// refuses either way, and recording the ending must not spend room a person's acts need
-/// — neither the part kept for them nor, once that is gone too, the file's last byte. The
-/// sweep over every pair counts only the rows it marks ended, so an ending it could not record is
-/// not one it reports.
-pub(crate) fn an_ending_with_no_room_is_answered_without_marking_the_row() -> Result<(), String> {
+/// A log that is not there is an empty one: a person may delete it under a running machine, and
+/// the next act creates it again with a header of its own. A handle whose cache describes the
+/// deleted log is not fooled by the recreated one's matching generation: the bytes at the cached
+/// boundary are only a hint that the file is the one it counted, so a walk that began at them is
+/// thrown away unless it comes out clean and the log is walked from its header.
+pub(crate) fn a_missing_log_reads_as_empty_and_is_recreated() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
         let pair = pair(&laptop, &guest);
+        let egor = person("egor")?;
         let rights = main.rights()?;
-        // A right whose term passes, and one refusal to fill the log with.
+        rights
+            .grant(
+                &pair,
+                Capability::WORK,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        let log = main.audit()?;
+        if log.entries().map_err(|error| error.to_string())?.is_empty() {
+            return Err("the log the grant was written to holds nothing".to_owned());
+        }
+        main.storage().remove_audit().map_err(io_error)?;
+        if !log.entries().map_err(|error| error.to_string())?.is_empty() {
+            return Err("a log that is not there was read as holding entries".to_owned());
+        }
+        let removed = log.removed().map_err(|error| error.to_string())?;
+        if removed != mahbot_peers::internals::peer::audit::Removed::default() {
+            return Err(format!(
+                "a log that is not there reads {removed:?} given away"
+            ));
+        }
+        // The next act creates the file again, with a header of its own.
+        let at = NOW.plus(Duration::from_secs(1));
+        rights
+            .grant(
+                &pair,
+                Capability::TAKE_FILES,
+                Authority::Person(egor.clone()),
+                None,
+                at,
+            )
+            .map_err(|error| error.to_string())?;
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        let [entry] = &entries[..] else {
+            return Err(format!(
+                "the log the second grant created holds {} entries, not one",
+                entries.len()
+            ));
+        };
+        if entry.at != at {
+            return Err(format!(
+                "the recreated log's entry is at {}, not at the moment of the act",
+                entry.at
+            ));
+        }
+        // A log deleted and created again by another handle, framed differently and longer than
+        // the one this handle's cache describes: a fresh log starts at generation zero like an
+        // uncompacted one, so the cached boundary is only a hint — and a walk that began at the
+        // cache never cuts a tail, so the append lands in the log that is there.
+        let long = NOW.plus(Duration::from_secs(2));
+        let floor = |_: &Pair, _: Capability| Some("x".repeat(600));
+        refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &question(&laptop, &guest, Capability::WORK),
+                &floor,
+                long,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        main.storage().remove_audit().map_err(io_error)?;
+        let other = mahbot_peers::internals::peer::rights::new(main.records(), main.audit()?);
+        for index in 0..8u64 {
+            other
+                .grant(
+                    &pair,
+                    Capability::WORK,
+                    Authority::Person(egor.clone()),
+                    None,
+                    NOW.plus(Duration::from_secs(3 + index)),
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        let last = NOW.plus(Duration::from_secs(20));
+        rights
+            .grant(
+                &pair,
+                Capability::TAKE_FILES,
+                Authority::Person(egor),
+                None,
+                last,
+            )
+            .map_err(|error| error.to_string())?;
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        if entries.len() != 9 {
+            return Err(format!(
+                "the log another handle created holds {} entries, not the eight it wrote and the \
+                 one appended over it",
+                entries.len()
+            ));
+        }
+        if entries.last().map(|entry| entry.at) != Some(last) {
+            return Err("the append over the recreated log did not land last".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// One refusal written into a fresh log over a fresh pair: what a case about the log's lock file
+/// starts from.
+struct OneRefusal {
+    /// The simulation, kept alive for the case's duration.
+    _sim: Sim,
+    main: Machine,
+    laptop: Machine,
+    guest: Label,
+    log: AuditLog,
+    lock: std::path::PathBuf,
+}
+
+/// Write one refusal into a fresh log over a fresh pair.
+fn one_refusal() -> Result<OneRefusal, String> {
+    let sim = Sim::new().map_err(io_error)?;
+    let (main, laptop) = paired_machines(&sim)?;
+    let guest = label("guest")?;
+    refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+    let log = main.audit()?;
+    let lock = mahbot_peers::peer::paths::audit_lock(main.root.path());
+    Ok(OneRefusal {
+        _sim: sim,
+        main,
+        laptop,
+        guest,
+        log,
+        lock,
+    })
+}
+
+/// The record's answer and the live view are one rule under two names: a row a person withdrew stays
+/// on file and is not live, and a live one is in both.
+pub(crate) fn the_record_and_the_live_view_agree() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let pair = pair(&laptop, &guest);
+        let egor = person("egor")?;
+        let rights = main.rights()?;
+        rights
+            .grant(
+                &pair,
+                Capability::WORK,
+                Authority::Person(egor.clone()),
+                None,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+        if rights_on_file(&rights, &pair)?.len() != 1
+            || rights
+                .live(&pair, NOW)
+                .map_err(|error| error.to_string())?
+                .len()
+                != 1
+        {
+            return Err("a live row is not one row on file and one row live".to_owned());
+        }
+        rights
+            .withdraw(&pair, Capability::WORK, egor, NOW)
+            .map_err(|error| error.to_string())?;
+        if rights_on_file(&rights, &pair)?.len() != 1 {
+            return Err("a withdrawn row left the record".to_owned());
+        }
+        if !rights
+            .live(&pair, NOW)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err("a withdrawn row is reported live".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A read of the log is never refused by an absent lock file: the log is read unlocked and answers,
+/// and the next write creates the lock file again.
+pub(crate) fn a_read_survives_a_missing_lock_file() -> Result<(), String> {
+    let one = one_refusal()?;
+    if !one.lock.exists() {
+        return Err("the append left no lock file beside the log".to_owned());
+    }
+    std::fs::remove_file(&one.lock).map_err(io_error)?;
+    let entries = one.log.entries().map_err(|error| error.to_string())?;
+    if entries.len() != 1 {
+        return Err(format!(
+            "a log whose lock file was removed read {} entries, not the one it holds",
+            entries.len()
+        ));
+    }
+    one.log.removed().map_err(|error| error.to_string())?;
+    refuse_one(&one.main, &one.laptop, &one.guest, Capability::SEE_SCREEN)?;
+    if !one.lock.exists() {
+        return Err("the append after the removal did not create the lock file again".to_owned());
+    }
+    Ok(())
+}
+
+/// A read is not refused by a lock file another account can reach, while a *log* another account can
+/// reach still is: the tolerance is the lock file's and not the privacy rule's.
+#[cfg(unix)]
+pub(crate) fn a_read_survives_an_insecure_lock_file() -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+
+    let one = one_refusal()?;
+    std::fs::set_permissions(&one.lock, std::fs::Permissions::from_mode(0o644))
+        .map_err(io_error)?;
+    let entries = one.log.entries().map_err(|error| error.to_string())?;
+    if entries.len() != 1 {
+        return Err(format!(
+            "a log whose lock file another account can reach read {} entries, not the one it holds",
+            entries.len()
+        ));
+    }
+    one.log.removed().map_err(|error| error.to_string())?;
+    // The log's own file is still the rule's.
+    let path = mahbot_peers::peer::paths::audit(one.main.root.path());
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).map_err(io_error)?;
+    match one.log.entries() {
+        Err(AuditError::Insecure { .. }) => {}
+        other => {
+            return Err(format!(
+                "a log another account can reach was read as {other:?}, not refused"
+            ));
+        }
+    }
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).map_err(io_error)?;
+    Ok(())
+}
+
+/// A handle whose cache describes the log before another compacted it is told so by the generation
+/// in the header: its next append walks the log that is there, so the entry lands after the
+/// survivors instead of over them.
+pub(crate) fn a_stale_handle_finds_the_compacted_log() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        small_log(&main)?;
+        // Two handles over one log: the second walks it first, so its cache describes the file
+        // the first is about to replace.
+        let first = main.rights()?;
+        let second = mahbot_peers::internals::peer::rights::new(main.records(), main.audit()?);
+        refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &second,
+                &question(&laptop, &guest, Capability::SEE_SCREEN),
+                &NoFloor,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        // The part is filled behind both handles, and the first handle's append is the one that
+        // makes room: the log is compacted, and the second handle's descriptor is the old file.
+        fill_log(&main, SMALL_LOG_BYTES)?;
+        let compacted_at = NOW.plus(Duration::from_secs(1));
+        refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &first,
+                &question(&laptop, &guest, Capability::SEE_SCREEN),
+                &NoFloor,
+                compacted_at,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        let log = main.audit()?;
+        let removed = log.removed().map_err(|error| error.to_string())?;
+        if removed.peer == 0 {
+            return Err("the first handle's append did not compact the log".to_owned());
+        }
+        // The stale handle appends: the generation is what tells it the file it knew is gone.
+        let after = NOW.plus(Duration::from_secs(2));
+        refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &second,
+                &question(&laptop, &guest, Capability::SEE_SCREEN),
+                &NoFloor,
+                after,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        let entries = log.entries().map_err(|error| error.to_string())?;
+        let times: Vec<Timestamp> = entries.iter().map(|entry| entry.at).collect();
+        if times.windows(2).any(|pair| pair[1] < pair[0]) {
+            return Err(
+                "the log's entries came back out of the order they were written".to_owned(),
+            );
+        }
+        let Some(last) = entries.last() else {
+            return Err("the compacted log holds no entry".to_owned());
+        };
+        if last.at != after {
+            return Err(format!(
+                "the stale handle's entry is not the last one: the log ends at {}",
+                last.at
+            ));
+        }
+        if !entries
+            .iter()
+            .any(|entry| entry.at == compacted_at && matches!(&entry.act, Act::Refused { .. }))
+        {
+            return Err("the entry the compaction made room for is not in the log".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A question that notices an ending with the peer-driven part full writes the ending anyway,
+/// marks the row and counts what gave way: the log makes room rather than leaving an ending
+/// nobody recorded. The sweep over every pair then finds the row already marked and counts
+/// nothing, because a row and its entry are written together.
+pub(crate) fn an_ending_is_written_with_the_peer_part_full() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let pair = pair(&laptop, &guest);
+        small_log(&main)?;
+        let rights = main.rights()?;
+        // A right whose term passes, and one refusal whose copies fill the peer-driven part.
         let expires_at = NOW.plus(Duration::from_secs(10));
         rights
             .grant(
@@ -2841,18 +4197,9 @@ pub(crate) fn an_ending_with_no_room_is_answered_without_marking_the_row() -> Re
                 NOW,
             )
             .map_err(|error| error.to_string())?;
-        refused(
-            mahbot_peers::internals::peer::rights::decide(
-                &rights,
-                &question(&laptop, &guest, Capability::SEE_SCREEN),
-                &NoFloor,
-                NOW,
-            )
-            .map_err(|error| error.to_string())?,
-        )?;
-        fill_log(&main, MAX_FILE_BYTES)?;
+        refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
+        fill_log(&main, SMALL_LOG_BYTES)?;
         let log = main.audit()?;
-        let rights = mahbot_peers::internals::peer::rights::new(main.records(), log.clone());
         let after = NOW.plus(Duration::from_secs(20));
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
@@ -2868,25 +4215,44 @@ pub(crate) fn an_ending_with_no_room_is_answered_without_marking_the_row() -> Re
                 "the ended right answered {refusal}, not its term at {expires_at}"
             ));
         }
-        // The row is not marked: the ending has no entry, so the record must not claim
-        // one, and the right refuses either way because its term passed.
+        // The ending has an entry, so the row carries the moment it was marked.
         let row = only_right(&rights, &pair, Capability::WORK)?;
-        if row.ended_at().is_some() {
-            return Err("the ending was marked on the row without an entry".to_owned());
+        if row.ended_at() != Some(after) {
+            return Err(format!(
+                "the row's ending is {:?}, not the moment {after} the ending was noticed",
+                row.ended_at()
+            ));
         }
-        if acts(&rights)?
+        let ended = acts(&rights)?
             .iter()
-            .any(|entry| matches!(entry.act, Act::Ended { .. }))
-        {
-            return Err("an ending was written with no room for it".to_owned());
+            .filter(|entry| {
+                matches!(
+                    &entry.act,
+                    Act::Ended { pair: named, .. } if *named == pair
+                )
+            })
+            .count();
+        if ended != 1 {
+            return Err(format!("the log holds {ended} endings, not one"));
         }
-        // The sweep counts only the rows it marks ended, and there is no room for it to write the
-        // entry that would let it mark one.
+        let removed = log.removed().map_err(|error| error.to_string())?;
+        if removed.peer == 0 {
+            return Err(
+                "the ending made room in the peer-driven part and counted nothing".to_owned(),
+            );
+        }
+        if removed.person != 0 {
+            return Err(format!(
+                "the ending pushed {} of a person's acts out of the log",
+                removed.person
+            ));
+        }
+        // The row and its entry are written together, so the sweep has nothing left to mark.
         if mahbot_peers::internals::peer::rights::end_expired(&rights, after)
             .map_err(|error| error.to_string())?
             != 0
         {
-            return Err("the sweep counted a row it did not mark ended".to_owned());
+            return Err("the sweep counted a row that was already marked ended".to_owned());
         }
         Ok(())
     })
@@ -3021,6 +4387,52 @@ pub(crate) fn an_append_cuts_a_torn_tail_left_by_another_process() -> Result<(),
     })
 }
 
+/// A return on a machine that serves no "write to me" says so, leaves the default's one act owed,
+/// and a return through a handle that serves finishes it.
+///
+/// Two handles over one record and one log: the unserved one answers [`DefaultAct::Unserved`] and
+/// marks nothing, so the act is not spent; the serving one, asked afterwards, issues the default.
+pub(crate) fn a_return_on_an_unserved_machine_owes_the_default() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let guest = label("guest")?;
+        let pair = pair(&laptop, &guest);
+        let egor = person("egor")?;
+        let unserved =
+            mahbot_peers::internals::peer::rights::unserved(main.records(), main.audit()?);
+        let returned = unserved
+            .restore_trust(&pair, egor.clone(), NOW)
+            .map_err(|error| error.to_string())?;
+        if returned.default != DefaultAct::Unserved {
+            return Err(format!(
+                "a return on a machine with no delivery sink answered `{:?}`",
+                returned.default
+            ));
+        }
+        if main
+            .records()
+            .get(&laptop.fingerprint())
+            .ok_or("the paired machine has no record")?
+            .default_spent(&pair)
+            .is_some()
+        {
+            return Err(
+                "a default this machine could not issue marked its one act spent".to_owned(),
+            );
+        }
+        let serving = main.rights()?;
+        let returned = serving
+            .restore_trust(&pair, egor, NOW.plus(Duration::from_secs(1)))
+            .map_err(|error| error.to_string())?;
+        let issued = default_right(&returned)?;
+        if issued.issuer() != &Issuer::Default {
+            return Err("the retry did not issue the default".to_owned());
+        }
+        Ok(())
+    })
+}
+
 /// A return that has a default still owed issues it, and only a return whose default has
 /// acted answers that it is over — the state a return that failed after clearing the
 /// trust is in, which a case cannot build without injecting a write failure.
@@ -3045,9 +4457,7 @@ pub(crate) fn a_return_finishes_what_it_started() -> Result<(), String> {
         let returned = rights
             .restore_trust(&pair, egor.clone(), NOW)
             .map_err(|error| error.to_string())?;
-        let issued = returned
-            .issued
-            .ok_or("the return reported nothing to finish and issued no default")?;
+        let issued = default_right(&returned)?;
         if issued.capability() != Capability::WRITE || issued.issuer() != &Issuer::Default {
             return Err(format!(
                 "the return issued `{}` by `{}`, not `write to me` by the default",
@@ -3076,8 +4486,8 @@ pub(crate) fn a_return_finishes_what_it_started() -> Result<(), String> {
 pub(crate) fn a_return_reports_a_still_closed_pair() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
+        let (main, laptop) = paired_to(&sim, &guest)?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
         let store = main.records();
@@ -3096,7 +4506,7 @@ pub(crate) fn a_return_reports_a_still_closed_pair() -> Result<(), String> {
         let returned = rights
             .restore_trust(&pair, egor.clone(), at)
             .map_err(|error| error.to_string())?;
-        if returned.issued.is_none() {
+        if default_right(&returned).is_err() {
             return Err("the return issued no default".to_owned());
         }
         let closed = returned

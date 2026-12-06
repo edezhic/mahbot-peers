@@ -36,8 +36,8 @@
 //!   is the sink [`transfer`] ships: a product names one directory and receives offered files into
 //!   it, and a product with another arrangement writes its own [`Sink`].
 //! - [`audit`] is the record of the acts [`Act`] names, and states when each is written.
-//! - the record's public half is [`Attempt`], [`Limits`], [`Timestamp`] and [`RecordError`]; the
-//!   store and the record itself are internal.
+//! - the record's public half is [`Attempt`], [`Limits`], [`LimitsError`], [`Timestamp`] and
+//!   [`RecordError`]; the store and the record itself are internal.
 //! - [`moment`] is the clock every layer records from, and [`paths`] names what a backup or a
 //!   repair must copy without opening the root.
 //!
@@ -64,9 +64,9 @@
 //! takes one. This crate writes the only answers there are.
 //!
 //! [`paths`] names what this crate owns on a root without opening or creating it — a
-//! record, the file a writer locks, the audit log, a queue and its lock, an action memory
-//! and its lock, and the key file — because a person's backup or repair must be able to name
-//! them on a root where opening would fail or create them, and to tell the file a writer
+//! record, the file a writer locks, the audit log and its lock, a queue and its lock, an action
+//! memory and its lock, and the key file — because a person's backup or repair must be able to
+//! name them on a root where opening would fail or create them, and to tell the file a writer
 //! locks from the file itself. The layers' own builders are crate-internal, so [`paths`] is
 //! the one public spelling. The record's lock is one file for the whole directory rather
 //! than one per peer: a record is removed when a ceremony with a stranger ends, and a lock
@@ -149,7 +149,8 @@ pub use actions::{
     MAX_RESULT_BYTES,
 };
 pub use audit::{
-    Act, AuditError, AuditLog, DropReason, Dropped, Entry, GrantKind, RefusedReason, WriteRefusal,
+    Act, AuditError, AuditLog, DropReason, Dropped, Entry, GrantKind, RefusedReason, Removed,
+    WriteRefusal,
 };
 pub use messages::{
     Answer, Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
@@ -161,10 +162,11 @@ pub use moment::Moment;
 pub use pair::{COMPARISON_SYMBOLS, Comparison, Opening, Outcome, PairError, Person, Role};
 pub use presence::Registration;
 pub use record::{
-    Attempt, Limits, MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, Malformed, RecordError, Timestamp,
+    Attempt, Limits, LimitsError, MAX_HELD_PEERS, MAX_REMEMBERED_ADDRESSES, MIN_ATTEMPT_LIFETIME,
+    Malformed, RecordError, Timestamp,
 };
 pub use refusal::{Refusal, Step, TunnelReason};
-pub use rights::{Closed, Floor, NoFloor, Restored, Rights, RightsError};
+pub use rights::{Closed, DefaultAct, Floor, NoFloor, Restored, Rights, RightsError};
 pub use runner::{
     BeaconConfig, Link, Machine, MachineConfig, MachineError, MachineState, PairedPeer, Peer,
     PeerState, Recovery, Route,
@@ -180,10 +182,10 @@ pub use tools::{
 };
 pub use transfer::{
     Digest, Directory, Held, Incoming, MAX_PUBLISHED_NAMES, MAX_RUNNING_TRANSFERS,
-    MAX_TRANSFER_BYTES, MAX_TRANSFER_NAME_BYTES, MAX_TRANSFER_STARTS, Offering, Read, Settled,
-    Sink, SinkError, Source, Stored, TRANSFER_CHUNK, TRANSFER_GRACE, TRANSFER_STALL,
-    TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, Transfer, TransferError,
-    TransferFailure, TransferLimit, TransferName, TransferOutcome, TransferState, Transfers,
-    UNFINISHED_DIR, Unfinished,
+    MAX_TRANSFER_BYTES, MAX_TRANSFER_NAME_BYTES, MAX_TRANSFER_RESUMES, MAX_TRANSFER_STARTS,
+    MAX_UNFINISHED_BYTES, Offering, Read, Settled, Sink, SinkError, Source, Stored, TRANSFER_CHUNK,
+    TRANSFER_GRACE, TRANSFER_STALL, TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT,
+    Transfer, TransferError, TransferFailure, TransferLimit, TransferName, TransferNameError,
+    TransferOutcome, TransferState, Transfers, UNFINISHED_DIR, Unfinished,
 };
 pub use traverse::{MAX_CANDIDATES, PUNCH_REARM};

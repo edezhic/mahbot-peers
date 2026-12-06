@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_beacon::core::{
-    Action, Carried, ConnectionId, MAX_PENDING_PER_CALLER, MAX_PENDING_TUNNELS, MAX_TUNNELS,
-    REGISTRATION_TTL, Registry, TUNNEL_CONSENT, tunnel_key,
+    Action, Carried, ConnectionId, MAX_CARRIED_PER_CALLER, MAX_PENDING_PER_CALLER,
+    MAX_PENDING_TUNNELS, MAX_TUNNELS, REGISTRATION_TTL, Registry, TUNNEL_CONSENT, tunnel_key,
 };
 use mahbot_beacon::server::EXCHANGE_TIMEOUT;
 use mahbot_peers::identity::{Identity, PeerId};
@@ -1270,68 +1270,74 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
 /// full, and the refusal leaves the carried tunnels and the pending request exactly as they were.
 pub(crate) fn tunnel_capacity() -> Result<(), String> {
     block_on(async {
-        let caller = detached_identity().map_err(io_error)?;
         let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
         let now = Duration::ZERO;
         let mut registry = Registry::new();
-        for index in 0..MAX_TUNNELS {
+        // One identity may be a side of only its share of the carried places, whichever side it
+        // asks from. Here it is the second asker, so the share is charged to it: its sixteenth
+        // pair is carried, its seventeenth is answered as the beacon having no room. The case
+        // below asks first for the same number and is charged the same way.
+        let caller = detached_identity().map_err(io_error)?;
+        let mut peers = Vec::new();
+        for index in 0..MAX_CARRIED_PER_CALLER {
             let peer = detached_identity().map_err(io_error)?;
-            let asking = Request::Tunnel {
-                to: peer.fingerprint(),
-                signature: tunnel_signature(&caller, peer.fingerprint()),
-            };
-            match registry.handle(
-                caller.public_key(),
-                ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64")),
-                observed,
-                now,
-                asking,
-            ) {
-                Action::Wait { .. } => {}
-                other => {
-                    return Err(format!(
-                        "the first side of tunnel {index} was answered {other:?}, not held"
-                    ));
-                }
-            }
-            let answering = Request::Tunnel {
+            let first = Request::Tunnel {
                 to: caller.fingerprint(),
                 signature: tunnel_signature(&peer, caller.fingerprint()),
             };
             match registry.handle(
                 peer.public_key(),
-                ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64") + 1),
+                ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64") * 2),
                 observed,
                 now,
-                answering,
+                first,
+            ) {
+                Action::Wait { .. } => {}
+                other => {
+                    return Err(format!(
+                        "the peer of tunnel {index} was answered {other:?}, not held"
+                    ));
+                }
+            }
+            let second = Request::Tunnel {
+                to: peer.fingerprint(),
+                signature: tunnel_signature(&caller, peer.fingerprint()),
+            };
+            match registry.handle(
+                caller.public_key(),
+                ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64") * 2 + 1),
+                observed,
+                now,
+                second,
             ) {
                 Action::Pair { .. } => {}
                 other => {
                     return Err(format!(
-                        "the second side of tunnel {index} was answered {other:?}, not paired"
+                        "the caller's tunnel {index} was answered {other:?}, not paired"
                     ));
                 }
             }
+            peers.push(peer);
         }
-        let render = registry.render(now);
-        if render.matches(" carried ").count() != MAX_TUNNELS {
+        let carried = registry.render(now).matches(" carried ").count();
+        if carried != MAX_CARRIED_PER_CALLER {
             return Err(format!(
-                "the registry carries {} tunnels, not {MAX_TUNNELS}",
-                render.matches(" carried ").count()
+                "one caller carries {carried} tunnels, not its share of {MAX_CARRIED_PER_CALLER}"
             ));
         }
-        // One more pair, both sides asking: the first is held and the second is refused as full.
+        // The request past the caller's share is answered as the beacon having no room, and the
+        // peer that asked first is still waiting for a tunnel it will not get.
         let extra = detached_identity().map_err(io_error)?;
-        let asking = Request::Tunnel {
-            to: extra.fingerprint(),
-            signature: tunnel_signature(&caller, extra.fingerprint()),
+        let first = Request::Tunnel {
+            to: caller.fingerprint(),
+            signature: tunnel_signature(&extra, caller.fingerprint()),
         };
         match registry.handle(
-            caller.public_key(),
-            ConnectionId(u64::MAX - 1),
+            extra.public_key(),
+            ConnectionId(10_000),
             observed,
             now,
-            asking,
+            first,
         ) {
             Action::Wait { .. } => {}
             other => {
@@ -1340,35 +1346,252 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 ));
             }
         }
-        let answering = Request::Tunnel {
-            to: caller.fingerprint(),
-            signature: tunnel_signature(&extra, caller.fingerprint()),
+        let second = Request::Tunnel {
+            to: extra.fingerprint(),
+            signature: tunnel_signature(&caller, extra.fingerprint()),
         };
         match registry.handle(
-            extra.public_key(),
-            ConnectionId(u64::MAX),
+            caller.public_key(),
+            ConnectionId(10_001),
             observed,
             now,
-            answering,
+            second,
         ) {
             Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
             other => {
                 return Err(format!(
-                    "a request with every tunnel carried was answered {other:?}, not full"
+                    "a request past the caller's share was answered {other:?}, not full"
                 ));
             }
         }
-        let after = registry.render(now);
-        if after.matches(" carried ").count() != MAX_TUNNELS {
+        if registry.render(now).matches(" carried ").count() != MAX_CARRIED_PER_CALLER {
+            return Err("the refusal changed the caller's carried tunnels".to_owned());
+        }
+        // Another caller still gets a place: the share is one identity's, not the beacon's.
+        let other_caller = detached_identity().map_err(io_error)?;
+        let other_peer = detached_identity().map_err(io_error)?;
+        let first = Request::Tunnel {
+            to: other_caller.fingerprint(),
+            signature: tunnel_signature(&other_peer, other_caller.fingerprint()),
+        };
+        match registry.handle(
+            other_peer.public_key(),
+            ConnectionId(10_002),
+            observed,
+            now,
+            first,
+        ) {
+            Action::Wait { .. } => {}
+            other => {
+                return Err(format!(
+                    "another caller's peer was answered {other:?}, not held"
+                ));
+            }
+        }
+        let second = Request::Tunnel {
+            to: other_peer.fingerprint(),
+            signature: tunnel_signature(&other_caller, other_peer.fingerprint()),
+        };
+        match registry.handle(
+            other_caller.public_key(),
+            ConnectionId(10_003),
+            observed,
+            now,
+            second,
+        ) {
+            Action::Pair { .. } => {}
+            other => {
+                return Err(format!("another caller was answered {other:?}, not paired"));
+            }
+        }
+        // The share is charged to both sides: an identity that asks *first* is a side of every
+        // place it is paired into just the same, so asking first is not a way around it.
+        let mut asking_first = Registry::new();
+        let waiting = detached_identity().map_err(io_error)?;
+        for index in 0..MAX_CARRIED_PER_CALLER {
+            let peer = detached_identity().map_err(io_error)?;
+            let first = Request::Tunnel {
+                to: peer.fingerprint(),
+                signature: tunnel_signature(&waiting, peer.fingerprint()),
+            };
+            match asking_first.handle(
+                waiting.public_key(),
+                ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64") * 2),
+                observed,
+                now,
+                first,
+            ) {
+                Action::Wait { .. } => {}
+                other => {
+                    return Err(format!(
+                        "the identity that asked first was answered {other:?}, not held"
+                    ));
+                }
+            }
+            let second = Request::Tunnel {
+                to: waiting.fingerprint(),
+                signature: tunnel_signature(&peer, waiting.fingerprint()),
+            };
+            match asking_first.handle(
+                peer.public_key(),
+                ConnectionId(u64::try_from(index).expect("a tunnel index fits a u64") * 2 + 1),
+                observed,
+                now,
+                second,
+            ) {
+                Action::Pair { .. } => {}
+                other => {
+                    return Err(format!(
+                        "the peer of tunnel {index} was answered {other:?}, not paired"
+                    ));
+                }
+            }
+        }
+        // The identity that asked first is at its share of carried places. Its next request is
+        // still held — waiting is not carrying — and the peer that answers it is refused, which
+        // is the clause that charges the first asker: the peer's own share is untouched.
+        let extra = detached_identity().map_err(io_error)?;
+        let first = Request::Tunnel {
+            to: extra.fingerprint(),
+            signature: tunnel_signature(&waiting, extra.fingerprint()),
+        };
+        match asking_first.handle(
+            waiting.public_key(),
+            ConnectionId(11_000),
+            observed,
+            now,
+            first,
+        ) {
+            Action::Wait { .. } => {}
+            other => {
+                return Err(format!(
+                    "the identity that asked first past its share was answered {other:?}, not held"
+                ));
+            }
+        }
+        let second = Request::Tunnel {
+            to: waiting.fingerprint(),
+            signature: tunnel_signature(&extra, waiting.fingerprint()),
+        };
+        match asking_first.handle(
+            extra.public_key(),
+            ConnectionId(11_001),
+            observed,
+            now,
+            second,
+        ) {
+            Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
+            other => {
+                return Err(format!(
+                    "the peer of an identity that asked first past its share was answered \
+                     {other:?}, not full"
+                ));
+            }
+        }
+        if asking_first.render(now).matches(" carried ").count() != MAX_CARRIED_PER_CALLER
+            || asking_first.render(now).matches(" waiting ").count() != 1
+        {
             return Err(format!(
-                "the refusal changed the carried tunnels: {}",
-                after.matches(" carried ").count()
+                "the refusal past the share of the identity that asked first left {} carried and \
+                 {} waiting",
+                asking_first.render(now).matches(" carried ").count(),
+                asking_first.render(now).matches(" waiting ").count()
             ));
         }
-        if after.matches(" waiting ").count() != 1 {
+        // The honest residual: the share is of identities, not of machines. A party that mints
+        // enough keys can still take every carried place — eight identities, each taking its
+        // share, fill the rest of the beacon — which is why the share is not a defence against a
+        // party and only against one machine with the one key it has.
+        let mut party = Vec::new();
+        for _ in 0..8 {
+            party.push(detached_identity().map_err(io_error)?);
+        }
+        let mut shared = Vec::new();
+        for _ in 0..MAX_CARRIED_PER_CALLER {
+            shared.push(detached_identity().map_err(io_error)?);
+        }
+        let mut connection = 20_000;
+        let mut index = 0usize;
+        while registry.render(now).matches(" carried ").count() < MAX_TUNNELS {
+            let holder = &party[index / shared.len()];
+            let peer = &shared[index % shared.len()];
+            let first = Request::Tunnel {
+                to: holder.fingerprint(),
+                signature: tunnel_signature(peer, holder.fingerprint()),
+            };
+            match registry.handle(
+                peer.public_key(),
+                ConnectionId(connection),
+                observed,
+                now,
+                first,
+            ) {
+                Action::Wait { .. } => {}
+                other => {
+                    return Err(format!("a party's peer was answered {other:?}, not held"));
+                }
+            }
+            let second = Request::Tunnel {
+                to: peer.fingerprint(),
+                signature: tunnel_signature(holder, peer.fingerprint()),
+            };
+            match registry.handle(
+                holder.public_key(),
+                ConnectionId(connection + 1),
+                observed,
+                now,
+                second,
+            ) {
+                Action::Pair { .. } => {}
+                other => {
+                    return Err(format!(
+                        "a party identity was answered {other:?}, not paired"
+                    ));
+                }
+            }
+            connection += 2;
+            index += 1;
+        }
+        if registry.render(now).matches(" carried ").count() != MAX_TUNNELS {
             return Err(format!(
-                "the refusal did not leave the one pending request: {after:?}"
+                "the party filled the beacon to {} tunnels, not {MAX_TUNNELS}",
+                registry.render(now).matches(" carried ").count()
             ));
+        }
+        // Every place is taken: a fresh pair is refused as full, and nothing it asked is carried.
+        let fresh = detached_identity().map_err(io_error)?;
+        let other = detached_identity().map_err(io_error)?;
+        let first = Request::Tunnel {
+            to: fresh.fingerprint(),
+            signature: tunnel_signature(&other, fresh.fingerprint()),
+        };
+        match registry.handle(
+            other.public_key(),
+            ConnectionId(30_000),
+            observed,
+            now,
+            first,
+        ) {
+            Action::Wait { .. } => {}
+            other => return Err(format!("a full beacon answered {other:?}, not held")),
+        }
+        let second = Request::Tunnel {
+            to: other.fingerprint(),
+            signature: tunnel_signature(&fresh, other.fingerprint()),
+        };
+        match registry.handle(
+            fresh.public_key(),
+            ConnectionId(30_001),
+            observed,
+            now,
+            second,
+        ) {
+            Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
+            other => {
+                return Err(format!(
+                    "a pair past every carried place was answered {other:?}, not full"
+                ));
+            }
         }
         Ok(())
     })

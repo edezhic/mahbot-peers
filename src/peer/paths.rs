@@ -32,10 +32,16 @@ pub fn record_lock(root: &Path) -> PathBuf {
     RecordStore::lock_path(root)
 }
 
-/// The append-only audit log.
+/// The audit log: the record of what happened, in two parts under one header.
 #[must_use]
 pub fn audit(root: &Path) -> PathBuf {
     AuditLog::path_in(root)
+}
+
+/// The one lock file every write to the audit log holds, and every read that can.
+#[must_use]
+pub fn audit_lock(root: &Path) -> PathBuf {
+    AuditLog::lock_in(root)
 }
 
 /// The directory the message queues live in.

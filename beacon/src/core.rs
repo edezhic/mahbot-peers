@@ -8,8 +8,15 @@
 //! in the same step, so the beacon never holds the bytes it relays. A tunnel is a pair of
 //! streams the server copies between; the bytes are the pair's own, encrypted end to end,
 //! and the beacon reads none of them. At most [`MAX_TUNNELS`] are carried at once, at most
-//! [`MAX_PENDING_TUNNELS`] requests may wait, and one machine may hold at most
-//! [`MAX_PENDING_PER_CALLER`] of them; past any of those a request is refused.
+//! [`MAX_PENDING_TUNNELS`] requests may wait, one identity may hold at most
+//! [`MAX_PENDING_PER_CALLER`] of those waiting and be one side of at most
+//! [`MAX_CARRIED_PER_CALLER`] carried ones; past any of those a request is refused.
+//!
+//! The shares are per identity, not per machine: the beacon counts the keys that ask, and a
+//! party that mints enough identities can still take every carried place. What the shares stop is
+//! one machine taking them with the one key it has, which is the cheap version — a single keeper
+//! asking for the same peers over and over. No stateless beacon can do better, because two keys
+//! on one machine are two keys to it.
 //!
 //! The streams of a waiting request are the one thing the beacon holds that is not in this
 //! registry: `server.rs`'s `Shared::pending` owns them, because a stream is the server's and not a
@@ -43,20 +50,39 @@ pub const REGISTRATION_TTL: Duration = Duration::from_secs(120);
 /// independently scheduled, so each asks, waits this long, and asks again.
 pub const TUNNEL_CONSENT: Duration = Duration::from_secs(5);
 
-/// How many tunnels the beacon carries at once. Past it a request is refused, so a
-/// single machine cannot turn the beacon into its own transport.
+/// How many tunnels the beacon carries at once. Past it a request is refused.
 pub const MAX_TUNNELS: usize = 128;
+
+/// How many carried tunnels one identity may be a side of.
+///
+/// [`MAX_TUNNELS`] alone lets one identity hold every carried place, because a place costs
+/// nothing to keep: a machine whose keepers keep asking for the same peers fills the beacon with
+/// pairs of its own and denies the fallback to everyone else. An eighth of [`MAX_TUNNELS`] is well
+/// above what one honest machine's keepers need at once and well below the whole. It is charged
+/// where the place is taken, to both identities the place joins — the one that asked first as
+/// much as the one that asked second — so a machine cannot escape its share by always asking
+/// first. A request that would put either side past its share is answered as the beacon having
+/// no room, which is the answer [`MAX_TUNNELS`] gives and the one a pair reads as the fallback
+/// being full.
+///
+/// The honest residual is that this is a share of identities, not of machines. A party that mints
+/// enough identities can still take every carried place: two minted keys that ask for each other
+/// are a carried pair, and the beacon cannot tell them from two machines. The share is what stops
+/// one machine from doing it alone, with the one key it has — which is the cheap version, and the
+/// one a single keeper left running would do by itself.
+pub const MAX_CARRIED_PER_CALLER: usize = MAX_TUNNELS / 8;
 
 /// How many tunnel requests may wait for their peer at once.
 pub const MAX_PENDING_TUNNELS: usize = 512;
 
-/// How many tunnel requests one machine may have waiting at once.
+/// How many tunnel requests one identity may have waiting at once.
 ///
-/// The global bound alone lets one machine hold every place with requests for peers it invented,
-/// which would deny the fallback to every other pair for as long as it keeps asking. A machine's
-/// keepers dial their pairs independently, so a busy one has several outstanding at once and this
-/// is well above that; it is an eighth of [`MAX_PENDING_TUNNELS`], so one machine can never take
-/// more than its share.
+/// The global bound alone lets one identity hold every waiting place with requests for peers it
+/// invented, which would deny the fallback to every other pair for as long as it keeps asking. A
+/// machine's keepers dial their pairs independently, so a busy one has several outstanding at once
+/// and this is well above that; it is an eighth of [`MAX_PENDING_TUNNELS`], so one identity can
+/// never take more than its share of the waiting room. Waiting is not carrying: a request that
+/// pairs takes a carried place, and those have their own share in [`MAX_CARRIED_PER_CALLER`].
 pub const MAX_PENDING_PER_CALLER: usize = MAX_PENDING_TUNNELS / 8;
 
 /// One live connection to the beacon, as the server numbers it. The core never
@@ -210,7 +236,15 @@ impl Registry {
                     // The peer asked first: the two become one tunnel, and the entry it
                     // was waiting under is gone.
                     Some(waiting) if waiting.peer != caller_id => {
-                        if self.carried.len() >= MAX_TUNNELS {
+                        // The pairing takes a carried place, and one identity may be a side of
+                        // only its share of them: a machine whose keepers keep asking would
+                        // otherwise fill the beacon with pairs of its own. Both sides are
+                        // charged — the one that asked first as much as the one that asked
+                        // second — so asking first is not a way around the share.
+                        if self.carried.len() >= MAX_TUNNELS
+                            || self.carrying(caller_id) >= MAX_CARRIED_PER_CALLER
+                            || self.carrying(waiting.peer) >= MAX_CARRIED_PER_CALLER
+                        {
                             return Action::Reply(Response::Refused(Refusal::TunnelFull));
                         }
                         let carried = Carried {
@@ -255,6 +289,15 @@ impl Registry {
         self.waiting
             .values()
             .filter(|waiting| waiting.peer == caller)
+            .count()
+    }
+
+    /// How many carried tunnels name `caller` as one side now. The key is the pair, so the two
+    /// names in it are the two identities the tunnel joins.
+    fn carrying(&self, caller: PeerId) -> usize {
+        self.carried
+            .keys()
+            .filter(|(first, second)| *first == caller || *second == caller)
             .count()
     }
 

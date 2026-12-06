@@ -20,6 +20,17 @@
 //! every direct address failed, and a tunnelled connection is never converted into a
 //! direct one — a live connection cannot be moved. The next attempt starts from the
 //! direct path again.
+//!
+//! The beacon's place for a pair is not free to hold. It is free again when either machine's
+//! connection to the beacon ends, when a direction passes the beacon's byte quota, or when the
+//! tunnel carries nothing for the beacon's hold: the pair's keep-alives travel through the tunnel
+//! as real bytes, but a few hundred every ten seconds never pay for the place. A tunnel that loses
+//! its place is reset with the beacon's own code, which this module reads as
+//! [`TUNNEL_EXPIRED_CAUSE`] and reports as
+//! [`TunnelLost`](crate::peer::Refusal::TunnelLost) — the beacon's place for the pair ran out,
+//! and the pair will be dialled again. Nothing else happens to the pair: it is not refused, its
+//! recovery dials from the direct path as it always does, and a transfer that was moving resumes
+//! from the offset the receiving machine states.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -35,8 +46,8 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, SendStream, UdpPoller};
 
 use crate::beacon::{
-    Beacon, BeaconError, Refusal as BeaconRefusal, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, sleep,
-    timeout,
+    Beacon, BeaconError, Refusal as BeaconRefusal, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE,
+    TUNNEL_PEER_GONE_CODE, sleep, timeout,
 };
 use crate::identity::{Fingerprint, Identity};
 use crate::net::{SERVER_NAME, Transport};
@@ -61,6 +72,14 @@ pub const TUNNEL_GONE_CAUSE: &str = "the beacon stopped carrying the pair";
 /// What a tunnelled connection is closed with when the beacon's byte limit for the pair was
 /// reached.
 pub const TUNNEL_LIMIT_CAUSE: &str = "the beacon's byte limit for the pair was reached";
+
+/// What a tunnelled connection is closed with when the beacon's place for the pair ran out.
+///
+/// A carried place is charged for time as well as for bytes: a tunnel that carries nothing for the
+/// beacon's hold — and the pair's keep-alives alone never pay for it — loses the place, and the
+/// pair is told so rather than left waiting on a stream that will never move again.
+pub const TUNNEL_EXPIRED_CAUSE: &str =
+    "the beacon's place for the pair ran out; the pair will be dialled again";
 
 /// How long one tunnel stage may spend asking. The peer's keeper dials on its own
 /// schedule, so this side asks, waits, and asks again until the stage is spent: two
@@ -658,7 +677,8 @@ impl UdpPoller for Poller {
     }
 }
 
-/// What a write ending names: the beacon's limit, the pair's own end, or the beacon.
+/// What a write ending names: the beacon's limit, its place running out, the pair's own end, or
+/// the beacon.
 fn write_ending(error: &quinn::WriteError) -> Option<&'static str> {
     match error {
         quinn::WriteError::Stopped(code) => stopped_ending(code.into_inner()),
@@ -666,7 +686,8 @@ fn write_ending(error: &quinn::WriteError) -> Option<&'static str> {
     }
 }
 
-/// What a read ending names: the beacon's limit, the pair's own end, or the beacon.
+/// What a read ending names: the beacon's limit, its place running out, the pair's own end, or the
+/// beacon.
 ///
 /// A stream the beacon finished is a clean half-close — the pair's own end, as a reset with
 /// [`TUNNEL_PEER_GONE_CODE`] is. Anything else is the beacon's own link going away, which is the
@@ -683,9 +704,15 @@ fn read_ending(error: &quinn::ReadExactError) -> Option<&'static str> {
 }
 
 /// What a stream the far side ended names, by the code it was ended with.
+///
+/// Three codes are the beacon's: its byte limit for the pair ([`TUNNEL_LIMIT_CAUSE`]), its place
+/// for the pair running out ([`TUNNEL_EXPIRED_CAUSE`]), and the pair's own end, which names
+/// nobody. Everything else is the beacon's link failing, and the pair reads it as
+/// [`TUNNEL_GONE_CAUSE`].
 fn stopped_ending(code: u64) -> Option<&'static str> {
     match code {
         code if code == u64::from(TUNNEL_LIMIT_CODE) => Some(TUNNEL_LIMIT_CAUSE),
+        code if code == u64::from(TUNNEL_EXPIRED_CODE) => Some(TUNNEL_EXPIRED_CAUSE),
         code if code == u64::from(TUNNEL_PEER_GONE_CODE) => None,
         _ => Some(TUNNEL_GONE_CAUSE),
     }

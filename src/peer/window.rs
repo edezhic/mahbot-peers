@@ -1,9 +1,12 @@
 //! The per-peer token window every peer service throttles with.
 //!
 //! A service that answers a peer's requests — a message, an action, a listing of this machine's
-//! tools, a transfer or a view of this machine's screen — keeps one window per peer. A request
-//! beyond the limit is answered with the delay until the window turns, and each service holds its
-//! own windows, so a flood of one service's requests cannot throttle the others.
+//! tools, a transfer or a view of this machine's screen — keeps one window per peer for each rate
+//! it enforces, and the transfer layer enforces two: the transfers a peer may start and the ones
+//! it may resume, since a resume is the same transfer and would otherwise be the one way to make
+//! this machine work without a limit. A request beyond the limit is answered with the delay until
+//! the window turns, and each service holds its own windows, so a flood of one service's requests
+//! cannot throttle the others.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -38,7 +41,8 @@ impl Windows {
     /// listing of this machine's tools and a view of this machine's screen the first bytes, which
     /// is the earliest a stream is visible, so a peer that opens a stream and stalls spends one;
     /// for a transfer the whole offer, because a transfer's name and length are what the limits are
-    /// about.
+    /// about — and it is counted against the start window for a new transfer and the resume window
+    /// for one this machine is already running.
     pub(crate) fn admit(
         &self,
         peer: &PeerId,

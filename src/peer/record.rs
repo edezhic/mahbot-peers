@@ -16,7 +16,8 @@
 //! moment (8, seconds), `0x03` the failures (1), `0x04` the attempt (8 expiry,
 //! 4 lifetime seconds), `0x05` the trust withdrawal's moment (8), `0x06` the binding
 //! (`peer::access`'s body), `0x07` the claim (the other side's fact, byte for byte),
-//! `0x08` one pair's default marker (the assistant's label and 8 seconds), `0x09`
+//! `0x08` one default marker (the pair's assistant as a label and 8 seconds, or a zero
+//! length where the marker is the peer with no binding), `0x09`
 //! one right (`peer::access`'s body), `0x0a` the most recent withdrawal's moment
 //! (8), kept after a return so the action memory knows what to forget, `0x0b` the
 //! addresses (a count and that many addresses, newest first), `0x0c` the moment each
@@ -325,15 +326,20 @@ impl fmt::Display for Timestamp {
 }
 
 /// The limits a store applies, stated once so a record and a ceremony agree.
+///
+/// A value no machine can run with is refused — `max_failures` of zero, an attempt lifetime under
+/// [`MIN_ATTEMPT_LIFETIME`] — and `Machine::open` judges them before anything is created, so a
+/// machine refused for its limits leaves nothing behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     /// How many failed comparisons close the pair on this machine. Three: each
     /// failed attempt is one where a person compared the strings and did not
-    /// confirm them.
+    /// confirm them. Zero is refused: it would close every pair from its first read.
     pub max_failures: u8,
     /// How long an unfinished attempt stays unfinished. Fifteen minutes, a stated
     /// default rather than a value read from anywhere; the value an attempt was made
-    /// with is recorded beside its expiry.
+    /// with is recorded beside its expiry. Under [`MIN_ATTEMPT_LIFETIME`] it is refused:
+    /// the lock would expire before a person could compare.
     pub attempt_lifetime: Duration,
 }
 
@@ -343,6 +349,67 @@ impl Default for Limits {
             max_failures: 3,
             attempt_lifetime: Duration::from_mins(15),
         }
+    }
+}
+
+/// The shortest attempt lifetime a machine can run with: below one second, an unfinished
+/// attempt expires before a person can finish comparing the strings, so the record's
+/// attempt guard would lock nothing.
+pub const MIN_ATTEMPT_LIFETIME: Duration = Duration::from_secs(1);
+
+/// Why the limits a store applies are ones no machine can run with.
+///
+/// Checked before anything is created: a limit is configuration, and a machine refused for
+/// one leaves no key, no log and no directory behind.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LimitsError {
+    /// The failure limit is zero, so every pair would be closed from its first read: no
+    /// comparison a person made could ever confirm one.
+    NoFailures,
+    /// An attempt would expire before a person could finish comparing: a lifetime under
+    /// [`MIN_ATTEMPT_LIFETIME`] is a lock that means nothing.
+    AttemptLifetime {
+        /// The lifetime the caller asked for.
+        attempt_lifetime: Duration,
+    },
+}
+
+impl fmt::Display for LimitsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoFailures => write!(
+                f,
+                "the failure limit is zero, so every pair is closed from its first read"
+            ),
+            Self::AttemptLifetime { attempt_lifetime } => write!(
+                f,
+                "the attempt lifetime {attempt_lifetime:?} is under the {MIN_ATTEMPT_LIFETIME:?} \
+                 an attempt needs to mean anything"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for LimitsError {}
+
+impl Limits {
+    /// Refuse a limit no machine can run with.
+    ///
+    /// # Errors
+    ///
+    /// [`LimitsError::NoFailures`] when `max_failures` is zero, and
+    /// [`LimitsError::AttemptLifetime`] when `attempt_lifetime` is under
+    /// [`MIN_ATTEMPT_LIFETIME`].
+    pub(crate) fn validate(self) -> Result<(), LimitsError> {
+        if self.max_failures == 0 {
+            return Err(LimitsError::NoFailures);
+        }
+        if self.attempt_lifetime < MIN_ATTEMPT_LIFETIME {
+            return Err(LimitsError::AttemptLifetime {
+                attempt_lifetime: self.attempt_lifetime,
+            });
+        }
+        Ok(())
     }
 }
 
@@ -419,10 +486,14 @@ pub struct PeerRecord {
     /// The other side's fact as it arrived, kept byte for byte so a higher version's
     /// fact survives this build's rewrite. Decoded by [`Self::claim`].
     claim: Option<Vec<u8>>,
-    /// The pairs the default has acted for, with the moment it did. The marker is
-    /// what makes "the default never acts again" structural: a right a person
-    /// withdrew stays on file and its marker with it, so no default re-creates it.
-    defaults: Vec<(Label, Timestamp)>,
+    /// The pairs the default has acted for, with the moment it did, keyed by what this machine
+    /// knows of the pair. The marker is what makes "the default never acts again" structural: a
+    /// right a person withdrew stays on file and its marker with it, so no default re-creates it.
+    ///
+    /// `None` is this peer while this machine has bound nothing — the pair is then the far side's
+    /// own claim, and a claim that renames itself must not earn a second default — and
+    /// `Some(assistant)` is the pair a binding names.
+    defaults: Vec<(Option<Label>, Timestamp)>,
     /// One right per pair and capability, the pair being the record's name and the
     /// right's assistant.
     rights: Vec<Right>,
@@ -746,12 +817,29 @@ impl PeerRecord {
     }
 
     /// When the default acted for the pair, if it did.
+    ///
+    /// The marker is keyed by what this machine knows of the pair: the bound pair when the record
+    /// carries a binding, and the peer itself — `None` — when it carries none, because an unbound
+    /// pair's assistant is the far side's own claim and a claim that renames itself must not earn
+    /// a fresh default. When an unbound pair is later bound, the bound pair's default is what
+    /// counts: the per-peer marker never grants anything on top of it.
+    ///
+    /// Absence means one thing: the default's one act is still owed. A machine that serves no
+    /// "write to me" marks nothing when it is asked, so a return on a machine that has a delivery
+    /// sink finishes the act instead of finding it done.
     #[must_use]
     pub fn default_spent(&self, pair: &Pair) -> Option<Timestamp> {
+        let key = self.default_key(pair);
         self.defaults
             .iter()
-            .find(|(assistant, _)| assistant == pair.assistant())
+            .find(|(stored, _)| *stored == key)
             .map(|(_, at)| *at)
+    }
+
+    /// The marker a default for `pair` is filed under: the bound pair's assistant when this
+    /// machine decided one, and the peer with no binding otherwise.
+    fn default_key(&self, pair: &Pair) -> Option<Label> {
+        self.binding.as_ref().map(|_| pair.assistant().clone())
     }
 
     /// Whether this machine trusts the peer at `limits`: a person paired it, the pair
@@ -1681,12 +1769,17 @@ impl Locked<'_> {
     }
 
     /// Record that the default acted for `pair`, so it never acts for it again.
+    ///
+    /// The marker is filed the way [`Self::default_spent`] looks for it: under the bound pair when
+    /// this machine decided one, and under the peer with no binding otherwise. A pair bound later
+    /// is a marker of its own, and the per-peer one grants nothing on top of it.
     pub(crate) fn mark_default(&mut self, pair: &Pair, at: Timestamp) -> Result<(), RecordError> {
         self.change(true, |record, _| {
             if record.default_spent(pair).is_some() {
                 return Ok(Change::Nothing);
             }
-            record.defaults.push((pair.assistant().clone(), at));
+            let key = record.default_key(pair);
+            record.defaults.push((key, at));
             Ok(Change::Write)
         })
         .map(drop)
@@ -2369,7 +2462,12 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
     }
     for (assistant, at) in &record.defaults {
         let mut body = Vec::with_capacity(12);
-        assistant.encode_into(&mut body);
+        match assistant {
+            Some(assistant) => assistant.encode_into(&mut body),
+            // A label is never empty, so a zero length is the marker for "this peer, while this
+            // machine has bound nothing".
+            None => body.extend_from_slice(&[0, 0]),
+        }
         body.extend_from_slice(&at.unix_seconds().to_be_bytes());
         field(&mut bytes, tag::DEFAULT, &body, path)?;
     }
@@ -2627,9 +2725,18 @@ fn read_attempt(tag: u8, body: &[u8]) -> Result<Attempt, Malformed> {
     })
 }
 
-/// Read one `DEFAULT` field: the pair's assistant and the moment the default acted.
+/// Read one `DEFAULT` field: the pair the default acted for and the moment it did.
+///
+/// A body that starts with a zero length is this peer while this machine has bound nothing: a
+/// label is never empty, so the two shapes cannot be confused.
 fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Malformed> {
-    let (assistant, rest) = Label::decode_from(body).map_err(|detail| malformed(tag, detail))?;
+    let (assistant, rest) = if body.starts_with(&[0, 0]) {
+        (None, &body[2..])
+    } else {
+        let (assistant, rest) =
+            Label::decode_from(body).map_err(|detail| malformed(tag, detail))?;
+        (Some(assistant), rest)
+    };
     let seconds: [u8; 8] = rest
         .try_into()
         .map_err(|_| malformed(tag, "does not end in a moment"))?;
@@ -2638,10 +2745,11 @@ fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Mal
         .iter()
         .any(|(stored, _)| *stored == assistant)
     {
-        return Err(malformed(
-            tag,
-            format!("repeats the pair with `{assistant}`"),
-        ));
+        let which = assistant.as_ref().map_or_else(
+            || "this peer with no binding".to_owned(),
+            |assistant| format!("the pair with `{assistant}`"),
+        );
+        return Err(malformed(tag, format!("repeats {which}")));
     }
     record.defaults.push((
         assistant,

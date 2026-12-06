@@ -110,9 +110,9 @@ impl Inbox {
     /// [`Moment`](crate::peer::Moment): a machine that wires a different floor into one gets two
     /// host policies, and one that wires two clocks measures a single peer's acts against two
     /// different presents. That holds for the tools layer and for the layers
-    /// [`Self::with_transfers`] and [`Self::with_screens`] add as much as for the first two.
-    /// The one exception is a layer's refusal for what this machine was not supplied: it wraps the
-    /// caller's floor rather than replacing its policy, so the machine still has one host policy.
+    /// [`Self::with_transfers`] and [`Self::with_screens`] add as much as for the first two. Each
+    /// layer is given the caller's floor unchanged: a capability this machine has no supply for is
+    /// the rights decision's refusal, not the floor's.
     /// `runtime` must be the one every layer was opened with, so the inbox's prefix and stream
     /// waits and each layer's own timeouts are measured by the same executor. The machine runner
     /// opens every layer, and the inbox itself, that way; the inbox is given neither the floor nor
@@ -149,7 +149,8 @@ impl Inbox {
     ///
     /// The screen layer must be opened over the same records, log, floor and moment as the other
     /// layers, for the reason [`Self::with_transfers`] gives. It is added even on a machine with
-    /// no capture supply: what that machine answers is the layer's to state.
+    /// no capture supply: the rights decision refuses that capability, and the layer's own guard
+    /// is the backstop.
     #[must_use]
     pub fn with_screens(mut self, screens: Arc<Views>) -> Self {
         self.screens = Some(screens);

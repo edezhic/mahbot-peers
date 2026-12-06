@@ -55,6 +55,16 @@
 //! answers a larger offer [`TransferFailure::TooLarge`] — its own class — before the name is
 //! used, the right is asked or the sink is touched, so nothing is uploaded and nothing is recorded.
 //!
+//! # The name
+//!
+//! A transfer's name is a name and never a path. [`TransferName::new`] refuses one that holds a
+//! path separator, a drive designator, a NUL or any other control character, or that is exactly
+//! `.` or `..`, on top of the rule that it is a name a person can be shown — so a product cannot
+//! offer a file whose name breaks the rule, whatever sink it uses, and a product's own [`Sink`]
+//! is never handed one. Both ends are checked by that one rule: a [`TransferName`] is the only
+//! thing an [`Offering`] carries, and an offer that arrives with a name the rule refuses is a
+//! frame this build cannot read, answered [`TransferFailure::Malformed`] before the name is used.
+//!
 //! # The shipped sink
 //!
 //! [`Directory`] writes received files into one directory the product names, under a name proved
@@ -77,10 +87,14 @@
 //!
 //! The one answer that is not an end is the start limit's throttle: the receiving machine names
 //! how long to wait before starting another transfer, the sender shows that as
-//! [`TransferState::Throttled`] and asks again when it passes. A limit on running transfers is
-//! still terminal, because this machine's own count would have refused a third one locally. The
-//! start limit means that one thing wherever it is read — in an answer to an offer, in a word
-//! while the bytes are moving, or in the verdict that follows them.
+//! [`TransferState::Throttled`] and asks again when it passes. The resume rate is read the same
+//! way — a resume the receiving machine's own window refuses is a wait, not an end — because the
+//! transfer is the same one and it is the asking, not the file, that is too fast. A full
+//! unfinished place is not: it names no delay and ends the transfer as
+//! [`TransferFailure::Limit`], because nothing the sender does clears it and a person must. A
+//! limit on running transfers is terminal too, because this machine's own count would have
+//! refused a third one locally. A limit means that one thing wherever it is read — in an answer
+//! to an offer, in a word while the bytes are moving, or in the verdict that follows them.
 //!
 //! An answer that is still arriving is never a refusal: a frame the budget caught half-written
 //! is kept and continued by the next look, so a word split across two looks is read once, and a
@@ -113,13 +127,15 @@
 //!
 //! One decision per transfer, not per chunk. A transfer that is about to move bytes is
 //! recorded first, as [`Act::TransferAllowed`]: peer-driven, drawing on the log's part for
-//! peer-driven acts, so a person is never blocked by a peer — and if that part cannot take the
+//! peer-driven acts, so a person is never blocked by a peer — and if the log cannot take the
 //! entry the transfer is not run and the sender is told `not recorded`. A name that turns out
 //! complete or in conflict was not a transfer and leaves no entry. How often a peer may start
 //! a transfer is bounded per peer by [`MAX_TRANSFER_STARTS`] per [`TRANSFER_START_WINDOW`],
 //! checked before the rights decision so a peer cannot force a record reread or fill the log
 //! at will; a transfer resuming after a reconnect is the same transfer and does not count
-//! again.
+//! again — it is bounded by its own rate, [`MAX_TRANSFER_RESUMES`] per the same window, because a
+//! resume is what makes this machine reread the record, re-check the binding and walk the sink's
+//! unfinished place.
 //!
 //! # What it is not
 //!
@@ -133,11 +149,14 @@
 mod sink;
 mod wire;
 
-pub use sink::{Directory, MAX_PUBLISHED_NAMES, SinkError, UNFINISHED_DIR, Unfinished};
+pub use sink::{
+    Directory, MAX_PUBLISHED_NAMES, MAX_UNFINISHED_BYTES, SinkError, UNFINISHED_DIR, Unfinished,
+};
 pub(crate) use wire::OFFER_MAGIC;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -154,17 +173,18 @@ use crate::peer::connect::{Connections, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::refusal::Refusal;
-use crate::peer::rights::{Admission, Floor, Ingress, Rights, RightsError, Step};
+use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step, Supplies};
 use crate::peer::stream;
 use crate::peer::window::Windows;
 
 /// The most bytes a transfer's name may have: the same bound a [`Label`] has.
 ///
 /// The name is the product's and travels as given: the crate reads no meaning into it, and only
-/// [`Directory`] turns it into a path. It is bounded so a peer cannot grow this machine's memory
-/// with one field, and because the name rides in the audit entry and in an offer frame that a
-/// machine with no transfer layer must be able to read whole as a message body — the offer is far
-/// below the message layer's [`crate::peer::MAX_BODY_BYTES`].
+/// [`Directory`] turns it into a path — never a path in the crate's own hands, since
+/// [`TransferName::new`] refuses the characters a path is built from. It is bounded so a peer
+/// cannot grow this machine's memory with one field, and because the name rides in the audit entry
+/// and in an offer frame that a machine with no transfer layer must be able to read whole as a
+/// message body — the offer is far below the message layer's [`crate::peer::MAX_BODY_BYTES`].
 pub const MAX_TRANSFER_NAME_BYTES: usize = crate::peer::access::MAX_LABEL_BYTES;
 
 /// The most bytes one transfer may carry, inclusive: one gibibyte.
@@ -303,6 +323,23 @@ pub(crate) const SILENT_OFFERS: u32 = MAX_TRANSFER_STARTS;
 /// The window [`MAX_TRANSFER_STARTS`] is counted over.
 pub const TRANSFER_START_WINDOW: Duration = Duration::from_secs(60);
 
+/// How many resumes one peer may make per [`TRANSFER_START_WINDOW`].
+///
+/// A resume is the same transfer and does not spend a start, so without a rate of its own a peer
+/// could loop resumes — a reconnect, then an offer under a name this machine already runs — and
+/// make this machine reread the pair's record, re-check the binding and walk the sink's
+/// unfinished place for each one, without ever moving a byte. Thirty a minute is one resume every
+/// two seconds: a transfer over a link that drops and comes back that often is not throttled by
+/// it, and a loop is.
+pub const MAX_TRANSFER_RESUMES: u32 = 30;
+
+// A resume rate below the start rate would throttle a transfer that reconnects where a fresh
+// transfer of the same file would not be throttled, which is the wrong way round.
+const _: () = assert!(
+    MAX_TRANSFER_RESUMES >= MAX_TRANSFER_STARTS,
+    "a peer may resume a transfer less often than it may start one"
+);
+
 /// The code a sender resets its stream with when its own product stops the transfer.
 ///
 /// A reset is the one signal a reader cannot mistake for file bytes, and a transfer's bytes
@@ -352,25 +389,37 @@ impl fmt::Debug for Digest {
 ///
 /// On the sending side it is this machine's product's; on the receiving side it is the sending
 /// peer's word, and untrusted input (see [`Sink`]). Constructed only through
-/// [`TransferName::new`], so a name that reaches an offer or the audit is one a person can be
-/// shown. The crate never mints one, never derives one from anything, and reads no meaning into
-/// one: [`TransferName::new`] checks that it is a name a person can be shown — not empty,
-/// bounded, no character that breaks a line — and otherwise the crate compares two names for
-/// equality. The shipped [`Directory`] is the one place that reads more of a name's characters,
-/// to prove it is one path component before it becomes a path.
+/// [`TransferName::new`], so a name that reaches an offer, a sink or the audit is one a person can
+/// be shown *and* one that is never a path: the crate never mints one, never derives one from
+/// anything, and reads no meaning into one — [`TransferName::new`] checks the rule once and
+/// otherwise the crate compares two names for equality.
+///
+/// Both ends of a transfer are checked by that one rule. A sending product cannot build a name
+/// that breaks it, because a [`TransferName`] is the only thing an [`Offering`] carries, and an
+/// offer that arrives carrying one is a frame this build cannot read — the receiving machine
+/// answers [`TransferFailure::Malformed`] before the name is used. The shipped [`Directory`] adds
+/// the rules a filesystem has on top of this one, before a name becomes a path.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TransferName(Label);
 
 impl TransferName {
     /// Read a transfer's name.
     ///
+    /// The name is a name and never a path: a character a path is built from — `/`, `\` or the
+    /// `:` of a drive designator — is refused, and so is the name `.` or `..`. A NUL and every
+    /// other control character is refused by the label rule this starts from, together with an
+    /// empty or oversized name and one that would break or reorder the line it is shown on.
+    ///
     /// # Errors
     ///
-    /// [`LabelError`] when the name is empty or only whitespace, longer than
-    /// [`MAX_TRANSFER_NAME_BYTES`], or holds a character that would break or reorder the
-    /// line it is shown on.
-    pub fn new(text: &str) -> Result<Self, LabelError> {
-        Label::new(text).map(Self)
+    /// [`TransferNameError::NotOneComponent`] when the name could be read as a path, and
+    /// [`TransferNameError::Label`] when it is not a name a person can be shown.
+    pub fn new(text: &str) -> Result<Self, TransferNameError> {
+        let label = Label::new(text)?;
+        if reads_as_a_path(text) {
+            return Err(TransferNameError::NotOneComponent);
+        }
+        Ok(Self(label))
     }
 
     /// The name's text.
@@ -383,6 +432,54 @@ impl TransferName {
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.0.as_str().as_bytes()
     }
+}
+
+/// Why a transfer's name was refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TransferNameError {
+    /// The name is not one a person can be shown: see [`LabelError`].
+    Label(LabelError),
+    /// The name could be read as a path rather than one component: it holds a separator or a
+    /// drive designator, or it is exactly `.` or `..`.
+    NotOneComponent,
+}
+
+impl fmt::Display for TransferNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Label(error) => error.fmt(f),
+            Self::NotOneComponent => f.write_str(
+                "a transfer's name is one path component: no separator, no drive designator, \
+                 and not `.` or `..`",
+            ),
+        }
+    }
+}
+
+impl std::error::Error for TransferNameError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Label(error) => Some(error),
+            Self::NotOneComponent => None,
+        }
+    }
+}
+
+impl From<LabelError> for TransferNameError {
+    fn from(error: LabelError) -> Self {
+        Self::Label(error)
+    }
+}
+
+/// Whether `text` could be read as a path rather than a name: a separator, a drive designator, or
+/// one of the two directory names every filesystem has. A control character is not repeated here
+/// — [`Label::new`] already refuses every one, a NUL among them.
+fn reads_as_a_path(text: &str) -> bool {
+    text == "."
+        || text == ".."
+        || text
+            .chars()
+            .any(|letter| matches!(letter, '/' | '\\' | ':'))
 }
 
 impl fmt::Display for TransferName {
@@ -436,6 +533,13 @@ pub struct Held {
     /// what a restart costs. A name it *can* vouch for is reported through [`Self::bytes`] and
     /// [`Self::toward`] instead, so a repeat of a file it published is answered already complete.
     pub taken: bool,
+    /// The place this sink writes into cannot take the offered file.
+    ///
+    /// Not a word about the name: it is this machine's own state, and the answer is
+    /// [`TransferLimit::Unfinished`] — a person clears the place and the offer is made again.
+    /// Only a sink that keeps what a transfer left behind has anything to be full of; one that
+    /// discards it answers `false` here always.
+    pub full: bool,
 }
 
 impl Held {
@@ -446,6 +550,7 @@ impl Held {
             bytes: 0,
             toward: None,
             taken: false,
+            full: false,
         }
     }
 
@@ -456,6 +561,23 @@ impl Held {
             bytes: 0,
             toward: None,
             taken: true,
+            full: false,
+        }
+    }
+
+    /// A place that cannot take the offered file until a person clears it.
+    ///
+    /// Answered as [`TransferLimit::Unfinished`] before a byte moves, with no delay: nothing the
+    /// sender does makes room, and nothing this sink already holds is evicted to make it. A sink
+    /// that also knows something about the name reports the `full` field set on that answer
+    /// instead, so a conflict about the name is still answered as one.
+    #[must_use]
+    pub const fn full() -> Self {
+        Self {
+            bytes: 0,
+            toward: None,
+            taken: false,
+            full: true,
         }
     }
 }
@@ -510,20 +632,33 @@ pub enum Settled {
 /// what makes a safe sink possible, because a transfer whose digest did not match must be
 /// discarded rather than left wedging its name.
 ///
-/// Every name handed here is the sending peer's word, not this machine's product's. The only
-/// thing it is guaranteed to be is a line a person can be shown: `/`, `\` and `..` are not
-/// refused, and it is never a path, so a sink that stores files by name has to treat it as
-/// untrusted input. [`Directory`] is the sink this crate ships for exactly that: it accepts
-/// nothing but a bare file name and writes nothing outside the directory it was built over.
+/// Every name handed here is the sending peer's word, not this machine's product's. The two
+/// things it is guaranteed to be are that it is a line a person can be shown and that it is never
+/// a path: [`TransferName::new`] refuses a name holding `/`, `\`, a drive designator's `:`, a NUL
+/// or any other control character, and the names `.` and `..`, so a sink that stores files by name
+/// is handed one path component and nothing else — a product can no longer offer a file whose name
+/// holds one, and a peer cannot send one. A sink that stores by name still treats the name as
+/// untrusted input for the reasons a filesystem adds, which is what [`Directory`] does: device
+/// names, a trailing dot or space, and the unfinished place's own name are refused there.
 ///
 /// [`Self::held`] and [`Self::assembled`] are asked while the sending machine is waiting on its
 /// own bound, so a sink should answer them without waiting where it can: the shipped one reads a
 /// file's length and, once every byte is in, hashes it, so a slow disk can make the sender end
 /// `no progress` and offer again — and the second offer is answered already complete.
+///
+/// A sink is a product's code, so it can panic. Every call into one is caught: a panic is answered
+/// as this machine's store failing — [`Stored::Refused`] for a write, [`Settled::Failed`] for
+/// [`Self::ended`], and an offer answered [`TransferFailure::StoreFailed`] for [`Self::held`] and
+/// [`Self::assembled`] — and the task that made the call carries on.
 pub trait Sink: Send + Sync {
-    /// How many bytes this sink holds for `name`, the digest they were assembled toward, and
-    /// whether the final name is taken by content it cannot vouch for.
-    fn held(&self, peer: &Fingerprint, name: &TransferName) -> Held;
+    /// How many bytes this sink holds for `name`, the digest they were assembled toward, whether
+    /// the final name is taken by content it cannot vouch for, and whether the place this sink
+    /// writes into can take `length` more bytes.
+    ///
+    /// `length` is the offered file's length, because a bound on that place is a bound on what an
+    /// offer would add to it — a sink cannot answer it from what it holds alone. A file whose
+    /// name the sink already holds part of counts the bytes it holds once, not twice.
+    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64) -> Held;
 
     /// Take `bytes`, which belong at `offset` in `name`, sent by `peer`.
     ///
@@ -577,11 +712,16 @@ pub trait Sink: Send + Sync {
     ///   transfer that waits out its pair.
     ///
     /// A slow sink delays whichever caller is waiting on it — that task, the cadence round or the
-    /// product's own call — and a panicking one takes that caller down.
+    /// product's own call — and a panicking one is answered as [`Settled::Failed`], so a publish
+    /// that panicked is a failed transfer and never a completed one; the caller survives.
     fn ended(&self, peer: &Fingerprint, name: &TransferName, outcome: TransferOutcome) -> Settled;
 }
 
 /// One file a product offers a peer.
+///
+/// The name is a [`TransferName`], so a file whose name holds a path separator, a drive
+/// designator, a NUL or any other control character, or whose name is exactly `.` or `..`, cannot
+/// be offered at all: [`TransferName::new`] refuses it before there is an offer to make.
 pub struct Offering {
     /// The product's name for the transfer, scoped to the peer it is offered to.
     pub name: TransferName,
@@ -668,6 +808,24 @@ pub enum TransferLimit {
     Transfers,
     /// The peer started too many transfers in one [`TRANSFER_START_WINDOW`].
     Starts,
+    /// The peer resumed one transfer too many times in one [`TRANSFER_START_WINDOW`]: a resume is
+    /// the same transfer and does not spend a start, so it has a rate of its own.
+    Resumes,
+    /// The receiving machine's unfinished place cannot take the file: it holds what
+    /// [`MAX_UNFINISHED_BYTES`] allows, and a person there clears it.
+    Unfinished,
+}
+
+impl TransferLimit {
+    /// Whether a limit of this kind paces the sender rather than ending the transfer.
+    ///
+    /// The two rates are the receiving machine asking this one to ask again in a while; the count
+    /// of running transfers ends it, because this machine's own count would refuse a third one
+    /// locally, and a full unfinished place ends it too, because nothing the sender does clears
+    /// it and a person must.
+    const fn throttles(self) -> bool {
+        matches!(self, Self::Starts | Self::Resumes)
+    }
 }
 
 impl fmt::Display for TransferLimit {
@@ -675,6 +833,8 @@ impl fmt::Display for TransferLimit {
         f.write_str(match self {
             Self::Transfers => "the limit on running transfers",
             Self::Starts => "the limit on how often transfers may be started",
+            Self::Resumes => "the limit on how often a transfer may be resumed",
+            Self::Unfinished => "the bound on the unfinished files a machine keeps",
         })
     }
 }
@@ -694,7 +854,7 @@ pub enum TransferFailure {
     Malformed,
     /// The receiving machine's rights refused the transfer, at this step.
     Refused {
-        /// The step that refused: who you are, the right, or the machine's own floor.
+        /// The step that refused: who you are, the right, or the floor.
         step: Step,
     },
     /// The receiving machine could not write its own record of the act, so it did not run
@@ -704,11 +864,12 @@ pub enum TransferFailure {
     Limit {
         /// Which one.
         which: TransferLimit,
-        /// How long the receiving machine named as the wait when it refused the start, clamped to
-        /// what this machine honours. The transfer has ended, so nothing acts on it here: it is
-        /// what a product shows, and a retry started after it is a new transfer. `None` for a
-        /// limit that only waits for room — this machine's own count of running transfers, and a
-        /// peer's limit on them, carry no delay because nothing acts on one.
+        /// How long the receiving machine named as the wait when it refused the start or the
+        /// resume, clamped to what this machine honours. The transfer has ended, so nothing acts
+        /// on it here: it is what a product shows, and a retry started after it is a new transfer.
+        /// `None` for a limit that only waits for room — this machine's own count of running
+        /// transfers, a peer's limit on them, and a full unfinished place, which a person clears —
+        /// because nothing acts on one.
         retry_after: Option<Duration>,
     },
     /// A transfer under that name is already running on the receiving machine — a second
@@ -813,7 +974,8 @@ pub(crate) enum TransferAnswer {
     },
     /// The receiving machine could not write its own record of the act, so it did not run.
     NotRecorded,
-    /// A limit was reached; `retry_after` is set for the start limit, which throttles.
+    /// A limit was reached; `retry_after` is set for a limit that throttles, which is the start
+    /// rate and the resume rate.
     Limit {
         /// Which limit.
         which: TransferLimit,
@@ -833,8 +995,8 @@ pub(crate) enum TransferAnswer {
         /// How many bytes the receiver already holds, from the file's start.
         have: u64,
     },
-    /// The offer could not be understood: a malformed frame, an empty name, an offset past
-    /// the file's end, or a length that contradicts what the sink already holds.
+    /// The offer could not be understood: a malformed frame, a name this build refuses, an
+    /// offset past the file's end, or a length that contradicts what the sink already holds.
     Malformed,
     /// The file is larger than [`MAX_TRANSFER_BYTES`]: answered at the offer, before the name is
     /// used, the right is asked or the sink is touched.
@@ -1128,10 +1290,13 @@ enum Attempt {
         /// How much of the file the receiving side stated it holds.
         have: u64,
     },
-    /// The receiving machine throttled this machine: it named how long to wait before starting
-    /// another transfer, and the transfer asks again when that passes. Not an end — a start
-    /// limit is the receiving machine pacing the sender, not refusing the file.
+    /// The receiving machine throttled this machine: it named which limit was reached and how
+    /// long to wait, and the transfer asks again when that passes. Not an end — a rate limit is
+    /// the receiving machine pacing the sender, not refusing the file.
     Wait {
+        /// Which rate was reached: the start limit or the resume rate. Carried so a streak that
+        /// ends at the wait bound names the limit it kept meeting.
+        which: TransferLimit,
         /// How long the receiving machine asked this one to wait.
         after: Duration,
         /// Whether the pair had already taken the transfer when it throttled: every byte of the
@@ -1191,10 +1356,12 @@ enum Sent {
     /// [`TRANSFER_STALL`] and nothing was said on the other half either.
     Over(TransferState),
     /// The receiving machine paced this machine mid-transfer: the attempt is over, and the
-    /// transfer waits the delay it named before asking again — the same reading a start limit
+    /// transfer waits the delay it named before asking again — the same reading a rate limit
     /// gets wherever else it arrives. `have` is the furthest offset that side stated before it
     /// throttled, so the offset is not lost with the attempt.
     Wait {
+        /// Which rate was reached.
+        which: TransferLimit,
         /// How long the receiving machine asked this one to wait.
         after: Duration,
         /// How much of the file the receiving side stated it holds.
@@ -1297,6 +1464,9 @@ pub struct Transfers {
     deciding: Mutex<BTreeSet<(Fingerprint, TransferName)>>,
     /// The receiver's start limit, one window per peer, in memory only.
     windows: Windows,
+    /// The receiver's resume rate, its own windows: a resume does not spend a start, so without a
+    /// rate of its own it would be the one way to make this machine work without limit.
+    resumes: Windows,
 }
 
 impl fmt::Debug for Transfers {
@@ -1431,10 +1601,10 @@ impl Transfers {
     /// The records and the log must be built from the **same** storage root, and the floor and the
     /// moment must be the ones every other layer was given: a floor that differs would allow
     /// messages and refuse files in one place and not the other. The sink is the product's; `None`
-    /// is a product with nowhere to put a file, and a peer that holds the right meets that at the
-    /// floor — the crate never reads the product's configuration as a rights fact. That floor is
-    /// this layer's own: it refuses `put files on me` when there is no sink, and answers the
-    /// product's floor for every other permission.
+    /// is a product with nowhere to put a file, and the decision then refuses "put files on me" —
+    /// the grant, and a row granted earlier at use with
+    /// [`Refusal::NotSupplied`](crate::peer::Refusal::NotSupplied), recorded like every other
+    /// refusal. The floor is the caller's, unchanged.
     #[must_use]
     pub(crate) fn open(
         records: RecordStore,
@@ -1444,9 +1614,18 @@ impl Transfers {
         sink: Option<Arc<dyn Sink + Send + Sync>>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
-        let floor: Arc<dyn Floor + Send + Sync> = Arc::new(Ingress::files(floor, sink.is_some()));
         Self {
-            rights: Rights::new(records, audit),
+            // The file sink this layer was handed is what serves "put files on me": a machine
+            // without one can still send a file. The machine's own `Rights` is built from the same
+            // field, so the grant and the use agree.
+            rights: Rights::new(
+                records,
+                audit,
+                Supplies {
+                    put_files: sink.is_some(),
+                    ..Supplies::NONE
+                },
+            ),
             floor,
             moment,
             sink,
@@ -1455,6 +1634,7 @@ impl Transfers {
             remembered: Mutex::new(BTreeMap::new()),
             deciding: Mutex::new(BTreeSet::new()),
             windows: Windows::new(),
+            resumes: Windows::new(),
         }
     }
 
@@ -1684,9 +1864,13 @@ impl Transfers {
     /// Never while the remembered map is held: the sink is the product's code and does file work,
     /// and a sink that asked this layer a question would deadlock on the one lock.
     fn tell(&self, peer: &Fingerprint, name: &TransferName, outcome: TransferOutcome) -> Settled {
-        self.sink
-            .as_ref()
-            .map_or(Settled::Done, |sink| sink.ended(peer, name, outcome))
+        self.sink.as_ref().map_or(Settled::Done, |sink| {
+            // A sink is a product's code and can panic. Its panic is a publish that failed: the
+            // far side is told `store failed` and never `complete`, and the caller — the stream's
+            // task, the cadence round or the product's own call — carries on.
+            panic::catch_unwind(AssertUnwindSafe(|| sink.ended(peer, name, outcome)))
+                .unwrap_or(Settled::Failed)
+        })
     }
 
     #[expect(
@@ -1815,7 +1999,12 @@ impl Transfers {
                 // The pair answered by pacing this transfer, so the pause spends neither bound —
                 // see [`Bounds::paced`]. The streak has a bound of its own below, and the wait is
                 // outside the attempt, which is what releases the traffic round the attempt held.
-                Attempt::Wait { after, took, have } => {
+                Attempt::Wait {
+                    which,
+                    after,
+                    took,
+                    have,
+                } => {
                     offered = true;
                     // Nothing takes the receiver's stated offset back, a throttle included: an
                     // offset this attempt stated is not fresh growth when a later attempt
@@ -1843,8 +2032,11 @@ impl Transfers {
                                 // that is what the transfer met.
                                 TransferFailure::NoPair
                             } else {
+                                // The limit the streak kept meeting, not the start limit by
+                                // default: a transfer pacing on its resume rate must not be
+                                // reported as one the start window refused.
                                 TransferFailure::Limit {
-                                    which: TransferLimit::Starts,
+                                    which,
                                     retry_after: Some(after),
                                 }
                             },
@@ -2027,7 +2219,8 @@ impl Transfers {
                             .await
                     }
                     Sent::Over(state) => Attempt::Done(state),
-                    Sent::Wait { after, have } => Attempt::Wait {
+                    Sent::Wait { which, after, have } => Attempt::Wait {
+                        which,
                         after,
                         took: true,
                         have,
@@ -2049,11 +2242,12 @@ impl Transfers {
             TransferAnswer::Running { have } if offered => Attempt::Again {
                 have: have.min(offering.length),
             },
-            // A limit on starts is a throttle wherever it is read; the other limit — this
-            // machine's own count of running transfers — is terminal, because the peer's own
-            // count would refuse a third one locally anyway.
+            // A rate limit is a throttle wherever it is read; the other limits — this machine's
+            // own count of running transfers and a full unfinished place — are terminal, because
+            // nothing this machine or the sender does clears either in a while.
             other => match throttle_of(&other) {
-                Some(after) => Attempt::Wait {
+                Some((which, after)) => Attempt::Wait {
+                    which,
                     after,
                     took: false,
                     // A limit that is the whole answer to an offer states no offset.
@@ -2093,7 +2287,8 @@ impl Transfers {
                 Word::Quiet => {}
                 Word::Ended(answer) => {
                     return match throttle_of(&answer) {
-                        Some(after) => Attempt::Wait {
+                        Some((which, after)) => Attempt::Wait {
+                            which,
                             after,
                             took: true,
                             have: landed,
@@ -2195,10 +2390,16 @@ impl Transfers {
             let room = usize::try_from(offering.length - offset)
                 .unwrap_or(TRANSFER_CHUNK)
                 .min(TRANSFER_CHUNK);
-            match offering
-                .source
-                .read(&offering.name, offset, &mut buffer[..room])
-            {
+            // A source is a product's code and can panic. Its panic is a read that failed, which
+            // is this machine's own `source unreadable` — the same class as a source that ended
+            // early — and the transfer's task survives it.
+            let read = read_of(
+                &*offering.source,
+                &offering.name,
+                offset,
+                &mut buffer[..room],
+            );
+            match read {
                 Read::Bytes(count) if count > 0 && count <= room => {
                     let mut written = 0;
                     while written < count {
@@ -2299,11 +2500,12 @@ impl Transfers {
             // A word that was not, and a look that waited out its budget: the caller's bound is
             // what ends the wait.
             Word::Quiet => Look::Quiet,
-            // A start limit is a throttle wherever it is read: the receiving machine is pacing
+            // A rate limit is a throttle wherever it is read: the receiving machine is pacing
             // this one, not ending the transfer. The offset it stated before it throttled is
             // carried out with it, so a later restatement of that offset is not growth.
             Word::Ended(answer) => Look::Over(match throttle_of(&answer) {
-                Some(after) => Sent::Wait {
+                Some((which, after)) => Sent::Wait {
+                    which,
                     after,
                     have: *landed,
                 },
@@ -2324,10 +2526,6 @@ impl Transfers {
     ///
     /// The connection's presented key was checked by the inbox that called this, so `peer` is
     /// the transport's attested sender.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one offer's life is the order: the frame, the size, the claim, the decision, the record, the resume and the verdict"
-    )]
     pub(crate) async fn receive(
         &self,
         peer: Fingerprint,
@@ -2340,9 +2538,9 @@ impl Transfers {
             return Ok(());
         }
         // An offer this build can see is broken — a body past the cap, a stream that ended before
-        // the body its header states, a budget it did not finish inside, an empty name, a
-        // zero-length file — is answered, so the sender learns its offer was not understood
-        // instead of asking again for ever.
+        // the body its header states, a budget it did not finish inside, a name this build
+        // refuses, a zero-length file — is answered, so the sender learns its offer was not
+        // understood instead of asking again for ever.
         let mut words = Words::new(&mut recv, prefix);
         let offered = match read_frame(
             &*self.runtime,
@@ -2414,17 +2612,14 @@ impl Transfers {
                 }
                 // Recorded before the first byte moves, on the log's part for peer-driven acts:
                 // a name that turns out complete or in conflict was not a transfer and leaves no
-                // entry, and a resume is the same transfer, recorded once. A log that cannot
-                // take the entry means the transfer is not run, and the sender is told so.
+                // entry, and a resume is the same transfer, recorded once. An entry the log cannot
+                // take means the transfer is not run, and the sender is told so.
                 if !run.resumed
                     && let Err(error) = self.record(&run.pair, &run.right, &offer, now)
                 {
                     self.forget(&key);
                     answer(&*self.runtime, send, &TransferAnswer::NotRecorded).await;
-                    return match error {
-                        AuditError::NoRoom { .. } => Ok(()),
-                        other => Err(TransferError::Audit(other)),
-                    };
+                    return Err(TransferError::Audit(error));
                 }
                 let have = run.have;
                 // The resume leaves the stream open: the bytes and the verdict follow on it.
@@ -2469,16 +2664,20 @@ impl Transfers {
 
     /// Judge one offer: whether a transfer runs, and from where.
     ///
-    /// The order is the start limit, the running limit, the right, the floor (which is
-    /// also where a product with no sink is refused), then what the sink already holds — stated
-    /// only after the transfer is authorised. A resume asks only whether the pair this transfer
-    /// was authorised under is still this machine's pair: a machine moved to another assistant
-    /// leaves that pair, so the transfer ends here rather than continuing under a pair that
-    /// inherits nothing.
+    /// The order is the start limit (or, for a resume, the resume rate), the running limit, the
+    /// right, the floor (which is also where a product with no sink is refused), then what the
+    /// sink already holds — stated only after the transfer is authorised. A resume asks only
+    /// whether the pair this transfer was authorised under is still this machine's pair: a machine
+    /// moved to another assistant leaves that pair, so the transfer ends here rather than
+    /// continuing under a pair that inherits nothing.
     ///
     /// The running limit is counted here for the order of the answers, and again under the
     /// record's own lock in [`Self::occupy`], which is what makes it hold when two offers arrive
     /// together.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one offer's judgement is the order of its answers: the resume rate or the start limit, the running limit, the right, the floor, then what the sink holds"
+    )]
     fn judge(
         &self,
         peer: &Fingerprint,
@@ -2496,6 +2695,22 @@ impl Transfers {
         });
         let resumed = remembered.is_some();
         let (pair, right) = if let Some(authorised) = remembered {
+            // A resume does not spend a start, so it is charged to its own rate here — before the
+            // binding is re-checked, because the walk of the record and of the sink's unfinished
+            // place is the work the rate bounds. A resume the rate refuses is a wait, not an end:
+            // the same transfer asks again when the window turns.
+            if let Some(retry_after) =
+                self.resumes
+                    .admit(peer, now, TRANSFER_START_WINDOW, MAX_TRANSFER_RESUMES)
+            {
+                return Ok(Decided::Answered {
+                    under: None,
+                    answer: TransferAnswer::Limit {
+                        which: TransferLimit::Resumes,
+                        retry_after: Some(retry_after),
+                    },
+                });
+            }
             if self.same_pair(peer, &authorised.pair)? {
                 (authorised.pair, authorised.right)
             } else {
@@ -2552,34 +2767,48 @@ impl Transfers {
                 }
             }
         };
-        // A product with nowhere to put the bytes is refused at the floor, which this layer's
-        // own floor does — so the refusal is recorded like any other and the crate never reads
-        // the product's configuration as a rights fact. That is also why a sink is here: the
-        // decision above has already passed the floor, and a resume was authorised by a machine
-        // that had one.
+        // A product with nowhere to put the bytes is refused by the decision above, which this
+        // machine's own supply states — so the refusal is recorded like any other. That is also
+        // why a sink is here: the decision has already passed, and a resume was authorised by a
+        // machine that had one.
         let sink = self
             .sink
             .clone()
-            .expect("the floor refuses file ingress when the product has no sink");
-        let held = sink.held(peer, &offer.name);
+            .expect("the decision refuses file ingress when the product has no sink");
+        // A sink is a product's code and can panic. Its panic is this machine's store failing:
+        // the offer is answered `store failed` and recorded as that, never as a guess about what
+        // the sink holds — and the stream task that is answering the peer survives it.
+        let Some(held) = held_of(&*sink, peer, &offer.name, offer.length) else {
+            return Ok(Decided::Answered {
+                under: Some((pair, right)),
+                answer: TransferAnswer::StoreFailed,
+            });
+        };
         // What the sink holds decides the answer, and the order is the point: a final name it
         // will not publish over, and a name held toward another digest or with bytes and nothing
-        // to vouch for them, is a conflict before a byte moves, whatever the length; more bytes
-        // than the file has toward *this* digest is an offer this build cannot believe; every
-        // byte toward this digest is the one case where only the sink can say whether it arrived;
-        // and anything less is a resume from where it stopped. A file of no bytes never reaches
-        // here: the offer is refused before it is decoded.
+        // to vouch for them, is a conflict before a byte moves, whatever the length; a place that
+        // cannot take the file is the same machine's own limit and is answered before anything
+        // moves, with nothing evicted to make room; more bytes than the file has toward *this*
+        // digest is an offer this build cannot believe; every byte toward this digest is the one
+        // case where only the sink can say whether it arrived; and anything less is a resume from
+        // where it stopped. A file of no bytes never reaches here: the offer is refused before it
+        // is decoded.
         let reply = if held.taken
             || held.toward.is_some_and(|toward| toward != offer.digest)
             || (held.toward.is_none() && held.bytes > 0)
         {
             TransferAnswer::Conflict
+        } else if held.full {
+            TransferAnswer::Limit {
+                which: TransferLimit::Unfinished,
+                retry_after: None,
+            }
         } else if held.bytes > offer.length {
             TransferAnswer::Malformed
         } else if held.bytes < offer.length {
             TransferAnswer::Resume { have: held.bytes }
         } else {
-            match sink.assembled(peer, &offer.name) {
+            match assembled_of(&*sink, peer, &offer.name) {
                 Some(digest) if digest == offer.digest => TransferAnswer::AlreadyComplete,
                 Some(_) => TransferAnswer::DigestMismatch,
                 // The sink holds every byte and cannot say what it assembled. The crate has no
@@ -2825,7 +3054,14 @@ impl Transfers {
                 if self.stopped(key) {
                     return Some(TransferAnswer::Stopped);
                 }
-                match sink.write(&key.0, &offer.name, &offer.digest, offset, &buffer[..count]) {
+                match stored_of(
+                    sink,
+                    &key.0,
+                    &offer.name,
+                    &offer.digest,
+                    offset,
+                    &buffer[..count],
+                ) {
                     Stored::Accepted => break,
                     Stored::NotNow => {
                         waited = true;
@@ -2901,8 +3137,9 @@ impl Transfers {
         // Only the receiving machine holds the bytes, so only its sink can say what it
         // assembled. A sink that cannot answer is not a digest mismatch — the crate has no
         // evidence either way — and the class for "the receiver could not store it" is the
-        // one that keeps them apart.
-        let verdict = match sink.assembled(&key.0, &offer.name) {
+        // one that keeps them apart. A sink that panicked answered nothing, which is the same
+        // class.
+        let verdict = match assembled_of(sink, &key.0, &offer.name) {
             Some(digest) if digest == offer.digest => TransferAnswer::Complete,
             Some(_) => TransferAnswer::DigestMismatch,
             None => TransferAnswer::StoreFailed,
@@ -2974,17 +3211,67 @@ fn elapsed(now: Timestamp, earlier: Timestamp) -> Duration {
     Duration::from_secs(now.unix_seconds().saturating_sub(earlier.unix_seconds()))
 }
 
-/// The delay a start limit names, when the answer is one.
-fn throttle_of(answer: &TransferAnswer) -> Option<Duration> {
+/// Ask a product's sink what it holds, with a panic in it answered as "it cannot say".
+///
+/// `None` is the sink having no answer, which is what the layer answers
+/// [`TransferFailure::StoreFailed`] for: a sink that panicked has not stored the file, and the
+/// crate must not guess what it holds.
+fn held_of(
+    sink: &(dyn Sink + Send + Sync),
+    peer: &Fingerprint,
+    name: &TransferName,
+    length: u64,
+) -> Option<Held> {
+    panic::catch_unwind(AssertUnwindSafe(|| sink.held(peer, name, length))).ok()
+}
+
+/// Ask a product's sink what it assembled, with a panic in it answered as "it cannot say".
+fn assembled_of(
+    sink: &(dyn Sink + Send + Sync),
+    peer: &Fingerprint,
+    name: &TransferName,
+) -> Option<Digest> {
+    panic::catch_unwind(AssertUnwindSafe(|| sink.assembled(peer, name))).ok()?
+}
+
+/// Hand one chunk to a product's sink, with a panic in it answered as a refusal.
+fn stored_of(
+    sink: &(dyn Sink + Send + Sync),
+    peer: &Fingerprint,
+    name: &TransferName,
+    toward: &Digest,
+    offset: u64,
+    bytes: &[u8],
+) -> Stored {
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        sink.write(peer, name, toward, offset, bytes)
+    }))
+    .unwrap_or(Stored::Refused)
+}
+
+/// Read one chunk from a product's source, with a panic in it answered as a failed read.
+fn read_of(
+    source: &(dyn Source + Send + Sync),
+    name: &TransferName,
+    offset: u64,
+    into: &mut [u8],
+) -> Read {
+    panic::catch_unwind(AssertUnwindSafe(|| source.read(name, offset, into)))
+        .unwrap_or(Read::Failed)
+}
+
+/// The limit a throttling answer names, and the delay it named, when the answer is one.
+///
+/// A limit that ends the transfer — the count of running transfers, a full unfinished place — is
+/// not a throttle, and its delay, if a peer wrote one beside it, is a number nothing acts on.
+fn throttle_of(answer: &TransferAnswer) -> Option<(TransferLimit, Duration)> {
     match *answer {
-        TransferAnswer::Limit {
-            which: TransferLimit::Starts,
-            retry_after,
-        } => Some(
+        TransferAnswer::Limit { which, retry_after } if which.throttles() => Some((
+            which,
             retry_after
                 .unwrap_or_default()
                 .clamp(MIN_THROTTLE_WAIT, TRANSFER_THROTTLE_CAP),
-        ),
+        )),
         _ => None,
     }
 }
@@ -3006,9 +3293,9 @@ fn failure_of(answer: &TransferAnswer) -> TransferFailure {
     match answer {
         TransferAnswer::Refused { step } => TransferFailure::Refused { step: *step },
         TransferAnswer::NotRecorded => TransferFailure::NotRecorded,
-        // A limit on running transfers, which is terminal and never carries a delay: the wire
-        // drops one beside it, and a start limit is a throttle taken by [`throttle_of`] before
-        // this is asked.
+        // The limits that end a transfer — this machine's own count of running transfers and a
+        // full unfinished place — and a rate limit that reached here without being taken as the
+        // throttle it means. The wire drops a delay beside the ones that carry none.
         TransferAnswer::Limit { which, retry_after } => TransferFailure::Limit {
             which: *which,
             retry_after: *retry_after,
