@@ -31,9 +31,8 @@
 //! Listing and invoking are both covered by the right that covers acting on this machine —
 //! [`Capability::WORK`](crate::peer::Capability::WORK), "work on me". Merely being paired is not
 //! enough, because pairing grants only the default right to write, so a listing right after a
-//! ceremony is refused at the right step until a person grants "work on me". A pre-existing
-//! grant now also permits enumerating the catalogue, and a peer bound to a restricted assistant
-//! sees every tool name the machine declares: that is what one right covering both means.
+//! ceremony is refused at the right step until a person grants "work on me". One grant covers
+//! both, so a peer bound to a restricted assistant sees every tool name the machine declares.
 //!
 //! The floor is asked freshly on every request, exactly as it is for an action, and with
 //! the pair and the capability only. It therefore cannot say "may run tools but may not see the

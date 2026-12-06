@@ -12,46 +12,30 @@
 //! # The bytes
 //!
 //! `mahbot-peer-record`, one version byte, then fields: `[tag][len u16 big-endian]
-//! [body]`. Version 2's tags are `0x01` the name (the 32-byte digest), `0x02` the pairing
-//! moment (8, seconds), `0x03` the newest address (family, address, port, and for IPv6
-//! the flow info and scope id), `0x04` the failures (1), `0x05` the attempt (8 expiry,
-//! 4 lifetime seconds), `0x06` the trust withdrawal's moment (8), `0x07` the binding
-//! (`peer::access`'s body), `0x08` the claim (the other side's fact, byte for byte),
-//! `0x09` one pair's default marker (the assistant's label and 8 seconds), `0x0a`
-//! one right (`peer::access`'s body), `0x0b` the most recent withdrawal's moment
-//! (8), kept after a return so the action memory knows what to forget, `0x0c` the
-//! addresses (a count and that many addresses, newest first), `0x0d` the moment each
+//! [body]`. The tags are `0x01` the name (the 32-byte digest), `0x02` the pairing
+//! moment (8, seconds), `0x03` the failures (1), `0x04` the attempt (8 expiry,
+//! 4 lifetime seconds), `0x05` the trust withdrawal's moment (8), `0x06` the binding
+//! (`peer::access`'s body), `0x07` the claim (the other side's fact, byte for byte),
+//! `0x08` one pair's default marker (the assistant's label and 8 seconds), `0x09`
+//! one right (`peer::access`'s body), `0x0a` the most recent withdrawal's moment
+//! (8), kept after a return so the action memory knows what to forget, `0x0b` the
+//! addresses (a count and that many addresses, newest first), `0x0c` the moment each
 //! remembered address last answered where the record knows one (a count, then an address
-//! and 8 seconds per entry), `0x0e` the addresses a handshake disproved (a count and
-//! that many addresses, newest first), and `0x0f` the peer's public key (1334 bytes, the digest
+//! and 8 seconds per entry), `0x0d` the addresses a handshake disproved (a count and
+//! that many addresses, newest first), and `0x0e` the peer's public key (1334 bytes, the digest
 //! of which is `0x01`). A field this build does not know is
 //! kept and written back, after the fields it knows: a rewrite may move it, which changes no
 //! meaning. A right naming a capability this build does not know is kept the same way
 //! and satisfies nothing. The file is named by the 64 lowercase hex characters of the
 //! name.
 //!
-//! `0x03` and `0x0c` say the same thing at two widths, and that is deliberate: `0x03`
-//! is what an older build reads, `0x0c` is the list this build keeps, and both are
-//! written so either build's rewrite is read back the same way. The newest address is
-//! the single field and the head of the list; a read puts `0x03` in front of `0x0c`
-//! without it, so an older build's update of the single field becomes the new head. The
-//! list is a tag of its own rather than a second `0x03` because a repeated singleton
-//! field is refused as malformed — by this build and by an older one — so a second
-//! `0x03` would make the record unreadable on both sides of the upgrade. `0x0d` and
-//! `0x0e` are appended tags for the same reason: an older build ignores them, writes
-//! them back untouched, and updates only the two address fields it knows, so its
-//! rewrite degrades the age of an address to unknown rather than lying about it.
+//! # The format is additive and versioned
 //!
-//! # The format is a compatibility surface
-//!
-//! A change to it silently un-pairs every machine, so it is versioned and
+//! A change to the format would silently un-pair every machine, so it is versioned and
 //! **additive** within a version: a reader ignores fields it does not know and writes them
-//! back untouched, so a record written by a newer build is read by this one and survives
+//! back untouched, so a record written by a higher version is read by this one and survives
 //! being rewritten by it — a version above this build's is read as this version's prefix. A
-//! version below it is refused, and that is the one deliberate break: version 1 named a peer
-//! by its ed25519 key, which this build would read as a digest of a key it does not have.
-//! Nothing has been deployed, so a root of the classical build is a new machine — its key
-//! file is refused first — and never a migration. The other refusals are a record that cannot
+//! version below it — that is, zero — is refused. The other refusals are a record that cannot
 //! be parsed and a record reachable by accounts other than the product's.
 //!
 //! # What it guarantees
@@ -86,16 +70,16 @@
 //!   entry can produce it.
 //! - **A write never produces a file this build cannot read.** A record that would
 //!   grow past `MAX_RECORD_BYTES` is refused before anything is written, so an additive
-//!   rewrite of a record a newer build left near the cap cannot turn into a file the
-//!   next open refuses. The cap is not part of the format, so a build that raised it
-//!   reads what an older one wrote, but not the reverse: a record that grew past the
-//!   older build's cap is a record that build refuses, and with it the store. The two
-//!   processes a self-update window keeps on one root are the only place that can meet,
-//!   and there the older one is on its way out.
+//!   rewrite of a record left near the cap cannot turn into a file the next open refuses.
+//!   The cap is not part of the format, so a build that raises it reads what a lower cap
+//!   wrote, but not the reverse: a record that grew past the lower cap is a record that
+//!   build refuses, and with it the store. A restored or copied root, and the two processes a
+//!   self-update window keeps on one root, both put a lower-cap build in front of a higher-cap
+//!   record.
 //! - **A ceremony with a stranger leaves nothing behind.** An unfinished attempt is
 //!   recorded on the peer's record so it can expire; when the attempt ends and the
 //!   record holds nothing else — no pairing, no failure, no remembered address (a
-//!   disproved one alone is nothing to keep), no field a newer build wrote — the file
+//!   disproved one alone is nothing to keep), no field a higher version wrote — the file
 //!   is removed, and nothing named by that peer is left in `peers/`: the directory's
 //!   lock is one file for all records. The machine runner drops expired attempts with
 //!   [`RecordStore::prune_expired`] at start-up and on its cadence, which removes a record left
@@ -205,21 +189,17 @@ const MAGIC: &[u8] = b"mahbot-peer-record";
 
 /// The record format this build writes.
 ///
-/// Version 2 is the post-quantum record: a name is a digest rather than a key, and the peer's
-/// public key is a fact of its own (tag `0x0f`). A version-1 record holds an ed25519 key where
-/// this build reads a digest and no key at all, so it is refused rather than read as this
-/// version's prefix — nothing has been deployed, and a root of the classical build is a new
-/// machine, never a migration.
-const VERSION: u8 = 2;
+/// A name is a digest rather than a key, and the peer's public key is a fact of its own (tag
+/// `0x0e`). A higher version is read as this version's prefix; version zero is refused.
+const VERSION: u8 = 1;
 
 /// The most addresses the peer record keeps for one peer; newest first.
 ///
-/// Beside the single-address field an older build reads, so a newer record still gives an older
-/// build an address, and bounded so a peer that moves cannot grow the file without limit.
+/// Bounded so a peer that moves cannot grow the file without limit.
 ///
 /// This is a permanent format bound, like the shape of a right's body: a reader refuses a count
 /// above it as malformed, which stops the pair, so a later build that needs more addresses adds a
-/// new tag rather than raising it. Raising it would write records every earlier build treats as
+/// new tag rather than raising it. Raising it would write records every other build treats as
 /// unreadable — an un-pairing by format change, which the format never does.
 pub const MAX_REMEMBERED_ADDRESSES: usize = 4;
 
@@ -260,51 +240,47 @@ struct AddressFact {
 }
 
 /// The most bytes a record may have. The machine level alone is about 2.7 KiB — the name, the
-/// peer's 1334-byte public key, the moments, the single address an older build reads, up to four
-/// more at the widest an address encoding goes, a moment beside each remembered address, and up
-/// to four disproved addresses; the connection level adds a binding, a claim, one default marker
-/// per pair and five rights per pair, and a machine moved between assistants keeps the pairs it
-/// left. Nine pairs with every right a person can grant, every label at its own cap, still fit
-/// beside the binding and the claim — about 16.7 KiB — and a product's ordinary labels cost a
-/// fifth of that per pair, so a machine that has moved between a few dozen assistants still fits.
-/// The cap grew with the key rather than the pair count shrinking with it: a post-quantum key is
-/// 1302 bytes larger than a classical one, and the number of pairs a machine can hold is a
-/// product decision that a format change does not get to make. The cap keeps a hostile file from
-/// being read into memory, and a write that would pass it is refused rather than producing a file
-/// the next open cannot read.
+/// peer's 1334-byte public key, the moments, up to four addresses at the widest an address
+/// encoding goes, a moment beside each remembered address, and up to four disproved addresses;
+/// the connection level adds a binding, a claim, one default marker per pair and five rights per
+/// pair, and a machine moved between assistants keeps the pairs it left. Nine pairs with every
+/// right a person can grant, every label at its own cap, still fit beside the binding and the
+/// claim — about 16.7 KiB — and a product's ordinary labels cost a fifth of that per pair, so a
+/// machine that has moved between a few dozen assistants still fits. The cap is sized for the
+/// post-quantum key, which is what the record carries beside the pairs a machine can hold; the
+/// number of pairs is a product decision that a format change does not get to make. The cap
+/// keeps a hostile file from being read into memory, and a write that would pass it is refused
+/// rather than producing a file the next open cannot read.
 pub const MAX_RECORD_BYTES: u64 = 20 * 1024;
 
-/// The field tags of version 2.
+/// The field tags.
 mod tag {
     /// The peer's name: the 32-byte digest of its public key, and the file's name.
     pub const NAME: u8 = 0x01;
     pub const PAIRED_AT: u8 = 0x02;
-    pub const LAST_ADDRESS: u8 = 0x03;
-    pub const FAILURES: u8 = 0x04;
-    pub const ATTEMPT: u8 = 0x05;
+    pub const FAILURES: u8 = 0x03;
+    pub const ATTEMPT: u8 = 0x04;
     // The connection level, `peer::access`: trust withdrawn, the binding this
     // machine decided, the claim the other side's decision left here, one default
     // marker per pair, and one right per pair and capability.
-    pub const WITHDRAWN: u8 = 0x06;
-    pub const BINDING: u8 = 0x07;
-    pub const CLAIM: u8 = 0x08;
-    pub const DEFAULT: u8 = 0x09;
-    pub const RIGHT: u8 = 0x0a;
-    /// The most recent withdrawal's moment, kept after a return. Tag 0x0b, appended.
-    pub const LAST_WITHDRAWN: u8 = 0x0b;
-    /// The addresses this machine remembers for the peer, newest first. Tag 0x0c, appended.
-    pub const ADDRESSES: u8 = 0x0c;
-    /// The moment each remembered address last answered, in the address list's order. Tag
-    /// 0x0d, appended.
-    pub const ADDRESS_MOMENTS: u8 = 0x0d;
-    /// The addresses a handshake proved another machine's key at, newest first. Tag 0x0e,
-    /// appended.
-    pub const DISPROVED: u8 = 0x0e;
-    /// The peer's public key: the 1334 bytes its name is the digest of. Tag 0x0f, appended.
+    pub const WITHDRAWN: u8 = 0x05;
+    pub const BINDING: u8 = 0x06;
+    pub const CLAIM: u8 = 0x07;
+    pub const DEFAULT: u8 = 0x08;
+    pub const RIGHT: u8 = 0x09;
+    /// The most recent withdrawal's moment, kept after a return.
+    pub const LAST_WITHDRAWN: u8 = 0x0a;
+    /// The addresses this machine remembers for the peer, newest first.
+    pub const ADDRESSES: u8 = 0x0b;
+    /// The moment each remembered address last answered, in the address list's order.
+    pub const ADDRESS_MOMENTS: u8 = 0x0c;
+    /// The addresses a handshake proved another machine's key at, newest first.
+    pub const DISPROVED: u8 = 0x0d;
+    /// The peer's public key: the 1334 bytes its name is the digest of.
     ///
     /// Stored beside the name and checked against it on every read, so the name on file is
     /// provably the digest of a key this machine saw rather than a bare string.
-    pub const PUBLIC_KEY: u8 = 0x0f;
+    pub const PUBLIC_KEY: u8 = 0x0e;
 }
 
 /// A moment the caller supplies. The library never reads a clock.
@@ -406,18 +382,18 @@ pub(crate) enum Untrusted {
 pub struct PeerRecord {
     name: PeerId,
     public: Option<PublicKey>,
-    /// The version the file was written under. A rewrite keeps it, so a record a
-    /// newer build wrote is still that build's after an older one touched it.
+    /// The version the file was written under. A rewrite keeps it, so a record a higher version
+    /// wrote is still that version's after this build rewrites it.
     version: u8,
     paired_at: Option<Timestamp>,
     /// The addresses this machine remembers for the peer, newest first. See
-    /// [`Self::last_address`] for what may be written here. An address in `disproved` is never
-    /// in this list: the two are made disjoint where they are read, so a record an older build
-    /// rewrote cannot put one back.
+    /// [`Self::addresses`] for what may be written here and what leaves the list. An address in
+    /// `disproved` is never in this list: the two are made disjoint where they are read, so a
+    /// hand-edited record cannot put one back.
     addresses: Vec<SocketAddr>,
     /// When each remembered address last answered a completed handshake, keyed by address.
     /// Only addresses in `addresses` are kept; a moment whose address is not in the composed
-    /// list is dropped on read, so an older build's rewrite degrades the age to unknown rather
+    /// list is dropped on read, so a record without a moment degrades the age to unknown rather
     /// than lying.
     learned: BTreeMap<SocketAddr, Timestamp>,
     /// Addresses this machine was told were the peer's and which answered with another
@@ -440,8 +416,8 @@ pub struct PeerRecord {
     /// The connection level this machine decided: which account on which instance,
     /// and to which assistant.
     binding: Option<Binding>,
-    /// The other side's fact as it arrived, kept byte for byte so a newer build's
-    /// fact survives an older build's rewrite. Decoded by [`Self::claim`].
+    /// The other side's fact as it arrived, kept byte for byte so a higher version's
+    /// fact survives this build's rewrite. Decoded by [`Self::claim`].
     claim: Option<Vec<u8>>,
     /// The pairs the default has acted for, with the moment it did. The marker is
     /// what makes "the default never acts again" structural: a right a person
@@ -514,6 +490,15 @@ impl PeerRecord {
 
     /// The address this machine most recently proved for the peer.
     ///
+    /// The first of [`Self::addresses`], which states what may be written and what leaves the
+    /// list.
+    #[must_use]
+    pub fn last_address(&self) -> Option<SocketAddr> {
+        self.addresses.first().copied()
+    }
+
+    /// Every address this machine remembers for the peer, the most recently proved first.
+    ///
     /// The rule for what may be written is *the source address of an accepted connection the
     /// tie-break kept, or the address a dial completed at when that dial is the connection the
     /// pair kept*: a completed authenticated handshake is authenticated data — the peer answered
@@ -527,19 +512,11 @@ impl PeerRecord {
     /// the claim above is then disproved, so the address is dropped and the record does not offer
     /// it to a dial again. A fresh statement from the beacon, from the caller or from the peer is
     /// new knowledge and is tried once more, and a handshake there brings the address back.
-    #[must_use]
-    pub fn last_address(&self) -> Option<SocketAddr> {
-        self.addresses.first().copied()
-    }
-
-    /// Every address this machine remembers for the peer, the most recently proved first. The first
-    /// is the one an older build reads from the single-address field.
     ///
-    /// The same rule decides what is written as for [`Self::last_address`]. The order is the order
-    /// the proofs were written in — with one clock that is newest first — and it is the order the
-    /// addresses are reported in, the order an older build's single field is taken from, and the
-    /// order they are evicted in, the last written last. It is not a schedule: a dial tries every
-    /// address at once, and [`Self::learned_at`] is what says how fresh each one is. No address in
+    /// The order is the order the proofs were written in — with one clock that is newest first —
+    /// and it is the order the addresses are reported in and the order they are evicted in, the
+    /// last written last. It is not a schedule: a dial tries every address at once, and
+    /// [`Self::learned_at`] is what says how fresh each one is. No address in
     /// [`Self::disproved`] is ever in this list.
     #[must_use]
     pub fn addresses(&self) -> &[SocketAddr] {
@@ -548,10 +525,9 @@ impl PeerRecord {
 
     /// When a completed handshake at `address` last confirmed it, if this record knows.
     ///
-    /// `None` means the age is unknown, not that the address is stale: an older build wrote
-    /// the record and knows nothing of the moment tag, so its record behaves as it did before
-    /// the tag existed and the manager treats an unknown age as fresh. A moment whose address
-    /// is no longer in [`Self::addresses`] is not kept.
+    /// `None` means the age is unknown, not that the address is stale: a record written without
+    /// the moment tag has no age for its addresses, so the manager treats an unknown age as
+    /// fresh. A moment whose address is no longer in [`Self::addresses`] is not kept.
     #[must_use]
     pub fn learned_at(&self, address: SocketAddr) -> Option<Timestamp> {
         self.learned.get(&address).copied()
@@ -633,9 +609,8 @@ impl PeerRecord {
     /// is refused by it, and so is a proof carrying an older moment. Two facts of one whole second
     /// are neither newer than the other, so the record keeps the one written last: a disproof
     /// written after a proof of the same moment removes the address, and a proof written after a
-    /// disproof of the same moment brings it back. An address an older build prepended to the list
-    /// carries no moment, because that build wrote the moment tag back without knowing the address;
-    /// no proof of such an address outranks a disproof.
+    /// disproof of the same moment brings it back. An address a hand edit placed in the list
+    /// without a moment carries no age; no proof of such an address outranks a disproof.
     fn proves(&self, address: SocketAddr, at: Timestamp) -> bool {
         self.learned
             .get(&address)
@@ -1079,7 +1054,7 @@ impl RecordStore {
     /// Record `address` as the newest address this machine remembers for `peer`, learned at
     /// `at`.
     ///
-    /// What may be written is `PeerRecord::last_address`'s rule: the source address of an
+    /// What may be written is `PeerRecord::addresses`' rule: the source address of an
     /// accepted connection, or the address a dial completed at. An address that arrived only as a
     /// hint and did not complete is never written; a proved address is published and flushed like
     /// any other write, because it saves a beacon trip and is not identity — the key is checked
@@ -1091,10 +1066,10 @@ impl RecordStore {
     /// address so a manager can tell a stale one from a fresh one.
     ///
     /// The fact is folded in by `PeerRecord::absorb`: a proof the merge applies makes the address
-    /// the head of the list — what an older build's single-address field reads — and takes it
-    /// out of `PeerRecord::disproved`. The merge refuses a fact strictly older than a proof of
-    /// the same address on file, and drops a stated fact strictly older than a held one about that
-    /// same address; `PeerRecord::proves` and `PeerRecord::absorb` are where those two rules live.
+    /// the head of the list and takes it out of `PeerRecord::disproved`. The merge refuses a fact
+    /// strictly older than a proof of the same address on file, and drops a stated fact strictly
+    /// older than a held one about that same address; `PeerRecord::proves` and
+    /// `PeerRecord::absorb` are where those two rules live.
     pub fn record_address(
         &self,
         peer: &PeerId,
@@ -1952,8 +1927,8 @@ pub enum Malformed {
     TooLarge { bytes: u64 },
     /// The file does not open with the record magic.
     Magic,
-    /// The version is below this build's, so the file predates it. A higher version is read
-    /// as this version's prefix: see the module docs.
+    /// The version is below this build's — that is, zero, which is not a record. A higher
+    /// version is read as this version's prefix: see the module docs.
     Version { found: u8 },
     /// A known field has the wrong shape or length.
     Field { tag: u8, detail: String },
@@ -2278,20 +2253,14 @@ fn publish(dir: &Path, record: &PeerRecord) -> Result<(), RecordError> {
     Ok(())
 }
 
-/// Append a record's address fields: the single address an older build reads, the list, the
-/// moment of each address still in it, and the disproved addresses.
+/// Append a record's address fields: the list, the moment of each address still in it, and the
+/// disproved addresses.
 fn encode_addresses(
     bytes: &mut Vec<u8>,
     record: &PeerRecord,
     path: &Path,
 ) -> Result<(), RecordError> {
-    if let Some(head) = record.addresses.first() {
-        // The single-address field is always written beside the list: an older build reads that
-        // one and nothing else, and a rewrite by it keeps the list as a field it does not know
-        // and updates this one, so the next read puts the new address in front.
-        let mut single = Vec::with_capacity(27);
-        address::encode(&mut single, Some(*head));
-        field(bytes, tag::LAST_ADDRESS, &single, path)?;
+    if !record.addresses.is_empty() {
         let mut body = Vec::with_capacity(1 + record.addresses.len() * 27);
         body.push(
             u8::try_from(record.addresses.len())
@@ -2435,9 +2404,8 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
     let mut record = PeerRecord::empty(*expected);
     record.version = version;
     let mut seen = Vec::new();
-    // The two address fields are composed after the whole field list is read, so the order they
+    // The address list is composed after the whole field list is read, so the order its tags
     // arrive in cannot change the answer.
-    let mut single: Option<SocketAddr> = None;
     let mut listed: Vec<SocketAddr> = Vec::new();
     for field in tlv::Fields::new(rest) {
         let (tag, body) = field.map_err(|error| malformed(error.tag, error.detail))?;
@@ -2446,7 +2414,6 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
             tag::NAME
                 | tag::PUBLIC_KEY
                 | tag::PAIRED_AT
-                | tag::LAST_ADDRESS
                 | tag::ADDRESSES
                 | tag::ADDRESS_MOMENTS
                 | tag::DISPROVED
@@ -2477,9 +2444,6 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
             }
             tag::PAIRED_AT => {
                 record.paired_at = Some(Timestamp::from_unix_seconds(read_u64(tag, body)?));
-            }
-            tag::LAST_ADDRESS => {
-                single = Some(decode_address(tag, body)?);
             }
             tag::ADDRESSES => {
                 listed = read_addresses(tag, body)?;
@@ -2518,16 +2482,15 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
             other => record.unknown.push((other, body.to_vec())),
         }
     }
-    compose(record, &seen, expected, single, listed)
+    compose(record, &seen, expected, listed)
 }
 
 /// Finish a decoded record: the name it must carry, the key that must answer to it, and the
-/// address list composed from the two fields that can carry one.
+/// address list.
 fn compose(
     mut record: PeerRecord,
     seen: &[u8],
     expected: &PeerId,
-    single: Option<SocketAddr>,
     listed: Vec<SocketAddr>,
 ) -> Result<PeerRecord, Malformed> {
     if !seen.contains(&tag::NAME) {
@@ -2554,26 +2517,17 @@ fn compose(
     if record.public.is_none() && (record.paired_at.is_some() || record.pair().is_some()) {
         return Err(Malformed::NoPublicKey);
     }
-    // The addresses a record carries, composed from the two fields that can carry them: the
-    // single-address field goes in front of the list, so a newer build's list and an older build's
-    // single-address update compose and newest first stays defined whichever of the two wrote
-    // last. A record with only the single field has a one-entry list; one with only the list uses
-    // it as written, because no single field means the older build never wrote one and the head of
-    // the list is still the newest.
-    record.addresses =
-        address::distinct(single.into_iter().chain(listed), MAX_REMEMBERED_ADDRESSES);
+    record.addresses = address::distinct(listed, MAX_REMEMBERED_ADDRESSES);
     // The two lists are disjoint where they are read, whatever a writer did: an address that
-    // answered with another machine's key is not offered to a dial again, and an older build's
-    // rewrite — which carries `0x0e` forward as a field it does not know while prepending to
-    // `0x03`/`0x0c` — must not re-seat one in the list a dial reads. Filtering here is the one
+    // answered with another machine's key is not offered to a dial again, and a hand edit that
+    // placed one in both must not re-seat it in the list a dial reads. Filtering here is the one
     // place both lists are known, so no reader has to remember the rule.
     record
         .addresses
         .retain(|address| !record.disproved.contains(address));
     // A moment belongs to an address the composed list still holds. One that names an address
-    // the record no longer remembers is dropped, so an older build's rewrite — which prepends to
-    // `0x03`/`0x0c` and knows nothing of `0x0d` — degrades the age to unknown rather than
-    // keeping a moment for an address nobody dials.
+    // the record no longer remembers is dropped, so a record with a stale moment degrades the age
+    // to unknown rather than keeping a moment for an address nobody dials.
     record
         .learned
         .retain(|address, _| record.addresses.contains(address));
@@ -2587,7 +2541,7 @@ fn compose(
 /// and a byte after the last one are this field being malformed: a list that does not read
 /// exactly is not a list this build may trust. A repeated address is dropped rather than
 /// refused — both lists are written through [`address::distinct`], and a reader that refused a
-/// repeat would refuse a record an older build could have left.
+/// repeat would refuse a record a hand edit could leave.
 fn read_addresses(tag: u8, body: &[u8]) -> Result<Vec<SocketAddr>, Malformed> {
     let (&count, mut rest) = body
         .split_first()
@@ -2723,23 +2677,4 @@ fn read_u64(tag: u8, body: &[u8]) -> Result<u64, Malformed> {
         .try_into()
         .map_err(|_| malformed(tag, "is not eight bytes"))?;
     Ok(u64::from_be_bytes(bytes))
-}
-
-/// The record's address field: exactly one IPv4 or IPv6 address and port.
-fn decode_address(tag: u8, body: &[u8]) -> Result<SocketAddr, Malformed> {
-    let (address, rest) = address::decode(body).ok_or(Malformed::Field {
-        tag,
-        detail: "is not an IPv4 or IPv6 address and port".to_owned(),
-    })?;
-    match (address, rest) {
-        (Some(address), []) => Ok(address),
-        (None, _) => Err(Malformed::Field {
-            tag,
-            detail: "has no address".to_owned(),
-        }),
-        (Some(_), _) => Err(Malformed::Field {
-            tag,
-            detail: "has bytes after the address".to_owned(),
-        }),
-    }
 }

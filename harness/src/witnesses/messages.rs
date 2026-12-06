@@ -4682,13 +4682,11 @@ fn queued_field(
     field(0x03, &queued)
 }
 
-/// One taken identifier (`0x04`) or receipt (`0x05`) as the queue file holds it: the same record
-/// under the tag that says which it is.
 /// One taken identifier's or receipt's outer field, with `unknown` — a newer build's fields — at
 /// the end of its body.
 fn entry_field(tag: u8, id: &[u8; 16], at: Timestamp, unknown: &[u8]) -> Vec<u8> {
     let mut entry = field(0x01, id);
-    entry.extend_from_slice(&field(0x03, &at.unix_seconds().to_be_bytes()));
+    entry.extend_from_slice(&field(0x02, &at.unix_seconds().to_be_bytes()));
     entry.extend_from_slice(unknown);
     field(tag, &entry)
 }

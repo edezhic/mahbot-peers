@@ -1549,7 +1549,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
     // What a person decides or repairs, and what the network, the beacon or a moment decides.
     let decided_by_a_person = [
         Refusal::NotPaired,
-        Refusal::Untrusted,
         Refusal::TrustWithdrawn,
         Refusal::Closed,
         Refusal::Unreadable {

@@ -11,12 +11,11 @@
 //!
 //! # Why the exchange is best effort
 //!
-//! A peer built before this exchange existed does not answer, and a fact is a fact
-//! that can be re-sent on the next connection: the exchange never fails a connection
-//! and never closes one. The whole exchange is bounded by [`EXCHANGE_BUDGET`] of the
-//! injected runtime's time, so a peer that opens a stream and stalls cannot park a
-//! task. What comes back is the peer's fact as it arrived, byte for byte, and a peer
-//! with no fact writes nothing.
+//! A peer may hold no fact and write nothing, and a fact is a fact that can be re-sent on the
+//! next connection: the exchange never fails a connection and never closes one. The whole
+//! exchange is bounded by [`EXCHANGE_BUDGET`] of the injected runtime's time, so a peer that
+//! opens a stream and stalls cannot park a task. What comes back is the peer's fact as it
+//! arrived, byte for byte.
 //!
 //! # What the exchange is not
 //!

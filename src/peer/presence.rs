@@ -77,10 +77,10 @@
 //! socket's own address, all of it inside [`crate::peer::MAX_CANDIDATES`].
 //!
 //! Anything else is *unrecognised* and is dropped: it wakes nobody, is stored nowhere and cannot
-//! end a ceremony. That is a rule rather than a courtesy. An older build ends its ceremony on any
-//! payload outside its closed set, so coordination is never sent to a peer while a ceremony with
-//! it is running — `busy_with` is that question, and [`crate::peer::connect`] is the one sender —
-//! and a payload this build does not understand has to be as harmless as one that never arrived.
+//! end a ceremony. That is a rule rather than a courtesy. A ceremony is the peer's whole
+//! attention, so a candidate list is never sent to a peer while a ceremony with it is running —
+//! `busy_with` is that question, and [`crate::peer::connect`] is the one sender — and a payload
+//! this build does not understand has to be as harmless as one that never arrived.
 //! A ceremony whose opening is still in flight is the one window this cannot see; it closes as
 //! soon as the opening arrives, and the rule is what the crate can enforce rather than a promise
 //! about a machine it has not heard from yet.
@@ -475,12 +475,12 @@ impl Presence {
 
     /// Whether a ceremony with `peer` is running here, or a fresh opening from it is held.
     ///
-    /// Coordination is never sent to a peer while this is true. An older build ends its ceremony
-    /// on any payload outside its closed set, so "must not be driven into aborting its ceremony"
-    /// is met by not sending, not by hoping: a candidate list is worth one dial later, and a
-    /// person's comparison is not. An opening whose sender has given up is not a ceremony — it is
-    /// retired rather than left to hold the punch off for that peer — so the rule costs one
-    /// attempt's worth of waiting and no more.
+    /// Coordination is never sent to a peer while this is true. A ceremony is the peer's whole
+    /// attention, so "must not be driven into aborting its ceremony" is met by not sending, not
+    /// by hoping: a candidate list is worth one dial later, and a person's comparison is not. An
+    /// opening whose sender has given up is not a ceremony — it is retired rather than left to
+    /// hold the punch off for that peer — so the rule costs one attempt's worth of waiting and no
+    /// more.
     pub(crate) fn busy_with(&self, peer: &PeerId) -> bool {
         let now = self.inner.runtime().now();
         self.inner.mail().busy_with(peer, now)

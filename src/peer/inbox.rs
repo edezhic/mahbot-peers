@@ -86,8 +86,7 @@ pub struct Inbox {
     actions: Arc<Actions>,
     tools: Arc<Tools>,
     /// The transfer layer, when the machine was built with a sink. Without one the inbox answers
-    /// an offer the way an older peer does: a frame nobody recognises is a message the layer
-    /// cannot read.
+    /// an offer as any frame nobody recognises: a message the layer cannot read.
     transfers: Option<Arc<Transfers>>,
     /// The screen layer, when the machine runner built one. It is built even on a machine with no
     /// capture supply, which is a state the layer answers rather than a reason to leave it out.
@@ -351,7 +350,7 @@ impl Inbox {
                 .map_err(|error| InboxError::Transfers(Box::new(error)))
         } else {
             // Everything else is a message, including a frame this build does not know —
-            // which is exactly how an older peer answers a transfer offer.
+            // which is exactly how a machine with no transfer layer answers an offer.
             self.messages
                 .receive(peer, send, recv, prefix)
                 .await

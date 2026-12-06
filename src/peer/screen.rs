@@ -87,12 +87,12 @@
 //!
 //! # The right, and "not served"
 //!
-//! The right is [`Capability::SEE_SCREEN`](crate::peer::Capability::SEE_SCREEN), and what it
-//! covers — watching now and input that ships later, refused as one thing by the floor — is
-//! that capability's to state. This layer adds one answer of its own: once the right and the floor
-//! have allowed the view, a machine with no capture supply answers [`ViewRefusal::NotServed`]
-//! instead of serving it. The capability comes from the rights decision and never from a request,
-//! which is what the `screen.capability_from_the_layer` invariant keeps true.
+//! The right is [`Capability::SEE_SCREEN`](crate::peer::Capability::SEE_SCREEN), which states
+//! what it covers and that this build serves watching only. This layer adds one answer of its
+//! own: once the right and the floor have allowed the view, a machine with no capture supply
+//! answers [`ViewRefusal::NotServed`] instead of serving it. The capability comes from the
+//! rights decision and never from a request, which is what the
+//! `screen.capability_from_the_layer` invariant keeps true.
 //!
 //! # What it is not
 //!

@@ -398,7 +398,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             .map_err(io_error)?;
         match machine.storage().records_typed() {
             Err(RecordError::Malformed {
-                reason: Malformed::Field { tag: 0x0f, detail },
+                reason: Malformed::Field { tag: 0x0e, detail },
                 ..
             }) if detail.contains("digest") => {}
             Err(error) => {
@@ -1271,9 +1271,8 @@ pub(crate) fn a_fact_beyond_the_held_bound_is_dropped() -> Result<(), String> {
     })
 }
 
-/// An address a record holds in both lists — what an older build's rewrite leaves, because it
-/// prepends to the address list and carries the disproved one forward as a field it does not know
-/// — is read as disproved alone, so the list a dial reads never holds it.
+/// An address a record holds in both lists — what a hand edit leaves — is read as disproved
+/// alone, so the list a dial reads never holds it.
 pub(crate) fn a_disproved_address_a_record_holds_twice_is_not_dialled() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1294,11 +1293,11 @@ pub(crate) fn a_disproved_address_a_record_holds_twice_is_not_dialled() -> Resul
                 NOW.plus(Duration::from_secs(1)),
             )
             .map_err(|error| error.to_string())?;
-        // The rewrite an older build makes: the single-address field names the address again,
-        // while the disproved list, a field it does not know, is carried forward as it stands.
+        // A hand edit that names the address again in the address list, while the disproved
+        // list still holds it.
         let storage = machine.storage();
         let mut bytes = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
-        bytes.extend_from_slice(&[0x03, 0x00, 0x07, 4]);
+        bytes.extend_from_slice(&[0x0b, 0x00, 0x08, 1, 4]);
         bytes.extend_from_slice(&[10, 0, 0, 41]);
         bytes.extend_from_slice(&4_411u16.to_be_bytes());
         storage
@@ -1421,8 +1420,8 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
     })
 }
 
-/// A remembered address carries the moment it last answered, an older build's record reads as
-/// an unknown age rather than a lie, a moment for an address the list no longer holds is
+/// A remembered address carries the moment it last answered, a record without that moment reads
+/// as an unknown age rather than a lie, a moment for an address the list no longer holds is
 /// dropped, an unknown tag survives a rewrite, and a proof strictly older than the address's own
 /// moment changes nothing at all.
 pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
@@ -1455,16 +1454,14 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         {
             return Err("an address the record does not hold has a moment".to_owned());
         }
-        // A record of this version written before the moment field was appended: the key
-        // and the two address fields, and no moment tag.
+        // A hand-edited record: the name and one address, and no moment tag.
         let older = SocketAddr::from(([10, 0, 0, 13], 4113));
         let mut bytes = b"mahbot-peer-record".to_vec();
-        bytes.push(2);
+        bytes.push(1);
         record_field(&mut bytes, 0x01, peer.fingerprint().as_bytes());
-        record_field(&mut bytes, 0x03, &address_bytes(older));
         let mut list = vec![1];
         list.extend_from_slice(&address_bytes(older));
-        record_field(&mut bytes, 0x0c, &list);
+        record_field(&mut bytes, 0x0b, &list);
         machine
             .storage()
             .write_record(&peer.fingerprint(), &bytes)
@@ -1472,12 +1469,12 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         let store = machine.reopen_records()?;
         let record = store
             .get(&peer.fingerprint())
-            .ok_or("an older build's record was not read")?;
+            .ok_or("a record without a moment tag was not read")?;
         if record.last_address() != Some(older) {
-            return Err("an older build's address was not read".to_owned());
+            return Err("the record's address was not read".to_owned());
         }
         if record.learned_at(older).is_some() {
-            return Err("an older build's record invented a moment".to_owned());
+            return Err("a record without a moment invented one".to_owned());
         }
         // A moment whose address the composed list does not hold is dropped on read, and an
         // unknown tag is kept through a rewrite this build makes.
@@ -1485,7 +1482,7 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         let mut moments = vec![1];
         moments.extend_from_slice(&address_bytes(stranger));
         moments.extend_from_slice(&learned.unix_seconds().to_be_bytes());
-        record_field(&mut bytes, 0x0d, &moments);
+        record_field(&mut bytes, 0x0c, &moments);
         record_field(&mut bytes, 0x7f, &[0xde, 0xad, 0xbe]);
         machine
             .storage()
@@ -1574,21 +1571,11 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 |reason| matches!(reason, Malformed::Version { .. }),
             ),
             (
-                "the classical build's version one",
-                {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
-                    record_field(&mut bytes, 0x01, &[0x11; 32]);
-                    bytes
-                },
-                |reason| matches!(reason, Malformed::Version { .. }),
-            ),
-            (
                 "a body with no name",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    bytes.extend_from_slice(&[0x04, 0x00, 0x01, 0x00]);
+                    bytes.push(1);
+                    bytes.extend_from_slice(&[0x7f, 0x00, 0x00]);
                     bytes
                 },
                 |reason| matches!(reason, Malformed::NoName),
@@ -1597,7 +1584,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a name that is not the file's",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
+                    bytes.push(1);
                     record_field(&mut bytes, 0x01, &[0x22; 32]);
                     bytes
                 },
@@ -1607,7 +1594,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a pairing with no public key",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
+                    bytes.push(1);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     bytes
@@ -1660,7 +1647,7 @@ pub(crate) fn peer_record_reads_unknown_fields() -> Result<(), String> {
         // A newer build: a higher version and a field this one does not know.
         let storage = machine.storage();
         let mut bytes = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
-        bytes[b"mahbot-peer-record".len()] = 3;
+        bytes[b"mahbot-peer-record".len()] = 2;
         bytes.extend_from_slice(&[0x7f, 0x00, 0x03, 0xde, 0xad, 0xbe]);
         storage
             .write_record(&peer.fingerprint(), &bytes)
@@ -1688,7 +1675,7 @@ pub(crate) fn peer_record_reads_unknown_fields() -> Result<(), String> {
         {
             return Err("a rewrite dropped a field this build does not know".to_owned());
         }
-        if rewritten[b"mahbot-peer-record".len()] != 3 {
+        if rewritten[b"mahbot-peer-record".len()] != 2 {
             return Err("a rewrite downgraded the version byte".to_owned());
         }
         let store = machine.reopen_records()?;
@@ -3108,10 +3095,10 @@ pub(crate) fn an_ending_without_a_term_is_not_a_record() -> Result<(), String> {
         body.push(1);
         body.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
         let mut record = b"mahbot-peer-record".to_vec();
-        record.push(2);
+        record.push(1);
         record.extend_from_slice(&[0x01, 0x00, 0x20]);
         record.extend_from_slice(peer.fingerprint().as_bytes());
-        record.push(0x0a);
+        record.push(0x09);
         record.extend_from_slice(
             &u16::try_from(body.len())
                 .map_err(|_| "the right is too long to frame".to_owned())?
@@ -3124,7 +3111,7 @@ pub(crate) fn an_ending_without_a_term_is_not_a_record() -> Result<(), String> {
             .map_err(io_error)?;
         match storage.records_typed() {
             Err(RecordError::Malformed {
-                reason: Malformed::Field { tag: 0x0a, detail },
+                reason: Malformed::Field { tag: 0x09, detail },
                 ..
             }) => {
                 if !detail.contains("no term") {

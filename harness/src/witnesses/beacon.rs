@@ -1873,9 +1873,9 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
 /// The tunnel's wire types round-trip: the request and its answer, the refusal set, and the
 /// protocol version the whole set travels under.
 pub(crate) fn wire_tunnel() -> Result<(), String> {
-    if PROTOCOL_VERSION != 3 {
+    if PROTOCOL_VERSION != 1 {
         return Err(format!(
-            "the protocol speaks version {PROTOCOL_VERSION}, not the post-quantum 3"
+            "the protocol speaks version {PROTOCOL_VERSION}, not 1"
         ));
     }
     let machine = detached_identity().map_err(io_error)?;

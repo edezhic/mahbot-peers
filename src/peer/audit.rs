@@ -27,7 +27,7 @@
 //! `mahbot-peer-audit`, one version byte, then entries of `[len u32 big-endian]
 //! [body]`, each body `[tag][len u16 big-endian][body]` fields: `0x01` the moment
 //! (8, seconds) and `0x02` the act, itself `[code u8]` followed by the same field
-//! form. An entry is written once and never touched again, so an older build loses
+//! form. An entry is written once and never touched again, so a reader loses
 //! nothing by ignoring what it does not know: an unknown field is read past, an
 //! unknown act code is kept as [`Act::Unrecognised`], and a code this build knows but
 //! whose fields it cannot read — a newer build's shape of that act, or a capability
@@ -105,14 +105,9 @@ const FILE_NAME: &str = "audit.log";
 /// The bytes the log opens with.
 const MAGIC: &[u8] = b"mahbot-peer-audit";
 
-/// The log format this build writes. A higher version is read as this version's
-/// prefix; a lower one is refused.
-///
-/// Version 2 is the post-quantum log: a peer field is the SHA-256 digest that names a machine
-/// rather than the ed25519 key that used to be its name. The bytes of the field are the same
-/// width and mean something else, so a version-1 log would be read as a log of peers this
-/// machine never met — refused rather than misread. Nothing has been deployed.
-const VERSION: u8 = 2;
+/// The log format this build writes. A higher version is read as this version's prefix; version
+/// zero is refused.
+const VERSION: u8 = 1;
 
 /// The most bytes one entry may have.
 const MAX_ENTRY_BYTES: u32 = 16 * 1024;
@@ -163,6 +158,23 @@ mod code {
     pub const SCREEN_STOPPED: u8 = 14;
     pub const TOOL_EXECUTED: u8 = 15;
     pub const LISTING_REFUSED: u8 = 16;
+}
+
+/// The reason bytes an [`Act::Refused`] row carries, one per fact a refusal row can name.
+///
+/// A closed set: a byte outside it is not a refusal this build can read. A row naming
+/// [`Refusal::Unreadable`] is only ever read back: a record that cannot be read is answered to
+/// the peer and never recorded.
+mod refusal_code {
+    pub const NOT_AUTHENTICATED: u8 = 1;
+    pub const NOT_PAIRED: u8 = 2;
+    pub const CLOSED: u8 = 3;
+    pub const TRUST_WITHDRAWN: u8 = 4;
+    pub const UNREADABLE: u8 = 5;
+    pub const NO_RIGHT: u8 = 6;
+    pub const RIGHT_WITHDRAWN: u8 = 7;
+    pub const RIGHT_ENDED: u8 = 8;
+    pub const FLOOR: u8 = 9;
 }
 
 /// The act body's field tags.
@@ -1502,19 +1514,17 @@ fn put_refusal(
     put_capability(act, pair, capability)?;
     put_field(act, field_tag::STEP, &[refusal.step().as_byte()])?;
     let reason = match refusal {
-        Refusal::NotAuthenticated => 1,
-        // The log's code 2 is one coarse "not trusted" fact: the precise live vocabulary
-        // (`NotPaired`, `Closed`, `TrustWithdrawn`, `Unreadable`) is newer than the frozen
-        // format, so each of them is written as the code the format has for it.
-        Refusal::Untrusted
-        | Refusal::NotPaired
-        | Refusal::Closed
-        | Refusal::TrustWithdrawn
-        | Refusal::Unreadable { .. } => 2,
-        Refusal::NoRight { .. } => 3,
-        Refusal::RightWithdrawn { .. } => 4,
-        Refusal::RightEnded { .. } => 5,
-        Refusal::Floor { .. } => 6,
+        Refusal::NotAuthenticated => refusal_code::NOT_AUTHENTICATED,
+        Refusal::NotPaired => refusal_code::NOT_PAIRED,
+        Refusal::Closed => refusal_code::CLOSED,
+        Refusal::TrustWithdrawn => refusal_code::TRUST_WITHDRAWN,
+        // No live decision records this: a record read failure is a `RightsError`. The arm keeps
+        // the mapping total, beside the code that reads it back.
+        Refusal::Unreadable { .. } => refusal_code::UNREADABLE,
+        Refusal::NoRight { .. } => refusal_code::NO_RIGHT,
+        Refusal::RightWithdrawn { .. } => refusal_code::RIGHT_WITHDRAWN,
+        Refusal::RightEnded { .. } => refusal_code::RIGHT_ENDED,
+        Refusal::Floor { .. } => refusal_code::FLOOR,
         _ => return Err("a connection reason is not a rights refusal".to_owned()),
     };
     put_field(act, field_tag::REASON, &[reason])?;
@@ -1771,14 +1781,23 @@ fn refusal_of(fields: &Fields) -> Result<Refusal, String> {
     let step = fields.step.ok_or("the refusal names no step")?;
     let reason = fields.reason.ok_or("the refusal names no reason")?;
     match (step, reason) {
-        (Step::Authenticate, 1) => Ok(Refusal::NotAuthenticated),
-        (Step::Authenticate, 2) => Ok(Refusal::Untrusted),
-        (Step::Right, 3) => Ok(Refusal::NoRight {
+        (Step::Authenticate, refusal_code::NOT_AUTHENTICATED) => Ok(Refusal::NotAuthenticated),
+        (Step::Authenticate, refusal_code::NOT_PAIRED) => Ok(Refusal::NotPaired),
+        (Step::Authenticate, refusal_code::CLOSED) => Ok(Refusal::Closed),
+        (Step::Authenticate, refusal_code::TRUST_WITHDRAWN) => Ok(Refusal::TrustWithdrawn),
+        // The log records the act, not the record's words: the detail is not stored, so a
+        // refusal read back names the fact with an empty detail.
+        (Step::Authenticate, refusal_code::UNREADABLE) => Ok(Refusal::Unreadable {
+            detail: String::new(),
+        }),
+        (Step::Right, refusal_code::NO_RIGHT) => Ok(Refusal::NoRight {
             capability: fields.capability()?,
         }),
-        (Step::Right, 4) => Ok(Refusal::RightWithdrawn { at: fields.at()? }),
-        (Step::Right, 5) => Ok(Refusal::RightEnded { at: fields.at()? }),
-        (Step::Floor, 6) => Ok(Refusal::Floor {
+        (Step::Right, refusal_code::RIGHT_WITHDRAWN) => {
+            Ok(Refusal::RightWithdrawn { at: fields.at()? })
+        }
+        (Step::Right, refusal_code::RIGHT_ENDED) => Ok(Refusal::RightEnded { at: fields.at()? }),
+        (Step::Floor, refusal_code::FLOOR) => Ok(Refusal::Floor {
             reason: fields.detail.clone().unwrap_or_default(),
         }),
         (step, reason) => Err(format!(

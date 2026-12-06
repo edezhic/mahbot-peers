@@ -800,8 +800,8 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
             ));
         }
     }
-    // A version this build does not read: a key file of a build this one does not follow, named
-    // as its version rather than as "not a key".
+    // This container under a version this build does not read: named as its version rather than as
+    // "not a key".
     let mut newer = intact.clone();
     newer[KEY_FILE_MAGIC.len()] = 2;
     fs::write(&path, &newer).map_err(|error| error.to_string())?;
@@ -886,107 +886,6 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
     fs::write(&path, &intact).map_err(|error| error.to_string())?;
     if load(root.path())?.fingerprint() != identity.fingerprint() {
         return Err("a restored key file is not the machine it was".to_owned());
-    }
-    Ok(())
-}
-
-/// A PKCS#8 v1 Ed25519 key: 48 bytes, the seed alone and no public key beside it.
-///
-/// The classical build's key file. This build reads its own container instead — the magic,
-/// one version byte, the seed and the public key — and refuses an ed25519 document as
-/// superseded, because a key is never re-keyed in place.
-fn pkcs8_v1(seed: [u8; 32]) -> Vec<u8> {
-    let mut der = vec![
-        0x30, 0x2e, // SEQUENCE of 46 bytes
-        0x02, 0x01, 0x00, // version 0, which is what makes it v1
-        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, // the Ed25519 algorithm
-        0x04, 0x22, 0x04, 0x20, // privateKey: an OCTET STRING of 32 bytes
-    ];
-    der.extend_from_slice(&seed);
-    der
-}
-
-/// A PKCS#8 v2 Ed25519 key: 83 bytes, the seed and the public key it expands to beside it.
-///
-/// The classical build's current key file, and the one its installations hold. It is a
-/// well-formed key of another format, which is why this build names it as superseded rather than
-/// as "not a key".
-fn pkcs8_v2(seed: [u8; 32], public: [u8; 32]) -> Vec<u8> {
-    let mut der = vec![
-        0x30, 0x51, // SEQUENCE of 81 bytes
-        0x02, 0x01, 0x01, // version 1, which is what makes it v2
-        0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, // the Ed25519 algorithm
-        0x04, 0x22, 0x04, 0x20, // privateKey: an OCTET STRING of 32 bytes
-    ];
-    der.extend_from_slice(&seed);
-    der.extend_from_slice(&[0x81, 0x21, 0x00]); // the public key, in [1]
-    der.extend_from_slice(&public);
-    der
-}
-
-/// A key file of the classical build is refused, nothing is rewritten, and the root becomes a new
-/// machine only when the operator deletes it.
-///
-/// Both files are real ed25519 PKCS#8 documents: the 48-byte v1 form, and the 83-byte v2 form the
-/// classical build actually wrote. Both are named as superseded — the length and the algorithm are
-/// what say what the file is, not the version byte beside it — and the step the refusal asks for is
-/// the operator's: a key is never re-keyed in place, and deleting the root is how a storage root
-/// becomes a new machine.
-pub(crate) fn key_file_refuses_a_superseded_key() -> Result<(), String> {
-    let root = temp_root()?;
-    let path = paths::identity(root.path());
-    load(root.path())?;
-    let classical_public = [0x11u8; 32];
-    let v1 = pkcs8_v1([7u8; 32]);
-    let v2 = pkcs8_v2([9u8; 32], classical_public);
-    if v1.len() != 48 || v2.len() != 83 {
-        return Err(format!(
-            "the classical documents are {} and {} bytes, not the 48 and 83 of the v1 and v2 forms",
-            v1.len(),
-            v2.len()
-        ));
-    }
-    for (what, classical, expected) in [
-        ("the v1 form", &v1, Malformed::Superseded { bytes: 48 }),
-        ("the v2 form", &v2, Malformed::Superseded { bytes: 83 }),
-    ] {
-        fs::write(&path, classical).map_err(|error| error.to_string())?;
-        let refusal = match keyfile::load_or_create(root.path()) {
-            Err(error @ KeyFileError::Malformed { .. }) => error,
-            other => {
-                return Err(format!(
-                    "a key file of the classical build was answered {other:?}"
-                ));
-            }
-        };
-        match &refusal {
-            KeyFileError::Malformed { reason, .. } if *reason == expected => {}
-            other => {
-                return Err(format!(
-                    "{what} of the classical build was refused as {other:?}, not as {expected:?}"
-                ));
-            }
-        }
-        // The refusal is the operator's to act on, so it names the file.
-        if !refusal.to_string().contains(&path.display().to_string()) {
-            return Err(format!(
-                "{what} was refused without naming the file: {refusal}"
-            ));
-        }
-        if fs::read(&path).map_err(|error| error.to_string())? != *classical {
-            return Err(format!("refusing {what} of the classical build rewrote it"));
-        }
-    }
-    // Deleting the root is the operator's one deliberate way to a new machine: the root mints a
-    // key of this build's own, and its name is that key's digest rather than anything the
-    // classical file left behind.
-    fs::remove_dir_all(root.path()).map_err(|error| error.to_string())?;
-    fs::create_dir(root.path()).map_err(|error| error.to_string())?;
-    let fresh = load(root.path())?;
-    if key_file_name(&fs::read(&path).map_err(|error| error.to_string())?)
-        != Some(fresh.fingerprint())
-    {
-        return Err("the root did not mint its own container".to_owned());
     }
     Ok(())
 }

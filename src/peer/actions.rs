@@ -171,9 +171,9 @@ use crate::peer::window::Windows;
 
 /// The most bytes one action's body may have.
 ///
-/// The action frame's own cap, versioned with the frame: it is deliberately not the message
-/// layer's number, because raising that one must not silently grow a version-1 action body
-/// past what an older build accepts.
+/// The action frame's own cap, versioned with the frame. It is deliberately not the message
+/// layer's number: the two are separate formats, so a change to one bound never moves the
+/// other.
 pub const MAX_ACTION_BODY_BYTES: usize = 4096;
 
 /// The most bytes of a result the answer carries.

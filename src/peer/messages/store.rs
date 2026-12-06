@@ -12,16 +12,15 @@
 //! A queued message is itself a field list: `0x01` its identifier (16 bytes), `0x02` its
 //! count (8), `0x03` the moment it was composed (8, the caller's), `0x04` the moment it was
 //! queued (8, local, never sent) and `0x05` its body. A taken identifier and a receipt have one
-//! shape — `0x01` its identifier (16) and `0x03` the moment (8) — and only the outer tag says
-//! which it is. `0x02` held a taken identifier's count and is retired: an old one is kept as a
-//! field this build does not know.
+//! shape — `0x01` its identifier (16) and `0x02` the moment (8) — and only the outer tag says
+//! which it is.
 //!
 //! A field this build does not know is kept and written back, after the fields it knows:
 //! a rewrite may move it, which changes no meaning. That holds at every level — a queue's
 //! own fields and those of a queued message, a taken identifier or a receipt. A version above
 //! this build's is read as this version's prefix and its unknown fields are preserved; a
-//! version of zero is not a queue. Tags are appended, never inserted: a tag this build
-//! stops writing is retired, not given a new meaning.
+//! version of zero is not a queue. Tags are appended, never inserted, and a tag's meaning never
+//! changes.
 //!
 //! # What it guarantees
 //!
@@ -78,7 +77,8 @@ const EXTENSION: &str = "messages";
 /// The bytes every queue opens with.
 const MAGIC: &[u8] = b"mahbot-peer-messages";
 
-/// The queue format this build writes. A higher version is read as this version's prefix.
+/// The queue format this build writes. A version of zero is not a queue; a higher version is read
+/// as this version's prefix.
 const VERSION: u8 = 1;
 
 /// A queue file's field tags. Unknown tags are preserved, not refused.
@@ -100,13 +100,9 @@ mod queued_tag {
 }
 
 /// A taken identifier's and a receipt's field tags.
-///
-/// `0x02` held a taken identifier's count and is retired: nothing writes it now, and an old one
-/// is kept as a field this build does not know. The moment stays at `0x03` so that a queue
-/// written before the count went still reads its taken moments where they are.
 mod entry_tag {
     pub const ID: u8 = 0x01;
-    pub const AT: u8 = 0x03;
+    pub const AT: u8 = 0x02;
 }
 
 /// What an acceptance did.

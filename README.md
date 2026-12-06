@@ -50,8 +50,10 @@ crate spawns only on the runtime it was handed, and a future the product stops s
 
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
 vocabulary for a pair that is not working, and `Refusal::person_can_help` says whether a person's
-act can change it. A key file's or a storage root's refusal names the path, the fact and, where
-the rule appends one, a runnable command; `identity::access` is the exact wording table.
+act can change it. `Refusal::Floor` prints "the floor refused: …", `Step::Floor` prints "the floor",
+and `RefusedReason::Rights` prints "the receiver refused the message". A key file's or a storage
+root's refusal names the path, the fact and, where the rule appends one, a runnable command;
+`identity::access` is the exact wording table.
 
 ## The storage root
 
@@ -91,12 +93,14 @@ the verified value are the same bytes, and the full public key travels wherever 
 verified: the beacon introduction, the pairing transcript and the peer record each carry it, and
 each binds it to the name by that digest.
 
-The key file's name, format, guarantees, typed refusals, one create and one rendering are a
-permanent contract, because a key is never rotated and there is no migration. The format is this
+The key file's name, format, guarantees, typed refusals, one create and one rendering are
+permanent, because a key is never rotated and never replaced. The format is this
 crate's own container — a magic, a version, the 32-byte seed and the 1334-byte public key it must
 expand to — so a damaged or altered file is refused rather than becoming a different machine: a
-seed that no longer expands to the public key beside it is `Malformed::Mismatched`, and a key file
-of the classical build is refused as `Malformed::Superseded`.
+seed that no longer expands to the public key beside it is `Malformed::Mismatched`; an empty file
+is `Malformed::Empty`, a container cut short `Malformed::Truncated`, one whose public key does not
+parse `Malformed::DamagedKey`, one under another version `Malformed::Unsupported`, and bytes that
+are not this container — or this container with bytes after it — `Malformed::NotAKey`.
 `identity::{KeyFileError, Malformed}` are the typed refusals, and `peer::paths::identity(root)` is
 the one public spelling for the key file's path; the module that reads and mints it is
 crate-internal. A copy of a root is the same machine, so a peer that presents this machine's own
@@ -234,7 +238,7 @@ once. `RecordError::deferrable` is the one rule for what a retry may outlast.
 A finished ceremony binds the peer to the assistant in `MachineConfig.binding` when the machine has
 one and issues the pair's default; a machine that hosts no assistant binds nothing, and its pair is
 named by the far side's claim until a product binds it to that assistant with `Rights::bind`.
-`Rights::bind` remains the act that moves the machine to another assistant, which is a new pair,
+`Rights::bind` is the act that moves the machine to another assistant, which is a new pair,
 and the other side keeps a `Claim` that grants nothing.
 
 ## The acquaintance ceremony
@@ -243,9 +247,9 @@ Two people make two machines acquainted by comparing six symbols. `machine.pair(
 runs it: `Opening` is `Initiate(fingerprint)` or `Respond`, `Person` answers the comparison, and
 `Outcome` says how it ended — a pairing names the peer whose key the symbols attested, and that
 key is what the record keeps. `Comparison`, `Role`, `PairError` and `COMPARISON_SYMBOLS` are
-the rest; commit-then-reveal, `Limits` and the beacon flights are unchanged, while the six symbols
-now derive from both machines' full public keys and both fresh values, so the comparison a person
-makes is over the keys the connections will verify.
+the rest; the ceremony is commit-then-reveal over the beacon flights, bounded by `Limits`, and the
+six symbols derive from both machines' full public keys and both fresh values, so the comparison a
+person makes is over the keys the connections will verify.
 
 ## Rights
 
@@ -260,12 +264,12 @@ exists, and can only refuse.
 
 `machine.audit()` is the private append-only log, and `machine.audit().entries()` reads it;
 `peer::audit` states what is recorded, the ordering, the torn tail, the cap and the room a person
-keeps below it. Its refusal codes are a frozen on-disk format: the one vocabulary changes names,
-never those bytes.
+keeps below it. Its act codes and refusal codes are closed sets — one per act and one per
+refusal fact — and the log keeps them as bytes.
 
 ## What closes
 
-The seam is the only documented way in. Gone from the public surface: `Connections` and
+The seam is the only documented way in. Not on the public surface: `Connections` and
 `ManagerError`, `Traffic`, `Started`, `Vanish`, `Inbox`, `Presence`, `Flights`, `ConnectFailure`,
 `StopCause`, `NotTrustedCause`, the recovery constants (`RECOVERY_FIRST_GAP`, `RECOVERY_DIALS`,
 `RECOVERY_RECHECK`, `RECOVERY_FORGET`), the dial and accept bounds (`DIAL_BUDGET`, `VANISH_BOUND`,
@@ -273,23 +277,24 @@ The seam is the only documented way in. Gone from the public surface: `Connectio
 the whole of `identity::keyfile` (including `load_or_create` and `file_in`), `PeerId`, and the
 `tunnel` module with its bounds and its socket (`Tunnelled`, `Socket`, `Unavailable`,
 `STAGE_BUDGET`, `PAIR_BUDGET`, `RETRY`, `TUNNEL_PEER`). The
-ceremony's `pair::Ceremony`, `pair::Turn` and `pair::run` are no longer re-exported or named by the
+ceremony's `pair::Ceremony`, `pair::Turn` and `pair::run` are not re-exported or named by the
 seam.
 
-The layer handles no longer carry the product's verbs: `Actions::request`, `Messages::send`,
-`Transfers::send`, `Views::start` and `Rights::audit` are gone, and the verbs are
-`Machine::{send, request, invoke, list_tools, offer, view, audit, claim}`. `Machine::declare` and
-`Machine::peer_state` are gone too: declared addresses arrive in `MachineConfig.declared`, and a
-peer's state is `Peer::state() -> Option<PeerState>`.
+The layer handles carry no product's verbs: `Actions::request`, `Messages::send`,
+`Transfers::send`, `Views::start` and `Rights::audit` are not public, and the verbs are
+`Machine::{send, request, invoke, list_tools, offer, view, audit, claim}`. Declared addresses
+arrive in `MachineConfig.declared`, and a peer's state is `Peer::state() -> Option<PeerState>`.
 
-`PeerId` is the fingerprint under its internal spelling: internal now, left only in durable file
+`PeerId` is the fingerprint under its internal spelling: internal, left only in durable file
 names and on the wire, while the product names a peer with `Fingerprint` and only with it, 64
 lowercase hex characters.
 
 ### What stays public, and why
 
 `Transport` is public because it is in `MachineConfig`, and a product may tune the idle timeout
-and the keep-alive. `Rights::rights` is a fresh read of one pair's rows, and `Rights::bound_pair`
+and the keep-alive; `Transport::endpoint` is not, because the endpoint is the machine's. `Identity`
+and the record store are not reachable from the published crate.
+`Rights::rights` is a fresh read of one pair's rows, and `Rights::bound_pair`
 is the pair a person's act names, so both are the seam's own vocabulary; `Machine::claim` is the
 far side's fact, read so a product on a machine that hosts no assistant can bind on it. `Recovery`
 is the seam's projection of the internal pacing, and it carries the dial's own failure — a
@@ -302,8 +307,8 @@ and a product that asked would be deciding for the pair. The layer handles (`Mes
 `Transfers`, `Views`, `Rights`, `AuditLog`) are public but their constructors are crate-internal, so
 the machine runner is the only way in. `Messages::sweep` and `Actions::sweep` stay public as a repair
 tool's manual sweep — the machine runner's cadence already performs both, so a product that never
-calls them loses nothing. `Refusal::Step` and `Refusal::step` are the audit log's frozen step
-numbering, not a product decision: a refusal read back from the log carries it. The one two-phase
+calls them loses nothing. `Step` and `Refusal::step` are the audit log's step numbering, one per
+step, not a product decision: a refusal read back from the log carries it. The one two-phase
 attach is `Connections::attach_rights`, used by both the machine runner and the rig, and it is not
 on the published surface either. `internals` is the rig's one mechanism, behind a non-default feature,
 enabled by the harness, the beacon library and the beacon server, and not a product surface. The
@@ -341,9 +346,7 @@ itself: its addresses may all be disproved and the beacon may know nothing today
 still there to ask for tomorrow. The product shows
 that reason and, where `person_can_help` is true, waits for the person. A refusal's text may have
 been written by the far side, so nothing decides trust
-or a retry from it. `Refusal::Untrusted` is only the audit log's frozen code 2 read back: that code
-is written for `NotPaired`, `Closed`, `TrustWithdrawn` and `Unreadable` alike, so a log this build
-wrote reads back as `Untrusted`, and nothing this build decides live produces it.
+or a retry from it.
 
 ## Presence at the beacon
 
@@ -425,8 +428,8 @@ keep-alive stops. Only the beacon's own failure is named as one: a pair that clo
 connection sees what happened to that connection, and a machine that goes away takes its tunnels
 with it. Nothing about the tunnel is remembered on disk either side.
 
-The internal dial outcome `NoDirectPath` — shown as `Refusal::NoPath` — now means exactly what
-its name says: there was neither a direct path nor a usable beacon. A beacon that refused answers
+The internal dial outcome `NoDirectPath` — shown as `Refusal::NoPath` — means exactly what its
+name says: there was neither a direct path nor a usable beacon. A beacon that refused answers
 `Refusal::Tunnel { reason }`, and one that could not be asked answers
 `Refusal::BeaconUnreachable`. There is no separate opt-out switch: the beacon is either configured
 in `MachineConfig` or it is not.
@@ -494,7 +497,9 @@ one directory and received files land there, private to the account, under a nam
 file name and never over a file that is already there. The product chooses once what becomes of a
 file left unfinished — keep it, so a later offer resumes from where it stopped, or remove it,
 which is the default. A product with its own storage writes its own `Sink`, and `peer::transfer`
-states what it must answer, including how every transfer it wrote into ended. A transfer layer
+states what it must answer: its `held`, `write` and `assembled`, and `ended`, which says how every
+transfer it wrote into ended. `Held::taken` is what the sink already holds under an offered name. A
+transfer layer
 opened with no sink refuses `PUT_FILES` at its own floor, and a machine built with no sink leaves
 that layer out of its inbox, so an offer it receives is answered as a message this build cannot
 read. A product with no sink must not grant `Capability::PUT_FILES`.
@@ -529,9 +534,9 @@ ends a view — a frame already in flight may still arrive after it, and the pro
 
 The right is the watched machine's and the library decides it there, in the plan's order; the
 viewer asks no local rights question and cannot answer one for the far side. The right is
-`Capability::SEE_SCREEN`, and because that one capability covers watching and acting — a grant made
-now also covers input that ships later — a machine with no capture supply must not grant it, in the
-same way a machine with no file sink must not grant "put files on me".
+`Capability::SEE_SCREEN`, whose own doc states what it covers and that this build serves
+watching only; a machine with no capture supply must not grant it, in the same way a machine
+with no file sink must not grant "put files on me".
 
 ## Two processes on one root
 
@@ -560,9 +565,10 @@ target/debug/mahbot-beacon-server \
 The key is the beacon's identity and lives there as `identity.key` — the same name, format and
 privacy rule as a machine's, created once and never replaced. It is printed at start as a
 fingerprint — 64 lowercase hex characters, the digest of its post-quantum public key — and that
-is the key the product pins. A beacon root written by the classical build is refused, so it is
-re-created rather than migrated: delete it and start the server once. Keep the directory out of
-the checkout: `.gitignore` covers `*.key` as a second line of defence.
+is the key the product pins. A key file that is not this build's is refused; deleting the root and
+starting the server once is how it becomes a new beacon — the same deliberate act that makes any
+new machine. Keep the directory out of the checkout: `.gitignore` covers `*.key` as a second line
+of defence.
 
 The server also carries tunnels. Its state stays in memory: one map of registrations, one of tunnel
 requests waiting for their peer, one of the tunnels it carries, and — beside the registry rather than
@@ -571,117 +577,8 @@ pair. The bounds on those — the consent
 window, the carried and waiting caps, and the per-direction rate and quota — are `beacon/src/core.rs`'s
 and `beacon/src/server.rs`'s to state, and this file does not restate their values. It never holds
 the bytes it forwards: it copies one direction each way, paced, and frees a pair's slot when neither
-direction is moving any more. The beacon speaks protocol version 3: an introduction push carries
+direction is moving any more. The beacon speaks protocol version 1: an introduction push carries
 the sender's 1334-byte public key beside a 2420-byte signature.
-
-## What 0.1.0 contains
-
-The identity and every connection are post-quantum in this release, with nothing classical
-preserved. The cryptography comes from `aws-lc-rs`.
-
-This release cuts the public seam to one machine runner and one runner per paired peer, a
-breaking change: the pieces a product used to wire by hand are no longer the surface.
-
-New on the seam: `peer::Machine`/`MachineConfig`, `MachineError`, `MachineState`, `PairedPeer`,
-`peer::Peer`, `PeerState`, `Link`, `Recovery`, `BeaconConfig`, `peer::runner`, `peer::refusal`,
-`peer::paths`, `peer::tools`, and `identity::{KeyFileError, Malformed}`. `Machine::open` owns the
-identity, the endpoint and the layers, and prunes expired attempts and ends lapsed rights at
-start-up; `Machine::peer` hands each paired peer its runner. `Machine::run` owns the beacon
-registration and is the accept loop and the cadence that prunes expired attempts, expires lapsed
-rights, sweeps every peer's message queue and every listed peer's action memory, and ends every
-transfer that has waited out its pair; `Machine::pair` binds and issues the default when the
-machine has a binding; `Machine::claim` reads the far side's claim; `Machine::network_changed`
-tells the machine runner, which re-registers and restarts affected pairs; a withdrawal makes the
-peer runner's keeper close the live connection and end within one keeper round after
-`withdraw_trust`.
-
-Two `MachineConfig` fields are optional, which is a source break for every config literal outside
-this workspace: `binding` (`None` on a machine that hosts no assistant, which then pairs without
-inventing one) and `deliveries` (`None` on a machine that takes no message, which then refuses
-"write to me" at its own floor so a peer drops the message once). `Machine::claim(&peer)` is new:
-`Ok(None)` until a claim arrives, and the claim itself after that, with the record's own read fault
-as the only other answer. `QueueState::WaitingForBinding` is renamed `QueueState::WaitingForPair`,
-because the state means no pair has a name yet: neither a binding nor a claim has arrived, which on
-a machine with no binding may last for ever. `QueueState::WaitingForPair` states the one case a
-message waits in. Three refusal strings follow the floor's widened meaning, because a floor refusal
-is now also this machine's own configuration refusing a capability it was not given:
-`Refusal::Floor` prints "the floor refused: …", `Step::Floor` prints "the floor", and
-`RefusedReason::Rights` prints "the receiver refused the message".
-
-The product's verbs are `Machine::{send, request, invoke, list_tools, offer, view, audit, claim}`,
-and a peer's state is `Peer::state() -> Option<PeerState>`. The layer handles (`Messages`, `Actions`,
-`Transfers`, `Views`, `Rights`, `AuditLog`) are public, but `Actions::request`,
-`Messages::send`, `Transfers::send`, `Views::start` and `Rights::audit` are not:
-the machine's verbs are the way in. `Machine::declare`,
-`Machine::identity` and `Machine::peer_state` are gone; declared addresses arrive in
-`MachineConfig.declared`, the identity is `MachineState.identity`, and `peer::paths::identity(root)`
-is the one public spelling for the key file's path.
-
-A view of a screen is new in this release: `peer::screen` with `Machine::view`,
-`Machine::views`, `Want`, `View`, `Views`, `ViewState`, `ViewOutcome`, `ViewRefusal`, `Capture`,
-`Available`, `Captured`, `Frames`, `Taken`, `Direction`, `Running`, `Watcher` and the bounds a
-product plans around (`MAX_FRAME_BYTES`, `MIN_INTERVAL`, `MAX_INTERVAL`, `SCREEN_STALL`,
-`SCREEN_SILENCE`, `SCREEN_START_BUDGET`, `MAX_SCREEN_STARTS`, `SCREEN_START_WINDOW`). It
-serves `Capability::SEE_SCREEN`, which was inert before, and it adds `Act::ScreenAllowed` and
-`Act::ScreenStopped` to the log's closed act set. Nothing of a picture is written to the root.
-
-A catalogue of tools is new in this release: `peer::tools` with `Machine::list_tools` and
-`Machine::invoke`, `Catalogue`, `Tool`, `Listing`, `ToolError`,
-`ToolNameError`, and the bounds a product plans around (`MAX_TOOL_NAME_BYTES`,
-`MAX_CATALOGUE_BYTES`, `LISTING_BUDGET`, `LISTING_WINDOW`, `MAX_LISTINGS_PER_WINDOW`). It serves
-`Capability::WORK`, which now covers acting and enumerating, and it adds `ActionKind::TOOL`,
-`ActionAnswer::NoSuchTool`, `Execution.tool`, `Act::ToolExecuted` and `Act::ListingRefused`. The
-catalogue is declared in `MachineConfig.tools` and is not written to the root.
-
-A receipt of a sent message is new in this release: `peer::messages` with
-`Messages::receipts(&peer)`, `Receipt`, `Receipt::id` and `Receipt::recorded_at`, and
-`MAX_RECEIPTS`. It lives in the queue file, so the root gains no new format and the wire still
-carries no moment; `peer::messages` states what a receipt is and what its moment means.
-
-`Refusal` replaces the layer-specific `NotPaired`, `Withdrawn` and `Closed` spellings and the two
-wrong-key shapes; `Refusal::person_can_help` is the one answer to whether a person can change it.
-`Refusal::Untrusted` is only the audit log's frozen code 2 read back, not a live decision.
-`Fingerprint` is the one name the product names a peer with — the SHA-256 digest of the peer's
-public key as 64 lowercase hex characters — and `PeerId`, `PublicKey` and the private half are
-internal.
-
-`Transport` is still `pub` because `MachineConfig` carries it, but `Transport::endpoint` is not:
-the endpoint is the machine's. Every layer constructor is crate-internal, and the published surface
-has no `*_for_rig` constructor; `identity::keyfile` is crate-internal, so `keyfile::file_in` is too,
-and `peer::paths::identity(root)` is the one public spelling for the key file's path. `Identity`,
-`PeerId`, the record store and the ceremony's state machine are not reachable from the published
-crate. `internals` is the non-default feature the workspace's own unshipped crates and rig enable,
-not part of a default build and not a product surface.
-
-The two runners answer what a product needs to show. `Peer::run` returns `Option<Refusal>`: `None`
-is nothing to report about the peer — the machine was dropped, or this runner was already running
-— and `Some(reason)` is the decision that ended it. `Peer::state` returns `Option<PeerState>`,
-`None` once the machine is gone.
-
-The states carry four fault slots in one vocabulary: `PairedPeer::trouble` is why one peer's record
-could not be read, `MachineState.trouble` is what the machine's own start-up work or cadence could
-not do, `MachineState.unread` is what the state read itself could not do, and `PeerState.trouble`
-is what this machine could not read or find for that peer. Each may be `Refusal::Momentary` (a
-fault the runner retries) or a decision, and each is `None` when its own work succeeded.
-`Recovery::Idle` says nothing is dialling: the runner has not been started, a runner the product
-started was cancelled, or a stop's cause a person has since removed; `Recovery::Stopped { cause }`
-is a stop that still holds.
-
-A file sink is new in this release: `peer::transfer::Directory`, with `Unfinished`, `SinkError`,
-`UNFINISHED_DIR` and `MAX_PUBLISHED_NAMES`, receives offered files into one directory the product
-names. `Sink` gained a required `ended`, and `Held` gained `taken`, so both are source breaks in
-this unpublished crate; `TransferOutcome`, `Settled`, `TransferFailure::TooLarge`,
-`TransferError::TooLarge` and `MAX_TRANSFER_BYTES` are new, and a machine's cadence now ends a
-transfer that waited out its pair. The old boundary — the product decides where a file lands —
-is now: the product names the directory and chooses what happens to an unfinished file, and the
-library writes there.
-
-A fallback tunnel through the beacon is new in this release: `Route` (`Direct` and `Beacon`) with
-`PeerState.route`, `TunnelReason` with `Refusal::Tunnel` and `Refusal::TunnelLost`, the beacon's
-`Request::Tunnel`/`Response::Tunneled` at `PROTOCOL_VERSION` 3, and `DIAL_BUDGET` grown by the
-tunnel stage's own bound. The `tunnel` module, its budgets and its socket are crate-internal; the
-rig reaches them through `internals`. The beacon's server half gains the waiting requests, the
-carried tunnels and the per-direction rate and quota that go with them.
 
 ## Building and testing
 

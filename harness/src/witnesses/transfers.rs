@@ -152,20 +152,16 @@ struct AnswerFields {
 
 /// What a machine has behind its one reader.
 enum Files {
-    /// No transfer layer at all: every frame the reader does not recognise is a message, which
-    /// is what an older peer does.
-    Older,
-    /// A transfer layer, with the product's file ingress; `None` is a product that sends files
-    /// and takes none.
+    /// No transfer layer at all, which is what a product built with no sink gets: `Machine::open`
+    /// attaches the layer to the inbox only when a sink is configured, so every frame the reader
+    /// does not recognise is a message.
+    NoTransferLayer,
+    /// A transfer layer, attached to the inbox; `None` is a layer built with no sink, attached by
+    /// hand to exercise its floor.
     Transfers(Option<Arc<dyn Sink + Send + Sync>>),
 }
 
 impl Files {
-    /// A machine with no transfer layer.
-    const fn older() -> Self {
-        Self::Older
-    }
-
     /// A machine that offers files and takes none.
     const fn sending() -> Self {
         Self::Transfers(None)
@@ -181,8 +177,8 @@ impl Files {
 struct Wired {
     /// The manager, its endpoint and the accept loop.
     managed: Managed,
-    /// The transfer layer itself, as the product holds it; `None` on a machine that has
-    /// none, which is the older peer of [`an_older_peer_answers_in_the_message_vocabulary`].
+    /// The transfer layer itself, as the product holds it; `None` on a machine with no transfer
+    /// layer, as in [`a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary`].
     transfers: Option<Arc<Transfers>>,
     /// The message layer, so a case can read the queue and compose a message.
     messages: Arc<Messages>,
@@ -211,13 +207,12 @@ impl Drop for Wired {
     }
 }
 
-/// Wire `machine`'s layers for one peer, with `sink` as the product's file ingress.
+/// Wire `machine`'s layers for one peer, with `files` naming what the product built behind the
+/// reader.
 ///
 /// The same floor and the same moment go into every layer, which is what a product owes
 /// them: a different floor in one layer is a host policy that allows messages and refuses
-/// files in one place and not the other. [`Files::Older`] is a product with no transfer layer
-/// at all — the one reader then has nowhere to hand a transfer frame, which is what an older
-/// peer is.
+/// files in one place and not the other.
 fn wired(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -256,7 +251,7 @@ fn wired(
             inbox = inbox.with_transfers(Arc::clone(&transfers));
             Some(transfers)
         }
-        Files::Older => None,
+        Files::NoTransferLayer => None,
     };
     let inbox = Arc::new(inbox);
     let managed = Managed::start(sim, beacon, machine, &machine.records())?;
@@ -680,19 +675,19 @@ pub(crate) fn a_transfer_is_not_a_message() -> Result<(), String> {
     })
 }
 
-/// An older peer answers a transfer offer in the only vocabulary it has.
+/// A machine with no transfer layer answers a transfer offer in the only vocabulary it has.
 ///
-/// A machine whose inbox has no transfer layer hands every frame it does not recognise to
-/// the message layer, which answers `unreadable`; a machine whose message window is used up
-/// answers `throttled`. Neither is a transfer answer, so the sender ends `not understood` —
-/// never refused at a step, never the receiving machine's store failing — and neither
-/// answer is taken for a message that arrived.
-pub(crate) fn an_older_peer_answers_in_the_message_vocabulary() -> Result<(), String> {
+/// Its inbox hands every frame it does not recognise to the message layer, which answers
+/// `unreadable`; a machine whose message window is used up answers `throttled`. Neither is a
+/// transfer answer, so the sender ends `not understood` — never refused at a step, never the
+/// receiving machine's store failing — and neither answer is taken for a message that arrived.
+pub(crate) fn a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary()
+-> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        // The receiving machine has no transfer layer at all, which is what an older peer is.
-        let duo = duo(&sim, &beacon, Files::sending(), Files::older()).await?;
+        // The receiving machine was built with no sink, so it has no transfer layer at all.
+        let duo = duo(&sim, &beacon, Files::sending(), Files::NoTransferLayer).await?;
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
@@ -2744,29 +2739,29 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
         // A frame that says how long its body is and then stops short of it.
         let mut truncated = offer_fields(b"a-truncated-frame", FILE_BYTES, &file.digest());
         truncated.truncate(truncated.len() - 10);
-        // Status 13 is `malformed` and status 6 is `conflict`.
+        // Status 12 is `malformed` and status 6 is `conflict`.
         let offers: [(&str, Vec<u8>, u8); 5] = [
             (
                 "an offer with an empty name",
                 offer_fields(b"", FILE_BYTES, &file.digest()),
-                13,
+                12,
             ),
             (
                 "an offer of no length",
                 offer_fields(name.as_str().as_bytes(), 0, &file.digest()),
-                13,
+                12,
             ),
             (
                 "an offer shorter than what the sink holds",
                 offer_fields(name.as_str().as_bytes(), FILE_BYTES - 1, &file.digest()),
-                13,
+                12,
             ),
             (
                 "an offer of other content under a held name",
                 offer_fields(name.as_str().as_bytes(), FILE_BYTES + 4096, &other.digest()),
                 6,
             ),
-            ("an offer whose stream ends early", truncated, 13),
+            ("an offer whose stream ends early", truncated, 12),
         ];
         for (what, bytes, want) in offers {
             let answer =
@@ -2891,10 +2886,10 @@ pub(crate) fn a_dribbled_frame_does_not_hold_a_stream() -> Result<(), String> {
         };
         reader.abort();
         let fields = answer_fields(&got)?;
-        // Status 13 is `malformed`.
-        if fields.status != 13 {
+        // Status 12 is `malformed`.
+        if fields.status != 12 {
             return Err(format!(
-                "a dribbled offer was answered with status {}, not 13",
+                "a dribbled offer was answered with status {}, not 12",
                 fields.status
             ));
         }
@@ -2958,9 +2953,9 @@ pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String>
             &beacon,
             vec![
                 answer_frame(&field(0x01, &[200])),
-                // Status 10 is not one either: no build ever wrote it, and this one does not
-                // read it, so it is a byte from a vocabulary this build cannot speak.
-                answer_frame(&field(0x01, &[10])),
+                // Status 14 is not one either: it is a byte from a vocabulary this build
+                // cannot speak.
+                answer_frame(&field(0x01, &[14])),
                 answer_frame(&field(0x09, b"a body with no status field")),
             ],
         )
@@ -2968,7 +2963,7 @@ pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String>
         let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
         for name in [
             "a-status-200.bin",
-            "a-status-10.bin",
+            "a-status-14.bin",
             "a-body-with-no-status.bin",
         ] {
             let file = Generated::new(name, FILE_BYTES);
@@ -3002,9 +2997,9 @@ pub(crate) fn a_peer_that_answers_resume_and_resets_is_abandoned() -> Result<(),
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        // Status 11 is `resume`, and 0x02 is the offset it says it already holds.
+        // Status 10 is `resume`, and 0x02 is the offset it says it already holds.
         let mut body = Vec::new();
-        body.extend_from_slice(&field(0x01, &[11]));
+        body.extend_from_slice(&field(0x01, &[10]));
         body.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
         let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
         let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
@@ -3046,7 +3041,7 @@ pub(crate) fn a_resume_past_the_end_is_not_understood() -> Result<(), String> {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let mut body = Vec::new();
-        body.extend_from_slice(&field(0x01, &[11]));
+        body.extend_from_slice(&field(0x01, &[10]));
         body.extend_from_slice(&field(0x02, &(FILE_BYTES + 1).to_be_bytes()));
         let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
         let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
@@ -3142,7 +3137,7 @@ pub(crate) fn a_peer_that_keeps_throttling_ends_the_transfer() -> Result<(), Str
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let asked = u32::try_from(TRANSFER_THROTTLE_CAP.as_secs())
             .expect("a throttle cap is far below four billion seconds");
-        // The peer accepts the transfer first — status 11 is `resume` at offset zero — and
+        // The peer accepts the transfer first — status 10 is `resume` at offset zero — and
         // throttles every later offer: status 5 is `limit`, 2 is the start limit, and 0x03 is a
         // whole window of wait. A limit on a transfer the pair has taken is the pair pacing
         // starts, which is what the limit names, while a limit on a transfer the pair never took
@@ -3515,7 +3510,7 @@ pub(crate) fn a_product_that_only_wants_messages_still_works() -> Result<(), Str
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let duo = duo(&sim, &beacon, Files::sending(), Files::older()).await?;
+        let duo = duo(&sim, &beacon, Files::sending(), Files::NoTransferLayer).await?;
         allow_files(&duo)?;
         // "Work on me" for the action, granted by the receiving machine's own person, and code
         // that runs what it is handed.
@@ -4925,7 +4920,7 @@ pub(crate) fn a_transfer_causes_a_dial() -> Result<(), String> {
 
 /// An offer larger than the bound is refused before a byte moves, on both sides.
 ///
-/// The receiving machine answers a larger offer at the offer — status 14, the size bound's own
+/// The receiving machine answers a larger offer at the offer — status 13, the size bound's own
 /// class — before the name is used, the right is asked or the sink is touched, so no transfer is
 /// remembered, no `transfer allowed` entry is written and the sink is handed nothing. The sending
 /// machine refuses the same size locally, before an offer is written, and accepts exactly the
@@ -4946,8 +4941,8 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
         let bytes = offer_bytes(&name, MAX_TRANSFER_BYTES + 1, &file.digest());
         let answer = within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
         let fields = answer_fields(&answer)?;
-        // Status 14 is `too large`, this build's answer to an offer past the bound.
-        if fields.status != 14 {
+        // Status 13 is `too large`, this build's answer to an offer past the bound.
+        if fields.status != 13 {
             return Err(format!(
                 "an offer one byte past the bound was answered with status {} rather than the \
                  size refusal",
@@ -5168,15 +5163,15 @@ fn raw_growing_receiver(
                 let _ = send.finish();
                 continue;
             }
-            // It takes the file: status 11 is `resume` from where it last said it had got
-            // to, then every byte, then status 12, `complete`.
+            // It takes the file: status 10 is `resume` from where it last said it had got
+            // to, then every byte, then status 11, `complete`.
             let answer =
-                answer_frame(&[field(0x01, &[11]), field(0x02, &have.to_be_bytes())].concat());
+                answer_frame(&[field(0x01, &[10]), field(0x02, &have.to_be_bytes())].concat());
             if send.write_all(&answer).await.is_err() {
                 continue;
             }
             while let Ok(Some(_)) = recv.read_chunk(TRANSFER_CHUNK, true).await {}
-            let _ = send.write_all(&answer_frame(&field(0x01, &[12]))).await;
+            let _ = send.write_all(&answer_frame(&field(0x01, &[11]))).await;
             let _ = send.finish();
         }
     })
@@ -5321,10 +5316,10 @@ fn raw_throttling_receiver(
                 }
                 if first {
                     first = false;
-                    // Status 11 is `resume` at zero, and every byte is read: the throttle
+                    // Status 10 is `resume` at zero, and every byte is read: the throttle
                     // then lands on a transfer the pair has taken, not in place of taking it.
                     let resume = answer_frame(
-                        &[field(0x01, &[11]), field(0x02, &0u64.to_be_bytes())].concat(),
+                        &[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat(),
                     );
                     if send.write_all(&resume).await.is_err() {
                         continue;
@@ -5358,16 +5353,16 @@ fn raw_growing_throttle_receiver(
             let mut have = 0u64;
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                // Status 11 is `resume` at zero: this side has nothing yet, and the bytes follow.
+                // Status 10 is `resume` at zero: this side has nothing yet, and the bytes follow.
                 let resume =
-                    answer_frame(&[field(0x01, &[11]), field(0x02, &0u64.to_be_bytes())].concat());
+                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
                 if send.write_all(&resume).await.is_err() {
                     continue;
                 }
                 while let Ok(Some(_)) = recv.read_chunk(TRANSFER_CHUNK, true).await {}
                 if rounds == 0 {
-                    // Status 12 is `complete`: the file is there.
-                    let _ = send.write_all(&answer_frame(&field(0x01, &[12]))).await;
+                    // Status 11 is `complete`: the file is there.
+                    let _ = send.write_all(&answer_frame(&field(0x01, &[11]))).await;
                     let _ = send.finish();
                     continue;
                 }
@@ -5401,9 +5396,9 @@ fn raw_split_answer_receiver(
             answer_exchange(&connection).await;
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                // Status 11 is `resume` at zero: this side has nothing yet.
+                // Status 10 is `resume` at zero: this side has nothing yet.
                 let resume =
-                    answer_frame(&[field(0x01, &[11]), field(0x02, &0u64.to_be_bytes())].concat());
+                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
                 let (head, tail) = resume.split_at(resume.len() - 1);
                 let tail = tail.to_vec();
                 if send.write_all(head).await.is_err() {
@@ -5414,8 +5409,8 @@ fn raw_split_answer_receiver(
                         let mut send = send;
                         let _ = send.write_all(&tail).await;
                         while let Ok(Some(_)) = recv.read_chunk(TRANSFER_CHUNK, true).await {}
-                        // Status 12 is `complete`: the file is there.
-                        let _ = send.write_all(&answer_frame(&field(0x01, &[12]))).await;
+                        // Status 11 is `complete`: the file is there.
+                        let _ = send.write_all(&answer_frame(&field(0x01, &[11]))).await;
                         let _ = send.finish();
                     });
                 });
@@ -5441,16 +5436,16 @@ fn raw_late_verdict(
             answer_exchange(&connection).await;
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                // Status 11 is `resume` at zero: this side has nothing yet.
+                // Status 10 is `resume` at zero: this side has nothing yet.
                 let resume =
-                    answer_frame(&[field(0x01, &[11]), field(0x02, &0u64.to_be_bytes())].concat());
+                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
                 if send.write_all(&resume).await.is_err() {
                     continue;
                 }
                 while let Ok(Some(_)) = recv.read_chunk(TRANSFER_CHUNK, true).await {}
                 // Every byte is in, and the verdict waits: where it lands is the case's. Status
-                // 12 is `complete`.
-                let verdict = answer_frame(&field(0x01, &[12]));
+                // 11 is `complete`.
+                let verdict = answer_frame(&field(0x01, &[11]));
                 clock.schedule(after, move || {
                     tokio::spawn(async move {
                         let mut send = send;
@@ -5545,9 +5540,9 @@ fn raw_late_store_failure(
             answer_exchange(&connection).await;
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                // Status 11 is `resume` at zero: this side has nothing yet.
+                // Status 10 is `resume` at zero: this side has nothing yet.
                 let resume =
-                    answer_frame(&[field(0x01, &[11]), field(0x02, &0u64.to_be_bytes())].concat());
+                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
                 if send.write_all(&resume).await.is_err() {
                     continue;
                 }
@@ -5619,10 +5614,10 @@ fn raw_offset_then_throttle_receiver(
                     plain -= 1;
                     if !answered {
                         // A resume with the stream finished at once: it costs the sender no bytes
-                        // and is charged its pause alone. Status 11 is `resume` at zero.
+                        // and is charged its pause alone. Status 10 is `resume` at zero.
                         answered = true;
                         let resume = answer_frame(
-                            &[field(0x01, &[11]), field(0x02, &0u64.to_be_bytes())].concat(),
+                            &[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat(),
                         );
                         let _ = send.write_all(&resume).await;
                         let _ = send.finish();
@@ -5651,9 +5646,9 @@ fn raw_offset_then_throttle_receiver(
                     continue;
                 }
                 throttled = true;
-                // Status 11 is `resume` at zero: the bytes then follow.
+                // Status 10 is `resume` at zero: the bytes then follow.
                 let resume =
-                    answer_frame(&[field(0x01, &[11]), field(0x02, &0u64.to_be_bytes())].concat());
+                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
                 if send.write_all(&resume).await.is_err() {
                     continue;
                 }
@@ -5719,9 +5714,9 @@ fn raw_slow_drain(
             let mut held = Vec::new();
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                // Status 11 is `resume` at zero: this side has nothing yet.
+                // Status 10 is `resume` at zero: this side has nothing yet.
                 let resume =
-                    answer_frame(&[field(0x01, &[11]), field(0x02, &0u64.to_be_bytes())].concat());
+                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
                 if send.write_all(&resume).await.is_err() {
                     continue;
                 }
@@ -7611,9 +7606,9 @@ pub(crate) fn a_truncated_answer_is_a_lost_attempt() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        // Status 11 is `resume`; the frame is cut off two bytes into its header.
+        // Status 10 is `resume`; the frame is cut off two bytes into its header.
         let mut resume = Vec::new();
-        resume.extend_from_slice(&field(0x01, &[11]));
+        resume.extend_from_slice(&field(0x01, &[10]));
         resume.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
         let full = answer_frame(&resume);
         let cut = full[..29].to_vec();
@@ -7648,9 +7643,9 @@ pub(crate) fn a_peer_that_repeats_one_offset_is_abandoned() -> Result<(), String
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        // Status 11 is `resume`, 2 is `running`, and 0x02 is the offset.
+        // Status 10 is `resume`, 2 is `running`, and 0x02 is the offset.
         let mut resume = Vec::new();
-        resume.extend_from_slice(&field(0x01, &[11]));
+        resume.extend_from_slice(&field(0x01, &[10]));
         resume.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
         let mut word = Vec::new();
         word.extend_from_slice(&field(0x01, &[2]));

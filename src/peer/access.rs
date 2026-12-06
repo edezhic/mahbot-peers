@@ -48,9 +48,9 @@
 //!
 //! The two file capabilities are different rights and are named so a person cannot
 //! confuse them: "put files on me" is a peer landing a file on this machine, and
-//! "take files from me" is a peer fetching one from it. "Put files on me" is byte `5`, a
-//! value no reader has used, so an older reader cannot read a file-ingress grant as
-//! permission to take files.
+//! "take files from me" is a peer fetching one from it. "Put files on me" is byte `5`,
+//! distinct from "take files from me" at byte `2`, so the two are never the same right: a
+//! reader that does not know the value satisfies nothing with it.
 //!
 //! The automatic default at a pair's coming-into-being is "write to me" and nothing
 //! else: it covers messages and the addressed reply, and it never authorises a file
@@ -84,7 +84,8 @@ pub const MAX_LABEL_BYTES: usize = 128;
 /// The bytes a [`Fact`] opens with.
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
 
-/// The fact format this build writes.
+/// The fact format this build writes. A version of zero is not a fact; a higher version is read as
+/// this version's prefix.
 const FACT_VERSION: u8 = 1;
 
 /// The fact's field tags.
@@ -351,19 +352,17 @@ impl Capability {
     /// declares. The floor is asked with the pair and this capability only, so it cannot
     /// say "may run tools but may not see the catalogue".
     pub const WORK: Self = Self(3);
-    /// See the screen: one capability covering watching and acting, served by
+    /// See the screen: one capability covering watching this machine and input to it, served by
     /// [`crate::peer::screen`]. Never granted by the default.
     ///
-    /// It covers watching now and input that ships later, and the floor refuses the whole
-    /// thing: it cannot say "watch yes, act no". A machine with no capture supply must not grant
-    /// it, in the same way a machine with no file sink must not grant "put files on me";
+    /// This build serves watching only. The floor refuses the whole of the capability either
+    /// way — it cannot say "watch yes, act no" — and a machine with no capture supply must not
+    /// grant it, in the same way a machine with no file sink must not grant "put files on me";
     /// [`crate::peer::screen`] states what such a machine answers a viewer.
     pub const SEE_SCREEN: Self = Self(4);
     /// Put files on me: a peer lands a file on this machine, through
-    /// [`crate::peer::transfer`]. Never granted by the default.
-    ///
-    /// The value is one no reader has used. It is not "take files from me": an older
-    /// reader would read a file-ingress grant as permission to take files.
+    /// [`crate::peer::transfer`]. Never granted by the default; [`Self::TAKE_FILES`] is a
+    /// different right.
     pub const PUT_FILES: Self = Self(5);
 
     /// Every capability this build knows, in the order the plan lists them.
@@ -779,8 +778,8 @@ impl Claim {
 /// The two sides keep this differently. The receiver keeps the bytes it was sent
 /// verbatim — a [`Claim`] — so a field this build does not know survives there
 /// untouched. The machine that wrote the fact keeps its own decision as a [`Binding`], and
-/// rewrites it from the fields it knows on every record publish, so a field a newer build
-/// added to a binding is dropped by an older build that rewrites that record. That is the
+/// rewrites it from the fields it knows on every record publish, so a field a higher version
+/// added to a binding is dropped when this build rewrites that record. That is the
 /// price of the binding being this machine's own words; a field that must survive a
 /// rewrite is a new *record* tag, which the record keeps as an unknown field.
 ///

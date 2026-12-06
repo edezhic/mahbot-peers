@@ -1573,7 +1573,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.wire_tunnel",
-        "the tunnel's request and its answer round-trip through the wire unchanged, the four tunnel refusals do too, and the whole set travels under protocol version 3 — the post-quantum wire, where a signature is 2420 bytes",
+        "the tunnel's request and its answer round-trip through the wire unchanged, the four tunnel refusals do too, and the whole set travels under protocol version 1 — where a signature is 2420 bytes",
     ),
     Capability::witnessed(
         "library.beacon.tunnel_pairing",
@@ -1662,7 +1662,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.malformed",
-        "an empty file, a foreign magic, version zero, the classical build's version one, a body with no name, a name that is not the file's, and a pairing with no public key are each refused as `Malformed`, distinct from an unreadable file and from an insecure one, none is read as a record, and the refusal names the file so a person can act on it",
+        "an empty file, a foreign magic, version zero, a body with no name, a name that is not the file's, and a pairing with no public key are each refused as `Malformed`, distinct from an unreadable file and from an insecure one, none is read as a record, and the refusal names the file so a person can act on it",
     ),
     Capability::witnessed(
         "library.peer.record.additive",
@@ -1690,7 +1690,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.disproved_is_disjoint_at_read",
-        "a record whose address list and disproved list both hold one address — what an older build's rewrite leaves — is read with the address in the disproved list alone, so the list a dial reads never holds it, and a write of this build's does not put it back",
+        "a record whose address list and disproved list both hold one address — what a hand edit leaves — is read with the address in the disproved list alone, so the list a dial reads never holds it, and a write of this build's does not put it back",
     ),
     Capability::witnessed(
         "library.peer.record.disproved",
@@ -1706,11 +1706,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.address_moment",
-        "`record_address` writes the moment the handshake proved the address and `learned_at` reads it back through the file, an address the record does not hold has no moment, an older build's record reads as an unknown age, a moment for an address the list no longer holds is dropped, an unknown tag survives a rewrite, and a proof strictly older than the address's own moment changes nothing — not its moment and not the head of the list",
+        "`record_address` writes the moment the handshake proved the address and `learned_at` reads it back through the file, an address the record does not hold has no moment, a record without the moment tag reads as an unknown age, a moment for an address the list no longer holds is dropped, an unknown tag survives a rewrite, and a proof strictly older than the address's own moment changes nothing — not its moment and not the head of the list",
     ),
     Capability::witnessed(
         "library.peer.record.oversized_write",
-        "a record a newer build left near the size cap is refused with `TooLarge` before an additive write would cross it; the file is left byte for byte as it was and still opens",
+        "a record left near the size cap is refused with `TooLarge` before an additive write would cross it; the file is left byte for byte as it was and still opens",
     ),
     Capability::witnessed(
         "library.peer.record.cap",
@@ -2066,7 +2066,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.rights.put_files",
-        "\"put files on me\" is byte five, one no reader has used, and it is not \"take files from me\": the two read differently, the five capabilities are the whole list with no byte named twice, and a right stored for a byte this build does not know is kept on file and written back untouched",
+        "\"put files on me\" is byte five, a right distinct from \"take files from me\": the two read differently, the five capabilities are the whole list with no byte named twice, and a right stored for a byte this build does not know is kept on file and written back untouched",
     ),
     Capability::witnessed(
         "library.peer.rights.default_write",
@@ -2189,6 +2189,10 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.audit.every_act",
         "one run's grant, refusal, ending, withdrawal, trust withdrawal, trust return and attempt-lock clearing each appear in the log at the caller's moment, with the person's name where a person acted",
+    ),
+    Capability::witnessed(
+        "library.peer.audit.refusal_codes",
+        "the authenticate step's four untrusted reasons are kept apart in the log: a decision that finds no record, a closed pair or a withdrawn trust each writes its own reason byte and reads back as that same refusal, and a row carrying the unreadable reason reads back as `Refusal::Unreadable` with no detail, because the log records the act and not the record's words",
     ),
     Capability::witnessed(
         "library.peer.audit.already_held",
@@ -3141,10 +3145,6 @@ const CAPABILITIES: &[Capability] = &[
         "a zero-length key file, a file that is not a key at all, a container with bytes after it, a container under a version this build does not read — refused as that version, not as a file that is not a key — a container cut short of its length, and the container's own bytes damaged one at a time — the seed flipped so it no longer expands to the public key beside it, and the public key flipped so it is not the one the seed makes — are each refused as malformed, a container whose public-key header no longer parses is refused as a damaged key of this build's own format, and no new key is written in their place, while the intact bytes are the same machine again",
     ),
     Capability::witnessed(
-        "library.identity.key_file.superseded",
-        "a storage root holding a key file of the classical build is refused and nothing is written in its place: both the 48-byte v1 form and the 83-byte v2 form — the file the classical build actually wrote — are named as superseded keys, recognised by their length and algorithm rather than the version byte beside it, each with the file named, and deleting the root — the operator's act, since no key is re-keyed in place — mints a new identity in this build's own container",
-    ),
-    Capability::witnessed(
         "library.identity.access.unix_rule",
         "the unix rule refuses group and other bits before ownership, accepts owner-only modes including read-only, refuses another owner as ownership, and reports the more useful of the two facts when both hold; the mode refusal — with the directory's own repair, `chmod 700`, and a file's `chmod 600` — the two shapes both readers refuse (a symbolic link and a non-regular file) and the storage root's unix clauses print the documented wording on every host",
     ),
@@ -3197,8 +3197,8 @@ const CAPABILITIES: &[Capability] = &[
         "a completed transfer leaves the receiving machine's message queue and delivery sink untouched and takes no part of the message window, so a message composed afterwards still arrives, and the sending machine never queued the file",
     ),
     Capability::witnessed(
-        "library.peer.transfer.older_peer",
-        "a machine with no transfer layer answers an offer with the message layer's `unreadable` — and with `throttled` once its message window is used up — and the sender ends `not understood`, never refused at a step and never a store failure",
+        "library.peer.transfer.no_transfer_layer",
+        "a machine with no transfer layer in its inbox answers an offer with the message layer's `unreadable`, and with `throttled` once its message window is used up, so the sender ends `not understood`, never refused at a step and never a store failure",
     ),
     Capability::witnessed(
         "library.peer.transfer.resume",
@@ -3446,7 +3446,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.transfer.unknown_answer",
-        "a receiving side that answers an offer with a status this build does not know — 200, or 10, which no build ever wrote — or with a body carrying no status at all, leaves the sender `not understood`, never refused at a step and never a store failure",
+        "a receiving side that answers an offer with a status this build does not know — 200, or 14 — or with a body carrying no status at all, leaves the sender `not understood`, never refused at a step and never a store failure",
     ),
     Capability::witnessed(
         "library.peer.transfer.no_sink",
@@ -3454,7 +3454,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.transfer.product_without_sink",
-        "a machine whose inbox has no transfer layer and whose transfer layer was never built still delivers a message and runs an action, answers an offer from the peer `not understood`, and delivers the next message within the bound the message cases use and no later than the one sent before the offer, measured to one step of the message rig's wait",
+        "a product that declares no sink, so the machine runner attaches no transfer layer, still delivers a message and runs an action, answers an offer from the peer `not understood`, and delivers the next message within the bound the message cases use and no later than the one sent before the offer, measured to one step of the message rig's wait",
     ),
     Capability::witnessed(
         "library.peer.transfer.source_unreadable",
@@ -3624,7 +3624,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.address_list",
-        "the record remembers up to four addresses newest first, the single-address field keeps the newest for an older reader, an older build's single-address update lands at the head of the list, and the list survives a fresh open",
+        "the record remembers up to four addresses newest first, a hand-edited record's address list reads back as written with an unknown age for each address, and the list survives a fresh open",
     ),
     Capability::witnessed(
         "library.peer.presence.dispatch_by_kind",
@@ -3648,7 +3648,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.presence.coordination_quiet",
-        "a candidate list is never sent to a peer while a ceremony with that peer is running, because an older build ends its ceremony on a payload outside its closed set — as far as this machine can see; a payload that arrives before an older build's opening does is the one window the crate cannot close and the docs name",
+        "a candidate list is never sent to a peer while a ceremony with that peer is running, because a ceremony has the peer's attention and a payload outside it has no place there — as far as this machine can see; a payload that arrives before the opening does is the one window the crate cannot close and the docs name",
     ),
     Capability::witnessed(
         "library.peer.traverse.stale_opening",

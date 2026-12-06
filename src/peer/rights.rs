@@ -993,9 +993,8 @@ impl Rights {
         }
         if record.is_withdrawn() {
             // The act is over and its entry says how many rows it removed. A record that
-            // still holds rights under the flag — one an older build wrote before the
-            // withdrawal became a single publish — is finished here, and this call
-            // removed none.
+            // still holds rights under the flag — a hand edit that left them — is finished
+            // here, and this call removed none.
             if !self
                 .records
                 .locked(peer, Locking::Bounded)?

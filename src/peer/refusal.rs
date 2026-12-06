@@ -2,7 +2,7 @@
 //!
 //! This module is the one set of reasons the seam shows, one spelling per fact, and
 //! [`Refusal::person_can_help`] says for each whether a person's act can change it. The audit
-//! log's numeric codes are a frozen on-disk format and are not this type's rendering.
+//! log's numeric codes are a closed set, one per fact, and are not this type's rendering.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -23,20 +23,14 @@ pub enum Refusal {
     NotAuthenticated,
     /// This machine has no record of the peer, or its record does not say a person paired it.
     NotPaired,
-    /// The audit log's historical code 2, read back from a log this build wrote.
-    ///
-    /// The on-disk refusal codes are frozen and coarser than this vocabulary: code 2 is written
-    /// for [`Self::NotPaired`], [`Self::Closed`], [`Self::TrustWithdrawn`] and
-    /// [`Self::Unreadable`] alike, so a log this build wrote reads back as this. Nothing this
-    /// build decides live produces it; a live refusal names one of those four.
-    Untrusted,
     /// A person withdrew this machine's trust in the peer.
     TrustWithdrawn,
     /// Three failed comparisons closed the pair until a person clears the lock.
     Closed,
     /// This machine could not read the peer's record at this instant.
     Unreadable {
-        /// The record's own words.
+        /// The record's own words. A refusal read back from the audit log carries none: the log
+        /// records the act, not the record's words.
         detail: String,
     },
     /// A person withdrew a right the pair held, at `at`.
@@ -178,7 +172,7 @@ pub enum Step {
 }
 
 impl Step {
-    /// The byte a frame writes for this step, and the log's frozen on-disk step byte.
+    /// The byte a frame writes for this step, and the log's step byte.
     pub(crate) const fn as_byte(self) -> u8 {
         match self {
             Self::Authenticate => 1,
@@ -233,7 +227,6 @@ impl Refusal {
     pub const fn person_can_help(&self) -> bool {
         match self {
             Self::NotPaired
-            | Self::Untrusted
             | Self::TrustWithdrawn
             | Self::Closed
             | Self::Unreadable { .. }
@@ -260,10 +253,12 @@ impl fmt::Display for Refusal {
         match self {
             Self::NotAuthenticated => f.write_str("the connection did not prove which peer it is"),
             Self::NotPaired => f.write_str("no person paired this machine with the peer"),
-            Self::Untrusted => f.write_str("this machine does not trust the peer"),
             Self::TrustWithdrawn => f.write_str("trust in the peer was withdrawn"),
             Self::Closed => {
                 f.write_str("the pair is closed by failed comparisons until a person clears it")
+            }
+            Self::Unreadable { detail } if detail.is_empty() => {
+                f.write_str("the peer's record cannot be read")
             }
             Self::Unreadable { detail } => write!(f, "the peer's record cannot be read: {detail}"),
             Self::RightWithdrawn { at } => write!(

@@ -27,9 +27,9 @@ use crate::identity::{Fingerprint, Identity, PublicKey};
 /// The protocol the peer layer speaks. Fixed here so a mismatch fails the
 /// handshake instead of reaching application code. The beacon has its own.
 ///
-/// Version 2 is the post-quantum protocol: the identity is an ML-DSA-44 key, the exchange
-/// is hybrid, and the beacon introduction carries the sender's public key.
-pub const ALPN: &[u8] = b"mahbot-peers/2";
+/// Version 1 is this build's protocol: the identity is an ML-DSA-44 key and the exchange is
+/// hybrid. A peer that offers another ALPN is refused at the handshake.
+pub const ALPN: &[u8] = b"mahbot-peers/1";
 
 /// Why a handshake refused the key a peer presented.
 ///

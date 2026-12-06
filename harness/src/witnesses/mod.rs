@@ -898,11 +898,6 @@ const WITNESSES: &[Witness] = &[
         identity::key_file_refuses_a_broken_key
     ),
     witness!(
-        "key_file_refuses_a_superseded_key",
-        ["library.identity.key_file.superseded"],
-        identity::key_file_refuses_a_superseded_key
-    ),
-    witness!(
         "unix_rule_is_exact",
         ["library.identity.access.unix_rule"],
         identity::unix_rule_is_exact
@@ -1527,6 +1522,11 @@ const WITNESSES: &[Witness] = &[
         "the_audit_records_every_act",
         ["library.peer.audit.every_act"],
         rights::the_audit_records_every_act
+    ),
+    witness!(
+        "the_authenticate_refusals_are_kept_apart",
+        ["library.peer.audit.refusal_codes"],
+        rights::the_authenticate_refusals_are_kept_apart
     ),
     witness!(
         "the_defaults_already_held_entry_names_the_person",
@@ -2454,9 +2454,9 @@ const WITNESSES: &[Witness] = &[
         transfers::a_transfer_is_not_a_message
     ),
     witness!(
-        "an_older_peer_answers_in_the_message_vocabulary",
-        ["library.peer.transfer.older_peer"],
-        transfers::an_older_peer_answers_in_the_message_vocabulary
+        "a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary",
+        ["library.peer.transfer.no_transfer_layer"],
+        transfers::a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary
     ),
     witness!(
         slow: "a_transfer_resumes_after_a_reconnect",

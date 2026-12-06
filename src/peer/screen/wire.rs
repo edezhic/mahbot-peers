@@ -46,9 +46,8 @@
 //! # What a version means
 //!
 //! Version 1 is what this build writes, and the only one it reads: a header of any other version
-//! is not a frame, so the stream is one this build does not speak. There is no older peer to
-//! read — the crate is unreleased and its owner ruled compatibility out — and reading a version
-//! this build does not know as if it were its own would guess at a layout nobody promised.
+//! is not a frame, so the stream is one this build does not speak. Reading a version this build
+//! does not know as if it were its own would guess at a layout nobody promised.
 //! Within version 1 a field this build does not know is ignored, so a later field is added
 //! without a new version. A missing required field is a frame this build cannot read, and so is
 //! a body longer than the frame's cap, and so is a stream that ends before the body its header

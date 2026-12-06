@@ -29,17 +29,11 @@ use crate::identity::{
 };
 
 /// The protocol version every frame carries. The ALPN does not carry it: a change
-/// to the message set bumps this number only, so a peer that predates the change
-/// still completes the handshake and is then named in a refusal — "the beacon
-/// speaks 3, this client speaks 2" — instead of failing TLS with a generic
-/// transport error.
-///
-/// Version 2 added the tunnel: a pair that cannot meet directly asks the beacon to
-/// carry their already-encrypted bytes between them. Version 3 is the post-quantum
-/// wire: a signature is 2420 bytes, and a pushed introduction carries the sender's
-/// 1334-byte public key. Nothing has been deployed, so no earlier beacon has to be
-/// spoken to.
-pub const PROTOCOL_VERSION: u8 = 3;
+/// to the message set bumps this number only, so a peer that speaks another version
+/// still completes the handshake and is then named in a refusal naming both versions,
+/// instead of failing TLS with a generic transport error. Any other value is refused
+/// with [`BeaconError::VersionMismatch`].
+pub const PROTOCOL_VERSION: u8 = 1;
 
 /// The largest frame this protocol reads or writes, header included. A peer that
 /// announces more is refused before a byte of its body is buffered.

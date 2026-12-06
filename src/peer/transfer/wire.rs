@@ -10,16 +10,15 @@
 //!
 //! An offer is `mahbot-peer-transfer`: `0x01` the name, `0x02` the file's length in
 //! bytes and `0x03` its SHA-256 digest. All three are required. The frame is at most
-//! [`OFFER_CAP`], which is far below the message layer's body cap, so a peer that
-//! does not know transfers reads the offer whole as a message it cannot parse and
-//! answers "unreadable" — the older-peer path this crate keeps.
+//! [`OFFER_CAP`], which is far below the message layer's body cap, so a machine with no
+//! transfer layer reads the offer whole as a message it cannot parse and answers
+//! "unreadable".
 //!
 //! An answer is `mahbot-peer-transfer-answer`: `0x01` the status (one byte), `0x02`
 //! the receiver's offset (8, with `resume` and with `running`), `0x03` the delay in whole
 //! seconds (4, only with a limit that throttles) and `0x04` which limit (one byte, only with
 //! `limit`). A refusal carries no text: the class travels, and the receiver's words
-//! stay on the receiver. The set grows by appending, and no meaning moves once a build
-//! has shipped.
+//! stay on the receiver. The set grows by appending, and a value's meaning never changes.
 //!
 //! A `running` answer travels twice, and both times it says the same thing: a transfer under
 //! that name is running on the receiving machine, and this is how far it has got. It is the
@@ -52,8 +51,7 @@
 //! before the body its header states — a frame written short is a frame the sender
 //! finished. A status byte this build does not know is not a guess: it reaches the sender
 //! as "not understood", which is what the sender does with any answer it cannot read. The
-//! set is closed, so a class added after this build shipped is not a wire value this build
-//! can write.
+//! set is closed: a class this build does not know is not one it can write.
 
 use crate::peer::transfer::{Digest, TransferAnswer, TransferLimit, TransferName};
 use crate::peer::{Step, tlv};
@@ -78,7 +76,8 @@ pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-transfer-answer";
 // on a wire.
 const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
-/// The frame version this build writes.
+/// The frame version this build writes. A version of zero is not a frame; a higher version is read
+/// as this version's prefix.
 const VERSION: u8 = 1;
 
 /// How many bytes a frame's magic, version and body length take.
@@ -102,9 +101,8 @@ mod answer_tag {
     pub const WHICH: u8 = 0x04;
 }
 
-/// The status bytes this build writes, and the only ones it reads. The set is closed: a
-/// byte outside this list is not an answer, and status 10 is not one either — no build
-/// ever wrote it.
+/// The status bytes this build writes, and the only ones it reads. The set is closed: a byte
+/// outside this list is not an answer.
 mod status {
     pub const ALREADY_COMPLETE: u8 = 1;
     pub const RUNNING: u8 = 2;
@@ -115,10 +113,10 @@ mod status {
     pub const DIGEST_MISMATCH: u8 = 7;
     pub const STORE_FAILED: u8 = 8;
     pub const STOPPED: u8 = 9;
-    pub const RESUME: u8 = 11;
-    pub const COMPLETE: u8 = 12;
-    pub const MALFORMED: u8 = 13;
-    pub const TOO_LARGE: u8 = 14;
+    pub const RESUME: u8 = 10;
+    pub const COMPLETE: u8 = 11;
+    pub const MALFORMED: u8 = 12;
+    pub const TOO_LARGE: u8 = 13;
 }
 
 /// What one offer says, as a reader takes it.

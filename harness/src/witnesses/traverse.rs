@@ -601,8 +601,8 @@ fn dead_addresses(count: usize) -> Vec<SocketAddr> {
 }
 
 /// The bytes a coordination payload carries for `addresses`, built by hand so a case can send
-/// what the crate would never produce — too many candidates, a refused address, a payload an
-/// older build would not understand.
+/// what the crate would never produce — too many candidates, a refused address, a payload
+/// outside the closed set.
 fn coordination_payload(addresses: &[std::net::SocketAddr]) -> Vec<u8> {
     let mut bytes = b"mahbot-peers coordinate v1".to_vec();
     bytes.push(1);
@@ -1019,8 +1019,8 @@ pub(crate) fn a_candidate_from_the_network_is_filtered() -> Result<(), String> {
     })
 }
 
-/// The address list is newest first, bounded at `MAX_REMEMBERED_ADDRESSES`, and an older
-/// build's single-address update lands at its head.
+/// The address list is newest first and bounded at `MAX_REMEMBERED_ADDRESSES`, and a
+/// hand-edited record's list reads back as written.
 pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1053,21 +1053,20 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
         }
         if record.last_address() != Some(addresses[5]) {
             return Err(format!(
-                "the single address is {:?}, not the newest",
+                "the head of the list is {:?}, not the newest",
                 record.last_address()
             ));
         }
-        // An older build writes only the single-address field: its update is the newest one and
-        // the list a newer build wrote survives behind it.
+        // A hand-edited record: the name, one address in the list, and no moment for it.
         let older = SocketAddr::from(([10, 0, 0, 7], 41_000));
-        let mut body = vec![4];
-        body.extend_from_slice(&[10, 0, 0, 7]);
-        body.extend_from_slice(&41_000u16.to_be_bytes());
+        let mut list = vec![1];
+        list.extend_from_slice(&[4, 10, 0, 0, 7]);
+        list.extend_from_slice(&41_000u16.to_be_bytes());
         let mut bytes = b"mahbot-peer-record".to_vec();
-        bytes.push(2);
+        bytes.push(1);
         bytes.extend_from_slice(&super::support::field(0x01, peer.fingerprint().as_bytes()));
-        bytes.extend_from_slice(&super::support::field(0x03, &body));
-        bytes.extend_from_slice(&super::support::field(0x04, &[0]));
+        bytes.extend_from_slice(&super::support::field(0x03, &[0]));
+        bytes.extend_from_slice(&super::support::field(0x0b, &list));
         machine
             .storage()
             .write_record(&peer.fingerprint(), &bytes)
@@ -1079,8 +1078,14 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
             .ok_or("the record vanished")?;
         if record.addresses() != [older] {
             return Err(format!(
-                "a record with one single address reads as {:?}",
+                "a hand-edited record's list reads as {:?}",
                 record.addresses()
+            ));
+        }
+        if record.learned_at(older).is_some() {
+            return Err(format!(
+                "a hand-edited record's address carries a moment: {:?}",
+                record.learned_at(older)
             ));
         }
         store
@@ -1093,47 +1098,8 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
             .ok_or("the record vanished")?;
         if record.addresses() != [addresses[5], older] {
             return Err(format!(
-                "an older build's address did not compose with the list: {:?}",
+                "a proof did not compose with the hand-edited list: {:?}",
                 record.addresses()
-            ));
-        }
-        // A list and a single address that disagree: the single address is the older build's
-        // newest, so it goes in front and the list keeps its own order behind it.
-        let listed = [addresses[1], addresses[2]];
-        let mut body = vec![4];
-        body.extend_from_slice(&[10, 0, 0, 7]);
-        body.extend_from_slice(&41_000u16.to_be_bytes());
-        let mut list =
-            vec![u8::try_from(listed.len()).expect("a case names at most 255 addresses")];
-        for address in &listed {
-            let SocketAddr::V4(v4) = address else {
-                return Err("the case's list is not IPv4".to_owned());
-            };
-            list.push(4);
-            list.extend_from_slice(&v4.ip().octets());
-            list.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        let mut bytes = b"mahbot-peer-record".to_vec();
-        bytes.push(2);
-        bytes.extend_from_slice(&super::support::field(0x01, peer.fingerprint().as_bytes()));
-        bytes.extend_from_slice(&super::support::field(0x03, &body));
-        bytes.extend_from_slice(&super::support::field(0x04, &[0]));
-        bytes.extend_from_slice(&super::support::field(0x0c, &list));
-        machine
-            .storage()
-            .write_record(&peer.fingerprint(), &bytes)
-            .map_err(io_error)?;
-        let record = machine
-            .reopen_records()
-            .map_err(|error| error.to_string())?
-            .get(&peer.fingerprint())
-            .ok_or("the record vanished")?;
-        let expected = [older, listed[0], listed[1]];
-        if record.addresses() != expected {
-            return Err(format!(
-                "a single address that disagreed with the list read as {:?}, not {:?}",
-                record.addresses(),
-                expected
             ));
         }
         Ok(())
@@ -2006,8 +1972,8 @@ pub(crate) fn the_candidate_ceiling_is_enforced() -> Result<(), String> {
     })
 }
 
-/// A candidate list is not sent to a peer while a ceremony with that peer is running: an older
-/// build would end its ceremony on a payload outside its closed set.
+/// A candidate list is not sent to a peer while a ceremony with that peer is running: a
+/// ceremony has the peer's attention and a payload outside it has no place there.
 ///
 /// The observable is the peer's own dial set: the left declares a distinctive address, and the
 /// right — which punches at the same time — dials it only when the left's candidate list reached

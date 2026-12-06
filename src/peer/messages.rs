@@ -68,8 +68,8 @@
 //! cannot read ([`Answer::Unreadable`]). A take that arrives after the message has left the queue
 //! writes nothing either: its removal and its receipt are one write, so a message that is gone
 //! either has its receipt, had one that has since aged out or been shed to keep the file under its
-//! cap, or was dropped. Messages taken before this build kept receipts have none, so a missing
-//! receipt is not a claim that the message was not taken.
+//! cap, or was dropped. A missing receipt is therefore not a claim that the message was not
+//! taken.
 //!
 //! The receipts are the queue's and not the log's: a take adds no entry to the audit. They live
 //! in the queue file, so the root gains no new format. They are the peer's, not a pair's: after
@@ -1120,9 +1120,9 @@ impl Messages {
                 return Ok(());
             }
             // A frame that stalled after its first bytes is one this build cannot read
-            // whole: an older peer's transfer offer keeps its stream open for the file, and
-            // answering it `unreadable` is what tells that peer the offer was not understood.
-            // A stream that carried nothing has nobody to answer.
+            // whole: a transfer offer keeps its stream open for the file, and answering it
+            // `unreadable` is what tells the sender the offer was not understood. A stream that
+            // carried nothing has nobody to answer.
             Err(ReadFault::Stalled) if carried => {
                 reply(&*self.runtime, send, &Answer::Unreadable).await;
                 return Ok(());

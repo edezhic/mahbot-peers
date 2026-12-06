@@ -38,7 +38,7 @@ use super::{
 const AUDIT_MAGIC: &[u8] = b"mahbot-peer-audit";
 
 /// The log version this build writes.
-const AUDIT_VERSION: u8 = 2;
+const AUDIT_VERSION: u8 = 1;
 
 /// A refusal names the step that refused it and is not remembered: the same operation, under the
 /// same identifier, runs once the right is back.

@@ -7,8 +7,8 @@
 //! bidirectional stream per attempt. It does not inherit the message layer's body cap, does not
 //! consume its window, its queue, its taken identifiers or its retention, and a transfer frame is
 //! never counted as a message. The inbox tells the two apart by the frame's magic; a frame it does
-//! not recognise is still handed to the message layer, which is exactly what makes an older peer
-//! answer "unreadable" to an offer.
+//! not recognise is still handed to the message layer, which is exactly what makes a machine
+//! with no transfer layer answer "unreadable" to an offer.
 //!
 //! # Resume, and the difference between a lost connection and a stopped transfer
 //!
@@ -162,9 +162,9 @@ use crate::peer::window::Windows;
 ///
 /// The name is the product's and travels as given: the crate reads no meaning into it, and only
 /// [`Directory`] turns it into a path. It is bounded so a peer cannot grow this machine's memory
-/// with one field, and because the name rides in the audit entry and in an offer frame that an
-/// older peer must be able to read whole as a message body — the offer is far below the message
-/// layer's [`crate::peer::MAX_BODY_BYTES`].
+/// with one field, and because the name rides in the audit entry and in an offer frame that a
+/// machine with no transfer layer must be able to read whole as a message body — the offer is far
+/// below the message layer's [`crate::peer::MAX_BODY_BYTES`].
 pub const MAX_TRANSFER_NAME_BYTES: usize = crate::peer::access::MAX_LABEL_BYTES;
 
 /// The most bytes one transfer may carry, inclusive: one gibibyte.
@@ -787,8 +787,8 @@ impl std::error::Error for TransferFailure {}
 /// The closed set, and all of it is the receiver's word: the sending side's own stop is a
 /// stream reset with [`TRANSFER_STOP_CODE`], not a frame, because file bytes are unframed and a
 /// frame in the middle of them would be read as bytes. Every cause is its own variant, and a
-/// variant added after a build shipped reaches an older sender as "not understood" — the status
-/// byte is one that build cannot read, and there is no other word for it.
+/// variant a sender does not know reaches it as "not understood" — the status byte is one it
+/// cannot read, and there is no other word for it.
 ///
 /// A product never names one: what it sees is [`TransferFailure`], which is this set plus the
 /// causes of its own side.

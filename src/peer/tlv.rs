@@ -109,7 +109,7 @@ pub enum FramingFault {
     Magic,
     /// The bytes open with the magic and stop before their version byte.
     Truncated,
-    /// The version byte is zero, which no build writes.
+    /// The version byte is zero, which is not a version.
     Version { found: u8 },
     /// A known field has the wrong shape or length.
     Field { tag: u8, detail: String },
@@ -120,7 +120,9 @@ impl fmt::Display for FramingFault {
         match self {
             Self::Magic => f.write_str("it does not begin with the magic"),
             Self::Truncated => f.write_str("it stops before its version byte"),
-            Self::Version { found } => write!(f, "its version is {found}, which no build writes"),
+            Self::Version { found } => {
+                write!(f, "the version byte is {found}, which is not a version")
+            }
             Self::Field { tag, detail } => write!(f, "its field {tag:#04x} {detail}"),
         }
     }

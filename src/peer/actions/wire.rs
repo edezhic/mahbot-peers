@@ -20,8 +20,8 @@
 //! reader clamps it between [`MIN_THROTTLE_WAIT`] and [`ACTION_WINDOW`], the window the receiver
 //! counts the sender's actions in; a delay this machine writes is already inside both. A
 //! refusal carries no text: the step is the answer, and the receiver's words stay on the
-//! receiver. The set grows by appending, and no meaning moves once a build has shipped: a
-//! peer's answer must read as this build wrote it. A reader takes an answer whole or not at
+//! receiver. The set grows by appending, and a value's meaning never changes: a peer's answer
+//! must read as this build wrote it. A reader takes an answer whole or not at
 //! all, and reads up to a cap well above this frame.
 //!
 //! # What a version means

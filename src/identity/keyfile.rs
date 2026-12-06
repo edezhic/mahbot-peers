@@ -2,8 +2,7 @@
 //!
 //! # The contract
 //!
-//! Two things here are a compatibility contract with every installation that
-//! already exists, because a key is never rotated and there is no migration:
+//! Two things here are permanent, because a key is never rotated and is never replaced:
 //!
 //! - **The name**: the key file is `<root>/identity.key`, the one
 //!   [`file_in`] builds. Reaching the key takes
@@ -18,12 +17,10 @@
 //!   container holds key material and no cryptography: the expansion of a seed into a
 //!   key is the provider's. Its length is fixed, so a file with bytes after it is
 //!   refused too, and any version but this one is refused: the file is never rewritten,
-//!   so a newer build's container is not this build's to read.
+//!   so a container of another version is not this build's to read.
 //!
-//! A key file of the classical build this one replaces is a well-formed ed25519 PKCS#8
-//! structure, not a damaged file. It is refused as [`Malformed::Superseded`] — named as
-//! itself, because the step it asks for is the operator's: deleting the root is how a
-//! storage root becomes a new machine, and this build never re-keys one in place.
+//! A file of any other shape — an empty file, a foreign format, a container cut short or
+//! damaged — is refused, each as the fault it is, and nothing is written in its place.
 //!
 //! # What it guarantees
 //!
@@ -87,7 +84,7 @@ const FILE_NAME: &str = "identity.key";
 const MAGIC: &[u8] = b"mahbot-peer-identity";
 
 /// The container's version. Any other value is refused: the file is never rewritten, so a
-/// newer build's container is not this build's to read.
+/// container of another version is not this build's to read.
 const VERSION: u8 = 1;
 
 /// The key file's length: the magic, the version, the seed and the public key.
@@ -96,15 +93,6 @@ const KEY_FILE_BYTES: usize = MAGIC.len() + 1 + SEED_LEN + PUBLIC_KEY_LEN;
 /// The reader's cap: one byte past the container, so a file with bytes after it is refused
 /// instead of being read as a prefix.
 const MAX_BYTES: u64 = KEY_FILE_BYTES as u64 + 1;
-
-/// The AlgorithmIdentifier of an ed25519 PKCS#8 key: `SEQUENCE { OID 1.3.101.112 }`.
-const ED25519_ALGORITHM: [u8; 7] = [0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70];
-
-/// The two lengths the classical build wrote: the v1 form is the seed alone, the v2 form the
-/// seed and the public key beside it.
-const ED25519_V1_BYTES: usize = 48;
-/// See [`ED25519_V1_BYTES`].
-const ED25519_V2_BYTES: usize = 83;
 
 /// The key file's path inside `root`.
 ///
@@ -182,8 +170,8 @@ pub enum Malformed {
         bytes: usize,
     },
     /// The file is this crate's container under a version this build does not read. Named as a
-    /// version rather than as "not a key", because the file is one — of a build this one does
-    /// not follow — and the file is never rewritten, so the way forward is the operator's.
+    /// version rather than as "not a key", because the file is this container and the file is
+    /// never rewritten, so the way forward is the operator's.
     Unsupported {
         /// The version byte the file carries.
         version: u8,
@@ -201,17 +189,6 @@ pub enum Malformed {
     /// stored beside it. Either half could be the damaged one, so neither is believed: the
     /// machine is refused rather than becoming the one the other half names.
     Mismatched,
-    /// The file is a well-formed ed25519 PKCS#8 key: the identity format of the classical
-    /// build this one replaces.
-    ///
-    /// Named as itself rather than as "not a key", because the step it asks for is the
-    /// operator's and it is a different one: this build does not read the classical key and
-    /// never re-keys a root in place, so the way forward is deleting the root — the same
-    /// deliberate act that makes any new machine.
-    Superseded {
-        /// How many bytes were found.
-        bytes: usize,
-    },
 }
 
 impl fmt::Display for KeyFileError {
@@ -299,13 +276,6 @@ impl fmt::Display for KeyFileError {
                      than becoming a different machine",
                     path.display()
                 ),
-                Malformed::Superseded { bytes } => write!(
-                    f,
-                    "{} holds an ed25519 key of the classical build ({bytes} bytes); this build \
-                     does not read it and never replaces a key in place — deleting the storage \
-                     root is how this machine becomes a new one",
-                    path.display()
-                ),
             },
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
         }
@@ -375,10 +345,6 @@ fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
             path: path.to_owned(),
             reason: Malformed::Unsupported { version },
         }),
-        Decoded::Foreign if is_superseded(&bytes) => Err(KeyFileError::Malformed {
-            path: path.to_owned(),
-            reason: Malformed::Superseded { bytes: found },
-        }),
         Decoded::Foreign => Err(KeyFileError::Malformed {
             path: path.to_owned(),
             reason: Malformed::NotAKey { bytes: found },
@@ -440,22 +406,6 @@ fn decode(bytes: &[u8]) -> Decoded {
         Some(identity) => Decoded::Key(identity),
         None => Decoded::Mismatched,
     }
-}
-
-/// Whether these bytes are the classical build's key file: a PKCS#8 structure of one of its two
-/// lengths whose algorithm is ed25519.
-///
-/// Both forms that build wrote — the 48-byte v1 and the 83-byte v2 — are identified by their
-/// length, the `02 01` header of the PKCS#8 version field they both carry, and the ed25519
-/// algorithm identifier. The version value differs between the two forms, so it is the algorithm,
-/// not the value, that says what the file is. A file of any other length is not one of them,
-/// whatever its first bytes look like: naming it as the classical build's would ask an operator
-/// to delete a root for a file that build never wrote.
-fn is_superseded(bytes: &[u8]) -> bool {
-    matches!(bytes.len(), ED25519_V1_BYTES | ED25519_V2_BYTES)
-        && bytes.first() == Some(&0x30)
-        && bytes.get(2..4) == Some([0x02, 0x01].as_slice())
-        && bytes.get(5..12) == Some(ED25519_ALGORITHM.as_slice())
 }
 
 /// Mint a key and publish it under `root` unless another creator already did.

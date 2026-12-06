@@ -89,12 +89,12 @@
 //! [`PUNCH_REARM`].
 //!
 //! One rule governs sending a candidate list: it is never sent to a peer while a ceremony with
-//! that peer is running — the presence's `busy_with` — because an older build ends its ceremony on
-//! any payload outside its closed set. A list is worth one dial later; a person's comparison is
-//! not worth losing. A ceremony whose opening is still in flight is the one window this cannot
-//! see: `busy_with` answers for what this machine already knows, and a payload that arrives before
-//! the opening does can still end an older build's ceremony. The window is accepted and named in
-//! `crate::peer::presence`'s note.
+//! that peer is running — the presence's `busy_with` — because a ceremony is the peer's whole
+//! attention and a payload outside it has no place there. A list is worth one dial later; a
+//! person's comparison is not worth losing. A ceremony whose opening is still in flight is the
+//! one window this cannot see: `busy_with` answers for what this machine already knows, and a
+//! payload that arrives before the opening does can still disturb a ceremony. The window is
+//! accepted and named in `crate::peer::presence`'s note.
 //!
 //! # The outcome table
 //!
@@ -287,7 +287,7 @@
 //! loop: this crate has no blocking pool to hand it to, and that task is the one
 //! place a blocking read costs nothing else. A dial writes the address it completed at
 //! the same way, on the caller's own task; the rule for what may be written is one rule
-//! for both, and it is [`crate::peer::PeerRecord::last_address`]'s.
+//! for both, and it is [`crate::peer::PeerRecord::addresses`]'s.
 
 // The manager's reading surface — the vanish bound, what a connection carried, the keeper's
 // watch — is what the rig reaches through `internals`. A default build runs
@@ -387,7 +387,7 @@ pub const KEEPER_SETTLE: Duration = Duration::from_secs(10);
 /// an older one is dialled beside the beacon's answer instead, so an external address that no
 /// longer works cannot delay asking for ever. It is a preference and never an expiry: an old
 /// address is still dialled, because a beacon that is down must not take a pair with it, and an
-/// address whose age the record does not know — one an older build wrote — is treated as fresh.
+/// address whose age the record does not know is treated as fresh.
 pub const ADDRESS_FRESH: Duration = Duration::from_secs(300);
 
 /// How long a connection may go without a sign of life from the peer before this
@@ -1565,7 +1565,7 @@ impl Connections {
     /// The handle is a connection, not a promise: the pair's live one is [`Self::live`]. The
     /// address this call dialled is written to the record only when the handshake at it completed,
     /// because that is what makes it authenticated data; a hint that did not complete is never
-    /// written. See `PeerRecord::last_address`.
+    /// written. See `PeerRecord::addresses`.
     pub async fn connect_with(
         &self,
         endpoint: &Endpoint,
@@ -1845,11 +1845,10 @@ impl Connections {
                     .await;
             }
         };
-        // A ceremony with this peer is running here: an older build would end it on a payload
-        // outside its closed set, so nothing is sent, nothing is waited for, and the peer's own
-        // candidates — a stored list included — are not dialled. The rule is read first, so a
-        // dial that is stepping aside does not take the coordination lock for a list it will
-        // not use.
+        // A ceremony with this peer is running here: the ceremony has the peer's attention, so
+        // nothing is sent, nothing is waited for, and the peer's own candidates — a stored list
+        // included — are not dialled. The rule is read first, so a dial that is stepping aside
+        // does not take the coordination lock for a list it will not use.
         let may_send = self
             .presence
             .as_ref()
@@ -3358,7 +3357,7 @@ impl Connections {
 
     /// Remember the address a completed handshake proved.
     ///
-    /// The rule for what may be written is [`crate::peer::PeerRecord::last_address`]'s: the
+    /// The rule for what may be written is [`crate::peer::PeerRecord::addresses`]'s: the
     /// source address of an accepted connection, or the address a dial completed at. Both are
     /// authenticated data — the peer answered there with the key this machine trusts — and
     /// neither a hint nor a candidate nor the beacon's observation is, which is why nothing else
@@ -4248,9 +4247,8 @@ impl Remembered {
 /// fresh one is reported after it. What this split is for is which stage each address is dialled
 /// in, and that is what [`ADDRESS_FRESH`] decides.
 ///
-/// An address whose age the record does not know — one an older build wrote — is fresh: an
-/// unknown age is not a stale one, and treating it as stale would put an address that may well
-/// work behind the beacon.
+/// An address whose age the record does not know is fresh: an unknown age is not a stale one,
+/// and treating it as stale would put an address that may well work behind the beacon.
 fn aged(record: &PeerRecord, now: Timestamp) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
     record
         .addresses()

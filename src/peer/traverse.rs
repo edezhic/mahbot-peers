@@ -79,7 +79,7 @@ pub const PUNCH_REARM: Duration = Duration::from_secs(5);
 /// `m`, which no ceremony flight does.
 const MAGIC: &[u8] = b"mahbot-peers coordinate v1";
 
-/// The coordination format this build writes.
+/// The coordination format this build writes. Any other version is refused at its first byte.
 const VERSION: u8 = 1;
 
 /// The addresses one punch may dial, deduplicated and capped at [`MAX_CANDIDATES`].
@@ -178,8 +178,8 @@ pub(crate) enum Payload {
 /// Coordination is asked first, because a coordination payload is not a ceremony flight and the
 /// magic makes that structural: the two cannot be confused in either direction. A payload that
 /// is neither is [`Payload::Unknown`], and the caller drops it — an unrecognised payload must
-/// never be allowed to end a ceremony, which is what an older build would do with one it did not
-/// understand. A flight is parsed once, and the same parse answers whether it opens a ceremony.
+/// never be allowed to end a ceremony. A flight is parsed once, and the same parse answers
+/// whether it opens a ceremony.
 pub(crate) fn classify(payload: &[u8]) -> Payload {
     if let Some(candidates) = Candidates::decode(payload) {
         return Payload::Coordination(candidates);

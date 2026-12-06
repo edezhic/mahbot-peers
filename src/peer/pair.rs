@@ -104,9 +104,8 @@ pub(crate) const PAIR_RECORD_TRIES: u32 = 3;
 pub const PAIR_RECORD_PAUSE: Duration = Duration::from_millis(100);
 
 /// The domain separator of the transcript, so the six symbols cannot be confused
-/// with any other hash of the same keys. Version 2 hashes both full keys; version 1 hashed
-/// their names.
-const TRANSCRIPT_DOMAIN: &[u8] = b"mahbot-peers pairing transcript v2";
+/// with any other hash of the same keys. It hashes both full keys.
+const TRANSCRIPT_DOMAIN: &[u8] = b"mahbot-peers pairing transcript v1";
 
 /// The domain separator of a commitment.
 const COMMIT_DOMAIN: &[u8] = b"mahbot-peers pairing commitment v1";
@@ -120,7 +119,8 @@ const CONFIRM_DOMAIN: &[u8] = b"mahbot-peers pairing confirmation v1";
 /// The domain separator of the "already paired" answer.
 const PAIRED_DOMAIN: &[u8] = b"mahbot-peers pairing already-paired v1";
 
-/// The payload version every ceremony message carries.
+/// The payload version every ceremony message carries. Any other value is not a ceremony message
+/// this build reads.
 const PAYLOAD_VERSION: u8 = 1;
 
 /// The six symbols two people compare, in RFC 4648's alphabet.
@@ -277,9 +277,8 @@ impl Body {
 /// `opens` says whether it can start one.
 ///
 /// The one question an introduction payload that arrived from the network is asked before it is
-/// allowed near a ceremony. A payload that is not one of these must never reach a ceremony: an
-/// older build ends its ceremony on any payload outside the set, so a payload this build does not
-/// understand is dropped rather than delivered.
+/// allowed near a ceremony. A payload that is not one of these must never reach a ceremony, so a
+/// payload this build does not understand is dropped rather than delivered.
 pub(crate) fn ceremony_flight(payload: &[u8]) -> Option<bool> {
     match Message::parse(payload) {
         Ok(message) => Some(message.kind() == Kind::Commit),

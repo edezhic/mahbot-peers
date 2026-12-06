@@ -16,8 +16,8 @@
 //! big-endian, only with a throttle, read as clamped between
 //! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and
 //! [`MESSAGE_WINDOW`](crate::peer::MESSAGE_WINDOW)). A refusal carries no text: the class is
-//! the answer, and the receiver's words stay on the receiver. The set grows by appending, and no
-//! meaning moves once a build has shipped: a peer's answer must read as this build wrote it.
+//! the answer, and the receiver's words stay on the receiver. The set grows by appending, and a
+//! value's meaning never changes: a peer's answer must read as this build wrote it.
 //! A reader takes an answer whole or not at all, and reads up to a cap well above this
 //! frame, so a field appended to the answer must still fit that cap.
 //!

@@ -338,11 +338,11 @@ pub(crate) fn default_issues_write_to_me_and_nothing_else() -> Result<(), String
 
 /// "Put files on me" and "take files from me" are two capabilities, not one read two ways.
 ///
-/// The byte a record carries is five for file ingress, one no reader has used, and six and
-/// nine are no capability at all; the two names differ, because a reader that confused them
-/// would read a grant to land files as a grant to take them. The five are the whole list, and
-/// a right a newer build wrote for a byte this one does not know is kept on file and written
-/// back untouched, so the vocabulary can grow without losing what it does not yet read.
+/// The byte a record carries is five for file ingress and six and nine are no capability at
+/// all; the two names differ, because a reader that confused them would read a grant to land
+/// files as a grant to take them. The five are the whole list, and a right a newer build wrote
+/// for a byte this one does not know is kept on file and written back untouched, so the
+/// vocabulary can grow without losing what it does not yet read.
 pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
     block_on(async {
         if Capability::PUT_FILES.as_byte() != 5 {
@@ -1870,6 +1870,144 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
     })
 }
 
+/// The four untrusted reasons the authenticate step answers are kept apart in the log, and each
+/// reads back as itself.
+///
+/// Three are written by the live decision that refused — no record, a closed pair, a withdrawn
+/// trust. A row naming the fourth reads back as `Refusal::Unreadable` with no detail: the log
+/// records the act, not the record's words.
+pub(crate) fn the_authenticate_refusals_are_kept_apart() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let stranger = sim.machine().map_err(io_error)?;
+        let guest = label("guest")?;
+        let egor = person("egor")?;
+        let rights = main.rights()?;
+        let not_paired_at = NOW;
+        refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &question(&stranger, &guest, Capability::WORK),
+                &NoFloor,
+                not_paired_at,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        let closed_at = NOW.plus(Duration::from_secs(1));
+        for _ in 0..3 {
+            main.records()
+                .record_failure(&laptop.fingerprint())
+                .map_err(|error| error.to_string())?;
+        }
+        refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &question(&laptop, &guest, Capability::WORK),
+                &NoFloor,
+                closed_at,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        rights
+            .clear_attempt_lock(
+                &laptop.fingerprint(),
+                egor.clone(),
+                NOW.plus(Duration::from_secs(2)),
+            )
+            .map_err(|error| error.to_string())?;
+        rights
+            .withdraw_trust(
+                &laptop.fingerprint(),
+                egor,
+                NOW.plus(Duration::from_secs(3)),
+            )
+            .map_err(|error| error.to_string())?;
+        let withdrawn_at = NOW.plus(Duration::from_secs(4));
+        refused(
+            mahbot_peers::internals::peer::rights::decide(
+                &rights,
+                &question(&laptop, &guest, Capability::WORK),
+                &NoFloor,
+                withdrawn_at,
+            )
+            .map_err(|error| error.to_string())?,
+        )?;
+        let entries = acts(&rights)?;
+        holds(&entries, not_paired_at, "a not-paired refusal", |act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::NotPaired,
+                    ..
+                }
+            )
+        })?;
+        holds(&entries, closed_at, "a closed refusal", |act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Closed,
+                    ..
+                }
+            )
+        })?;
+        holds(&entries, withdrawn_at, "a withdrawn-trust refusal", |act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::TrustWithdrawn,
+                    ..
+                }
+            )
+        })?;
+        // A row the live decision cannot write: an unreadable record is answered to the peer and
+        // never recorded, so the code is exercised here as a hand-edited log would carry it.
+        let unreadable_at = NOW.plus(Duration::from_secs(5));
+        let name = guest.as_str().as_bytes();
+        let mut assistant = u16::try_from(name.len())
+            .map_err(|_| "the assistant's label is too long".to_owned())?
+            .to_be_bytes()
+            .to_vec();
+        assistant.extend_from_slice(name);
+        let mut act = vec![2u8]; // a refusal
+        for (tag, body) in [
+            (0x01u8, laptop.fingerprint().as_bytes().to_vec()),
+            (0x02, assistant),
+            (0x03, vec![Capability::WORK.as_byte()]),
+            (0x08, vec![1u8]), // the authenticate step
+            (0x09, vec![5u8]), // the unreadable reason
+        ] {
+            act.extend(field(tag, &body));
+        }
+        let mut entry = field(0x01, &unreadable_at.unix_seconds().to_be_bytes());
+        entry.extend(field(0x02, &act));
+        let mut file = main.storage().read_audit().map_err(io_error)?;
+        file.extend_from_slice(
+            &u32::try_from(entry.len())
+                .map_err(|_| "the entry is too long to frame".to_owned())?
+                .to_be_bytes(),
+        );
+        file.extend_from_slice(&entry);
+        main.storage().write_audit(&file).map_err(io_error)?;
+        let entries = acts(&rights)?;
+        holds(
+            &entries,
+            unreadable_at,
+            "an unreadable refusal with no detail",
+            |act| {
+                matches!(
+                    act,
+                    Act::Refused {
+                        refusal: Refusal::Unreadable { detail },
+                        ..
+                    } if detail.is_empty()
+                )
+            },
+        )
+    })
+}
+
 /// Write a right for capability `9` — a byte this build does not know — into `machine`'s
 /// record for `peer`, and answer the field's bytes.
 ///
@@ -1893,7 +2031,7 @@ fn craft_unknown_capability(
     body.extend_from_slice(&[0, 1, 0, 1]); // no term, the default issuer, no withdrawal
     body.extend_from_slice(&NOW.unix_seconds().to_be_bytes()); // the ending
 
-    let crafted = field(0x0a, &body);
+    let crafted = field(0x09, &body);
     let storage = machine.storage();
     let mut bytes = storage.read_record(peer).map_err(io_error)?;
     bytes.extend_from_slice(&crafted);

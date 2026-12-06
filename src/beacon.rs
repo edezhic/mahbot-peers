@@ -120,9 +120,9 @@ pub const MAX_CONCURRENT_STREAMS: u32 = 16;
 /// beside a tunnel that is using all of its window.
 pub const TUNNEL_STREAM_WINDOW: u64 = 1024 * 1024;
 
-/// The domain separator of an introduction's signature. Version 2 is this build's transcript:
-/// the sender's key, the addressee's name and the payload.
-const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v2";
+/// The domain separator of an introduction's signature: the sender's key, the addressee's name
+/// and the payload.
+const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v1";
 
 /// The domain separator of a tunnel request's signature: one machine's consent to
 /// have the beacon carry its bytes to and from one peer.

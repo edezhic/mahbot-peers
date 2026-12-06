@@ -59,7 +59,8 @@ const EXTENSION: &str = "actions";
 /// The bytes every memory opens with.
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
-/// The format this build writes. A higher version is read as this version's prefix.
+/// The format this build writes. A version of zero is not a memory; a higher version is read as
+/// this version's prefix.
 const VERSION: u8 = 1;
 
 /// A memory file's field tags. Unknown tags are preserved, not refused.
