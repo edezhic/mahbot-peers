@@ -24,7 +24,6 @@ use mahbot_peers::peer::{
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
 use crate::machine::Machine;
-use crate::messages::NOW;
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
 use crate::runner::{Runner, Supplies};
 use crate::sim::Sim;
@@ -607,7 +606,6 @@ impl Duo {
                 Capability::SEE_SCREEN,
                 Authority::Person(person()?),
                 term,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         Ok(())
@@ -621,7 +619,7 @@ impl Duo {
     pub fn withdraw_screen(&self, on: &Machine, to: &Machine) -> Result<(), String> {
         let pair = self.pair(on, to)?;
         on.rights()?
-            .withdraw(&pair, Capability::SEE_SCREEN, person()?, NOW)
+            .withdraw(&pair, Capability::SEE_SCREEN, person()?)
             .map_err(|error| error.to_string())?;
         Ok(())
     }

@@ -5,7 +5,7 @@
 //!
 //! A punch is one [`crate::peer::Connections::connect`] call that tries the addresses the peer
 //! says it can be reached at, while the peer tries this machine's, in the same round trip. What
-//! is here is the set, bounded by [`MAX_CANDIDATES`] and filtered before anything is dialled,
+//! is here is the set, bounded by `MAX_CANDIDATES` and filtered before anything is dialled,
 //! and the machinery that polls several dials at once: a punch needs both machines' packets in
 //! flight at the same time, and eight sequential dials of ten seconds each do not fit one dial's
 //! budget — so the set goes out at once, and a candidate dial is bounded by [`PUNCH_DIAL_BUDGET`]
@@ -59,7 +59,7 @@ const _: () = assert!(MAX_CANDIDATES <= u8::MAX as usize);
 /// that reaches its punch a little later — its own beacon leg and the session that leg opens —
 /// still lands inside the wait. A list that arrives after it is not lost: the presence stores it
 /// and the payload re-arms the next dial, so the two sides still meet, one dial later and paced
-/// by [`PUNCH_REARM`].
+/// by `PUNCH_REARM`.
 pub(crate) const PUNCH_WINDOW: Duration = Duration::from_secs(25);
 
 /// How long the candidate dials themselves may take. Shorter than a first dial: a
@@ -82,14 +82,14 @@ const MAGIC: &[u8] = b"mahbot-peers coordinate v1";
 /// The coordination format this build writes. Any other version is refused at its first byte.
 const VERSION: u8 = 1;
 
-/// The addresses one punch may dial, deduplicated and capped at [`MAX_CANDIDATES`].
+/// The addresses one punch may dial, deduplicated and capped at `MAX_CANDIDATES`.
 #[derive(Clone)]
 pub(crate) struct Candidates {
     addresses: Vec<SocketAddr>,
 }
 
 impl Candidates {
-    /// The set of `addresses`: the first [`MAX_CANDIDATES`] distinct ones, in the order given.
+    /// The set of `addresses`: the first `MAX_CANDIDATES` distinct ones, in the order given.
     ///
     /// Order is kept because it is the order a reader acts on — the beacon's observed address
     /// first, then the peer's own — and a repeat costs a dial that cannot answer differently
@@ -117,7 +117,7 @@ impl Candidates {
         let mut bytes = Vec::with_capacity(MAGIC.len() + 2 + self.addresses.len() * 27);
         bytes.extend_from_slice(MAGIC);
         bytes.push(VERSION);
-        // The count always has a byte: [`Self::new`] caps the set at [`MAX_CANDIDATES`].
+        // The count always has a byte: [`Self::new`] caps the set at `MAX_CANDIDATES`.
         bytes.push(
             u8::try_from(self.addresses.len())
                 .expect("a candidate set is capped at MAX_CANDIDATES, which fits a byte"),
@@ -132,7 +132,7 @@ impl Candidates {
     /// this version.
     ///
     /// Every way of not being one is `None`: another magic, another version, a count of zero or
-    /// past [`MAX_CANDIDATES`], an address that does not decode, and a byte after the last
+    /// past `MAX_CANDIDATES`, an address that does not decode, and a byte after the last
     /// address. A payload that is not a candidate list must never be read as one, so the answer
     /// is the whole payload's verdict and not a prefix of it.
     pub(crate) fn decode(payload: &[u8]) -> Option<Self> {
@@ -398,7 +398,7 @@ struct Pending<'a, T, E> {
 /// this side abandoned could leave the pair holding a connection this side does not know about,
 /// and the two machines would keep different ones. A dial that fails keeps its fault; the
 /// failures are in input order and the successes in the order they completed, and the caller
-/// builds the set with at most [`MAX_CANDIDATES`] entries.
+/// builds the set with at most `MAX_CANDIDATES` entries.
 pub(crate) async fn dial_all<T, E>(
     dials: Vec<(SocketAddr, Dial<'_, T, E>)>,
 ) -> (Vec<(SocketAddr, T)>, Vec<(SocketAddr, E)>) {

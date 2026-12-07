@@ -4,8 +4,8 @@
 //! accounts a backup needs — but the facts that decide it come from three different
 //! places: unix mode bits and ownership, a macOS extended access list, a Windows
 //! DACL. Each platform reader gathers facts and a pure rule answers, so the decision
-//! itself is compiled and witnessed on every host, and only the reading is bound to
-//! its platform.
+//! itself is compiled and witnessed on every host — every platform's rule in the rig's
+//! build, its own in a consumer's — and only the reading is bound to its platform.
 //!
 //! The same module owns the rule for a directory, and the storage root is one: no
 //! account but the owner may create, remove or rename anything inside it. A root
@@ -29,19 +29,19 @@
 //! the message names: a unix mode, a Windows ownership fact — an owner that is not
 //! this process's account, or no owner at all — the macOS extended entry and the
 //! inherited Windows list. Every other cause has a repair that exists and is not
-//! appended; the bullets below give one per cause — the link and the non-regular file
-//! share one, because the repair is the same — and each says what its repair depends
-//! on and why the rule does not append it. A bullet may still spell the repair out as a
-//! command: it is not one the rule can build from the path and, on Windows, `%USERNAME%`
-//! — it needs an argument the fact does not carry, such as the `*` form of the account a
-//! Windows message names, or the account the product is meant to run as, which is the
+//! appended; the bullets below give one per cause — the link, the non-regular file and
+//! the non-directory share one, because the repair is the same — and each says what its
+//! repair depends on and why the rule does not append it. A bullet may still spell the
+//! repair out as a command: it is not one the rule can build from the path and, on Windows,
+//! `%USERNAME%` — it needs an argument the fact does not carry, such as the `*` form of the
+//! account a Windows message names, or the account the product is meant to run as, which is the
 //! operator's choice rather than this process's; or the repair is two calls where one
 //! would not restore the state.
 //!
-//! The fact is what [`Insecurity`](crate::identity::access::Insecurity)'s `Display`
-//! prints, and the command is built from the same path, so this table is the exact
-//! text and not a paraphrase. `'<path>'` is a POSIX-quoted path and `"<path>"` a
-//! `cmd.exe` one.
+//! The fact is [`Insecurity`](crate::identity::access::Insecurity)'s text, worded in one place —
+//! the cause's `Display`. The table below names each cause and the command it appends, and
+//! `Insecurity`'s `fact()` is the exact wording. `'<path>'` is a POSIX-quoted path and `"<path>"`
+//! a `cmd.exe` one.
 //!
 //! An account is written as one token in every operator command. On Windows that
 //! token is quoted, because `icacls` takes the account as one argument and a name may
@@ -61,27 +61,28 @@
 //! `0644`, `nobody`, the account the product runs as and `Everyone` stand for the mode,
 //! the accounts and the entry a message finds. Each of those is the platform's own —
 //! `nobody` is 4294967294 on macOS and 65534 on Linux, a login's number is whatever that
-//! machine gave it — so the table prints the shape and the platform fills it in.
+//! machine gave it — so the message prints the shape and the platform fills it in.
 //!
-//! | Refusal | Platform | What it says | What it appends |
-//! | --- | --- | --- | --- |
-//! | `Mode`, file | unix | group or other permission bits are set (mode 0644) | `chmod 600 '<path>'` |
-//! | `Mode`, directory | unix | group or other permission bits let another account write in it (mode 0775) | `chmod 700 '<path>'` |
-//! | `Mode`, holder | unix | an account other than its owner may create, remove or rename what is inside it (mode 0777) | `chmod go-w '<path>'` |
-//! | `Owner` | unix | it belongs to account `<owner>`, not to account `<me>`, each with the login name and number the platform reports | nothing; the hand-back is in the bullets below |
-//! | `ForeignOwner` | Windows | it belongs to `Administrators`, which may rewrite the list | `icacls "<path>" /setowner "%USERNAME%"` |
-//! | `Unowned` | Windows | it has no owner at all, so no account can be named as owning it | `icacls "<path>" /setowner "%USERNAME%"` |
-//! | `Symlink` | unix, Windows | it is a symbolic link, which is never followed | nothing; the object is replaced, as the bullets below say |
-//! | `NotRegular` | unix, Windows | it is not a regular file | nothing; the object is replaced, as the bullets below say |
-//! | `AccessList`, macOS entry | macOS | extended access entries allow an account other than the owner | `chmod -N '<path>'` |
-//! | `AccessList`, macOS write | macOS | extended access entries let an account other than the owner write in the directory | `chmod -N '<path>'` |
-//! | `AccessList`, unreadable | unix, Windows | its access could not be read: `<the platform's error>` | nothing; the account that runs the product must be able to read it |
-//! | `AccessList`, inherited | Windows | its access list is inherited from the directory | `icacls "<path>" /inheritance:r /grant:r "%USERNAME%":F` |
-//! | `AccessList`, no list | Windows | it carries no access list at all, so every account is allowed | nothing; the bullets below give the two calls |
-//! | `AccessList`, fourth account | Windows | it allows `Everyone`, which is not the owner, SYSTEM or Administrators | nothing; the bullets below give the call |
-//! | `AccessList`, unattributable entry | Windows | it has an access entry this reader cannot attribute to an account, which may allow an account that is not the owner, SYSTEM or Administrators | nothing; the bullets below give the two calls |
+//! | `Cause` | Platform | What it appends |
+//! | --- | --- | --- |
+//! | `FileMode` | unix | `chmod 600 '<path>'` |
+//! | `DirectoryMode` | unix | `chmod 700 '<path>'` |
+//! | `DirectoryUnreadable` | unix | `chmod 700 '<path>'` |
+//! | `HolderMode` | unix | `chmod go-w '<path>'` |
+//! | `ForeignOwner` | unix | nothing; the hand-back is in the bullets below |
+//! | `ForeignWindowsOwner` | Windows | `icacls "<path>" /setowner "%USERNAME%"` |
+//! | `NoOwner` | Windows | `icacls "<path>" /setowner "%USERNAME%"` |
+//! | `Link` | unix, Windows | nothing; the object is replaced, as the bullets below say |
+//! | `NotRegularFile` | unix, Windows | nothing; the object is replaced, as the bullets below say |
+//! | `NotDirectory` | unix, Windows | nothing; the object is replaced, as the bullets below say |
+//! | `ExtendedEntry`, `ExtendedWrite` | macOS | `chmod -N '<path>'` |
+//! | `UnreadableAccess` | unix, Windows | nothing; the account that runs the product must be able to read it |
+//! | `InheritedList`, `InheritedWriteList` | Windows | `icacls "<path>" /inheritance:r /grant:r "%USERNAME%":F` |
+//! | `NoAccessList` | Windows | nothing; the bullets below give the two calls |
+//! | `NamedStranger`, `NamedStrangerWrite` | Windows | nothing; the bullets below give the call |
+//! | `UnattributableEntry`, `UnattributableWriteEntry` | Windows | nothing; the bullets below give the two calls |
 //!
-//! The four Windows access-list shapes and the two macOS ones each have their own fact.
+//! The four Windows access-list shapes and the macOS one each have their own wording.
 //! A directory's list is judged by
 //! [`dacl_writes_refusal`](crate::identity::access::dacl_writes_refusal) rather than by
 //! [`dacl_refusal`](crate::identity::access::dacl_refusal), and a macOS directory by
@@ -96,7 +97,7 @@
 //! The repairs the rule does not append are given once below, each with what it
 //! depends on:
 //!
-//! - `Owner`: `chown <account> '<path>'`, run by root, with the account the product
+//! - ownership: `chown <account> '<path>'`, run by root, with the account the product
 //!   runs as in place of `<account>`; `sudo chown "$(id -un)" '<path>'` does it when
 //!   you are already that account and are not root. It is not appended because the
 //!   fact names the account this process runs as, which may be root, and the account
@@ -115,20 +116,20 @@
 //!   resolve — its type is one this reader does not parse, or its SID can be neither
 //!   named nor spelled — so no command built from the path can take it away, and
 //!   `/reset` alone leaves the inherited list, which is refused as it stands.
-//! - link or non-regular file: the object at the path is removed, so the next create
-//!   mints a key file where a regular file belongs. It is not appended because what is
+//! - link, non-regular file or non-directory: the object at the path is removed, so the next
+//!   create mints a key file where a regular file belongs. It is not appended because what is
 //!   there is not the key, and deleting it is the operator's decision.
 //!
 //! A storage root is judged before anything is created in it, by `judge_root`, and
 //! refused with [`RootRefusal`]: `the storage root <path> is not private: `, or
 //! `the directory that holds the storage root <path> is not private: ` when the holder is
-//! the one at fault, then the fact, then the command the fact has, where it has one. The
-//! root is judged as a
-//! [`Object::Directory`](crate::identity::access::Object) and the directory that holds it as an
-//! [`Object::Holder`](crate::identity::access::Object), so
-//! the mode, holder and access-list rows of the table above are the ones its message
-//! can carry. A root that is a symbolic link is resolved first, because a product's
-//! root may legitimately be a link and the target is the directory a key file is
+//! the one at fault, then the fact, then the command the fact has, where it has one. A
+//! directory whose access list the platform would not read has no finding to word, so its
+//! message says `could not be judged:` in place of `is not private:`, and the fact names the
+//! read that failed. The root is judged as an [`Object::Directory`] and the directory that holds
+//! it as an [`Object::Holder`], so the mode, holder and access-list rows of the table above are
+//! the ones its message can carry. A root that is a symbolic link is resolved first, because a
+//! product's root may legitimately be a link and the target is the directory a key file is
 //! created in. A refusal about the directory that holds the root names that directory,
 //! because it is the one the command has to change; one about the root names the root as
 //! it was given.
@@ -136,21 +137,21 @@
 //! A root that gives a *new key file* an access the file's own mode cannot override is
 //! refused later, by the create itself, with the message of
 //! `KeyFileError::RootNotPrivate`: `the storage root <root> gives a new key file an
-//! access that is not private: `, then the same fact, then `; no key was written, and `
-//! and one of three tails: `the directory is what has to change`, `the account the new
-//! file belongs to is what has to change` when the ownership is the cause, or `the
-//! ownership of the new file is what has to change` when there is no owner. Only two
-//! causes have a command that message appends: a macOS entry and an inherited Windows
-//! list, each with the same call the file's message carries. The other causes name what
-//! has to change instead, because no single command built from the root restores the
-//! state the rule requires of the fact: a mode is repaired by `chmod 600`, which on a
-//! directory would strip the traverse bit — and the new key file's own mode is pinned
-//! before it is read back, so a mode that reached past the owner came from the
-//! filesystem under it, and what has to change is that. An owner is a fact about the
-//! account a new file belongs to rather than about the directory's list, so no command
+//! access that `, the fault the cause states — `is not private`, or `could not be judged`
+//! where the platform would not let the rule look — then the same fact, then `; no key was
+//! written`, and, when the rule has a finding to repair, `, and the directory or its owner
+//! is what has to change`. Only two causes have a command that message appends: a macOS
+//! entry and an inherited Windows list, each with the same call the file's message carries.
+//! The other causes name what has to change instead, because no single command built from
+//! the root restores the state the rule requires of the fact: a mode is repaired by
+//! `chmod 600`, which on a directory would strip the traverse bit — and the new key file's
+//! own mode is pinned before it is read back, so a mode that reached past the owner came
+//! from the filesystem under it, and what has to change is that. An owner is a fact about
+//! the account a new file belongs to rather than about the directory's list, so no command
 //! on the root changes it: what has to change is the account the product runs as, or the
 //! filesystem that assigns the owner. An absent or unattributable list is repaired by
-//! the two calls in the bullets above.
+//! the two calls in the bullets above. A rule that could not look has no finding, so its
+//! message names no repair at all.
 //!
 //! A unix refusal about another account names two: the owner and the one the process
 //! runs as, each as the platform spells it, and by number alone where it has no name
@@ -178,9 +179,10 @@
 //! [`acl_refusal`](crate::identity::access::acl_refusal),
 //! [`dacl_refusal`](crate::identity::access::dacl_refusal),
 //! [`dacl_writes_refusal`](crate::identity::access::dacl_writes_refusal) and the plain
-//! types they take — are public on purpose: the harness decides them as data on every
-//! host, so a rule bound to a platform nothing here runs is still witnessed where it
-//! can be. That exposure is part of this crate's surface, like `tls`'s refusal type.
+//! types they take — are crate-internal: the harness decides them as data on every host through
+//! the non-default `internals` feature, so a rule bound to a platform nothing here runs is still
+//! witnessed where it can be. What a host is shown is [`Insecurity`], [`Remedy`] and
+//! [`RootRefusal`].
 
 use std::fmt;
 use std::fs::File;
@@ -191,166 +193,370 @@ mod unix;
 #[cfg(windows)]
 mod windows;
 
-/// Why the key file is reachable by an account the rule does not allow.
+/// Why the key file, or a directory this crate owns, is reachable by an account the rule does not
+/// allow: the fact in words, and the repair where the rule can build one.
 ///
-/// The variants are per platform because the facts are: mode bits exist on unix,
-/// access lists on macOS and Windows. A variant that only one reader can produce says
-/// so in its own documentation; [`Self::Symlink`], [`Self::NotRegular`] and
-/// [`Self::AccessList`] are produced by more than one. `Display` prints the fact
-/// alone; the command that repairs it is built when the message is printed, because it
-/// needs the path, and [`crate::identity::KeyFileError`] prints the two
-/// together — the table in the module documentation is the exact wording of both.
+/// The representation is not a host's to match: what a host shows is the fact [`Self::fact`]
+/// returns, and what it offers is [`Remedy`]. `Display` prints the fact alone; the command that
+/// repairs it is built when the message is printed, because it needs the path, and
+/// [`crate::identity::KeyFileError`] and [`RootRefusal`] print the two together — the module
+/// documentation names the cause behind each and the command it appends.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Insecurity {
-    /// Group or other permission bits let another account change the object: any group or
-    /// other bit on a file, a group or other *write* bit on a directory, or a write bit on
-    /// the directory that holds a storage root without the sticky bit. Unix only: a Windows
-    /// file has no mode, and what makes it reachable there is reported as
-    /// [`Self::AccessList`] or [`Self::ForeignOwner`].
-    Mode {
-        /// The permission bits that were found, `0o777`-masked (the sticky bit is not part of
-        /// the fact).
-        mode: u32,
-        /// What was judged. A directory's rule also requires the owner's read and search
-        /// bits, and its repair is `chmod 700` rather than `chmod 600`, which would strip
-        /// the search bit; the directory that holds a storage root is repaired by removing
-        /// its group and other write bits, which is what `chmod go-w` does.
-        object: Object,
-    },
-    /// The file belongs to another account. Unix's spelling, reported with both
-    /// accounts: the owner and this process's, each as its login name and number
-    /// where the platform that prints the message has a name for it, and as the
-    /// number alone where it does not. Its fact is
-    /// `it belongs to account <owner>, not to account <me>`, with the platform's own
-    /// names and numbers in place of the two.
-    ///
-    /// This rule speaks when the process can still open the file — as root, or
-    /// through an access list — because otherwise the open itself is what refuses the
-    /// key. No command is appended: the rule accepts one owner, the account the process
-    /// runs as, so the repair is to hand the file back to the account the product is
-    /// meant to run as and start it there, which is a command for that account rather
-    /// than for a process the operator started as root.
-    ///
-    /// Windows reports the same fact as [`Self::ForeignOwner`], because the account
-    /// there is a name rather than a number. The directory that holds a storage root is
-    /// not judged by this fact: a holder owes only that no other account may write in it,
-    /// so who owns it does not matter.
-    Owner {
-        /// The account that owns the file.
-        owner: u32,
-        /// The account this process runs as.
-        me: u32,
-    },
-    /// The file belongs to another account. An owner may rewrite the access list of
-    /// what it owns, so that account can open the key whatever the list says. This
-    /// is Windows's spelling of the fact [`Self::Owner`] reports on unix, kept apart
-    /// because the name it carries is what `icacls /setowner` takes.
-    ///
-    /// The fact names that account, and the command is
-    /// `icacls "<path>" /setowner "%USERNAME%"`; `%USERNAME%` is the account the
-    /// product runs as, so the repair is run in a cmd.exe prompt of that account. The
-    /// directory that holds a storage root is not judged by this fact: a holder owes only
-    /// that no other account may write in it, so who owns it does not matter.
-    ForeignOwner {
-        /// The owning account, as the platform names it.
-        owner: String,
-    },
-    /// The file has no owner at all, so no account can be named as owning it — and
-    /// an object nobody owns is an object whose access list is the only thing keeping
-    /// it private. Windows only: its reader reports a null owner SID this way. The
-    /// repair is the one [`Self::ForeignOwner`] uses: make the account the product runs
-    /// as its owner. The list itself is judged on the next load, after the owner is
-    /// repaired, so a file that is also unprotected reports that then rather than
-    /// hiding it.
-    Unowned,
-    /// The path is a symbolic link. It is never followed: the link is somebody
-    /// else's choice of file, and its target's permissions are not this file's.
-    Symlink,
-    /// The path is not a regular file.
-    NotRegular,
-    /// The platform's own access list grants access past the owner: a macOS extended
-    /// allow entry, or a Windows DACL that is absent, inherited from the directory,
-    /// names an account outside the owner, `SYSTEM` and `Administrators`, or carries
-    /// an entry this reader cannot attribute to an account. A directory's list is judged
-    /// by what it lets another account write, so there only a write grant is refused. A
-    /// list the process cannot read at all is this shape too: nothing can be said about
-    /// who it lets in, so it is refused rather than accepted.
-    ///
-    /// The four Windows shapes and the two macOS ones have different facts and different
-    /// repairs, given in the module documentation; a list the process cannot read is a shape of
-    /// its own on both platforms. `detail` is the fact and `remedy` is the one command the rule
-    /// can emit for this cause, if any. The repair of every other shape is in the module
-    /// documentation's bullets, and none of them is restated here.
-    AccessList {
-        /// What the list says, in the platform's own terms, as a predicate about
-        /// the file or directory.
-        detail: String,
-        /// The command the rule can emit for this cause: only the macOS entry and an
-        /// inherited Windows list have one, the other shapes' repairs being in the
-        /// module documentation.
-        remedy: Option<Remedy>,
-    },
+pub struct Insecurity {
+    fact: String,
+    repair: Option<Repair>,
+    /// What the fact says about the object, which is what the message and the answer both read.
+    verdict: Verdict,
 }
 
-/// The one command that repairs an access-list refusal, on the platform that produced
-/// it.
+/// What a fact says about the object: the rule found another account able to reach it, or the
+/// platform refused to let the rule judge it at all.
 ///
-/// A command rather than a string because `icacls` takes the file first and `chmod`
-/// last: the path is supplied when the message is printed, so the command an operator
-/// reads names this file in the position its own tool requires.
+/// It is the cause's own distinction, stated once: every cause is a finding of the rule except an
+/// access list the platform would not read, which has none. [`Insecurity::fault`] words it and the
+/// answer follows: a finding is a person's to repair, and a rule that could not look is the
+/// moment's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Remedy {
-    /// `chmod -N '<path>'`: removes every extended access entry from a macOS file, the
-    /// entries that reach past its owner included.
-    ClearExtendedEntries,
-    /// `icacls "<path>" /inheritance:r /grant:r "%USERNAME%":F`: replaces a Windows
-    /// list with a protected one granting the process's account full control, because
-    /// removing inheritance alone can leave a list that grants that account nothing —
-    /// empty, when every entry was inherited.
-    ProtectWindowsList,
-    /// `chmod go-w '<path>'`: removes the group and other write bits from the directory
-    /// that holds a storage root. The root's own mode cannot repair it — the write bits
-    /// are on the directory above — so this is a command of its own rather than the
-    /// directory's `chmod 700`, which would also take away the holder's search bit and
-    /// with it every account's way into the root.
-    RemoveOthersWrite,
+enum Verdict {
+    /// The rule's finding: another account can reach the object.
+    Reachable,
+    /// The platform would not read the access list, so the rule has no finding.
+    Unjudged,
+}
+
+impl Insecurity {
+    /// The fact a cause states, with the repair the rule can build for it.
+    pub(crate) fn of(cause: &Cause) -> Self {
+        Self {
+            fact: cause.to_string(),
+            repair: cause.repair(),
+            verdict: cause.verdict(),
+        }
+    }
+
+    /// The fact, in the platform's own words.
+    #[must_use]
+    pub fn fact(&self) -> &str {
+        &self.fact
+    }
+
+    /// Whether a person's act can change this: a fact the rule found is the person's to repair,
+    /// and a rule the platform would not let look is the moment's.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        matches!(self.verdict, Verdict::Reachable)
+    }
+
+    /// What the fact says about the object, in the words every message about it uses: the rule
+    /// found another account able to reach it, or the platform would not let the rule look.
+    pub(crate) const fn fault(&self) -> &'static str {
+        match self.verdict {
+            Verdict::Reachable => "is not private",
+            Verdict::Unjudged => "could not be judged",
+        }
+    }
+
+    /// What has to change, when the rule has a finding to repair: a root that gives a new key file
+    /// an access that is not private names the directory or its owner, because no command built
+    /// from the root restores what the file needs.
+    ///
+    /// A rule the platform would not let look has no finding, so it names nothing: nothing has to
+    /// change where nothing was found, and a repair sentence would send an operator after a fault
+    /// that is the moment's.
+    pub(crate) const fn change(&self) -> Option<&'static str> {
+        match self.verdict {
+            Verdict::Reachable => Some("the directory or its owner is what has to change"),
+            Verdict::Unjudged => None,
+        }
+    }
+
+    /// The repair kind, for the one caller that decides whether a root's message may name a
+    /// command: only an access-list cause has one built from the root.
+    pub(crate) const fn repair(&self) -> Option<Repair> {
+        self.repair
+    }
+
+    /// The command that fixes this refusal, where one exists, for the file or directory at
+    /// `path`.
+    ///
+    /// The quoting is the shell of the platform that produced the refusal, decided by the cause
+    /// rather than by the host: `chmod` takes a POSIX argument and `icacls` a `cmd.exe` one on
+    /// every host. The unix ownership cause has no command appended — the module documentation
+    /// gives the form for the account the product runs as; on Windows the owner is a name, so
+    /// `icacls /setowner` is the command.
+    ///
+    /// A host reading an [`Insecurity`] out of a refusal such as
+    /// [`KeyFileError::Insecure`](crate::identity::KeyFileError) has the path that refusal carries
+    /// and passes it here; where the rule builds no command the answer is `None`.
+    #[must_use]
+    pub fn remedy(&self, path: &Path) -> Option<Remedy> {
+        self.repair.map(|repair| repair.command(path))
+    }
+}
+
+/// The fact alone. [`crate::identity::KeyFileError`] prints the path and, when the cause has one,
+/// the command: a command without the path it applies to is not a command an operator can run.
+impl fmt::Display for Insecurity {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.fact)
+    }
+}
+
+/// Why an object is reachable by an account the rule does not allow, as the data a fact needs: the
+/// one place each fact is worded.
+///
+/// A reader supplies only what it found — a mode, an account number, an error — and this type
+/// words the fact and names the repair, so two sites cannot say the same thing differently. It is
+/// crate-internal: no host can name or match a cause, and the fact [`Insecurity`] renders is what a
+/// host is shown. The workspace's rig reaches the causes it decides as data through `internals`,
+/// which builds the [`Insecurity`] a cause is answered with rather than carrying the type out.
+///
+/// A variant that only one platform's reader constructs is gated with that platform, so a
+/// consumer build compiles its own platform's causes and the `internals` build compiles them all.
+pub(crate) enum Cause {
+    /// A unix mode whose group or other permission bits are set on a file.
+    #[cfg(any(unix, feature = "internals"))]
+    FileMode { bits: u32 },
+    /// A unix mode that lets another account write in a directory this crate keeps records in.
+    #[cfg(any(unix, feature = "internals"))]
+    DirectoryMode { bits: u32 },
+    /// A unix mode that leaves a directory's owner unable to read and search it.
+    #[cfg(any(unix, feature = "internals"))]
+    DirectoryUnreadable { bits: u32 },
+    /// A unix mode that lets another account write in the directory that holds a storage root.
+    #[cfg(any(unix, feature = "internals"))]
+    HolderMode { bits: u32 },
+    /// An object that belongs to another account, by number: the fact names both accounts.
+    #[cfg(any(unix, feature = "internals"))]
+    ForeignOwner { owner: u32, me: u32 },
+    /// A symbolic link, which the rule never follows.
+    Link,
+    /// A key file's slot that holds something that is not a regular file.
+    NotRegularFile,
+    /// A directory's slot that holds something that is not a directory.
+    NotDirectory,
+    /// An access list the platform refused to read.
+    UnreadableAccess { error: std::io::Error },
+    /// A macOS extended access list that allows an account other than the owner.
+    #[cfg(any(target_os = "macos", feature = "internals"))]
+    ExtendedEntry,
+    /// A macOS extended access list that lets an account other than the owner write in a
+    /// directory.
+    #[cfg(any(target_os = "macos", feature = "internals"))]
+    ExtendedWrite,
+    /// A Windows object no account owns.
+    #[cfg(any(windows, feature = "internals"))]
+    NoOwner,
+    /// A Windows object owned by an account that may rewrite the list, as the platform names it.
+    #[cfg(any(windows, feature = "internals"))]
+    ForeignWindowsOwner { owner: String },
+    /// A Windows object that carries no access list at all.
+    #[cfg(any(windows, feature = "internals"))]
+    NoAccessList,
+    /// A Windows access list still inherited from the directory.
+    #[cfg(any(windows, feature = "internals"))]
+    InheritedList,
+    /// A Windows access list still inherited from the directory that lets another account write
+    /// in it.
+    #[cfg(any(windows, feature = "internals"))]
+    InheritedWriteList,
+    /// A Windows allow entry for an account that is not the owner, `SYSTEM` or `Administrators`.
+    #[cfg(any(windows, feature = "internals"))]
+    NamedStranger { name: String },
+    /// A Windows allow entry for such an account that carries write access.
+    #[cfg(any(windows, feature = "internals"))]
+    NamedStrangerWrite { name: String },
+    /// A Windows allow entry this reader cannot attribute to an account.
+    #[cfg(any(windows, feature = "internals"))]
+    UnattributableEntry,
+    /// A Windows allow entry this reader cannot attribute to an account, carrying write access.
+    #[cfg(any(windows, feature = "internals"))]
+    UnattributableWriteEntry,
+}
+
+impl fmt::Display for Cause {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            #[cfg(any(unix, feature = "internals"))]
+            Self::FileMode { bits } => {
+                write!(
+                    f,
+                    "group or other permission bits are set (mode {bits:04o})"
+                )
+            }
+            #[cfg(any(unix, feature = "internals"))]
+            Self::DirectoryMode { bits } => write!(
+                f,
+                "group or other permission bits let another account write in it (mode {bits:04o})"
+            ),
+            #[cfg(any(unix, feature = "internals"))]
+            Self::DirectoryUnreadable { bits } => {
+                write!(f, "its owner cannot read and search it (mode {bits:04o})")
+            }
+            #[cfg(any(unix, feature = "internals"))]
+            Self::HolderMode { bits } => write!(
+                f,
+                "an account other than its owner may create, remove or rename what is inside it \
+                 (mode {bits:04o})"
+            ),
+            #[cfg(any(unix, feature = "internals"))]
+            Self::ForeignOwner { owner, me } => write!(
+                f,
+                "it belongs to account {}, not to account {}",
+                account(*owner),
+                account(*me)
+            ),
+            Self::Link => f.write_str("it is a symbolic link, which is never followed"),
+            Self::NotRegularFile => f.write_str("it is not a regular file"),
+            Self::NotDirectory => f.write_str("it is not a directory"),
+            Self::UnreadableAccess { error } => write!(f, "its access could not be read: {error}"),
+            #[cfg(any(target_os = "macos", feature = "internals"))]
+            Self::ExtendedEntry => {
+                f.write_str("extended access entries allow an account other than the owner")
+            }
+            #[cfg(any(target_os = "macos", feature = "internals"))]
+            Self::ExtendedWrite => f.write_str(
+                "extended access entries let an account other than the owner write in the \
+                 directory",
+            ),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::NoOwner => {
+                f.write_str("it has no owner at all, so no account can be named as owning it")
+            }
+            #[cfg(any(windows, feature = "internals"))]
+            Self::ForeignWindowsOwner { owner } => {
+                write!(f, "it belongs to `{owner}`, which may rewrite the list")
+            }
+            #[cfg(any(windows, feature = "internals"))]
+            Self::NoAccessList => {
+                f.write_str("it carries no access list at all, so every account is allowed")
+            }
+            #[cfg(any(windows, feature = "internals"))]
+            Self::InheritedList => f.write_str("its access list is inherited from the directory"),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::InheritedWriteList => f.write_str(
+                "its access list is inherited from the directory and lets an account other than \
+                 the owner, SYSTEM or Administrators write in it",
+            ),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::NamedStranger { name } => write!(
+                f,
+                "it allows `{name}`, which is not the owner, SYSTEM or Administrators"
+            ),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::NamedStrangerWrite { name } => write!(
+                f,
+                "it allows `{name}`, which is not the owner, SYSTEM or Administrators, to write \
+                 in it"
+            ),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::UnattributableEntry => f.write_str(
+                "it has an access entry this reader cannot attribute to an account, which may \
+                 allow an account that is not the owner, SYSTEM or Administrators",
+            ),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::UnattributableWriteEntry => f.write_str(
+                "it has an access entry this reader cannot attribute to an account, which may let \
+                 an account that is not the owner, SYSTEM or Administrators write in it",
+            ),
+        }
+    }
+}
+
+impl Cause {
+    /// What the cause says about the object: every cause is a finding of the rule except an
+    /// access list the platform refused to read.
+    fn verdict(&self) -> Verdict {
+        match self {
+            Self::UnreadableAccess { .. } => Verdict::Unjudged,
+            _ => Verdict::Reachable,
+        }
+    }
+
+    /// The repair the rule can build for this cause, where it can build one.
+    ///
+    /// A cause with no repair — a link, an object that is not what the slot wants, a list that
+    /// names an account no command can be built for — falls through to `None`.
+    fn repair(&self) -> Option<Repair> {
+        match self {
+            #[cfg(any(unix, feature = "internals"))]
+            Self::FileMode { .. } => Some(Repair::FileMode),
+            #[cfg(any(unix, feature = "internals"))]
+            Self::DirectoryMode { .. } | Self::DirectoryUnreadable { .. } => {
+                Some(Repair::DirectoryMode)
+            }
+            #[cfg(any(unix, feature = "internals"))]
+            Self::HolderMode { .. } => Some(Repair::RemoveOthersWrite),
+            #[cfg(any(target_os = "macos", feature = "internals"))]
+            Self::ExtendedEntry | Self::ExtendedWrite => Some(Repair::ClearExtendedEntries),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::NoOwner | Self::ForeignWindowsOwner { .. } => Some(Repair::SetOwner),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::InheritedList | Self::InheritedWriteList => Some(Repair::ProtectWindowsList),
+            _ => None,
+        }
+    }
+}
+
+/// The one command that repairs an access refusal, with the path it applies to already in it: the
+/// value a host displays.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Remedy {
+    command: String,
 }
 
 impl Remedy {
-    /// The shell this command is written for: the one its own tool parses, not the
-    /// one the host printing the message has.
-    const fn shell(self) -> Shell {
-        match self {
-            Self::ClearExtendedEntries | Self::RemoveOthersWrite => Shell::Posix,
-            Self::ProtectWindowsList => Shell::Cmd,
-        }
+    /// The command, exactly as the operator runs it.
+    #[must_use]
+    pub fn command(&self) -> &str {
+        &self.command
     }
+}
 
-    /// The command, with `path` in the position the tool takes it.
-    fn command(self, path: &Path) -> String {
-        let path = self.shell().quote(path);
-        match self {
-            Self::ClearExtendedEntries => format!("chmod -N {path}"),
-            Self::ProtectWindowsList => {
-                format!(r#"icacls {path} /inheritance:r /grant:r "%USERNAME%":F"#)
-            }
-            Self::RemoveOthersWrite => format!("chmod go-w {path}"),
-        }
+impl fmt::Display for Remedy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.command)
     }
+}
+
+/// The repair kind an [`Insecurity`] was made with: crate-internal, because the command is what a
+/// host acts on and the kind is this module's business.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Repair {
+    /// `chmod 600`: a file's group and other bits.
+    #[cfg(any(unix, feature = "internals"))]
+    FileMode,
+    /// `chmod 700`: a directory's group and other bits, keeping the search bit.
+    #[cfg(any(unix, feature = "internals"))]
+    DirectoryMode,
+    /// `chmod go-w`: the group and other write bits of the directory that holds a root.
+    #[cfg(any(unix, feature = "internals"))]
+    RemoveOthersWrite,
+    /// `chmod -N`: every extended access entry of a macOS file.
+    #[cfg(any(target_os = "macos", feature = "internals"))]
+    ClearExtendedEntries,
+    /// `icacls /inheritance:r /grant:r`: a protected Windows list for this account.
+    #[cfg(any(windows, feature = "internals"))]
+    ProtectWindowsList,
+    /// `icacls /setowner`: hand a Windows file back to this account.
+    #[cfg(any(windows, feature = "internals"))]
+    SetOwner,
 }
 
 /// The shell a refusal's command is written for.
 ///
-/// A Windows refusal is decided as data on every host (the rule is compiled and
-/// witnessed everywhere), so the quoting follows the platform that produced the
-/// refusal rather than the one that prints it: otherwise `icacls` would be handed a
-/// single-quoted path on a unix host, which is not the command Windows prints.
+/// A Windows refusal is decided as data on every host (the rule is compiled and witnessed
+/// everywhere), so the quoting follows the platform that produced the refusal rather than the one
+/// that prints it: otherwise `icacls` would be handed a single-quoted path on a unix host, which
+/// is not the command Windows prints.
 #[derive(Clone, Copy)]
 enum Shell {
     /// A POSIX shell: single quotes, with an embedded quote written `'\''`.
+    #[cfg(any(unix, feature = "internals"))]
     Posix,
-    /// `cmd.exe`: double quotes, which is what `icacls` expects around a path with
-    /// spaces. A Windows path cannot contain a double quote.
+    /// `cmd.exe`: double quotes, which is what `icacls` expects around a path with spaces. A
+    /// Windows path cannot contain a double quote.
+    #[cfg(any(windows, feature = "internals"))]
     Cmd,
 }
 
@@ -358,90 +564,43 @@ impl Shell {
     fn quote(self, path: &Path) -> String {
         let text = path.display().to_string();
         match self {
+            #[cfg(any(unix, feature = "internals"))]
             Self::Posix => format!("'{}'", text.replace('\'', r"'\''")),
+            #[cfg(any(windows, feature = "internals"))]
             Self::Cmd => format!("\"{text}\""),
         }
     }
 }
 
-impl Insecurity {
-    /// Write the fact alone, without the remedy.
-    ///
-    /// A refusal about a storage root uses this: the object that has to change is the directory
-    /// rather than the key file, and the directory is named in front of the fact. The message
-    /// appends the command from [`Self::remedy`] where the fact has one, as a file's does.
-    pub(crate) fn write_fact(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Mode { mode, object } => match object {
-                Object::File => {
-                    write!(
-                        f,
-                        "group or other permission bits are set (mode {mode:04o})"
-                    )
-                }
-                Object::Directory => write!(
-                    f,
-                    "group or other permission bits let another account write in it \
-                     (mode {mode:04o})"
-                ),
-                Object::Holder => write!(
-                    f,
-                    "an account other than its owner may create, remove or rename what is \
-                     inside it (mode {mode:04o})"
-                ),
-            },
-            Self::Owner { owner, me } => {
-                write!(
-                    f,
-                    "it belongs to account {}, not to account {}",
-                    account(*owner),
-                    account(*me)
+impl Repair {
+    fn command(self, path: &Path) -> Remedy {
+        #[cfg(any(unix, feature = "internals"))]
+        let posix = Shell::Posix.quote(path);
+        let command = match self {
+            #[cfg(any(unix, feature = "internals"))]
+            Self::FileMode => format!("chmod 600 {posix}"),
+            #[cfg(any(unix, feature = "internals"))]
+            Self::DirectoryMode => format!("chmod 700 {posix}"),
+            #[cfg(any(unix, feature = "internals"))]
+            Self::RemoveOthersWrite => format!("chmod go-w {posix}"),
+            #[cfg(any(target_os = "macos", feature = "internals"))]
+            Self::ClearExtendedEntries => format!("chmod -N {posix}"),
+            #[cfg(any(windows, feature = "internals"))]
+            Self::ProtectWindowsList => {
+                format!(
+                    r#"icacls {} /inheritance:r /grant:r "%USERNAME%":F"#,
+                    Shell::Cmd.quote(path)
                 )
             }
-            Self::ForeignOwner { owner } => {
-                write!(f, "it belongs to `{owner}`, which may rewrite the list")
+            #[cfg(any(windows, feature = "internals"))]
+            Self::SetOwner => {
+                format!(
+                    r#"icacls {} /setowner "%USERNAME%""#,
+                    Shell::Cmd.quote(path)
+                )
             }
-            Self::Unowned => {
-                f.write_str("it has no owner at all, so no account can be named as owning it")
-            }
-            Self::Symlink => f.write_str("it is a symbolic link, which is never followed"),
-            Self::NotRegular => f.write_str("it is not a regular file"),
-            Self::AccessList { detail, .. } => f.write_str(detail),
-        }
-    }
-
-    /// The command that fixes this refusal, where one does, for the file or directory
-    /// at `path`.
-    ///
-    /// The quoting is the shell of the platform that produced the refusal, decided by
-    /// the cause rather than by the host: `chmod` takes a POSIX argument and `icacls`
-    /// a `cmd.exe` one on every host. The unix ownership cause has no command
-    /// appended — the module documentation gives the form for the account the product
-    /// runs as; on Windows the owner is a name, so `icacls /setowner` is the command.
-    pub(crate) fn remedy(&self, path: &Path) -> Option<String> {
-        match self {
-            Self::Mode {
-                object: Object::File,
-                ..
-            } => Some(format!("chmod 600 {}", Shell::Posix.quote(path))),
-            Self::Mode {
-                object: Object::Directory,
-                ..
-            } => Some(format!("chmod 700 {}", Shell::Posix.quote(path))),
-            Self::Mode {
-                object: Object::Holder,
-                ..
-            } => Some(Remedy::RemoveOthersWrite.command(path)),
-            Self::ForeignOwner { .. } | Self::Unowned => Some(format!(
-                r#"icacls {} /setowner "%USERNAME%""#,
-                Shell::Cmd.quote(path)
-            )),
-            Self::AccessList {
-                remedy: Some(remedy),
-                ..
-            } => Some(remedy.command(path)),
-            Self::Owner { .. } | Self::Symlink | Self::NotRegular | Self::AccessList { .. } => None,
-        }
+        };
+        Remedy { command }
     }
 }
 
@@ -450,6 +609,7 @@ impl Insecurity {
 ///
 /// Names are read here rather than in the rule because the rule is decided as data
 /// on every host, and a host that is not unix has no account directory to read.
+#[cfg(any(unix, feature = "internals"))]
 fn account(uid: u32) -> String {
     #[cfg(unix)]
     {
@@ -458,15 +618,6 @@ fn account(uid: u32) -> String {
         }
     }
     format!("`{uid}`")
-}
-
-/// The fact alone. [`crate::identity::KeyFileError`] prints the path and,
-/// when the cause has one, the command: a command without the path it applies to is
-/// not a command an operator can run.
-impl fmt::Display for Insecurity {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.write_fact(f)
-    }
 }
 
 /// What opening the key file found.
@@ -551,36 +702,71 @@ fn check_following(path: &Path, object: Object) -> std::io::Result<Option<Insecu
 
 /// The storage root — or the directory that holds it — is one an account other than the owner
 /// can write in, or, for the root itself, one that does not belong to the account the machine
-/// runs as.
+/// runs as — or the platform refused to let the rule read the access list at all.
 ///
 /// `path` is the directory the fact is about — the storage root as it was given, or the
-/// directory that holds it — and `object` says which of the two it is, so the message points at
-/// the right one. The message names the path, so the command the fact has is one an operator can
-/// run as printed.
+/// directory that holds it — and the message says which of the two it is. The message names the
+/// path, so the command the fact has is one an operator can run as printed, and it says whether
+/// the rule found the directory reachable or could not judge it: only the first is a privacy
+/// fault.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RootRefusal {
+    path: PathBuf,
+    holder: bool,
+    reason: Insecurity,
+}
+
+impl RootRefusal {
     /// The directory the refusal is about.
-    pub path: PathBuf,
-    /// Which directory it is: the storage root ([`Object::Directory`]) or the directory that
-    /// holds it ([`Object::Holder`]).
-    pub object: Object,
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     /// What is wrong with it.
-    pub reason: Insecurity,
+    #[must_use]
+    pub fn reason(&self) -> &Insecurity {
+        &self.reason
+    }
+
+    /// The command that repairs it, where one exists.
+    #[must_use]
+    pub fn remedy(&self) -> Option<Remedy> {
+        self.reason.remedy(&self.path)
+    }
+
+    /// Whether a person's act can change it: a person repairs the root's access, unless the
+    /// platform refused to read the access list at all — a rule that could not look is the
+    /// moment's.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        self.reason.person_can_help()
+    }
+
+    pub(crate) fn new(path: PathBuf, holder: bool, reason: Insecurity) -> Self {
+        Self {
+            path,
+            holder,
+            reason,
+        }
+    }
 }
 
 impl fmt::Display for RootRefusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let what = match self.object {
-            Object::Holder => "the directory that holds the storage root",
-            _ => "the storage root",
+        let what = if self.holder {
+            "the directory that holds the storage root"
+        } else {
+            "the storage root"
         };
         write!(
             f,
-            "{what} {} is not private: {}",
+            "{what} {} {}: {}",
             self.path.display(),
+            self.reason.fault(),
             self.reason
         )?;
-        match self.reason.remedy(&self.path) {
+        match self.remedy() {
             Some(command) => write!(f, "; {command}"),
             None => Ok(()),
         }
@@ -626,20 +812,12 @@ pub(crate) fn judge_root(root: &Path) -> Result<(), RootRefusal> {
         return Ok(());
     }
     if let Some(reason) = judged(&target, Object::Directory) {
-        return Err(RootRefusal {
-            path: root.to_owned(),
-            object: Object::Directory,
-            reason,
-        });
+        return Err(RootRefusal::new(root.to_owned(), false, reason));
     }
     if let Some(holder) = target.parent()
         && let Some(reason) = judged(holder, Object::Holder)
     {
-        return Err(RootRefusal {
-            path: holder.to_owned(),
-            object: Object::Holder,
-            reason,
-        });
+        return Err(RootRefusal::new(holder.to_owned(), true, reason));
     }
     Ok(())
 }
@@ -652,10 +830,7 @@ pub(crate) fn judge_root(root: &Path) -> Result<(), RootRefusal> {
 fn judged(path: &Path, object: Object) -> Option<Insecurity> {
     match check_following(path, object) {
         Ok(reason) => reason,
-        Err(error) => Some(Insecurity::AccessList {
-            detail: format!("its access could not be read: {error}"),
-            remedy: None,
-        }),
+        Err(error) => Some(Insecurity::of(&Cause::UnreadableAccess { error })),
     }
 }
 
@@ -706,7 +881,9 @@ pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
 /// What the rule is judging.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Object {
-    /// A file: owner read and write, nothing for group or other.
+    /// A file: owner read and write, nothing for group or other. Only the unix reader judges
+    /// one, so a consumer build that is not unix has no file rule to name.
+    #[cfg(any(unix, feature = "internals"))]
     File,
     /// A directory this crate keeps records in, or a storage root: no group or other write
     /// bit, and the owner's read and search bits. The search bit is required as well as the
@@ -737,7 +914,7 @@ pub enum Object {
 /// owner may remove or rename it — a scratch root under `/tmp` is exactly that, and `/tmp`
 /// belongs to root.
 ///
-/// An object that belongs to another account is [`Insecurity::Owner`], which names
+/// An object that belongs to another account is an ownership fact, which names
 /// both accounts when the platform printing the message can resolve them. The one
 /// exception is the directory that holds a storage root ([`Object::Holder`]): it owes
 /// only that no other account may write in it, since the root inside is what the
@@ -751,6 +928,7 @@ pub enum Object {
 #[must_use]
 // The mask is the rule: group and other bits, and nothing else.
 #[allow(clippy::verbose_bit_mask)]
+#[cfg(any(unix, feature = "internals"))]
 pub fn unix_refusal(mode: u32, owner: u32, me: u32, object: Object) -> Option<Insecurity> {
     let reachable = match object {
         Object::File => mode & 0o077 != 0,
@@ -761,20 +939,29 @@ pub fn unix_refusal(mode: u32, owner: u32, me: u32, object: Object) -> Option<In
     };
     // Owner read and search: without both, `read_dir` fails even for the owner.
     let unusable = object != Object::File && mode & 0o500 != 0o500;
-    if reachable || unusable {
-        return Some(Insecurity::Mode {
-            mode: mode & 0o777,
-            object,
-        });
+    if reachable {
+        let bits = mode & 0o777;
+        let cause = match object {
+            Object::File => Cause::FileMode { bits },
+            Object::Directory => Cause::DirectoryMode { bits },
+            Object::Holder => Cause::HolderMode { bits },
+        };
+        return Some(Insecurity::of(&cause));
+    }
+    if unusable {
+        return Some(Insecurity::of(&Cause::DirectoryUnreadable {
+            bits: mode & 0o777,
+        }));
     }
     if object != Object::Holder && owner != me {
-        return Some(Insecurity::Owner { owner, me });
+        return Some(Insecurity::of(&Cause::ForeignOwner { owner, me }));
     }
     None
 }
 
 /// One entry of a macOS extended access list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(target_os = "macos", feature = "internals"))]
 pub struct Entry {
     /// Whether the entry allows or denies.
     pub allows: bool,
@@ -803,24 +990,23 @@ pub struct Entry {
 /// data; only the macOS reader feeds it in production, so no other host's message
 /// ever advises `chmod -N` about a file.
 #[must_use]
+#[cfg(any(target_os = "macos", feature = "internals"))]
 pub fn acl_refusal(entries: &[Entry], object: Object) -> Option<Insecurity> {
     let reaches = entries
         .iter()
         .any(|entry| entry.allows && !entry.owner && (object == Object::File || entry.writes));
-    reaches.then(|| Insecurity::AccessList {
-        detail: match object {
-            Object::File => "extended access entries allow an account other than the owner",
-            _ => {
-                "extended access entries let an account other than the owner write in the directory"
-            }
-        }
-        .to_owned(),
-        remedy: Some(Remedy::ClearExtendedEntries),
+    reaches.then(|| {
+        Insecurity::of(&if object == Object::File {
+            Cause::ExtendedEntry
+        } else {
+            Cause::ExtendedWrite
+        })
     })
 }
 
 /// An account a Windows DACL names.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(any(windows, feature = "internals"))]
 pub enum Account {
     /// The account this process runs as. As a file's owner it is the only ownership
     /// accepted; as an entry, a permission the product already has.
@@ -837,6 +1023,7 @@ pub enum Account {
 
 /// One entry of a Windows DACL.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(any(windows, feature = "internals"))]
 pub struct DaclEntry {
     /// Whether the entry allows or denies. An entry whose type the reader does not
     /// parse is recorded as allowing, because reading past it would be the one way a
@@ -855,6 +1042,7 @@ pub struct DaclEntry {
 
 /// A Windows DACL as the platform reader found it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg(any(windows, feature = "internals"))]
 pub struct Dacl {
     /// The account the object belongs to, which may rewrite the list whatever it
     /// says, or `None` when the object has no owner at all.
@@ -883,8 +1071,8 @@ pub struct Dacl {
 /// changing permissions. The Windows writer gives a new key file this process's
 /// account as owner, so first creation works whatever token created it; a backup or a
 /// restore that changes the owner afterwards is refused as
-/// [`Insecurity::ForeignOwner`], and one that leaves the file with no owner at all as
-/// [`Insecurity::Unowned`], rather than accepted as a file another account may open.
+/// a Windows ownership fact, and one that leaves the file with no owner at all as
+/// an unowned file, rather than accepted as a file another account may open.
 ///
 /// A refusal carries the command the rule emits for it, and only an inherited list has
 /// one: `icacls "<path>" /inheritance:r /grant:r "%USERNAME%":F` protects the file and
@@ -895,35 +1083,26 @@ pub struct Dacl {
 /// repair of each, and none of them is a command the path and this process's account
 /// are enough to build.
 #[must_use]
+#[cfg(any(windows, feature = "internals"))]
 pub fn dacl_refusal(dacl: &Dacl) -> Option<Insecurity> {
-    let list = |detail: &str, remedy: Option<Remedy>| Insecurity::AccessList {
-        detail: detail.to_owned(),
-        remedy,
-    };
     let owner = match &dacl.owner {
-        None => return Some(Insecurity::Unowned),
+        None => return Some(Insecurity::of(&Cause::NoOwner)),
         Some(Account::Owner) => None,
         Some(Account::System) => Some("SYSTEM".to_owned()),
         Some(Account::Administrators) => Some("Administrators".to_owned()),
         Some(Account::Other(name)) => Some(name.clone()),
     };
     if let Some(owner) = owner {
-        return Some(Insecurity::ForeignOwner { owner });
+        return Some(Insecurity::of(&Cause::ForeignWindowsOwner { owner }));
     }
     if !dacl.present {
-        return Some(list(
-            "it carries no access list at all, so every account is allowed",
-            None,
-        ));
+        return Some(Insecurity::of(&Cause::NoAccessList));
     }
     if !dacl.protected {
         // Removing inheritance alone can leave an empty list: the rule accepts it, but
         // it grants the owner nothing, so the repair writes the owner's entry in the
         // same call.
-        return Some(list(
-            "its access list is inherited from the directory",
-            Some(Remedy::ProtectWindowsList),
-        ));
+        return Some(Insecurity::of(&Cause::InheritedList));
     }
     // A named stranger first: it is the shape an operator can act on with a single
     // `/remove:g`, and naming it is more useful than reporting an entry beside it.
@@ -936,21 +1115,14 @@ pub fn dacl_refusal(dacl: &Dacl) -> Option<Insecurity> {
             _ => None,
         })
     {
-        return Some(list(
-            &format!("it allows `{name}`, which is not the owner, SYSTEM or Administrators"),
-            None,
-        ));
+        return Some(Insecurity::of(&Cause::NamedStranger { name: name.clone() }));
     }
     if dacl
         .entries
         .iter()
         .any(|entry| entry.allows && entry.account.is_none())
     {
-        return Some(list(
-            "it has an access entry this reader cannot attribute to an account, which may allow \
-             an account that is not the owner, SYSTEM or Administrators",
-            None,
-        ));
+        return Some(Insecurity::of(&Cause::UnattributableEntry));
     }
     None
 }
@@ -963,6 +1135,7 @@ pub fn dacl_refusal(dacl: &Dacl) -> Option<Insecurity> {
 /// host that is not Windows does not compile that crate. `FILE_WRITE_DATA` and
 /// `FILE_APPEND_DATA` are also `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY`, which is what
 /// they mean on a directory.
+#[cfg(any(windows, feature = "internals"))]
 const WRITE_RIGHTS: u32 = 0x0000_0002  // FILE_WRITE_DATA / FILE_ADD_FILE
     | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
     | 0x0000_0010 // FILE_WRITE_EA
@@ -999,13 +1172,10 @@ const WRITE_RIGHTS: u32 = 0x0000_0002  // FILE_WRITE_DATA / FILE_ADD_FILE
 /// inherited-list refusal carries. The other shapes carry none, and the module
 /// documentation gives the repair of each.
 #[must_use]
+#[cfg(any(windows, feature = "internals"))]
 pub fn dacl_writes_refusal(object: Object, dacl: &Dacl) -> Option<Insecurity> {
-    let list = |detail: &str, remedy: Option<Remedy>| Insecurity::AccessList {
-        detail: detail.to_owned(),
-        remedy,
-    };
     let owner = match &dacl.owner {
-        None => return Some(Insecurity::Unowned),
+        None => return Some(Insecurity::of(&Cause::NoOwner)),
         Some(Account::Owner) => None,
         Some(Account::System) => Some("SYSTEM".to_owned()),
         Some(Account::Administrators) => Some("Administrators".to_owned()),
@@ -1016,13 +1186,10 @@ pub fn dacl_writes_refusal(object: Object, dacl: &Dacl) -> Option<Insecurity> {
     if let Some(owner) = owner
         && object != Object::Holder
     {
-        return Some(Insecurity::ForeignOwner { owner });
+        return Some(Insecurity::of(&Cause::ForeignWindowsOwner { owner }));
     }
     if !dacl.present {
-        return Some(list(
-            "it carries no access list at all, so every account is allowed",
-            None,
-        ));
+        return Some(Insecurity::of(&Cause::NoAccessList));
     }
     let writes = |entry: &DaclEntry| entry.allows && entry.mask & WRITE_RIGHTS != 0;
     let allowed = |entry: &DaclEntry| {
@@ -1038,11 +1205,7 @@ pub fn dacl_writes_refusal(object: Object, dacl: &Dacl) -> Option<Insecurity> {
             .filter(|entry| writes(entry))
             .any(|entry| !allowed(entry))
     {
-        return Some(list(
-            "its access list is inherited from the directory and lets an account other than the \
-             owner, SYSTEM or Administrators write in it",
-            Some(Remedy::ProtectWindowsList),
-        ));
+        return Some(Insecurity::of(&Cause::InheritedWriteList));
     }
     // A named stranger first: it is the shape an operator can act on with a single
     // `/remove:g`, and naming it is more useful than reporting an entry beside it.
@@ -1055,24 +1218,16 @@ pub fn dacl_writes_refusal(object: Object, dacl: &Dacl) -> Option<Insecurity> {
             _ => None,
         })
     {
-        return Some(list(
-            &format!(
-                "it allows `{name}`, which is not the owner, SYSTEM or Administrators, to write \
-                 in it"
-            ),
-            None,
-        ));
+        return Some(Insecurity::of(&Cause::NamedStrangerWrite {
+            name: name.clone(),
+        }));
     }
     if dacl
         .entries
         .iter()
         .any(|entry| writes(entry) && entry.account.is_none())
     {
-        return Some(list(
-            "it has an access entry this reader cannot attribute to an account, which may let an \
-             account that is not the owner, SYSTEM or Administrators write in it",
-            None,
-        ));
+        return Some(Insecurity::of(&Cause::UnattributableWriteEntry));
     }
     None
 }

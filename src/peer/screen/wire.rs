@@ -17,7 +17,7 @@
 //! status needs — `0x02` and `0x03` the clamped size and interval with `allowed`, `0x04` the
 //! delay in milliseconds with `too many starts`, read as clamped between
 //! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and
-//! [`SCREEN_START_WINDOW`](crate::peer::SCREEN_START_WINDOW), and `0x05` the step with `refused`.
+//! `SCREEN_START_WINDOW`, and `0x05` the step with `refused`.
 //! A refusal carries no text: the class travels, and the watched machine's own words stay on it.
 //!
 //! One frame of picture is `mahbot-peer-frame`: the body is the product's bytes, exactly as its
@@ -215,8 +215,8 @@ pub(super) enum End {
 /// take, and the watched machine lowers them no further than its own ceiling.
 pub(super) fn request(want: Want) -> Vec<u8> {
     let mut body = Vec::new();
-    put_u32(&mut body, request_tag::BYTES, size(want.bytes));
-    put_u32(&mut body, request_tag::EVERY, millis(want.every));
+    put_u32(&mut body, request_tag::BYTES, size(want.bytes()));
+    put_u32(&mut body, request_tag::EVERY, millis(want.every()));
     frame(REQUEST_MAGIC, &body)
 }
 
@@ -232,10 +232,10 @@ pub(super) fn decode_request(body: &[u8]) -> Option<Want> {
             _ => {}
         }
     }
-    Some(Want {
-        bytes: usize::try_from(bytes_asked?).ok()?,
-        every: Duration::from_millis(u64::from(every?)),
-    })
+    Some(Want::new(
+        usize::try_from(bytes_asked?).ok()?,
+        Duration::from_millis(u64::from(every?)),
+    ))
 }
 
 /// An answer frame for `answer`.
@@ -243,8 +243,8 @@ pub(super) fn answer(answer: &Answer) -> Vec<u8> {
     let mut body = Vec::new();
     let status = match answer {
         Answer::Allowed { want } => {
-            put_u32(&mut body, answer_tag::BYTES, size(want.bytes));
-            put_u32(&mut body, answer_tag::EVERY, millis(want.every));
+            put_u32(&mut body, answer_tag::BYTES, size(want.bytes()));
+            put_u32(&mut body, answer_tag::EVERY, millis(want.every()));
             status::ALLOWED
         }
         Answer::Refused { step } => {
@@ -287,10 +287,10 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
     }
     Some(match status? {
         status::ALLOWED => Answer::Allowed {
-            want: Want {
-                bytes: usize::try_from(bytes_allowed?).ok()?,
-                every: Duration::from_millis(u64::from(every?)),
-            },
+            want: Want::new(
+                usize::try_from(bytes_allowed?).ok()?,
+                Duration::from_millis(u64::from(every?)),
+            ),
         },
         status::REFUSED => Answer::Refused { step: step? },
         status::NO_SCREEN => Answer::NoScreen,

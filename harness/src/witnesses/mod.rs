@@ -70,6 +70,7 @@ mod machines;
 mod messages;
 mod peer;
 mod presence;
+mod refusal;
 mod rights;
 mod screen;
 mod seam;
@@ -525,6 +526,11 @@ const WITNESSES: &[Witness] = &[
         "a_startup_prune_fault_is_reported",
         ["library.peer.seam.startup_prune_fault"],
         seam_rig::a_startup_prune_fault_is_reported
+    ),
+    witness!(
+        "a_failure_answers_as_the_refusal_it_converts_to",
+        ["library.peer.seam.one_answer"],
+        refusal::a_failure_answers_as_the_refusal_it_converts_to
     ),
     witness!(
         "identity_fingerprint_is_the_digest",
@@ -1767,9 +1773,9 @@ const WITNESSES: &[Witness] = &[
         messages::a_body_longer_than_the_cap_is_refused
     ),
     witness!(
-        "the_composed_moment_is_only_a_remark",
+        "the_composed_moment_is_stamped_by_the_machine",
         ["library.peer.messages.composed_moment"],
-        messages::the_composed_moment_is_only_a_remark
+        messages::the_composed_moment_is_stamped_by_the_machine
     ),
     witness!(
         "a_message_for_a_closed_pair_is_refused",
@@ -2437,6 +2443,14 @@ const WITNESSES: &[Witness] = &[
         "a_product_declares_tools_and_a_peer_lists_them",
         ["library.peer.tools.seam_declared"],
         seam::a_product_declares_tools_and_a_peer_lists_them
+    ),
+    witness!(
+        "a_machine_without_an_executor_refuses_work_at_grant_and_at_use",
+        [
+            "library.peer.rights.not_supplied_grant",
+            "library.peer.rights.not_supplied_at_use"
+        ],
+        seam::a_machine_without_an_executor_refuses_work_at_grant_and_at_use
     ),
     witness!(
         "a_product_invokes_a_named_tool_and_a_repeat_is_already_executed",
@@ -3252,6 +3266,11 @@ const WITNESSES: &[Witness] = &[
         "a_refusal_is_named",
         ["library.peer.tunnel.reasons"],
         tunnel::a_refusal_is_named
+    ),
+    witness!(
+        "a_carried_answer_spends_no_dial",
+        ["library.peer.tunnel.carried_no_dial"],
+        tunnel::a_carried_answer_spends_no_dial
     ),
     witness!(
         "asks_apart",

@@ -14,8 +14,9 @@
 //! the screen layer re-reads its own right on the keeper's five-second round, wherever the view is
 //! waiting, so a view ends within that round rather than at the machine's thirty seconds.
 //!
-//! A machine may be less than a product's main one: it may host no assistant or take no message,
-//! which is [`MachineConfig::binding`] or [`MachineConfig::deliveries`] left `None`.
+//! A machine may be less than a product's main one: it may host no assistant, take no message or
+//! run no action, which is [`MachineConfig`] built without `.binding`, `.deliveries` or
+//! `.executor`.
 //!
 //! Nothing here starts a loop the product did not ask for; dropping the future a runner returns
 //! ends what that runner owns, and dropping the machine closes its endpoint and its registration.
@@ -34,7 +35,7 @@ use crate::identity::access::RootRefusal;
 use crate::identity::{Fingerprint, Identity};
 use crate::net::Transport;
 use crate::peer::access::{Binding, Claim, Label, Right};
-use crate::peer::actions::{ActionAnswer, ActionError, ActionId, ActionKind, Actions, Executor};
+use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
 use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE};
 use crate::peer::inbox::Inbox;
@@ -42,11 +43,11 @@ use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages, QueueS
 use crate::peer::moment::Moment;
 use crate::peer::pair::{Opening, Outcome, PairError, Person};
 use crate::peer::presence::{Presence, Registration};
-use crate::peer::record::{Limits, LimitsError, RecordError, RecordStore, Timestamp};
+use crate::peer::record::{Limits, LimitsError, RecordError, RecordStore};
 use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
-use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
+use crate::peer::screen::{Capture, Frames, ViewRefusal, ViewStart, Views, Want, Watcher};
 use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
 use crate::peer::transfer::{
     Digest, Offering, Sink, Source, Transfer, TransferError, TransferName, Transfers,
@@ -61,84 +62,216 @@ const CADENCE: Duration = Duration::from_secs(30);
 /// The beacon this machine registers at: where it is and the key it is pinned to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BeaconConfig {
-    /// The beacon's address.
-    pub address: SocketAddr,
-    /// The beacon's key, as the product pinned it.
-    pub pinned: Fingerprint,
+    address: SocketAddr,
+    pinned: Fingerprint,
 }
 
-/// Everything the product supplies once per machine.
+impl BeaconConfig {
+    /// The beacon at `address`, pinned to `pinned`.
+    #[must_use]
+    pub const fn new(address: SocketAddr, pinned: Fingerprint) -> Self {
+        Self { address, pinned }
+    }
+
+    /// The beacon's address.
+    #[must_use]
+    pub const fn address(&self) -> SocketAddr {
+        self.address
+    }
+
+    /// The beacon's key, as the product pinned it.
+    #[must_use]
+    pub const fn pinned(&self) -> Fingerprint {
+        self.pinned
+    }
+}
+
+/// The supplies a machine cannot run without, and the named methods for everything else.
+///
+/// One way to build a machine: [`Self::new`] takes the five supplies it cannot run without — the
+/// storage root, the datagram socket, the runtime, the clock and the policy floor — and every
+/// other capability has a named method and a default. An absent capability means that capability
+/// is refused: a machine with no delivery sink takes no message, one with no executor runs no
+/// action and lists no tool, and one with no capture shows no screen. Absent declared addresses
+/// mean none, and the limits, the transport and the tool catalogue start at their defaults.
+///
+/// The fields are private, so a field added later breaks nobody and a host cannot forget a
+/// mandatory supply.
 pub struct MachineConfig {
-    /// The storage root. It must exist; the crate never creates it.
+    root: PathBuf,
+    socket: Arc<dyn AsyncUdpSocket>,
+    runtime: Arc<dyn Runtime>,
+    beacon: Option<BeaconConfig>,
+    moment: Arc<dyn Moment>,
+    deliveries: Option<Arc<dyn Deliveries>>,
+    executor: Option<Arc<dyn Executor>>,
+    tools: Catalogue,
+    source: Option<Arc<dyn Source>>,
+    sink: Option<Arc<dyn Sink>>,
+    capture: Option<Arc<dyn Capture>>,
+    frames: Option<Arc<dyn Frames>>,
+    watcher: Option<Arc<dyn Watcher>>,
+    floor: Arc<dyn Floor>,
+    declared: Vec<SocketAddr>,
+    limits: Limits,
+    binding: Option<Binding>,
+    transport: Transport,
+}
+
+impl MachineConfig {
+    /// The five supplies a machine cannot run without.
     ///
-    /// No account but the owner may create, remove or rename what is inside it, or inside the
-    /// directory that holds it: [`Machine::open`] refuses such a root — and one that belongs to
-    /// another account — as [`MachineError::Root`], before anything is created. A root that is
-    /// a symbolic link is judged at its target.
-    pub root: PathBuf,
-    /// The datagram socket the endpoint runs over.
-    pub socket: Arc<dyn AsyncUdpSocket>,
-    /// The runtime every task, timer and wait runs on.
-    pub runtime: Arc<dyn Runtime>,
-    /// The beacon, when the machine has one.
-    pub beacon: Option<BeaconConfig>,
-    /// The clock every layer records a moment from.
-    pub moment: Arc<dyn Moment + Send + Sync>,
-    /// Where an inbound message goes, when this machine takes messages.
-    ///
-    /// `None` is a machine that takes none: [`Deliveries`] says what a peer then sees.
-    pub deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
-    /// What runs an inbound action.
-    pub executor: Arc<dyn Executor + Send + Sync>,
+    /// `root` is the storage root. It must exist; the crate never creates it. No account but the
+    /// owner may create, remove or rename what is inside it, or inside the directory that holds
+    /// it: [`Machine::open`] refuses such a root — and one that belongs to another account — as
+    /// [`MachineError::Root`], before anything is created. A root that is a symbolic link is
+    /// judged at its target.
+    #[must_use]
+    pub fn new(
+        root: impl Into<PathBuf>,
+        socket: Arc<dyn AsyncUdpSocket>,
+        runtime: Arc<dyn Runtime>,
+        moment: Arc<dyn Moment>,
+        floor: Arc<dyn Floor>,
+    ) -> Self {
+        Self {
+            root: root.into(),
+            socket,
+            runtime,
+            beacon: None,
+            moment,
+            deliveries: None,
+            executor: None,
+            tools: Catalogue::new(Vec::new()),
+            source: None,
+            sink: None,
+            capture: None,
+            frames: None,
+            watcher: None,
+            floor,
+            declared: Vec::new(),
+            limits: Limits::default(),
+            binding: None,
+            transport: Transport::default(),
+        }
+    }
+
+    /// The beacon this machine registers at. Absent means it is not findable at one and reaches
+    /// peers by direct path only.
+    #[must_use]
+    pub fn beacon(mut self, beacon: BeaconConfig) -> Self {
+        self.beacon = Some(beacon);
+        self
+    }
+
+    /// Where an inbound message goes. Absent means this machine takes no message:
+    /// [`Deliveries`] says what a peer then sees.
+    #[must_use]
+    pub fn deliveries(mut self, deliveries: Arc<dyn Deliveries>) -> Self {
+        self.deliveries = Some(deliveries);
+        self
+    }
+
+    /// What runs an inbound action. Absent means this machine refuses "work on me" at grant and
+    /// at use, and lists no tool: the answer is that a person cannot help.
+    #[must_use]
+    pub fn executor(mut self, executor: Arc<dyn Executor>) -> Self {
+        self.executor = Some(executor);
+        self
+    }
+
     /// The tools this machine offers, in the order a peer's listing returns them.
     ///
     /// Declared here and nowhere else: machine-wide, fixed for the process's life, and in memory
     /// only, so two processes on one root may serve different catalogues. A catalogue that breaks
     /// a declaration rule fails [`Machine::open`] with a reason naming what is wrong, before
     /// anything is written or bound.
-    pub tools: Catalogue,
-    /// Where an offered file's bytes come from, when this machine offers files.
-    pub source: Option<Arc<dyn Source + Send + Sync>>,
-    /// Where an inbound file's bytes land, when this machine takes files.
+    #[must_use]
+    pub fn tools(mut self, tools: Catalogue) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Where an offered file's bytes come from. Absent means this machine offers no file.
+    #[must_use]
+    pub fn source(mut self, source: Arc<dyn Source>) -> Self {
+        self.source = Some(source);
+        self
+    }
+
+    /// Where an inbound file's bytes land. Absent means this machine takes no file and cannot be
+    /// granted [`Capability::PUT_FILES`](crate::peer::Capability::PUT_FILES).
     ///
-    /// [`Directory`](crate::peer::Directory) is the sink this crate ships: a product that only
-    /// wants received files in one directory names it and writes no receiving code. A product
-    /// with its own storage writes its own [`Sink`]. Either way a machine with a sink may grant
-    /// [`Capability::PUT_FILES`](crate::peer::Capability::PUT_FILES); a machine without one
-    /// cannot serve it, so the decision refuses the grant.
-    pub sink: Option<Arc<dyn Sink + Send + Sync>>,
-    /// Where this machine's screen frames come from, when a peer watches its screen.
-    pub capture: Option<Arc<dyn Capture + Send + Sync>>,
-    /// Where a watched peer's frames land, when this machine watches a screen.
-    pub frames: Option<Arc<dyn Frames + Send + Sync>>,
+    /// [`crate::peer::Directory`] is the sink this crate ships: a product that only wants received files in one
+    /// directory names it and writes no receiving code. A product with its own storage writes its
+    /// own [`Sink`].
+    #[must_use]
+    pub fn sink(mut self, sink: Arc<dyn Sink>) -> Self {
+        self.sink = Some(sink);
+        self
+    }
+
+    /// Where this machine's screen frames come from. Absent means a peer cannot watch its screen.
+    #[must_use]
+    pub fn capture(mut self, capture: Arc<dyn Capture>) -> Self {
+        self.capture = Some(capture);
+        self
+    }
+
+    /// Where a watched peer's frames land. Absent means this machine cannot start a view.
+    #[must_use]
+    pub fn frames(mut self, frames: Arc<dyn Frames>) -> Self {
+        self.frames = Some(frames);
+        self
+    }
+
     /// Told when a peer starts and ends a view of this machine's screen.
-    pub watcher: Option<Arc<dyn Watcher + Send + Sync>>,
-    /// The floor every decision ends at. It can only refuse.
-    pub floor: Arc<dyn Floor + Send + Sync>,
-    /// The addresses the product knows this machine has.
-    pub declared: Vec<SocketAddr>,
+    #[must_use]
+    pub fn watcher(mut self, watcher: Arc<dyn Watcher>) -> Self {
+        self.watcher = Some(watcher);
+        self
+    }
+
+    /// The addresses the product knows this machine has. Absent means none are declared.
+    #[must_use]
+    pub fn declared(mut self, addresses: Vec<SocketAddr>) -> Self {
+        self.declared = addresses;
+        self
+    }
+
     /// The record's attempt limit and attempt lifetime.
     ///
     /// Checked by [`Machine::open`] before anything is created: a limit no machine can run
     /// with — no tolerated failure, or an attempt that expires before a person can compare —
     /// is refused as [`MachineError::Limits`], and the machine leaves nothing behind.
-    pub limits: Limits,
+    #[must_use]
+    pub fn limits(mut self, limits: Limits) -> Self {
+        self.limits = limits;
+        self
+    }
+
     /// This machine's own connection-level fact: the account, the instance and the assistant a
-    /// new pair is bound to. `None` on a machine that hosts no assistant of its own: a finished
+    /// new pair is bound to. Absent on a machine that hosts no assistant of its own: a finished
     /// ceremony then leaves the pair unbound and invents no assistant, and the pair is named by
     /// the far side's claim — [`Machine::claim`] is that read — until the product binds this
     /// machine to one with [`Rights::bind`].
-    ///
-    /// On a machine that has one, the ceremony binds a peer to it, so a finished ceremony leaves a
-    /// pair that can speak.
-    pub binding: Option<Binding>,
+    #[must_use]
+    pub fn binding(mut self, binding: Binding) -> Self {
+        self.binding = Some(binding);
+        self
+    }
+
     /// The transport the endpoint is built from.
     ///
     /// Checked by [`Machine::open`] before anything is created: a transport whose idle timeout
     /// cannot be expressed, one the keeper cannot settle inside, or one whose keep-alive could
     /// never fire is refused as [`MachineError::Transport`], and the machine leaves nothing
     /// behind.
-    pub transport: Transport,
+    #[must_use]
+    pub fn transport(mut self, transport: Transport) -> Self {
+        self.transport = transport;
+        self
+    }
 }
 
 impl fmt::Debug for MachineConfig {
@@ -267,8 +400,6 @@ pub struct Machine {
 #[non_exhaustive]
 #[derive(Clone, Debug)]
 pub struct MachineState {
-    /// This machine's key, and its one human rendering.
-    pub identity: Fingerprint,
     /// The beacon registration, when the machine has a beacon.
     pub registration: Option<Registration>,
     /// The peers a person paired, and the assistant each is bound to, if a binding was decided.
@@ -300,16 +431,6 @@ pub struct PairedPeer {
     pub trouble: Option<Refusal>,
 }
 
-/// How the pair's connection stands.
-#[non_exhaustive]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Link {
-    /// A connection is live.
-    Up,
-    /// No connection is live.
-    Down,
-}
-
 /// How a live connection is carried, as a product shows it.
 pub use crate::peer::connect::Route;
 
@@ -333,19 +454,19 @@ pub enum Recovery {
         /// How many of this episode's dials have reached nothing, this one counted.
         dial: u32,
     },
-    /// The next dial is due at `until`.
+    /// The next dial is due after this long.
     Waiting {
-        /// When the next dial is due.
-        until: std::time::Instant,
+        /// How long until the next dial is due.
+        after: Duration,
         /// How many of this episode's dials reached nothing.
         dial: u32,
         /// What the last one met.
         last: Option<Refusal>,
     },
-    /// This episode is used up; the pair is dialled once a re-check at `until`.
+    /// This episode is used up; the pair is dialled once a re-check after this long.
     Exhausted {
-        /// When the next single dial is due.
-        until: std::time::Instant,
+        /// How long until the next single dial is due.
+        after: Duration,
         /// How many of the episode's dials reached nothing.
         dials: u32,
         /// What the last one met.
@@ -364,9 +485,6 @@ pub enum Recovery {
 pub struct PeerState {
     /// The peer.
     pub peer: Fingerprint,
-    /// Whether a connection is live: `Up` exactly when [`PeerState::route`] is `Some`, because both
-    /// are read from the same connection map.
-    pub link: Link,
     /// How the live connection is carried: `Some(Route::Beacon)` says it goes through the
     /// beacon, `Some(Route::Direct)` says it is straight between the machines, and `None`
     /// says there is no live connection to name a route for.
@@ -408,13 +526,13 @@ struct Inner {
     tools: Arc<Tools>,
     transfers: Arc<Transfers>,
     views: Arc<Views>,
-    source: Option<Arc<dyn Source + Send + Sync>>,
+    source: Option<Arc<dyn Source>>,
     connections: Arc<Connections>,
     presence: Option<Arc<Presence>>,
     binding: Option<Binding>,
     inbox: Arc<Inbox>,
     runtime: Arc<dyn Runtime>,
-    moment: Arc<dyn Moment + Send + Sync>,
+    moment: Arc<dyn Moment>,
     peers: Mutex<BTreeMap<Fingerprint, Weak<Peer>>>,
     trouble: Arc<Mutex<Option<Refusal>>>,
     stopped: AtomicBool,
@@ -510,7 +628,7 @@ fn open_layers(
         audit.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment) as Arc<dyn Moment>,
-        Arc::clone(&config.executor),
+        config.executor.clone(),
         Arc::clone(&catalogue),
         Arc::clone(&config.runtime),
     )?);
@@ -519,6 +637,7 @@ fn open_layers(
         audit.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment) as Arc<dyn Moment>,
+        actions.serves_work(),
         catalogue,
         Arc::clone(&config.runtime),
     )?);
@@ -591,6 +710,10 @@ impl Machine {
     ///    [`MachineError::Identity`];
     /// 5. the key, the records, the log, the rights, the layers, the endpoint and the connection
     ///    manager, in that order.
+    ///
+    /// A machine is opened inside the runtime it was given: the endpoint it builds spawns its
+    /// driver there, and a runtime that is not in context raises when asked to. That raise is the
+    /// runtime's own answer and this crate does not catch it.
     pub fn open(config: MachineConfig) -> Result<Arc<Self>, MachineError> {
         // Before anything is written or bound: a bad catalogue, a limit or a transport leaves
         // nothing behind.
@@ -617,8 +740,14 @@ impl Machine {
             write: config.deliveries.is_some(),
             put_files: config.sink.is_some(),
             see_screen: config.capture.is_some(),
+            work: config.executor.is_some(),
         };
-        let rights = Arc::new(Rights::new(store.clone(), audit.clone(), supplies));
+        let rights = Arc::new(Rights::new(
+            store.clone(),
+            audit.clone(),
+            supplies,
+            Arc::clone(&config.moment),
+        ));
         // A term that passed while the machine was off is marked ended now, so a person's grant
         // cannot outlive its term across a restart.
         if let Err(error) = rights.end_expired(now) {
@@ -684,7 +813,7 @@ impl Machine {
                 source: config.source,
                 connections,
                 presence,
-                binding: config.binding,
+                binding: config.binding.map(|binding| binding.stamped(now)),
                 inbox,
                 runtime: config.runtime,
                 moment: config.moment,
@@ -728,7 +857,6 @@ impl Machine {
             }
         }
         MachineState {
-            identity: self.inner.identity.fingerprint(),
             registration: self
                 .inner
                 .presence
@@ -740,6 +868,15 @@ impl Machine {
         }
     }
 
+    /// This machine's own identity: its key's one human rendering.
+    ///
+    /// A cheap read of what the machine already holds, unlike [`Self::state`], which lists every
+    /// peer and re-reads each peer's record from disk.
+    #[must_use]
+    pub fn identity(&self) -> Fingerprint {
+        self.inner.identity.fingerprint()
+    }
+
     /// Ask for the runner of a peer whose record says a person paired it.
     ///
     /// The same peer answers the same runner until it is dropped: re-binding the peer to the
@@ -748,7 +885,7 @@ impl Machine {
     /// # Errors
     ///
     /// [`Refusal::NotPaired`], [`Refusal::TrustWithdrawn`], [`Refusal::Closed`],
-    /// [`Refusal::Unreadable`] or [`Refusal::Momentary`] when the record says the peer has no
+    /// [`Refusal::RecordUnusable`] or [`Refusal::Momentary`] when the record says the peer has no
     /// runner: a record fault the layer calls momentary is retryable, and the same call answers
     /// the runner once it passes.
     pub fn peer(&self, peer: &Fingerprint) -> Result<Arc<Peer>, Refusal> {
@@ -963,11 +1100,7 @@ impl Machine {
             if self.inner.store.binding(&peer_id).is_none() {
                 crate::peer::pair::retry_record(
                     &*self.inner.runtime,
-                    || {
-                        self.inner
-                            .rights
-                            .bind(&peer_id, binding.clone(), self.inner.moment.now())
-                    },
+                    || self.inner.rights.bind(&peer_id, binding.clone()),
                     RightsError::deferrable,
                 )
                 .await
@@ -997,22 +1130,18 @@ impl Machine {
 
     /// Enqueue one message for `peer`.
     ///
+    /// The machine stamps it with the moment its own clock reads.
+    ///
     /// # Errors
     ///
     /// The message layer's refusal.
-    pub fn send(
-        &self,
-        peer: &Fingerprint,
-        composed_at: Timestamp,
-        body: &[u8],
-    ) -> Result<Envelope, MessageError> {
-        self.inner.messages.send(peer, composed_at, body)
+    pub fn send(&self, peer: &Fingerprint, body: &[u8]) -> Result<Envelope, MessageError> {
+        self.inner.messages.send(peer, body)
     }
 
     /// Ask `peer` to run one action — one opaque command.
     ///
-    /// [`ActionKind::TOOL`] is refused with [`ActionError::UseInvoke`]: a tool call names its tool,
-    /// and [`Self::invoke`] is that verb.
+    /// A tool call names its tool and is [`Self::invoke`].
     ///
     /// # Errors
     ///
@@ -1021,7 +1150,6 @@ impl Machine {
         &self,
         peer: &Fingerprint,
         id: ActionId,
-        kind: ActionKind,
         body: &[u8],
     ) -> Result<ActionAnswer, ActionError> {
         self.inner
@@ -1031,7 +1159,6 @@ impl Machine {
                 &self.inner.endpoint,
                 peer,
                 id,
-                kind,
                 body,
             )
             .await
@@ -1046,13 +1173,13 @@ impl Machine {
     /// [`Listing::NotReached`] when the request or its answer did not come through whole. A peer
     /// this machine has no pair with fails locally with [`Refusal::NotPaired`], before any request
     /// leaves this machine, and a dial that names its own failure is that refusal rather than "not
-    /// reached". [`peer::tools`](crate::peer::tools) states the closed answer set, the right the
+    /// reached". `tools` states the closed answer set, the right the
     /// request runs under and the bounds a product plans around.
     ///
     /// # Errors
     ///
     /// The record's own refusals — [`Refusal::NotPaired`], [`Refusal::TrustWithdrawn`],
-    /// [`Refusal::Closed`] and [`Refusal::Unreadable`] — a record whose read is still failing when
+    /// [`Refusal::Closed`] and [`Refusal::RecordUnusable`] — a record whose read is still failing when
     /// its window ends ([`Refusal::Momentary`]), and the dial's own named failures, in the same
     /// vocabulary an action's request answers. The answer is a bare [`Refusal`] rather than a
     /// layer error of its own because that vocabulary is the whole of what a listing can fail
@@ -1129,7 +1256,8 @@ impl Machine {
         )
     }
 
-    /// Start one view of `peer`'s screen, and answer the handle that reads its frames.
+    /// Start one view of `peer`'s screen, and answer what happened: a handle that reads its
+    /// frames, or that one was already running for this pair in this direction.
     ///
     /// The request goes on the pair's live connection and nowhere else: a pair with no connection
     /// is [`ViewRefusal::NotConnected`] at once, because a live picture is not a queue and a late
@@ -1142,7 +1270,7 @@ impl Machine {
     ///
     /// [`ViewRefusal`], which names the cause. [`ViewRefusal::NoSink`] is this machine's own
     /// configuration rather than anything the peer did.
-    pub async fn view(&self, peer: &Fingerprint, want: Want) -> Result<View, ViewRefusal> {
+    pub async fn view(&self, peer: &Fingerprint, want: Want) -> Result<ViewStart, ViewRefusal> {
         self.inner
             .views
             .start(&self.inner.connections, peer, want)
@@ -1183,8 +1311,8 @@ impl Peer {
     }
 
     fn state_of(inner: &Inner, peer: &Fingerprint) -> PeerState {
-        // One read of the policy gives the link, the route and the recovery: `Connected` is the
-        // policy's own answer for a live connection, so the three cannot disagree.
+        // One read of the policy gives the route and the recovery: `Connected` is the policy's own
+        // answer for a live connection, so the two cannot disagree.
         let (recovery, route) = inner.connections.recovery_and_route(peer);
         let last = match &recovery {
             Pacing::Stopped { cause } => Some(crate::peer::refusal::from_stop(cause.clone())),
@@ -1231,7 +1359,11 @@ impl Peer {
                 (QueueState::Empty, 0)
             }
         };
-        let mut public = progress(&recovery, inner.connections.watched(peer));
+        let mut public = progress(
+            &recovery,
+            inner.connections.watched(peer),
+            inner.runtime.now(),
+        );
         // A stop whose cause a person has since removed is no longer a stop: nothing dials
         // until the product runs the runner again, and that is `Idle`, not a decision that
         // still holds.
@@ -1242,11 +1374,6 @@ impl Peer {
         }
         PeerState {
             peer: *peer,
-            link: if route.is_some() {
-                Link::Up
-            } else {
-                Link::Down
-            },
             route,
             recovery: public,
             last,
@@ -1414,7 +1541,7 @@ impl Drop for PresenceRunning {
 /// Nothing watching means nothing dialling: the seam runs one runner per paired peer, so an
 /// episode the policy still remembers for a pair with no runner reads as `Idle` rather than
 /// promising a dial nothing will make. A live connection and a stop are what they are either way.
-fn progress(recovery: &Pacing, watched: bool) -> Recovery {
+fn progress(recovery: &Pacing, watched: bool, now: std::time::Instant) -> Recovery {
     match recovery {
         Pacing::Connected => Recovery::Connected,
         Pacing::Stopped { cause } => Recovery::Stopped {
@@ -1424,14 +1551,14 @@ fn progress(recovery: &Pacing, watched: bool) -> Recovery {
         Pacing::Dialling { .. } | Pacing::Waiting { .. } | Pacing::Exhausted { .. } if !watched => {
             Recovery::Idle
         }
-        Pacing::Dialling { dial } => Recovery::Dialling { dial: *dial },
+        Pacing::Dialling { dial, .. } => Recovery::Dialling { dial: *dial },
         Pacing::Waiting { until, dial, last } => Recovery::Waiting {
-            until: *until,
+            after: until.saturating_duration_since(now),
             dial: *dial,
             last: last.clone().map(crate::peer::refusal::from_connect),
         },
         Pacing::Exhausted { until, dials, last } => Recovery::Exhausted {
-            until: *until,
+            after: until.saturating_duration_since(now),
             dials: *dials,
             last: crate::peer::refusal::from_connect(last.clone()),
         },
@@ -1471,5 +1598,24 @@ fn stop_still_holds(cause: &Refusal, looked: &Looked, limits: crate::peer::recor
         Refusal::Closed => record.is_some_and(|record| record.is_closed(&limits)),
         Refusal::NotPaired => !record.is_some_and(crate::peer::record::PeerRecord::is_paired),
         _ => true,
+    }
+}
+
+impl MachineError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Identity(error) => error.person_can_help(),
+            Self::Root(error) => error.person_can_help(),
+            Self::Limits(error) => error.person_can_help(),
+            Self::Record(error) => error.person_can_help(),
+            Self::Audit(error) => error.person_can_help(),
+            Self::Messages(error) => error.person_can_help(),
+            Self::Actions(error) => error.person_can_help(),
+            Self::Catalogue(error) => error.person_can_help(),
+            Self::Rights(error) => error.person_can_help(),
+            Self::Transport(error) => error.person_can_help(),
+        }
     }
 }

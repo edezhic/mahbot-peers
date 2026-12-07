@@ -12,13 +12,15 @@ keywords = ["p2p", "quic", "agent"]
 categories = ["network-programming"]
 rust-version = "1.99.1"
 # Not part of the package the registry builds: the test harness, the beacon
-# library and its server, the Windows type-check crate, this checkout's toolchain
-# file, its ignore list and the plan kept beside it. The member paths are anchored:
-# an unanchored `beacon` would also match the library's own `src/beacon/`.
+# library and its server, the Windows type-check crate, the executable example,
+# this checkout's toolchain file, its ignore list and the plan kept beside it. The
+# member paths are anchored: an unanchored `beacon` would also match the library's
+# own `src/beacon/`.
 exclude = [
     ".DS_Store",
     ".gitignore",
     "PLAN.md",
+    "/example",
     "/beacon",
     "/beacon-server",
     "/harness",
@@ -27,11 +29,11 @@ exclude = [
 ]
 
 [workspace]
-members = ["harness", "beacon", "beacon-server", "windows-check"]
+members = ["harness", "beacon", "beacon-server", "windows-check", "example"]
 # A workspace root that is also a package defaults to itself alone, which would
 # leave `cargo test` at the root running the library and skipping the harness.
-# The beacon server's binary is left out on purpose: it is the one package that
-# enables quinn's tokio runtime, and building it in the same invocation would
+# The beacon server's binary and the executable example are left out on purpose: each is a
+# package that enables quinn's tokio runtime, and building one in the same invocation would
 # give the harness's tokio a `time` feature it deliberately does without.
 default-members = [".", "harness", "beacon"]
 

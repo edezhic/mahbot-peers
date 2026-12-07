@@ -84,6 +84,13 @@ pub fn manager_moment(sim: &Sim) -> Arc<dyn Moment> {
     Arc::new(SimMoment::new(sim.clock().clone(), NOW))
 }
 
+/// The moment a layer the rig builds directly reads: [`NOW`] over `clock`, which a case pushes
+/// forward with [`SimMoment::shift`] where it needs a later instant.
+#[must_use]
+pub fn layer_moment(clock: crate::clock::MockClock) -> Arc<SimMoment> {
+    Arc::new(SimMoment::new(clock, NOW))
+}
+
 /// The deliveries one machine's layer handed its caller, kept in memory.
 pub struct Collected {
     delivered: Mutex<Vec<Delivery>>,
@@ -201,11 +208,7 @@ impl Messaging {
     /// # Errors
     ///
     /// The layer's refusal, as text.
-    pub fn open(
-        sim: &Sim,
-        machine: &Machine,
-        floor: Arc<dyn Floor + Send + Sync>,
-    ) -> Result<Self, String> {
+    pub fn open(sim: &Sim, machine: &Machine, floor: Arc<dyn Floor>) -> Result<Self, String> {
         Self::open_with_catalogue(sim, machine, floor, Catalogue::new(Vec::new()))
     }
 
@@ -217,7 +220,7 @@ impl Messaging {
     pub fn open_with_catalogue(
         sim: &Sim,
         machine: &Machine,
-        floor: Arc<dyn Floor + Send + Sync>,
+        floor: Arc<dyn Floor>,
         catalogue: Catalogue,
     ) -> Result<Self, String> {
         let collected = Collected::new();
@@ -227,18 +230,19 @@ impl Messaging {
         let catalogue = Arc::new(catalogue);
         let messages = Arc::new(machine.messages(
             Arc::clone(&floor),
-            Arc::clone(&moment) as Arc<dyn Moment + Send + Sync>,
+            Arc::clone(&moment) as Arc<dyn Moment>,
             collected.clone(),
         )?);
         let actions = Arc::new(machine.actions(
             Arc::clone(&floor),
-            Arc::clone(&moment) as Arc<dyn Moment + Send + Sync>,
-            Arc::clone(&executions) as Arc<dyn Executor + Send + Sync>,
+            Arc::clone(&moment) as Arc<dyn Moment>,
+            Arc::clone(&executions) as Arc<dyn Executor>,
             Arc::clone(&catalogue),
         )?);
         let tools = machine.tools(
             Arc::clone(&floor),
-            Arc::clone(&moment) as Arc<dyn Moment + Send + Sync>,
+            Arc::clone(&moment) as Arc<dyn Moment>,
+            true,
             Arc::clone(&catalogue),
         )?;
         let inbox = Arc::new(tools.inbox(Arc::clone(&messages), Arc::clone(&actions), runtime));

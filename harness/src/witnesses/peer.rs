@@ -13,8 +13,8 @@ use mahbot_peers::internals::beacon::Introduction;
 use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, Outcome};
 use mahbot_peers::internals::peer::{
     Authority, COMPARISON_SYMBOLS, Capability, Comparison, ConnectFailure, Connections, Limits,
-    MAX_HELD_PEERS, MAX_LABEL_BYTES, MAX_REMEMBERED_ADDRESSES, Malformed, NotTrustedCause, Pair,
-    Person, Presence, RecordError, RecordStore, Recovery, Timestamp,
+    MAX_HELD_PEERS, MAX_LABEL_BYTES, MAX_REMEMBERED_ADDRESSES, NotTrustedCause, Pair, Person,
+    Presence, RecordError, RecordMalformed, RecordStore, Recovery, Timestamp,
 };
 
 use crate::beacon::TestBeacon;
@@ -37,7 +37,8 @@ pub(super) fn now() -> Timestamp {
 /// remainder of the window, so a window one second from turning still names a second rather than
 /// "ask now".
 pub(crate) fn a_services_own_throttle_names_at_least_a_second() -> Result<(), String> {
-    use mahbot_peers::peer::{LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW, MIN_THROTTLE_WAIT};
+    use mahbot_peers::internals::peer::{LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW};
+    use mahbot_peers::peer::MIN_THROTTLE_WAIT;
 
     if MIN_THROTTLE_WAIT < Duration::from_secs(1) {
         return Err(format!(
@@ -398,7 +399,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             .map_err(io_error)?;
         match machine.storage().records_typed() {
             Err(RecordError::Malformed {
-                reason: Malformed::Field { tag: 0x0e, detail },
+                reason: RecordMalformed::Field { tag: 0x0e, detail },
                 ..
             }) if detail.contains("digest") => {}
             Err(error) => {
@@ -1553,13 +1554,13 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
         let path = mahbot_peers::peer::paths::record(root.path(), &peer);
         drop(store);
 
-        type Case = (&'static str, Vec<u8>, fn(&Malformed) -> bool);
+        type Case = (&'static str, Vec<u8>, fn(&RecordMalformed) -> bool);
         let cases: Vec<Case> = vec![
             ("an empty file", Vec::new(), |reason| {
-                matches!(reason, Malformed::Empty)
+                matches!(reason, RecordMalformed::Empty)
             }),
             ("a foreign magic", b"not a record".to_vec(), |reason| {
-                matches!(reason, Malformed::Magic)
+                matches!(reason, RecordMalformed::Magic)
             }),
             (
                 "version zero",
@@ -1568,7 +1569,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     bytes.push(0);
                     bytes
                 },
-                |reason| matches!(reason, Malformed::Version { .. }),
+                |reason| matches!(reason, RecordMalformed::Version { .. }),
             ),
             (
                 "a body with no name",
@@ -1578,7 +1579,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     bytes.extend_from_slice(&[0x7f, 0x00, 0x00]);
                     bytes
                 },
-                |reason| matches!(reason, Malformed::NoName),
+                |reason| matches!(reason, RecordMalformed::NoName),
             ),
             (
                 "a name that is not the file's",
@@ -1588,7 +1589,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     record_field(&mut bytes, 0x01, &[0x22; 32]);
                     bytes
                 },
-                |reason| matches!(reason, Malformed::NameMismatch { .. }),
+                |reason| matches!(reason, RecordMalformed::NameMismatch { .. }),
             ),
             (
                 "a pairing with no public key",
@@ -1599,7 +1600,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     bytes
                 },
-                |reason| matches!(reason, Malformed::NoPublicKey),
+                |reason| matches!(reason, RecordMalformed::NoPublicKey),
             ),
         ];
         for (what, bytes, expected) in cases {
@@ -1625,7 +1626,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
         crate::root::write_private(&upper, b"not a record").map_err(io_error)?;
         match RecordStore::open(root.path(), Limits::default()) {
             Err(RecordError::Malformed {
-                reason: Malformed::Name { .. },
+                reason: RecordMalformed::Name { .. },
                 ..
             }) => {}
             Err(error) => return Err(format!("an uppercase name was refused as `{error}`")),
@@ -2132,9 +2133,13 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
             other => return Err(format!("a closed pair connected as {other:?}")),
         }
         // A person clears it on this machine, through the audited act.
-        mahbot_peers::internals::peer::rights::new(left_store.clone(), left.audit()?)
-            .clear_attempt_lock(&right.fingerprint(), person("egor")?, NOW)
-            .map_err(|error| error.to_string())?;
+        mahbot_peers::internals::peer::rights::new(
+            left_store.clone(),
+            left.audit()?,
+            crate::messages::layer_moment(left.clock.clone()),
+        )
+        .clear_attempt_lock(&right.fingerprint(), person("egor")?)
+        .map_err(|error| error.to_string())?;
         if left_store.is_closed(&right.fingerprint()) {
             return Err("a person's clear did not reopen the pair".to_owned());
         }
@@ -2152,7 +2157,7 @@ pub(crate) fn pairing_attempt_expires() -> Result<(), String> {
         let first = store
             .begin_attempt(&peer.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
-        if first.expires_at <= NOW || first.lifetime != limits.attempt_lifetime {
+        if first.expires_at <= NOW || first.lifetime != limits.attempt_lifetime() {
             return Err(format!("the attempt reads {first:?}"));
         }
         match store.begin_attempt(&peer.fingerprint(), NOW.plus(Duration::from_secs(1))) {
@@ -2161,7 +2166,7 @@ pub(crate) fn pairing_attempt_expires() -> Result<(), String> {
         }
         // Past its lifetime it stops being one, without a person doing anything.
         let later = NOW
-            .plus(limits.attempt_lifetime)
+            .plus(limits.attempt_lifetime())
             .plus(Duration::from_secs(1));
         if store.begin_attempt(&peer.fingerprint(), later).is_err() {
             return Err("an expired attempt still blocked a new one".to_owned());
@@ -3020,10 +3025,8 @@ pub(crate) fn pairing_attempt_expiry_is_its_own_failure() -> Result<(), String> 
         let right = sim.machine().map_err(io_error)?;
         // A stated short lifetime, recorded with the attempt: the wait this case
         // proves does not have to be the default fifteen minutes of virtual time.
-        let left_store = left.records_with(Limits {
-            attempt_lifetime: Duration::from_secs(2),
-            ..Limits::default()
-        })?;
+        let left_store =
+            left.records_with(Limits::default().with_attempt_lifetime(Duration::from_secs(2)))?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         // The responder is driven by hand to the comparison and never confirms: the
@@ -3111,7 +3114,7 @@ pub(crate) fn an_ending_without_a_term_is_not_a_record() -> Result<(), String> {
             .map_err(io_error)?;
         match storage.records_typed() {
             Err(RecordError::Malformed {
-                reason: Malformed::Field { tag: 0x09, detail },
+                reason: RecordMalformed::Field { tag: 0x09, detail },
                 ..
             }) => {
                 if !detail.contains("no term") {
@@ -3226,7 +3229,6 @@ pub(crate) fn the_record_holds_many_pairs_at_their_largest() -> Result<(), Strin
                 .bind(
                     &peer.fingerprint(),
                     binding("an-account", "an-instance", &assistant)?,
-                    NOW,
                 )
                 .map_err(|error| error.to_string())?;
             for capability in Capability::ALL {
@@ -3236,7 +3238,6 @@ pub(crate) fn the_record_holds_many_pairs_at_their_largest() -> Result<(), Strin
                         capability,
                         Authority::Person(operator.clone()),
                         None,
-                        NOW,
                     )
                     .map_err(|error| {
                         format!("pair {index}'s `{capability}` was refused: {error}")
@@ -3287,14 +3288,14 @@ pub(crate) fn the_record_holds_many_pairs_at_their_largest() -> Result<(), Strin
         // One more right for the ninth pair: a person's grant with a term, which is the
         // largest a single right's body can be, still fits inside the cap.
         let ninth = label(&longest_assistant(ACCUMULATED_PAIRS - 1))?;
-        let at = NOW.plus(Duration::from_secs(1));
-        mahbot_peers::internals::peer::rights::new(reopened, machine.audit()?)
+        let moment = crate::messages::layer_moment(machine.clock.clone());
+        moment.shift(Duration::from_secs(1));
+        mahbot_peers::internals::peer::rights::new(reopened, machine.audit()?, moment)
             .grant(
                 &Pair::new(peer.fingerprint(), &ninth),
                 Capability::WRITE,
                 Authority::Person(operator),
                 Some(Duration::from_secs(86_400)),
-                at,
             )
             .map_err(|error| format!("one more right for the ninth pair was refused: {error}"))?;
         let grown = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
@@ -3365,8 +3366,12 @@ pub(crate) fn peer_record_drops_an_empty_attempt() -> Result<(), String> {
         }
         // A person's clear on a peer this machine remembers nothing about is refused
         // and creates nothing either.
-        let rights = mahbot_peers::internals::peer::rights::new(store.clone(), machine.audit()?);
-        match rights.clear_attempt_lock(&stranger.fingerprint(), person("egor")?, NOW) {
+        let rights = mahbot_peers::internals::peer::rights::new(
+            store.clone(),
+            machine.audit()?,
+            crate::messages::layer_moment(machine.clock.clone()),
+        );
+        match rights.clear_attempt_lock(&stranger.fingerprint(), person("egor")?) {
             Err(mahbot_peers::internals::peer::RightsError::Refused(
                 mahbot_peers::internals::peer::Refusal::NotPaired,
             )) => {}
@@ -3384,7 +3389,7 @@ pub(crate) fn peer_record_drops_an_empty_attempt() -> Result<(), String> {
             .begin_attempt(&stranger.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
         rights
-            .clear_attempt_lock(&stranger.fingerprint(), person("egor")?, NOW)
+            .clear_attempt_lock(&stranger.fingerprint(), person("egor")?)
             .map_err(|error| error.to_string())?;
         if store.get(&stranger.fingerprint()).is_some() || exists()? {
             return Err("a clear published an empty record".to_owned());
@@ -3563,10 +3568,8 @@ pub(crate) fn pairing_abandoned_comparison_expires() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        let left_store = left.records_with(Limits {
-            attempt_lifetime: Duration::from_secs(2),
-            ..Limits::default()
-        })?;
+        let left_store =
+            left.records_with(Limits::default().with_attempt_lifetime(Duration::from_secs(2)))?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         // The responder is driven by hand to the comparison; the initiator's person
@@ -3674,17 +3677,13 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         let paired = sim.machine().map_err(io_error)?;
         // A ceremony a crash left behind: an attempt with a one-second lifetime and
         // nothing else.
-        let short = machine.records_with(Limits {
-            attempt_lifetime: Duration::from_secs(1),
-            ..Limits::default()
-        })?;
+        let short = machine
+            .records_with(Limits::default().with_attempt_lifetime(Duration::from_secs(1)))?;
         short
             .begin_attempt(&expired.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
-        let store = machine.records_with(Limits {
-            attempt_lifetime: Duration::from_mins(15),
-            ..Limits::default()
-        })?;
+        let store = machine
+            .records_with(Limits::default().with_attempt_lifetime(Duration::from_mins(15)))?;
         // An attempt another process is running: it must survive the prune.
         store
             .begin_attempt(&live.fingerprint(), NOW)

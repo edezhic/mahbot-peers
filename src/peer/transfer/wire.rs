@@ -35,7 +35,7 @@
 //!
 //! The delay is the one number in either frame that comes from the peer, and it is decoded as the
 //! peer wrote it: what bounds it is the transfer's own rule, applied where a rate limit is taken
-//! as the throttle it means — see [`TRANSFER_THROTTLE_CAP`](crate::peer::TRANSFER_THROTTLE_CAP).
+//! as the throttle it means — see `TRANSFER_THROTTLE_CAP`.
 //!
 //! # Which direction each answer travels
 //!

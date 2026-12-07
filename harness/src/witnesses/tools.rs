@@ -29,8 +29,8 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::tools::ANSWER_BYTES;
 use mahbot_peers::internals::peer::{
-    Act, ActionAnswer, ActionError, ActionId, ActionKind, Authority, Capability, Catalogue,
-    EXECUTION_BUDGET, Floor, InboxError, LISTING_BUDGET, LISTING_WINDOW, Label, Limits, Listing,
+    Act, ActionAnswer, ActionError, ActionId, Authority, Capability, Catalogue, EXECUTION_BUDGET,
+    Floor, InboxError, LISTING_BUDGET, LISTING_WINDOW, Label, Limits, Listing,
     MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MAX_CATALOGUE_BYTES, MAX_LISTINGS_PER_WINDOW,
     MAX_TOOL_NAME_BYTES, MIN_THROTTLE_WAIT, NoFloor, Pair, Recovery, Refusal, RightsError, Step,
     Tool, ToolNameError,
@@ -40,7 +40,7 @@ use mahbot_peers::internals::peer::{actions, messages};
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
-use crate::messages::{NOW, wait_for};
+use crate::messages::wait_for;
 use crate::sim::{Sim, within};
 
 use super::actions::{ACTION_MAGIC, ACTION_VERSION, LONG, id, offer_bytes, ran_with};
@@ -60,7 +60,6 @@ fn grant_work(machine: &Machine, peer: &Machine, assistant: &Label) -> Result<Pa
             Capability::WORK,
             Authority::Person(person("egor")?),
             None,
-            NOW,
         )
         .map_err(|error| error.to_string())?;
     Ok(pair)
@@ -70,7 +69,7 @@ fn grant_work(machine: &Machine, peer: &Machine, assistant: &Label) -> Result<Pa
 fn withdraw_work(machine: &Machine, pair: &Pair) -> Result<(), String> {
     machine
         .rights()?
-        .withdraw(pair, Capability::WORK, person("egor")?, NOW)
+        .withdraw(pair, Capability::WORK, person("egor")?)
         .map(drop)
         .map_err(|error| error.to_string())
 }
@@ -332,6 +331,11 @@ pub(crate) fn a_listing_of_an_unbound_pair_is_not_ready() -> Result<(), String> 
             return Err(format!(
                 "a listing of an unbound pair was answered `{unbound:?}`, not not-ready"
             ));
+        }
+        if unbound.person_can_help() != Some(true) {
+            return Err(
+                "a not-ready listing does not say a person can name the assistant".to_owned(),
+            );
         }
         super::actions::bind_and_grant(&ready)?;
         let again = within(&sim, LONG, list(&ready)).await??;
@@ -698,7 +702,7 @@ pub(crate) fn a_listing_the_record_refuses_fails_locally() -> Result<(), String>
         ready
             .laptop
             .rights()?
-            .withdraw_trust(&ready.main.fingerprint(), egor.clone(), NOW)
+            .withdraw_trust(&ready.main.fingerprint(), egor.clone())
             .map_err(|error| error.to_string())?;
         let refused = list_refusal(&sim, &ready).await?;
         if refused != Refusal::TrustWithdrawn {
@@ -711,7 +715,7 @@ pub(crate) fn a_listing_the_record_refuses_fails_locally() -> Result<(), String>
         ready
             .laptop
             .rights()?
-            .restore_trust(&pair, egor.clone(), NOW)
+            .restore_trust(&pair, egor.clone())
             .map_err(|error| error.to_string())?;
         let listed = within(&sim, LONG, list(&ready)).await??;
         if listed.catalogue() != Some(&catalogue) {
@@ -721,7 +725,7 @@ pub(crate) fn a_listing_the_record_refuses_fails_locally() -> Result<(), String>
         }
         // Three failed comparisons close the pair on this machine.
         let store = ready.laptop.records();
-        for _ in 0..Limits::default().max_failures {
+        for _ in 0..Limits::default().max_failures() {
             store
                 .record_failure(&ready.main.fingerprint())
                 .map_err(|error| error.to_string())?;
@@ -736,7 +740,7 @@ pub(crate) fn a_listing_the_record_refuses_fails_locally() -> Result<(), String>
         ready
             .laptop
             .rights()?
-            .clear_attempt_lock(&ready.main.fingerprint(), egor, NOW)
+            .clear_attempt_lock(&ready.main.fingerprint(), egor)
             .map_err(|error| error.to_string())?;
         ready
             .laptop
@@ -744,7 +748,7 @@ pub(crate) fn a_listing_the_record_refuses_fails_locally() -> Result<(), String>
             .write_record(&ready.main.fingerprint(), b"not a record")
             .map_err(io_error)?;
         let refused = list_refusal(&sim, &ready).await?;
-        if !matches!(refused, Refusal::Unreadable { .. }) {
+        if !matches!(refused, Refusal::RecordUnusable { .. }) {
             return Err(format!(
                 "a listing for a record that cannot be read answered `{refused:?}`, not the \
                  unreadable record"
@@ -787,7 +791,6 @@ pub(crate) fn a_peer_without_the_right_is_refused_a_listing() -> Result<(), Stri
                 Capability::WORK,
                 Authority::Person(person("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let again = within(&sim, LONG, list(&ready)).await??;
@@ -816,7 +819,7 @@ pub(crate) fn the_hosts_floor_refuses_a_listing() -> Result<(), String> {
                 .push((pair.clone(), capability));
             (capability == Capability::WORK).then(|| "not on this host".to_owned())
         };
-        let floor: Arc<dyn Floor + Send + Sync> = Arc::new(floor);
+        let floor: Arc<dyn Floor> = Arc::new(floor);
         let ready = ready_with_catalogue(&sim, &beacon, floor, catalogue).await?;
         grant_work(&ready.main, &ready.laptop, &label("admin")?)?;
         ready
@@ -888,7 +891,6 @@ pub(crate) fn a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffec
         messages::send(
             &ready.laptop_messages.messages,
             &ready.main.fingerprint(),
-            NOW,
             b"a message beside the flood",
         )
         .map_err(|error| error.to_string())?;
@@ -912,7 +914,6 @@ pub(crate) fn a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffec
                     &ready.laptop_managed.endpoint,
                     &ready.main.fingerprint(),
                     id(u64::from(n)),
-                    ActionKind::COMMAND,
                     b"a command beside the flood",
                 ),
             )
@@ -1123,12 +1124,6 @@ pub(crate) fn a_named_tool_runs_and_the_executor_is_handed_its_name() -> Result<
             return Err(format!(
                 "the executor was handed the tool {:?}, not `read-file`",
                 execution.tool
-            ));
-        }
-        if execution.kind != ActionKind::TOOL {
-            return Err(format!(
-                "the execution's kind is `{}`, not a tool call",
-                execution.kind
             ));
         }
         if execution.body != b"body" {
@@ -1447,8 +1442,7 @@ async fn refuse_name(ready: &Ready, name: &str) -> Result<ToolNameError, String>
 }
 
 /// A name that cannot name a tool is refused on this machine before anything is sent: empty,
-/// past the name's cap, or holding a character a name may not. A tool call asked for through the
-/// command verb is refused with its own reason rather than a name's.
+/// past the name's cap, or holding a character a name may not.
 pub(crate) fn a_name_that_cannot_name_a_tool_is_refused_locally() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1479,27 +1473,6 @@ pub(crate) fn a_name_that_cannot_name_a_tool_is_refused_locally() -> Result<(), 
             other => {
                 return Err(format!(
                     "a name with a space was refused as `{other}`, not for its character"
-                ));
-            }
-        }
-        // A tool call asked for through the command verb is refused with its own reason, not as
-        // a name that is empty.
-        let misuse = actions::request(
-            &ready.laptop_messages.actions,
-            &ready.laptop_managed.connections,
-            &ready.laptop_managed.endpoint,
-            &ready.main.fingerprint(),
-            id(9),
-            ActionKind::TOOL,
-            b"body",
-        )
-        .await;
-        match misuse {
-            Err(ActionError::UseInvoke) => {}
-            other => {
-                return Err(format!(
-                    "a tool call asked for through the command verb was answered `{other:?}`, \
-                     not use-invoke"
                 ));
             }
         }
@@ -1613,6 +1586,18 @@ pub(crate) fn a_refused_listing_is_recorded_as_a_listing() -> Result<(), String>
                  right"
             ));
         }
+        // The step answers as the refusal the layer reached: a right is a person's to grant.
+        let reached = Refusal::NoRight {
+            capability: Capability::WORK,
+        };
+        if refused.person_can_help() != Some(reached.person_can_help()) {
+            return Err(format!(
+                "a listing refused at the right answers `{:?}` where the refusal it came from \
+                 answers `{}`",
+                refused.person_can_help(),
+                reached.person_can_help()
+            ));
+        }
         let recorded = ready
             .main
             .audit()?
@@ -1695,7 +1680,6 @@ pub(crate) fn a_tool_call_without_the_right_is_refused_and_does_not_run() -> Res
                 Capability::WORK,
                 Authority::Person(person("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let ran = within(&sim, LONG, invoke(&ready, id(1), "read-file", b"body")).await??;

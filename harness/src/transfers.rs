@@ -21,9 +21,10 @@ use std::time::Duration;
 
 use aws_lc_rs::digest::{Context, SHA256};
 use mahbot_peers::identity::PeerId;
+use mahbot_peers::internals::peer::{Offering, UNFINISHED_DIR};
 use mahbot_peers::peer::{
-    Digest, Directory, Held, Offering, Read, Settled, Sink, Source, Stored, Transfer, TransferName,
-    TransferOutcome, TransferState, UNFINISHED_DIR, Unfinished,
+    Digest, Directory, Held, Read, Settled, Sink, Source, Stored, Transfer, TransferName,
+    TransferOutcome, TransferState, Unfinished,
 };
 
 use crate::clock::DRIVE_STEP;
@@ -613,7 +614,7 @@ impl Received {
 
     /// The sink, as a machine takes it.
     #[must_use]
-    pub fn sink(&self) -> Arc<dyn Sink + Send + Sync> {
+    pub fn sink(&self) -> Arc<dyn Sink> {
         self.sink.clone()
     }
 

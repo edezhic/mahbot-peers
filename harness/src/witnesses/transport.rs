@@ -4,12 +4,6 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::internals::identity::PublicKey;
-use mahbot_peers::internals::net::{self, DEFAULT_IDLE_TIMEOUT, Transport, TransportError};
-use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
-use quinn::AsyncUdpSocket;
-
 use crate::clock::{DRIVE_YIELDS, block_on};
 use crate::connect::{
     ConnectError, Pair, SERVER_NAME, TrustSet, connect, connect_by, connect_over,
@@ -17,6 +11,11 @@ use crate::connect::{
 use crate::link::{AddressTaken, FaultPlan, Rates};
 use crate::machine::Machine;
 use crate::sim::{Sim, within};
+use mahbot_peers::identity::Fingerprint;
+use mahbot_peers::internals::identity::PublicKey;
+use mahbot_peers::internals::net::{self, DEFAULT_IDLE_TIMEOUT, Transport, TransportError};
+use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
+use quinn::AsyncUdpSocket;
 
 use super::support::{endpoint_over, io_error, round_trip, server_tls};
 
@@ -50,10 +49,9 @@ pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let socket = sim.link().attach_next();
-        let transport = Transport {
-            idle_timeout: Duration::MAX,
-            keep_alive: None,
-        };
+        let transport = Transport::default()
+            .with_idle_timeout(Duration::MAX)
+            .with_keep_alive(None);
         match net::endpoint(
             &transport,
             Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,

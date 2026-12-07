@@ -16,12 +16,13 @@ use mahbot_peers::internals::peer::tunnel::{
     TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
 };
 use mahbot_peers::internals::peer::{
-    ConnectFailure, Connections, Recovery as DialRecovery, Route, StopCause,
+    ConnectFailure, Connections, RECOVERY_DIALS, RECOVERY_FIRST_GAP, Recovery as DialRecovery,
+    Route, StopCause, TRUST_POLL,
 };
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, ActionKind, Authority, Capability, Catalogue, Label, Link, Listing,
-    MIN_INTERVAL, Pair, PersonName, Recovery as StateRecovery, Refusal, Tool, TransferName,
-    TransferState, TunnelReason, Want,
+    ActionAnswer, ActionId, Authority, Capability, Catalogue, Label, Listing, MIN_INTERVAL, Pair,
+    PersonName, Recovery as StateRecovery, Refusal, Tool, TransferName, TransferState,
+    TunnelReason, Want,
 };
 use quinn::Connection;
 
@@ -602,7 +603,6 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
             .withdraw_trust(
                 &left.fingerprint(),
                 PersonName::new("egor").map_err(|error| error.to_string())?,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         // Both dial at once, exactly as two keepers would: the left's own record still trusts the
@@ -737,19 +737,20 @@ pub(crate) fn no_beacon() -> Result<(), String> {
     })
 }
 
-/// Every answer a beacon can give a tunnel request reaches the product as its own reason with its
-/// own words: a beacon at its limits, one already carrying this pair, one whose peer never asked
-/// and one refusing this machine's consent are four facts and not one.
+/// The beacon's answers to a tunnel request reach the product as their own facts with their own
+/// words: a beacon at its limits, one whose peer never asked and one refusing this machine's
+/// consent are three refusals, and a beacon already carrying the pair is the status
+/// `ConnectFailure::Carried` describes, so it is a moment and not a refusal.
 pub(crate) fn a_refusal_is_named() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let identity = crate::root::detached_identity().map_err(io_error)?;
         let mut texts = Vec::new();
         for (answer, expected) in [
-            (BeaconRefusal::TunnelNotAsked, TunnelReason::NotAsked),
-            (BeaconRefusal::TunnelFull, TunnelReason::AtCapacity),
-            (BeaconRefusal::TunnelCarried, TunnelReason::Carried),
-            (BeaconRefusal::TunnelSignature, TunnelReason::Refused),
+            (BeaconRefusal::TunnelNotAsked, Some(TunnelReason::NotAsked)),
+            (BeaconRefusal::TunnelFull, Some(TunnelReason::AtCapacity)),
+            (BeaconRefusal::TunnelCarried, None),
+            (BeaconRefusal::TunnelSignature, Some(TunnelReason::Refused)),
         ] {
             let rogue = RogueBeacon::start(
                 &sim,
@@ -791,19 +792,36 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
                 }
                 Err(failure) => failure,
             };
-            match &failure {
-                ConnectFailure::TunnelRefused { reason, .. } if *reason == expected => {}
-                other => {
-                    return Err(format!(
-                        "a beacon answering {answer:?} was reported as {other:?}, not {expected:?}"
-                    ));
+            // The shape this machine's own dial reports, before the product's reading of it.
+            let shape = match expected {
+                Some(reason) => {
+                    matches!(&failure, ConnectFailure::TunnelRefused { reason: held, .. } if *held == reason)
                 }
+                None => matches!(&failure, ConnectFailure::Carried),
+            };
+            if !shape {
+                return Err(format!(
+                    "a beacon answering {answer:?} was reported as {failure:?}, not as {expected:?}"
+                ));
             }
             let refusal = mahbot_peers::internals::peer::refusal::from_connect(failure);
-            if refusal != (Refusal::Tunnel { reason: expected }) {
-                return Err(format!(
-                    "{answer:?} reaches the product as {refusal}, not the tunnel's own reason"
-                ));
+            match expected {
+                Some(reason) => {
+                    if refusal != (Refusal::Tunnel { reason }) {
+                        return Err(format!(
+                            "{answer:?} reaches the product as {refusal}, not the tunnel's own \
+                             reason"
+                        ));
+                    }
+                }
+                // A status, not a refusal: see `ConnectFailure::Carried`.
+                None => {
+                    if !matches!(refusal, Refusal::Momentary { .. }) {
+                        return Err(format!(
+                            "{answer:?} reaches the product as {refusal}, not as a moment"
+                        ));
+                    }
+                }
             }
             texts.push(refusal.to_string());
         }
@@ -815,6 +833,118 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
             }
         }
         Ok(())
+    })
+}
+
+/// A beacon that already carries the pair is a status and not a failed dial: the attempt spends
+/// no dial of the recovery episode, does not become the pair's last failure, and leaves the reason
+/// the pair already had where it was — what `ConnectFailure::Carried` states.
+///
+/// The first dial meets a beacon nothing can reach — a failure the episode counts, and the reason
+/// the pair then has. The link is opened again and every dial after it ends at a beacon that
+/// answers `TunnelCarried`, which the case asks more times than an episode holds: the count stays
+/// at the dial the failure spent, the earlier reason is still the one the pair names, the next dial
+/// waits exactly one keeper round, and the status is recorded neither as the pair's state nor as
+/// its last failure — so a beacon that keeps answering it cannot use an episode up and is asked
+/// once a round rather than at handshake rate.
+pub(crate) fn a_carried_answer_spends_no_dial() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let identity = crate::root::detached_identity().map_err(io_error)?;
+        let rogue = RogueBeacon::start(
+            &sim,
+            &identity,
+            Rogue::Reply(Response::Refused(BeaconRefusal::TunnelCarried).encode()),
+        )?;
+        let left = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        left.records()
+            .record_pairing(peer.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        let manager = Connections::new(
+            &left.identity,
+            left.records(),
+            crate::messages::manager_moment(&sim),
+            Some(Beacon::new(
+                endpoint.clone(),
+                sim.clock().runtime(),
+                rogue.address(),
+                identity.fingerprint(),
+                left.identity.clone(),
+            )),
+            sim.clock().runtime(),
+            &left.transport,
+        )
+        .map_err(|error| error.to_string())?;
+        within(&sim, Duration::from_secs(900), async {
+            // One failed dial, so the pair has a reason of its own before the status arrives.
+            sim.link().blocks(left.addr(), rogue.address());
+            let (state, failure) = manager.ensure(&endpoint, &peer.fingerprint()).await;
+            if !matches!(failure, Some(ConnectFailure::BeaconUnreachable { .. })) {
+                return Err(format!(
+                    "a dial to a blocked beacon was answered {failure:?}, not that it could not \
+                     be reached"
+                ));
+            }
+            if !matches!(
+                state,
+                DialRecovery::Waiting {
+                    dial: 1,
+                    last: Some(ConnectFailure::BeaconUnreachable { .. }),
+                    ..
+                }
+            ) {
+                return Err(format!(
+                    "a failed dial left the pair reading `{state}`, not one dial spent"
+                ));
+            }
+            sim.link().unblocks(left.addr(), rogue.address());
+            sim.clock().advance(RECOVERY_FIRST_GAP).await;
+            // Two more attempts than an episode holds: one that counted would use the episode up.
+            for attempt in 1..=RECOVERY_DIALS + 2 {
+                let (state, failure) = manager.ensure(&endpoint, &peer.fingerprint()).await;
+                if !matches!(failure, Some(ConnectFailure::Carried)) {
+                    return Err(format!(
+                        "attempt {attempt} was answered {failure:?}, not the beacon's carried status"
+                    ));
+                }
+                // The wait a status earns is exactly one keeper round, which is what makes a
+                // beacon that keeps answering it cost one ask a round.
+                let until = match state {
+                    DialRecovery::Waiting {
+                        until,
+                        dial: 1,
+                        last: Some(ConnectFailure::BeaconUnreachable { .. }),
+                    } => until,
+                    state => {
+                        return Err(format!(
+                            "the carried answer left the pair reading `{state}` after {attempt} \
+                             attempts"
+                        ));
+                    }
+                };
+                let wait = until.saturating_duration_since(sim.clock().now());
+                if wait != TRUST_POLL {
+                    return Err(format!(
+                        "the carried answer left the next dial {wait:?} away after {attempt} \
+                         attempts, not the one keeper round a status waits"
+                    ));
+                }
+                if !matches!(
+                    mahbot_peers::internals::peer::last_failure(&manager, &peer.fingerprint()),
+                    Some(ConnectFailure::BeaconUnreachable { .. })
+                ) {
+                    return Err(format!(
+                        "the carried answer became the pair's last failure after {attempt} \
+                         attempts"
+                    ));
+                }
+                sim.clock().advance(TRUST_POLL).await;
+            }
+            Ok::<(), String>(())
+        })
+        .await?
     })
 }
 
@@ -1259,7 +1389,7 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
     block_on(async {
         let scaffold = pairing::scaffold()?;
         let words = "the host does not take messages";
-        let floor: Arc<dyn mahbot_peers::peer::Floor + Send + Sync> =
+        let floor: Arc<dyn mahbot_peers::peer::Floor> =
             Arc::new(|_pair: &Pair, capability: Capability| {
                 (capability == Capability::WRITE).then(|| words.to_owned())
             });
@@ -1312,7 +1442,7 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
         .await??;
         left_runner
             .machine
-            .send(&scaffold.right.fingerprint(), NOW, b"will you take this?")
+            .send(&scaffold.right.fingerprint(), b"will you take this?")
             .map_err(|error| error.to_string())?;
         // The sender's log holds the class of the refusal and never the host's sentence; the
         // receiver's holds the host's own words at the floor's step.
@@ -1418,20 +1548,14 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             right_runner
                 .machine
                 .rights()
-                .grant(
-                    &pair,
-                    capability,
-                    Authority::Person(person.clone()),
-                    None,
-                    NOW,
-                )
+                .grant(&pair, capability, Authority::Person(person.clone()), None)
                 .map_err(|error| error.to_string())?;
         }
         // A message, delivered with its author named.
         let body = b"carried by the beacon";
         left_runner
             .machine
-            .send(&scaffold.right.fingerprint(), NOW, body)
+            .send(&scaffold.right.fingerprint(), body)
             .map_err(|error| error.to_string())?;
         within(&scaffold.sim, SEAM_BUDGET, async {
             loop {
@@ -1457,7 +1581,6 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             left_runner.machine.request(
                 &scaffold.right.fingerprint(),
                 ActionId::from_bytes([0x21; 16]),
-                ActionKind::COMMAND,
                 b"do the thing",
             ),
         )
@@ -1517,10 +1640,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             SEAM_BUDGET,
             left_runner.machine.view(
                 &scaffold.right.fingerprint(),
-                Want {
-                    bytes: 1024 * 1024,
-                    every: MIN_INTERVAL,
-                },
+                Want::new(1024 * 1024, MIN_INTERVAL),
             ),
         )
         .await?
@@ -1613,9 +1733,9 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
                 let left = left_runner.peer_state(&scaffold.right);
                 let right = right_runner.peer_state(&scaffold.left);
                 if left.as_ref().is_some_and(|state| {
-                    state.route == Some(Route::Beacon) && state.link == Link::Up
+                    state.route == Some(Route::Beacon) && state.route.is_some()
                 }) && right.as_ref().is_some_and(|state| {
-                    state.route == Some(Route::Beacon) && state.link == Link::Up
+                    state.route == Some(Route::Beacon) && state.route.is_some()
                 }) {
                     return Ok::<(), String>(());
                 }
@@ -1632,7 +1752,7 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
                         return Ok::<_, String>(state);
                     }
                     let named = named_refusal(&state);
-                    if state.link == Link::Down && named.contains("beacon") {
+                    if state.route.is_none() && named.contains("beacon") {
                         return Ok::<_, String>(state);
                     }
                 }

@@ -159,6 +159,7 @@ fn tunnel_transcript(from: &PeerId, to: &PeerId) -> Vec<u8> {
 
 /// Why the beacon, or a session with it, refused something.
 #[derive(Clone, PartialEq, Eq, Debug)]
+#[non_exhaustive]
 pub enum BeaconError {
     /// The service is not running, or the connection to it is gone.
     Unavailable,

@@ -9,8 +9,8 @@
 //!
 //! The envelope names the message and orders it: a 16-byte identifier minted once at
 //! the sender, a count that starts at one for the first message to a peer and grows by
-//! one for each after it, and the moment the caller says the message was composed. The
-//! count is what lets a receiver say how many it missed; the identifier is what lets it
+//! one for each after it, and the moment this machine composed it, stamped from the clock it was
+//! given. The count is what lets a receiver say how many it missed; the identifier is what lets it
 //! say which ones it already took.
 //!
 //! # Authorship is the connection's
@@ -25,7 +25,7 @@
 //! [`Machine::send`](crate::peer::Machine::send) writes the message into this machine's queue for
 //! that peer before it returns, so a crash between composing and sending loses nothing. The offer
 //! is made over the pair's live direct connection, one bidirectional stream per offer, bounded by
-//! [`MESSAGE_BUDGET`], and repeated by `Messages::offer_loop` — run inside `Inbox::serve` — until
+//! `MESSAGE_BUDGET`, and repeated by `Messages::offer_loop` — run inside `Inbox::serve` — until
 //! the receiver answers or the message expires: a connection that drops mid-offer costs a retry,
 //! not the message.
 //!
@@ -99,20 +99,20 @@
 //!
 //! # Retention and throttling
 //!
-//! A queued message is dropped once [`MESSAGE_RETENTION`] has passed since it was queued,
-//! and the drop is recorded. The taken identifiers are kept for [`TAKEN_RETENTION`] so a
+//! A queued message is dropped once `MESSAGE_RETENTION` has passed since it was queued,
+//! and the drop is recorded. The taken identifiers are kept for `TAKEN_RETENTION` so a
 //! slow retry is still recognised as one this machine took, and the oldest beyond `MAX_TAKEN`
-//! are forgotten first. The receipts are kept for the same [`TAKEN_RETENTION`] and the newest
-//! [`MAX_RECEIPTS`] of them, oldest forgotten first; the count is usually what decides, because
+//! are forgotten first. The receipts are kept for the same `TAKEN_RETENTION` and the newest
+//! `MAX_RECEIPTS` of them, oldest forgotten first; the count is usually what decides, because
 //! a pair that talks fills it long before the week is out, so a product that wants a receipt for
 //! longer keeps its own. A queue holds at most [`MAX_QUEUE`] messages: a full queue refuses a
 //! new message rather than dropping an old one, because only the caller knows which
 //! message matters.
 //!
-//! A receiver throttles: it takes at most [`MAX_OFFERS_PER_WINDOW`] offers from one peer
-//! per [`MESSAGE_WINDOW`], and answers the rest with [`Answer::Throttled`] and the delay
+//! A receiver throttles: it takes at most `MAX_OFFERS_PER_WINDOW` offers from one peer
+//! per `MESSAGE_WINDOW`, and answers the rest with [`Answer::Throttled`] and the delay
 //! until the window turns. The sender remembers the delay, read as between
-//! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and [`MESSAGE_WINDOW`] — a peer that
+//! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and `MESSAGE_WINDOW` — a peer that
 //! names nothing still waits, and one that names a century is not believed — and waits it out,
 //! so a flooding peer is slowed without its connection being closed and without the receiver
 //! doing work it can avoid. The window is in memory only: a restart forgets it, which costs at
@@ -124,12 +124,12 @@
 //!
 //! There is no product layer here: what a message means is the product's, and so is what a picture
 //! of a screen shows — this crate carries the frames and never decodes them,
-//! [`crate::peer::screen`]. There is no conversation history here either: the one fact this crate
+//! `screen`. There is no conversation history here either: the one fact this crate
 //! keeps about a message it sent is its [`Receipt`]. A message is not a file: a whole file is its
-//! own thing on the same connection, [`crate::peer::transfer`], with its own stream, its own
+//! own thing on the same connection, `transfer`, with its own stream, its own
 //! decision and its own answer set, and the one reader that tells a message from an action, a
 //! listing of this machine's tools, a transfer or a screen request on the pair's connection is the
-//! inbox. The at-most-once command is [`crate::peer::actions`].
+//! inbox. The at-most-once command is `actions`.
 //!
 //! # The files
 //!
@@ -209,7 +209,7 @@ pub const TAKEN_RETENTION: Duration = Duration::from_hours(7 * 24);
 /// The window a receiver counts one peer's offers in.
 pub const MESSAGE_WINDOW: Duration = Duration::from_secs(60);
 
-/// How many offers one peer may make per [`MESSAGE_WINDOW`].
+/// How many offers one peer may make per `MESSAGE_WINDOW`.
 pub const MAX_OFFERS_PER_WINDOW: u32 = 30;
 
 /// How long the service waits between rounds when there is nothing to offer.
@@ -284,7 +284,7 @@ impl Envelope {
         self.count
     }
 
-    /// The moment the caller says the message was composed.
+    /// The moment this machine stamped the message as composed, from the clock it was given.
     #[must_use]
     pub const fn composed_at(&self) -> Timestamp {
         self.composed_at
@@ -387,6 +387,7 @@ impl fmt::Debug for Message {
 
 /// The receiver's answer to one offer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Answer {
     /// The message was taken: the caller was handed it and its identifier recorded.
     Taken,
@@ -400,7 +401,7 @@ pub enum Answer {
     /// Too many offers in the window; wait this long before offering again.
     Throttled {
         /// How long until the receiver's window turns: at least
-        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most [`MESSAGE_WINDOW`].
+        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most `MESSAGE_WINDOW`.
         retry_after: Duration,
     },
     /// The receiver could not read the frame.
@@ -457,6 +458,7 @@ impl fmt::Debug for Delivery {
 /// A declaration, not a promise: the crate says what it saw and leaves the meaning to the
 /// product. Neither kind renumbers anything or stops a message.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Gap {
     /// Counts between the last one delivered and this one are missing.
     Missing {
@@ -488,6 +490,7 @@ pub trait Deliveries: Send + Sync {
 
 /// Why a queue is not offering.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum QueueState {
     /// There is nothing queued for the peer.
     Empty,
@@ -497,7 +500,7 @@ pub enum QueueState {
     ///
     /// The far side's next connection carrying its fact ends the state, because the claim then
     /// names the pair. A far side that sends no fact leaves the message waiting until a person or
-    /// the product binds it, and one that waits here for [`MESSAGE_RETENTION`] is dropped, with the
+    /// the product binds it, and one that waits here for `MESSAGE_RETENTION` is dropped, with the
     /// sender's own entry.
     WaitingForPair,
     /// There is something queued, but this machine does not trust the peer.
@@ -529,10 +532,10 @@ pub struct Sweep {
 /// root's queues, and a second layer over one root shares them rather than copying them.
 pub struct Messages {
     rights: Rights,
-    floor: Arc<dyn Floor + Send + Sync>,
-    moment: Arc<dyn Moment + Send + Sync>,
+    floor: Arc<dyn Floor>,
+    moment: Arc<dyn Moment>,
     /// Where an inbound message goes; `None` on a machine that takes none.
-    deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
+    deliveries: Option<Arc<dyn Deliveries>>,
     runtime: Arc<dyn Runtime>,
     store: MessageStore,
     /// The sender's view of each receiver's throttle: when it may offer again.
@@ -588,9 +591,9 @@ impl Messages {
         root: &Path,
         records: RecordStore,
         audit: AuditLog,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
-        deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        deliveries: Option<Arc<dyn Deliveries>>,
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self, MessageError> {
         let store = MessageStore::open(root)?;
@@ -604,6 +607,7 @@ impl Messages {
                 write: deliveries.is_some(),
                 ..Supplies::NONE
             },
+            Arc::clone(&moment),
         );
         Ok(Self {
             rights,
@@ -635,12 +639,7 @@ impl Messages {
     /// [`Refusal::Closed`]
     /// for the record's answer, [`MessageError::Body`] for a body over [`MAX_BODY_BYTES`],
     /// [`MessageError::Full`] for a full queue, and the store's own refusals.
-    pub(crate) fn send(
-        &self,
-        peer: &Fingerprint,
-        composed_at: Timestamp,
-        body: &[u8],
-    ) -> Result<Envelope, MessageError> {
+    pub(crate) fn send(&self, peer: &Fingerprint, body: &[u8]) -> Result<Envelope, MessageError> {
         let limits = self.rights.records().limits();
         let Some(record) = self.rights.records().reread(peer)? else {
             return Err(MessageError::Refused(Refusal::NotPaired));
@@ -654,8 +653,8 @@ impl Messages {
                 limit: MAX_BODY_BYTES,
             });
         }
-        self.store
-            .enqueue(peer, composed_at, self.moment.now(), body)
+        let now = self.moment.now();
+        self.store.enqueue(peer, now, body)
     }
 
     /// The messages queued for `peer`, oldest first.
@@ -725,7 +724,7 @@ impl Messages {
     /// rest, and the first failure is returned at the end. The machine runner already calls
     /// this on its own cadence — including for a peer whose runner has ended — so a product
     /// does not have to call it to keep queues expiring; it is public for a repair tool that
-    /// wants a sweep at a moment of its own. `Messages::offer_loop` sweeps its own peer every
+    /// wants a sweep of its own. `Messages::offer_loop` sweeps its own peer every
     /// `SWEEP_EVERY` as well.
     ///
     /// # Errors
@@ -1203,6 +1202,7 @@ async fn offer(connection: &Connection, message: &Message) -> Option<Answer> {
 
 /// Why a message could not be queued, read, offered or believed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum MessageError {
     /// The storage root does not exist, or is not a directory. It is never created here, so this is
     /// `Messages::open`'s loud refusal and not a state a retry passes.
@@ -1263,7 +1263,9 @@ impl MessageError {
     /// not a directory, and a caller that retried it would retry a mistyped root for ever.
     /// Everything else is a decision: a queue's privacy or bytes, one over the cap, a full queue, a
     /// pair that is not paired or is withdrawn or closed, a body past its cap, a delivery that
-    /// panicked, a frame this build cannot read, the system's randomness.
+    /// panicked, a frame this build cannot read, the system's randomness. An access list the
+    /// platform refused to read is the one [`Self::Insecure`] that is a fault of the moment: the
+    /// rule has no finding, and reading it again may have one.
     #[must_use]
     pub fn deferrable(&self) -> bool {
         match self {
@@ -1271,8 +1273,8 @@ impl MessageError {
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
-            Self::Insecure { .. }
-            | Self::Malformed { .. }
+            Self::Insecure { reason, .. } => !reason.person_can_help(),
+            Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::Full { .. }
             | Self::RootMissing { .. }
@@ -1287,6 +1289,7 @@ impl MessageError {
 
 /// What is wrong with a queue file's bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum MessageMalformed {
     /// The file is empty: a write that never landed.
     Empty,
@@ -1317,7 +1320,7 @@ impl fmt::Display for MessageError {
             ),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Insecure { path, reason } => {
-                write!(f, "{} is not private: {reason}", path.display())?;
+                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
                 match reason.remedy(path) {
                     Some(command) => write!(f, "; {command}"),
                     None => Ok(()),
@@ -1433,6 +1436,48 @@ impl From<RightsError> for MessageError {
             RightsError::Audit(error) => error.into(),
             RightsError::Refused(refusal) => Self::Refused(refusal),
             other => Self::Rights(other),
+        }
+    }
+}
+
+impl MessageError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry; a delivery sink
+    /// that panicked and an unavailable entropy source are this machine's own failures, and a root
+    /// the host mistyped, a body the host composed past the cap and a peer's full queue are the
+    /// host's or the moment's, not an act the product offers a person. Everything else is a
+    /// person's to repair.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Refused(refusal) => refusal.person_can_help(),
+            Self::Record(error) => error.person_can_help(),
+            Self::Audit(error) => error.person_can_help(),
+            Self::Rights(error) => error.person_can_help(),
+            Self::Insecure { reason, .. } => reason.person_can_help(),
+            Self::Malformed { reason, .. } => reason.person_can_help(),
+            Self::Frame { reason } => reason.person_can_help(),
+            Self::Delivery { .. }
+            | Self::Random
+            | Self::RootMissing { .. }
+            | Self::Body { .. }
+            | Self::Full { .. } => false,
+            _ => !self.deferrable(),
+        }
+    }
+}
+
+impl MessageMalformed {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A file this layer cannot read at all is a person's to clear; a fault in its framing is the
+    /// framing's own answer, which is no person's.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        match self {
+            Self::Framing(reason) => reason.person_can_help(),
+            _ => true,
         }
     }
 }

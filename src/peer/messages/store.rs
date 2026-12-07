@@ -10,7 +10,7 @@
 //! first.
 //!
 //! A queued message is itself a field list: `0x01` its identifier (16 bytes), `0x02` its
-//! count (8), `0x03` the moment it was composed (8, the caller's), `0x04` the moment it was
+//! count (8), `0x03` the moment the machine stamped it composed (8), `0x04` the moment it was
 //! queued (8, local, never sent) and `0x05` its body. A taken identifier and a receipt have one
 //! shape — `0x01` its identifier (16) and `0x02` the moment (8) — and only the outer tag says
 //! which it is.
@@ -289,8 +289,7 @@ impl MessageStore {
     pub(crate) fn enqueue(
         &self,
         peer: &PeerId,
-        composed_at: Timestamp,
-        queued_at: Timestamp,
+        at: Timestamp,
         body: &[u8],
     ) -> Result<Envelope, MessageError> {
         let _held = self.lock(peer)?;
@@ -307,8 +306,8 @@ impl MessageStore {
         file.queued.push(Queued {
             id,
             count,
-            composed_at,
-            at: queued_at,
+            composed_at: at,
+            at,
             body: body.to_vec(),
             unknown: Vec::new(),
         });
@@ -316,7 +315,7 @@ impl MessageStore {
         Ok(Envelope {
             id,
             count,
-            composed_at,
+            composed_at: at,
         })
     }
 

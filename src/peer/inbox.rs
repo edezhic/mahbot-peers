@@ -480,6 +480,7 @@ fn deferrable(error: &InboxError) -> bool {
 /// build cannot read. The layer's own words in the [`Display`](fmt::Display) of each variant say
 /// which of those it is.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum InboxError {
     /// The message layer answered a decision, in its own words: a queue whose privacy or bytes a
     /// person must fix, a pair that is not paired, withdrawn or closed, a full queue, a caller's

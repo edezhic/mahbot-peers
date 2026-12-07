@@ -16,8 +16,9 @@
 //! witness table, which the run executes like any other.
 
 use mahbot_peers_harness::invariants::{
-    ACCEPTOR_FILES, BINDING_FILE, ENTRY_FILE, EXEMPT, INBOX_FILE, INVARIANTS, SHIPPED_SCOPE,
-    Source, UNIX_ACCESS_FILE, UNSHIPPED_SCOPE, check as check_invariants, find, workspace_sources,
+    ACCEPTOR_FILES, BINDING_FILE, ENTRY_FILE, EXAMPLE_FILE, EXEMPT, INBOX_FILE, INVARIANTS,
+    SHIPPED_SCOPE, Source, UNIX_ACCESS_FILE, UNSHIPPED_SCOPE, check as check_invariants, find,
+    workspace_sources,
 };
 use mahbot_peers_harness::inventory::{
     CASE_BOUND, CASE_BUDGET, Violation, attribute_at, capabilities, cfg_gates_internals, check,
@@ -70,7 +71,7 @@ fn the_split_is_the_one_argued_here() {
         standard + slow
     );
     assert!(
-        standard <= 580,
+        standard <= 581,
         "the standard run holds {standard} cases: growth past this is a decision about the run's cost, not a side effect of adding a case"
     );
     assert!(
@@ -105,6 +106,7 @@ fn every_exemption_is_exactly_the_invariants_the_file_trips() {
     exempted.sort_unstable();
     let mut expected = vec![
         (ENTRY_FILE, 3),
+        (EXAMPLE_FILE, 3),
         (BINDING_FILE, 1),
         (INBOX_FILE, 1),
         (UNIX_ACCESS_FILE, 1),
@@ -283,9 +285,18 @@ fn the_seam_file_reaches_no_mechanism() {
 }
 
 /// The one mechanism is a non-default feature, one module and one visibility switch: every item the
-/// workspace gates behind the `internals` feature is pinned by file, whole attribute and item, so a
-/// second gated item — a `mod`, a `use`, a `fn`, a `struct` or an `impl`, however the gate is
+/// workspace gates behind the `internals` feature alone is pinned by file, whole attribute and item,
+/// so a second gated item — a `mod`, a `use`, a `fn`, a `struct` or an `impl`, however the gate is
 /// spelled — fails.
+///
+/// A rule bound to one platform is gated with that platform *and* the feature —
+/// `#[cfg(any(unix, feature = "internals"))]` and the two other spellings below — so a consumer
+/// build compiles only its own platform's rules while the rig's build compiles them all. That is
+/// the same one mechanism, narrowed: the attribute is checked against those three spellings, and
+/// an attribute that names any other feature is not a platform gate and fails as a second
+/// mechanism. The narrowings themselves are confined to the files that decide key-file and root
+/// access, so a gated item anywhere else fails instead of passing; how many rules each of those
+/// files carries is the module's own business.
 #[test]
 fn the_rig_mechanism_is_one() {
     let manifest = include_str!("../../Cargo.toml");
@@ -303,8 +314,12 @@ fn the_rig_mechanism_is_one() {
         "the mechanism is not one module re-exporting the closed surface"
     );
     // Every gated item in the workspace: the file, the whole attribute that gates it and the item.
-    fn gated(sources: &[Source]) -> Vec<(String, String, String)> {
-        let mut found = Vec::new();
+    // The answer is split: the feature gates that are the mechanism itself, and the
+    // platform-or-internals gates that only narrow it.
+    type Items = Vec<(String, String, String)>;
+    fn gated(sources: &[Source]) -> (Items, Items) {
+        let mut mechanism = Items::new();
+        let mut platform = Items::new();
         for source in sources {
             let lines: Vec<&str> = source.text.lines().collect();
             let mut index = 0;
@@ -320,14 +335,29 @@ fn the_rig_mechanism_is_one() {
                 if cfg_gates_internals(&attribute)
                     && let Some(item) = item
                 {
-                    found.push((source.path.clone(), attribute, item.to_owned()));
+                    let found = (source.path.clone(), attribute, item.to_owned());
+                    if PLATFORM_GATES.contains(&found.1.as_str()) {
+                        platform.push(found);
+                    } else {
+                        mechanism.push(found);
+                    }
                 }
                 index = next;
             }
         }
-        found.sort();
-        found
+        mechanism.sort();
+        platform.sort();
+        (mechanism, platform)
     }
+
+    /// The three spellings a platform gate takes: a platform predicate and the one feature. Any
+    /// other attribute that mentions `internals` is a second mechanism, not a narrowing of this
+    /// one.
+    const PLATFORM_GATES: [&str; 3] = [
+        "#[cfg(any(unix, feature = \"internals\"))]",
+        "#[cfg(any(target_os = \"macos\", feature = \"internals\"))]",
+        "#[cfg(any(windows, feature = \"internals\"))]",
+    ];
 
     let sources = workspace_sources();
     let mut internals = vec![
@@ -348,11 +378,36 @@ fn the_rig_mechanism_is_one() {
         ),
     ];
     internals.sort();
+    let (mechanism, platform) = gated(&sources);
     assert_eq!(
-        gated(&sources),
-        internals,
+        mechanism, internals,
         "a second way into the internals is gated by a feature"
     );
+    assert!(
+        !platform.is_empty(),
+        "the platform gates were not found, so the pin proves nothing"
+    );
+    // The narrowings live in the files that decide access and nowhere else: a gate added to
+    // another file, or one of these files losing its own, fails here. How many rules each file
+    // carries is the module's business, so adding one needs no edit here.
+    const ACCESS_FILES: [&str; 3] = [
+        "src/identity/access/mod.rs",
+        "src/identity/access/windows.rs",
+        "src/identity/keyfile.rs",
+    ];
+    for (path, _, item) in &platform {
+        assert!(
+            ACCESS_FILES.contains(&path.as_str()),
+            "a platform gate narrows the mechanism outside the access-deciding files: \
+             {path} gates `{item}`"
+        );
+    }
+    for file in ACCESS_FILES {
+        assert!(
+            platform.iter().any(|(path, _, _)| path == file),
+            "{file} has no platform gate, so the narrowing is not the one this check pins"
+        );
+    }
 }
 
 /// The inventory floor is the one capability count this workspace asserts, and it is the count

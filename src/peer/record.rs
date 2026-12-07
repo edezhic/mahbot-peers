@@ -135,12 +135,12 @@
 //! - **A withdrawal is not a right's withdrawal.** A trust withdrawal makes the peer
 //!   untrusted, which refuses its next handshake and stops the connection manager
 //!   reaching for it; the removal of the rights it held is the same act's other half,
-//!   and [`crate::peer::rights::Rights::withdraw_trust`] is the only caller of both.
+//!   and [`crate::peer::Rights::withdraw_trust`] is the only caller of both.
 //!   The rights layer is the only writer of rights and of the binding, so no right
 //!   changes without its entry in `peer::audit`. The received claim is the connection
 //!   manager's write — [`RecordStore::record_claim`] — and it is never a right.
 //! - **A decision re-reads.** [`RecordStore::reread`] is what
-//!   [`crate::peer::rights::Rights`] calls before every question and every write, so a
+//!   [`crate::peer::Rights`] calls before every question and every write, so a
 //!   right withdrawn by another process on this root refuses the next question on this
 //!   one. The merge above is conservative for facts that only grow; a right can stop,
 //!   so the read is what keeps the answer fresh.
@@ -332,15 +332,8 @@ impl fmt::Display for Timestamp {
 /// machine refused for its limits leaves nothing behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
-    /// How many failed comparisons close the pair on this machine. Three: each
-    /// failed attempt is one where a person compared the strings and did not
-    /// confirm them. Zero is refused: it would close every pair from its first read.
-    pub max_failures: u8,
-    /// How long an unfinished attempt stays unfinished. Fifteen minutes, a stated
-    /// default rather than a value read from anywhere; the value an attempt was made
-    /// with is recorded beside its expiry. Under [`MIN_ATTEMPT_LIFETIME`] it is refused:
-    /// the lock would expire before a person could compare.
-    pub attempt_lifetime: Duration,
+    max_failures: u8,
+    attempt_lifetime: Duration,
 }
 
 impl Default for Limits {
@@ -349,6 +342,35 @@ impl Default for Limits {
             max_failures: 3,
             attempt_lifetime: Duration::from_mins(15),
         }
+    }
+}
+
+impl Limits {
+    /// How many failed comparisons close the pair on this machine.
+    #[must_use]
+    pub const fn max_failures(self) -> u8 {
+        self.max_failures
+    }
+
+    /// The same limits with this failure count. Three is the default; zero is refused.
+    #[must_use]
+    pub const fn with_max_failures(mut self, max_failures: u8) -> Self {
+        self.max_failures = max_failures;
+        self
+    }
+
+    /// How long an unfinished attempt stays unfinished.
+    #[must_use]
+    pub const fn attempt_lifetime(self) -> Duration {
+        self.attempt_lifetime
+    }
+
+    /// The same limits with this attempt lifetime. Fifteen minutes is the default; a value under
+    /// [`MIN_ATTEMPT_LIFETIME`] is refused.
+    #[must_use]
+    pub const fn with_attempt_lifetime(mut self, attempt_lifetime: Duration) -> Self {
+        self.attempt_lifetime = attempt_lifetime;
+        self
     }
 }
 
@@ -362,6 +384,7 @@ pub const MIN_ATTEMPT_LIFETIME: Duration = Duration::from_secs(1);
 /// Checked before anything is created: a limit is configuration, and a machine refused for
 /// one leaves no key, no log and no directory behind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LimitsError {
     /// The failure limit is zero, so every pair would be closed from its first read: no
     /// comparison a person made could ever confirm one.
@@ -1113,9 +1136,9 @@ impl RecordStore {
     /// does not answer to. An existing pairing keeps the moment it was made: a re-comparison
     /// repairs a one-sided pair, it does not re-date the acquaintance. A closed pair is
     /// refused; a person must clear it first, through
-    /// [`crate::peer::rights::Rights::clear_attempt_lock`]. A pairing does not
+    /// [`crate::peer::Rights::clear_attempt_lock`]. A pairing does not
     /// restore a withdrawn trust either: the key never changed, and returning is the
-    /// separate act [`crate::peer::rights::Rights::restore_trust`] records.
+    /// separate act [`crate::peer::Rights::restore_trust`] records.
     pub fn record_pairing(&self, key: &PublicKey, at: Timestamp) -> Result<(), RecordError> {
         let peer = key.fingerprint();
         self.update(&peer, Locking::Bounded, |record, limits| {
@@ -1182,12 +1205,12 @@ impl RecordStore {
     ///
     /// Nothing else about the pair changes: an address only saves a beacon trip, the peer is still
     /// paired, and the next completed handshake writes wherever the peer answers from. The
-    /// disproved list is bounded at [`MAX_REMEMBERED_ADDRESSES`] and newest first, and it survives
+    /// disproved list is bounded at `MAX_REMEMBERED_ADDRESSES` and newest first, and it survives
     /// a restart as long as the record holds anything else; a record left holding nothing but
     /// disproved addresses is removed, because a disproved address alone is nothing to keep. A
     /// completed handshake at the address removes it again through [`Self::record_address`].
     /// [`crate::peer::recovery::ConnectFailure::WrongPeer`] states when this is called, and
-    /// [`MAX_HELD_PEERS`] states what a failed write costs.
+    /// `MAX_HELD_PEERS` states what a failed write costs.
     ///
     /// The write is tried once and never waited on, because a dial must not stall behind another
     /// process's publish. `Ok` says only that nothing refused the write: the file may not carry the
@@ -1263,9 +1286,9 @@ impl RecordStore {
 
     /// Keep `fact` even though its write did not land.
     ///
-    /// A fact is kept unless the store already holds facts for [`MAX_HELD_PEERS`] other peers, or
+    /// A fact is kept unless the store already holds facts for `MAX_HELD_PEERS` other peers, or
     /// a fact about the same address is held whose moment the rule below prefers. A peer's list
-    /// keeps [`MAX_REMEMBERED_ADDRESSES`] facts: a fact naming an address already held replaces
+    /// keeps `MAX_REMEMBERED_ADDRESSES` facts: a fact naming an address already held replaces
     /// that address's entry — a strictly older one changes nothing — and a fact naming a new
     /// address evicts the one held first when the list is full. A held fact goes with the file's
     /// newer fact about its address and with the process, because this set is memory: a read that
@@ -1899,7 +1922,7 @@ impl Locked<'_> {
     /// It does not un-pair, a peer this machine remembers nothing about is left absent rather than
     /// given an empty record, and a record whose only facts were the failures and the attempt is
     /// removed rather than rewritten empty. The act a product calls is
-    /// [`crate::peer::rights::Rights::clear_attempt_lock`], which writes the clearing down first;
+    /// [`crate::peer::Rights::clear_attempt_lock`], which writes the clearing down first;
     /// this is the unaudited half of it, and it is not public for that reason.
     pub(crate) fn clear(&mut self) -> Result<(), RecordError> {
         self.change(false, |record, _| {
@@ -1962,6 +1985,7 @@ impl PeerPolicy for RecordStore {
 
 /// Why a record could not be read, written, or believed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RecordError {
     /// The storage root does not exist, or is not a directory. `RecordStore::open` is where
     /// this is decided, and it never creates the root: a mistyped root fails loudly there instead
@@ -1984,13 +2008,16 @@ pub enum RecordError {
     /// grant, a withdrawal, a completed comparison, the binding — answers it only after trying the
     /// lock for a bounded time, so an act is refused here only when another writer holds the
     /// records longer than a publish takes.
-    Busy { peer: PeerId },
+    Busy { peer: Fingerprint },
     /// The record is reachable by an account the rule does not allow. Distinct
     /// from every other cause: this is a refusal to trust the file, not an absence
     /// and not a parse failure.
     Insecure { path: PathBuf, reason: Insecurity },
     /// The file is there and its bytes are not a record this build can read.
-    Malformed { path: PathBuf, reason: Malformed },
+    Malformed {
+        path: PathBuf,
+        reason: RecordMalformed,
+    },
     /// The record could not be written, or the `peers/` directory could not be
     /// made or read.
     Io { path: PathBuf, source: io::Error },
@@ -1998,13 +2025,16 @@ pub enum RecordError {
     /// file on disk is left as it was.
     TooLarge { path: PathBuf, bytes: u64 },
     /// An attempt that has not expired is already recorded for this peer.
-    AttemptInProgress { peer: PeerId, expires_at: Timestamp },
+    AttemptInProgress {
+        peer: Fingerprint,
+        expires_at: Timestamp,
+    },
     /// Failed comparisons have closed the pair on this machine. A person must
     /// clear it here; a restart does not.
-    Closed { peer: PeerId },
+    Closed { peer: Fingerprint },
     /// The other side's connection fact cannot be read. The peer's bytes are the
-    /// fault, not this machine's record, and the refusal says so.
-    Claim { peer: PeerId, detail: String },
+    /// fault, not this machine's record, and the refusal's detail says so.
+    Claim { peer: Fingerprint, detail: String },
     /// The connection level this machine holds could not be written: a fact field is
     /// longer than a record field can name. A value this machine produced, so it is
     /// not [`Self::Malformed`], which is about a file that is there and cannot be read.
@@ -2013,7 +2043,8 @@ pub enum RecordError {
 
 /// What is wrong with a file that is not a record.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Malformed {
+#[non_exhaustive]
+pub enum RecordMalformed {
     /// The file is empty: a write that never landed.
     Empty,
     /// The file is larger than `MAX_RECORD_BYTES`.
@@ -2034,7 +2065,10 @@ pub enum Malformed {
     /// digest.
     NoPublicKey,
     /// The name field is not the name the file is filed under.
-    NameMismatch { named: PeerId, found: PeerId },
+    NameMismatch {
+        named: Fingerprint,
+        found: Fingerprint,
+    },
     /// The file name is not a record name.
     Name { name: String },
 }
@@ -2060,13 +2094,24 @@ impl RecordError {
     /// Everything else is a decision: a file reachable by another account, bytes this build
     /// cannot read, one over the cap ([`Self::TooLarge`]), and the states a pair can be in —
     /// [`Self::Closed`], [`Self::AttemptInProgress`], [`Self::Claim`], [`Self::Binding`]. No
-    /// attempt changes them, so a retry only repeats the refusal.
+    /// attempt changes them, so a retry only repeats the refusal. An access list the platform
+    /// refused to read is the one [`Self::Insecure`] that is a fault of the moment: the rule has no
+    /// finding, and reading it again may have one.
     #[must_use]
     pub fn deferrable(&self) -> bool {
-        matches!(
-            self,
-            Self::Gone { .. } | Self::Unreadable { .. } | Self::Io { .. } | Self::Busy { .. }
-        )
+        match self {
+            Self::Gone { .. } | Self::Unreadable { .. } | Self::Io { .. } | Self::Busy { .. } => {
+                true
+            }
+            Self::Insecure { reason, .. } => !reason.person_can_help(),
+            Self::RootMissing { .. }
+            | Self::Malformed { .. }
+            | Self::TooLarge { .. }
+            | Self::AttemptInProgress { .. }
+            | Self::Closed { .. }
+            | Self::Claim { .. }
+            | Self::Binding { .. } => false,
+        }
     }
 }
 
@@ -2097,7 +2142,7 @@ impl fmt::Display for RecordError {
                  this instant, and the call is worth making again"
             ),
             Self::Insecure { path, reason } => {
-                write!(f, "{} is not private: {reason}", path.display())?;
+                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
                 match reason.remedy(path) {
                     Some(command) => write!(f, "; {command}"),
                     None => Ok(()),
@@ -2150,7 +2195,7 @@ impl std::error::Error for RecordError {
     }
 }
 
-impl fmt::Display for Malformed {
+impl fmt::Display for RecordMalformed {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Empty => f.write_str("the file is empty"),
@@ -2226,7 +2271,7 @@ fn list(dir: &Path) -> Result<Vec<PeerId>, RecordError> {
         let Some(key) = key else {
             return Err(RecordError::Malformed {
                 path,
-                reason: Malformed::Name { name },
+                reason: RecordMalformed::Name { name },
             });
         };
         peers.push(key);
@@ -2283,19 +2328,19 @@ fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, Recor
     {
         return Err(RecordError::Malformed {
             path: path.to_owned(),
-            reason: Malformed::TooLarge { bytes: length },
+            reason: RecordMalformed::TooLarge { bytes: length },
         });
     }
     if bytes.is_empty() {
         return Err(RecordError::Malformed {
             path: path.to_owned(),
-            reason: Malformed::Empty,
+            reason: RecordMalformed::Empty,
         });
     }
     if bytes.len() as u64 > MAX_RECORD_BYTES {
         return Err(RecordError::Malformed {
             path: path.to_owned(),
-            reason: Malformed::TooLarge {
+            reason: RecordMalformed::TooLarge {
                 bytes: bytes.len() as u64,
             },
         });
@@ -2493,11 +2538,11 @@ fn field(bytes: &mut Vec<u8>, tag: u8, body: &[u8], path: &Path) -> Result<(), R
 
 /// Read a record from its bytes. A version above [`VERSION`] is read as this
 /// version's prefix; its unknown fields are preserved in `unknown`.
-fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
-    let rest = bytes.strip_prefix(MAGIC).ok_or(Malformed::Magic)?;
-    let (&version, rest) = rest.split_first().ok_or(Malformed::Magic)?;
+fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed> {
+    let rest = bytes.strip_prefix(MAGIC).ok_or(RecordMalformed::Magic)?;
+    let (&version, rest) = rest.split_first().ok_or(RecordMalformed::Magic)?;
     if version < VERSION {
-        return Err(Malformed::Version { found: version });
+        return Err(RecordMalformed::Version { found: version });
     }
     let mut record = PeerRecord::empty(*expected);
     record.version = version;
@@ -2523,7 +2568,7 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, Malformed> {
                 | tag::CLAIM
         ) {
             if seen.contains(&tag) {
-                return Err(Malformed::Duplicate { tag });
+                return Err(RecordMalformed::Duplicate { tag });
             }
             seen.push(tag);
         }
@@ -2590,12 +2635,12 @@ fn compose(
     seen: &[u8],
     expected: &PeerId,
     listed: Vec<SocketAddr>,
-) -> Result<PeerRecord, Malformed> {
+) -> Result<PeerRecord, RecordMalformed> {
     if !seen.contains(&tag::NAME) {
-        return Err(Malformed::NoName);
+        return Err(RecordMalformed::NoName);
     }
     if record.name != *expected {
-        return Err(Malformed::NameMismatch {
+        return Err(RecordMalformed::NameMismatch {
             named: *expected,
             found: record.name,
         });
@@ -2613,7 +2658,7 @@ fn compose(
     // A record that names a pair must carry the key the comparison attested: the name is the
     // key's digest, and a pairing with no key on file is a name nothing answers to.
     if record.public.is_none() && (record.paired_at.is_some() || record.pair().is_some()) {
-        return Err(Malformed::NoPublicKey);
+        return Err(RecordMalformed::NoPublicKey);
     }
     record.addresses = address::distinct(listed, MAX_REMEMBERED_ADDRESSES);
     // The two lists are disjoint where they are read, whatever a writer did: an address that
@@ -2635,12 +2680,12 @@ fn compose(
 /// Read one address-list field: a count and that many addresses.
 ///
 /// Shared by [`ADDRESSES`] and [`DISPROVED`], which say the same thing in the same shape. A
-/// count of zero, a count past [`MAX_REMEMBERED_ADDRESSES`], an address that does not decode
+/// count of zero, a count past `MAX_REMEMBERED_ADDRESSES`, an address that does not decode
 /// and a byte after the last one are this field being malformed: a list that does not read
 /// exactly is not a list this build may trust. A repeated address is dropped rather than
 /// refused — both lists are written through [`address::distinct`], and a reader that refused a
 /// repeat would refuse a record a hand edit could leave.
-fn read_addresses(tag: u8, body: &[u8]) -> Result<Vec<SocketAddr>, Malformed> {
+fn read_addresses(tag: u8, body: &[u8]) -> Result<Vec<SocketAddr>, RecordMalformed> {
     let (&count, mut rest) = body
         .split_first()
         .ok_or_else(|| malformed(tag, "has no count"))?;
@@ -2666,13 +2711,13 @@ fn read_addresses(tag: u8, body: &[u8]) -> Result<Vec<SocketAddr>, Malformed> {
 
 /// Read one `ADDRESS_MOMENTS` field: a count, then an address and its moment per entry.
 ///
-/// A count of zero, a count past [`MAX_REMEMBERED_ADDRESSES`], an address that does not decode,
+/// A count of zero, a count past `MAX_REMEMBERED_ADDRESSES`, an address that does not decode,
 /// a missing or extra moment, a repeated address and a byte after the last entry are all this
 /// field being malformed: a list that does not read exactly is not a list this build may trust.
 fn read_address_moments(
     tag: u8,
     body: &[u8],
-) -> Result<BTreeMap<SocketAddr, Timestamp>, Malformed> {
+) -> Result<BTreeMap<SocketAddr, Timestamp>, RecordMalformed> {
     let (&count, mut rest) = body
         .split_first()
         .ok_or_else(|| malformed(tag, "has no count"))?;
@@ -2704,15 +2749,15 @@ fn read_address_moments(
 }
 
 /// A malformed record field, naming the tag it was found under.
-fn malformed(tag: u8, detail: impl Into<String>) -> Malformed {
-    Malformed::Field {
+fn malformed(tag: u8, detail: impl Into<String>) -> RecordMalformed {
+    RecordMalformed::Field {
         tag,
         detail: detail.into(),
     }
 }
 
 /// Read one `ATTEMPT` field: a moment and the lifetime it was made with.
-fn read_attempt(tag: u8, body: &[u8]) -> Result<Attempt, Malformed> {
+fn read_attempt(tag: u8, body: &[u8]) -> Result<Attempt, RecordMalformed> {
     let not_twelve = || malformed(tag, "is not twelve bytes");
     let (expires, rest) = body.split_first_chunk::<8>().ok_or_else(not_twelve)?;
     let (lifetime, rest) = rest.split_first_chunk::<4>().ok_or_else(not_twelve)?;
@@ -2729,7 +2774,7 @@ fn read_attempt(tag: u8, body: &[u8]) -> Result<Attempt, Malformed> {
 ///
 /// A body that starts with a zero length is this peer while this machine has bound nothing: a
 /// label is never empty, so the two shapes cannot be confused.
-fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Malformed> {
+fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), RecordMalformed> {
     let (assistant, rest) = if body.starts_with(&[0, 0]) {
         (None, &body[2..])
     } else {
@@ -2759,7 +2804,7 @@ fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Mal
 }
 
 /// Read one `RIGHT` field.
-fn read_right(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Malformed> {
+fn read_right(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), RecordMalformed> {
     let Some(right) = Right::decode_body(body).map_err(|detail| malformed(tag, detail))? else {
         record.unknown.push((tag, body.to_vec()));
         return Ok(());
@@ -2780,9 +2825,46 @@ fn read_right(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Malfo
     Ok(())
 }
 
-fn read_u64(tag: u8, body: &[u8]) -> Result<u64, Malformed> {
+fn read_u64(tag: u8, body: &[u8]) -> Result<u64, RecordMalformed> {
     let bytes: [u8; 8] = body
         .try_into()
         .map_err(|_| malformed(tag, "is not eight bytes"))?;
     Ok(u64::from_be_bytes(bytes))
+}
+
+impl RecordError {
+    /// Whether a person's act can change this: the one question every failure answers the same
+    /// way.
+    ///
+    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry, and the peer's
+    /// claim bytes, this machine's own binding value and a root the host mistyped are no person's
+    /// to repair either. Everything else is a person's: a record another account can reach, bytes
+    /// this build cannot read, one over the cap, a locked attempt and a closed pair are cleared or
+    /// repaired on the machine the person runs.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Insecure { reason, .. } => reason.person_can_help(),
+            Self::Claim { .. } | Self::Binding { .. } | Self::RootMissing { .. } => false,
+            other => !other.deferrable(),
+        }
+    }
+}
+
+impl RecordMalformed {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        true
+    }
+}
+
+impl LimitsError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// The limits are the host's configuration, so no person's act changes them.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
 }

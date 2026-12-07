@@ -21,8 +21,8 @@ use mahbot_peers::internals::net::{MAX_STREAM_BYTES, MAX_STREAMS};
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
-    ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, ActionKind, Authority,
-    Capability, ConnectFailure, EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW,
+    ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, Authority, Capability,
+    ConnectFailure, EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW,
     MIN_THROTTLE_WAIT, NoFloor, Recovery, Refusal, TRANSFER_CHUNK,
 };
 #[cfg(unix)]
@@ -84,7 +84,6 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
                 Capability::WRITE,
                 Authority::Person(person("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         // Losses and reordering on the one connection both layers use.
@@ -100,14 +99,12 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
         messages::send(
             &ready.laptop_messages.messages,
             &ready.main.fingerprint(),
-            NOW,
             b"a message",
         )
         .map_err(|error| error.to_string())?;
         messages::send(
             &ready.main_messages.messages,
             &ready.laptop.fingerprint(),
-            NOW,
             b"a message",
         )
         .map_err(|error| error.to_string())?;
@@ -134,7 +131,6 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
                 &ready.main_managed.endpoint,
                 &ready.laptop.fingerprint(),
                 id(2),
-                ActionKind::COMMAND,
                 b"a command",
             ),
         )
@@ -328,7 +324,6 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
         messages::send(
             &ready.laptop_messages.messages,
             &ready.main.fingerprint(),
-            NOW,
             b"a message beside the flood",
         )
         .map_err(|error| error.to_string())?;
@@ -451,7 +446,6 @@ pub(crate) fn an_action_asked_while_the_pair_is_away_waits_for_the_dial() -> Res
                 &endpoint,
                 &peer,
                 id(1),
-                ActionKind::COMMAND,
                 b"a command",
             )
             .await
@@ -574,7 +568,6 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
                 &endpoint,
                 &peer,
                 id(1),
-                ActionKind::COMMAND,
                 b"a command",
             )
             .await
@@ -660,7 +653,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
         ready
             .main
             .rights()?
-            .bind(&third.fingerprint(), main_binding(&admin)?, NOW)
+            .bind(&third.fingerprint(), main_binding(&admin)?)
             .map_err(|error| error.to_string())?;
         ready
             .main
@@ -670,7 +663,6 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
                 Capability::WORK,
                 Authority::Person(person("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let third_managed = Managed::start(&sim, &beacon, &third, &third.records())?;
@@ -707,7 +699,6 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
                 &endpoint,
                 &peer,
                 id(1),
-                ActionKind::COMMAND,
                 b"a slow command",
             )
             .await
@@ -723,7 +714,6 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
                 &third_managed.endpoint,
                 &ready.main.fingerprint(),
                 id(2),
-                ActionKind::COMMAND,
                 b"a fast command",
             ),
         )
@@ -809,17 +799,9 @@ pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
-            actions::request(
-                &actions,
-                &connections,
-                &endpoint,
-                &peer,
-                id(2),
-                ActionKind::COMMAND,
-                b"echo",
-            )
-            .await
-            .map_err(|error| error.to_string())
+            actions::request(&actions, &connections, &endpoint, &peer, id(2), b"echo")
+                .await
+                .map_err(|error| error.to_string())
         });
         let ending = single_ending(&sim, &ready.main_messages, LONG).await?;
         let Err(text) = ending else {
@@ -887,7 +869,6 @@ pub(crate) fn an_action_in_flight_is_not_the_pairs_traffic() -> Result<(), Strin
                 &endpoint,
                 &peer,
                 id(1),
-                ActionKind::COMMAND,
                 b"nobody answers this",
             )
             .await
@@ -948,17 +929,9 @@ pub(crate) fn an_answered_action_is_the_pairs_traffic() -> Result<(), String> {
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
-            actions::request(
-                &actions,
-                &connections,
-                &endpoint,
-                &peer,
-                id(1),
-                ActionKind::COMMAND,
-                b"echo",
-            )
-            .await
-            .map_err(|error| error.to_string())
+            actions::request(&actions, &connections, &endpoint, &peer, id(1), b"echo")
+                .await
+                .map_err(|error| error.to_string())
         });
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
         let traffic = ready
@@ -1496,7 +1469,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             | Err(ActionError::Refused(Refusal::Momentary { .. }))
             | Err(ActionError::Refused(Refusal::TrustWithdrawn))
             | Err(ActionError::Refused(Refusal::NotPaired))
-            | Err(ActionError::Refused(Refusal::Unreadable { .. })) => {
+            | Err(ActionError::Refused(Refusal::RecordUnusable { .. })) => {
                 return Err(format!(
                     "a fault that cleared while the ask waited was still reported as a record or \
                      trust failure: {answered:?}"
@@ -1597,16 +1570,7 @@ fn ask(ready: &Ready, id: ActionId) -> tokio::task::JoinHandle<Result<ActionAnsw
     let endpoint = ready.laptop_managed.endpoint.clone();
     let peer = ready.main.fingerprint();
     tokio::spawn(async move {
-        actions::request(
-            &actions,
-            &connections,
-            &endpoint,
-            &peer,
-            id,
-            ActionKind::COMMAND,
-            b"a command",
-        )
-        .await
+        actions::request(&actions, &connections, &endpoint, &peer, id, b"a command").await
     })
 }
 

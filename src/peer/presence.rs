@@ -56,10 +56,10 @@
 //! A *ceremony flight* — one of the closed set of pair messages — goes to the ceremony for the
 //! peer it came from: [`Presence::flights`], never to another ceremony and never first-come. A
 //! peer's flights wait for its ceremony in the order they arrive, which for this crate's ceremony
-//! is the order they were sent — every flight is awaited before the next — [`MAX_PENDING`] of them
+//! is the order they were sent — every flight is awaited before the next — `MAX_PENDING` of them
 //! at most, because the next flight of an exchange is not a peer that gave up: taking the newer
 //! one first would lose the step before it and end the ceremony as out of order. An opening from
-//! a peer nobody waits on yet is held instead, one per peer, for [`MAX_HELD`] peers at most,
+//! a peer nobody waits on yet is held instead, one per peer, for `MAX_HELD` peers at most,
 //! because the other machine may start the ceremony before this machine's person does;
 //! [`Presence::openings`] takes those newest first, because an opening that has been sitting is
 //! one whose initiator is likelier to have given up already. Only an opening is held: no other
@@ -152,11 +152,11 @@ pub const MAX_PENDING: usize = 4;
 /// How this machine's registration at the beacon stands, readable at any time.
 ///
 /// Not durable: a restart registers again, which is the same answer a stored state would give and
-/// one fewer thing that can be wrong on disk. The moment is the injected runtime's, and
-/// [`Display`](fmt::Display) says what the state is rather than when, because an `Instant` has no
-/// rendering of its own. The state is the attempt in progress's own answer, so it is true at the
-/// instant it is read, a renewal in flight included: nothing of an attempt that has been
-/// superseded can be written over it.
+/// one fewer thing that can be wrong on disk. [`Display`](fmt::Display) says what the state is
+/// rather than when; [`Self::Unreachable`] names how long until the next try as a duration from
+/// the read, never a runtime instant. The state is the attempt in progress's own answer, so it is
+/// true at the instant it is read, a renewal in flight included: nothing of an attempt that has
+/// been superseded can be written over it.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Registration {
@@ -182,9 +182,8 @@ pub enum Registration {
     /// episode is used up the loop keeps trying at the slow re-check, and the display says the
     /// episode is used up rather than counting past the cap.
     Unreachable {
-        /// When the wait after the failure ended. While the next try is in flight it is in the
-        /// past, so it names the moment this machine started trying again.
-        retry_at: Instant,
+        /// How long until the next try is due. Zero while a try is in flight.
+        after: Duration,
         /// How many dials this episode has made, at most `RECOVERY_DIALS`.
         dials: u32,
         /// What the last one met, in the beacon's or the transport's own words — the far side's,
@@ -210,6 +209,42 @@ impl fmt::Display for Registration {
                     )
                 }
             }
+        }
+    }
+}
+
+/// The registration as the presence keeps it, with the deadline the runtime measures.
+///
+/// Crate-internal: the public [`Registration`] projects this against the runtime's clock, so a
+/// deadline is a duration from the read and never an instant from the runtime.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Status {
+    Idle,
+    Registered,
+    Renewing,
+    Unreachable {
+        retry_at: Instant,
+        dials: u32,
+        last: String,
+    },
+}
+
+impl Status {
+    /// The state a product reads, with the wait measured from `now`.
+    fn project(&self, now: Instant) -> Registration {
+        match self {
+            Self::Idle => Registration::Idle,
+            Self::Registered => Registration::Registered,
+            Self::Renewing => Registration::Renewing,
+            Self::Unreachable {
+                retry_at,
+                dials,
+                last,
+            } => Registration::Unreachable {
+                after: retry_at.saturating_duration_since(now),
+                dials: *dials,
+                last: last.clone(),
+            },
         }
     }
 }
@@ -279,7 +314,7 @@ impl Presence {
     /// says this machine cannot be reached by the other side at all.
     #[must_use]
     pub fn state(&self) -> Registration {
-        self.inner.state()
+        self.inner.state().project(self.runtime().now())
     }
 
     /// Stop the run `run` names, unless a later run has replaced it.
@@ -596,7 +631,7 @@ struct Attempt {
     /// This attempt's token.
     token: u64,
     /// What a person is shown.
-    state: Registration,
+    state: Status,
     /// The live session, once a dial has answered and until it is found closed.
     live: Option<Session>,
     /// The address the beacon last observed for this machine, asked for after each registration.
@@ -605,7 +640,7 @@ struct Attempt {
 }
 
 impl Attempt {
-    fn new(run: u64, token: u64, state: Registration) -> Self {
+    fn new(run: u64, token: u64, state: Status) -> Self {
         Self {
             run,
             token,
@@ -655,7 +690,7 @@ struct Slot {
     /// it arrives, and the peer awaits each of its flights before it sends the next, so arrival
     /// order is the order they were sent: a second flight is the next step of one exchange as
     /// often as it is a peer that started again, and handing over the newer one first loses the
-    /// step before it. [`MAX_PENDING`] bounds them, and [`Held::fresh`] drops the ones whose
+    /// step before it. `MAX_PENDING` bounds them, and [`Held::fresh`] drops the ones whose
     /// sender has given up.
     flights: VecDeque<Held>,
     wakers: Vec<Waker>,
@@ -693,7 +728,7 @@ impl Mail {
     }
 
     /// Hold an opening for a peer no ceremony waits on: the newest one is the one its person can
-    /// still act on, and [`MAX_HELD`] is what keeps a stranger from filling this machine's memory.
+    /// still act on, and `MAX_HELD` is what keeps a stranger from filling this machine's memory.
     /// A peer that starts again replaces its own opening rather than taking a second place.
     fn hold(&mut self, held: Held) {
         let from = held.introduction.from();
@@ -748,7 +783,7 @@ impl Mail {
     /// [`Held::fresh`] is the rule here as it is in [`Self::poll_next`]: an opening whose sender
     /// has given up is not a ceremony. A stale one is retired on the way, because a held opening
     /// otherwise leaves only through a [`Flights`] handle, a newer opening from the same peer or
-    /// [`MAX_HELD`]'s eviction — so a person who started a pairing, walked away and never
+    /// `MAX_HELD`'s eviction — so a person who started a pairing, walked away and never
     /// confirmed would hold the punch off for that peer for good.
     fn busy_with(&mut self, peer: &PeerId, now: Instant) -> bool {
         if self.waiting.contains_key(peer) {
@@ -828,7 +863,7 @@ impl Inner {
         let mut held = self.attempt();
         let run = self.mint();
         let token = self.mint();
-        let previous = held.replace(Attempt::new(run, token, Registration::Idle));
+        let previous = held.replace(Attempt::new(run, token, Status::Idle));
         if let Some(mut previous) = previous {
             previous.close(b"this machine's presence was restarted");
         }
@@ -883,7 +918,7 @@ impl Inner {
             return;
         };
         attempt.token = self.mint();
-        attempt.state = Registration::Renewing;
+        attempt.state = Status::Renewing;
         attempt.close(b"this machine's network changed");
         drop(held);
         self.changed.open();
@@ -897,10 +932,10 @@ impl Inner {
 
     /// What a person is shown: the attempt in progress's own state, or [`Registration::Idle`] when
     /// nothing is running.
-    fn state(&self) -> Registration {
+    fn state(&self) -> Status {
         self.attempt()
             .as_ref()
-            .map_or(Registration::Idle, |attempt| attempt.state.clone())
+            .map_or(Status::Idle, |attempt| attempt.state.clone())
     }
 
     /// The address the beacon last observed for this machine, on the session it is held for.
@@ -990,7 +1025,7 @@ impl Inner {
     /// window between an answer arriving and this write, which only a second thread can open; the
     /// outage arm of the same guard, a stop landing while a dial is out, is
     /// `a_stop_during_a_dial_stays_idle`.
-    fn set(&self, token: u64, state: Registration) -> bool {
+    fn set(&self, token: u64, state: Status) -> bool {
         let mut held = self.attempt();
         match held.as_mut() {
             Some(attempt) if attempt.token == token => {
@@ -1161,7 +1196,7 @@ async fn keep(inner: Arc<Inner>, run: u64) {
                 dials = 0;
                 // An attempt superseded during the round-trip wins: a machine that has moved on
                 // is not shown the registration this round made.
-                if !inner.set(token, Registration::Registered) {
+                if !inner.set(token, Status::Registered) {
                     continue;
                 }
                 // What the beacon sees of this machine, asked once per refresh: the punch offers it
@@ -1232,7 +1267,7 @@ impl Inner {
         let wait = after(*dials, recheck(&self.beacon.me()));
         let reported = self.set(
             token,
-            Registration::Unreachable {
+            Status::Unreachable {
                 retry_at: self.runtime().now() + wait,
                 dials: *dials,
                 last: error.to_string(),

@@ -10,13 +10,12 @@
 use std::sync::Arc;
 
 use mahbot_peers::peer::{
-    Account, Binding, Executor, Instance, Label, Link, Opening, Outcome, Person, Registration,
+    Account, Binding, Executor, Instance, Label, Opening, Outcome, Person, Registration,
 };
 
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
 use crate::machine::Machine;
-use crate::messages::NOW;
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, within};
 
@@ -37,7 +36,6 @@ pub fn binding(assistant: &str) -> Result<Binding, String> {
         Account::new("harness-account").map_err(|error| error.to_string())?,
         Instance::new("harness-instance").map_err(|error| error.to_string())?,
         Label::new(assistant).map_err(|error| error.to_string())?,
-        NOW,
     ))
 }
 
@@ -118,8 +116,8 @@ pub async fn connected(
         loop {
             let left_state = left_runner.peer_state(right);
             let right_state = right_runner.peer_state(left);
-            if left_state.is_some_and(|state| state.link == Link::Up)
-                && right_state.is_some_and(|state| state.link == Link::Up)
+            if left_state.is_some_and(|state| state.route.is_some())
+                && right_state.is_some_and(|state| state.route.is_some())
             {
                 return Ok::<(), String>(());
             }
@@ -180,7 +178,7 @@ pub fn runner(
         Some(beacon),
         machine,
         supplies,
-        Arc::clone(executor) as Arc<dyn Executor + Send + Sync>,
+        Arc::clone(executor) as Arc<dyn Executor>,
         binding,
     )
 }

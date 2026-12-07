@@ -1,4 +1,4 @@
-//! The sink this crate ships. Its contract is on [`Directory`], which is the public name.
+//! The sink this crate ships. Its contract is on [`crate::peer::Directory`], which is the public name.
 
 use std::collections::VecDeque;
 use std::fmt;
@@ -45,8 +45,9 @@ const _: () = assert!(
     "the unfinished place cannot hold the transfers this machine may run at once"
 );
 
-/// What a [`Directory`] sink does with a file whose transfer ended before a verdict.
+/// What a [`crate::peer::Directory`] sink does with a file whose transfer ended before a verdict.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Unfinished {
     /// Keep it, so a later offer of that name with the same digest resumes from where it stopped.
     ///
@@ -62,8 +63,9 @@ pub enum Unfinished {
     Remove,
 }
 
-/// Why a [`Directory`] sink could not be built.
+/// Why a [`crate::peer::Directory`] sink could not be built.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum SinkError {
     /// The directory could not be created, read or checked.
     Io {
@@ -168,7 +170,7 @@ impl Published {
 ///
 /// # What it does
 ///
-/// [`Directory`] writes a received file into the directory it was built over, under the name the
+/// [`crate::peer::Directory`] writes a received file into the directory it was built over, under the name the
 /// sending peer sent, and never over a file that is already there. It is the only place in this
 /// crate where a transfer's name becomes a path, and it accepts nothing but a bare name: it starts
 /// from the crate-wide rule — [`TransferName::new`] has already refused a path separator, a drive
@@ -185,7 +187,7 @@ impl Published {
 /// transfer writes its own unfinished file, named `<key>.<digest>`, where `key` is the SHA-256 of
 /// the peer's key and the transfer's name, and `<digest>` is the digest the bytes are being
 /// assembled toward. Two peers offering one name therefore never interleave into one file, and a
-/// restart can tell what a crash left behind and what it was for. [`UNFINISHED_DIR`] is that
+/// restart can tell what a crash left behind and what it was for. `UNFINISHED_DIR` is that
 /// place's name, and the sink refuses it as a final name: it costs exactly one legal name.
 ///
 /// # Keep or remove
@@ -204,7 +206,7 @@ impl Published {
 ///
 /// # What a repeat is answered
 ///
-/// The sink remembers the last [`MAX_PUBLISHED_NAMES`] files it published and answers a repeat of
+/// The sink remembers the last `MAX_PUBLISHED_NAMES` files it published and answers a repeat of
 /// one of them already complete without hashing it again, but only while the file is still in the
 /// directory with the length it published. A product that deletes or moves a received file gets
 /// the next offer delivered instead; one that rewrites it with the same length is not detected,
@@ -252,7 +254,7 @@ impl Published {
 /// The write is synchronous file work, like every other durable write in this crate: it holds no
 /// lock while writing, so a slow disk holds up the transfer it is writing for, and the crate does
 /// not pretend to move disk work off the runtime. Each chunk opens the unfinished file and re-runs
-/// the access rule on it — a receive costs one open per [`TRANSFER_CHUNK`], which is the price of
+/// the access rule on it — a receive costs one open per `TRANSFER_CHUNK`, which is the price of
 /// never writing through a handle the rule has not checked.
 pub struct Directory {
     /// The directory as [`Directory::open`] resolved it, not as the product spelled it.
@@ -670,5 +672,20 @@ fn sink_error(path: &Path, error: private::PrivateFileError) -> SinkError {
             path: path.to_owned(),
             reason,
         },
+    }
+}
+
+impl SinkError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A destination a person chose and whose access another account can change is a person's to
+    /// repair, and so is a reason the [`Insecurity`] itself calls a person's; an I/O fault at that
+    /// destination is the moment's.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Io { .. } => false,
+            Self::Insecure { reason, .. } => reason.person_can_help(),
+        }
     }
 }

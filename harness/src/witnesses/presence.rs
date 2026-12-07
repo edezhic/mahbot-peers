@@ -336,7 +336,9 @@ pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), 
             "the beacon did not hand the payload to {}",
             absent.fingerprint()
         );
-        if undelivered != expected {
+        // The failure is the one vocabulary's reading of the beacon's answer: it carries the
+        // beacon's words and says nothing about the peer.
+        if !undelivered.contains(&expected) {
             return Err(format!(
                 "a flight the beacon did not hand over reads `{undelivered}`, not `{expected}`"
             ));

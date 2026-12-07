@@ -97,7 +97,7 @@
 //! product runs as, versioned and additive in the same way as everything else on that root,
 //! written atomically and shared safely by every handle and every process on the root. They are
 //! kept per peer, so one peer's flood cannot push another peer's identifiers out, and for
-//! [`ACTION_MEMORY_RETENTION`] — after it a repeat of an old identifier may execute a second
+//! `ACTION_MEMORY_RETENTION` — after it a repeat of an old identifier may execute a second
 //! time, which is the honest cost of remembering rather than the alternative. Expired entries
 //! are cleared before the memory is called full. When it is full, new actions from that peer are
 //! refused with [`ActionAnswer::MemoryFull`] rather than an identifier being forgotten to make
@@ -111,7 +111,7 @@
 //!
 //! # Executing takes time, and the layer bounds its waits
 //!
-//! The machine's own code is given [`EXECUTION_BUDGET`] to say whether it ran and what came
+//! The machine's own code is given `EXECUTION_BUDGET` to say whether it ran and what came
 //! back. If it cannot answer within that bound, the sender is told
 //! [`ActionAnswer::Unknown`] and the identifier stays remembered, because the action may well
 //! have run. A slow execution never holds up a different pair, and one that panics tells the
@@ -125,7 +125,7 @@
 //! answer that means the receiving side accepted the operation does — it ran, ran with a result
 //! too large to carry, or the identifier was already spent there. A message counts only the take;
 //! an action also counts a repeat, because its journal proves the receiver accepted the operation
-//! before. A listing counts only an answered catalogue, and [`crate::peer::tools`] states its
+//! before. A listing counts only an answered catalogue, and `tools` states its
 //! rule. Every other answer means nothing was taken, so a slow-down followed by a dropped
 //! connection is not a link failure to be re-dialled.
 //!
@@ -215,7 +215,7 @@ pub const ACTION_MEMORY_RETENTION: Duration = Duration::from_hours(7 * 24);
 /// The window a receiver counts one peer's actions in.
 pub const ACTION_WINDOW: Duration = Duration::from_secs(60);
 
-/// How many actions one peer may send per [`ACTION_WINDOW`].
+/// How many actions one peer may send per `ACTION_WINDOW`.
 pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
 
 /// The one bound on one request, measured by the injected runtime.
@@ -234,7 +234,7 @@ pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
 /// What the crate writes *after* the work is not a wait and is not cut short by the budget: an
 /// outcome that may have happened is remembered whatever the clock says, and a memory that
 /// could not be written is reported as the fault it is. A receiver's own `unknown` answer for a
-/// slow execution arrives only if the dial and the stream open left [`EXECUTION_BUDGET`] of the
+/// slow execution arrives only if the dial and the stream open left `EXECUTION_BUDGET` of the
 /// budget; when they did not, the sender stops waiting first and marks the action unknown
 /// itself, which is the same answer.
 pub const ACTION_BUDGET: Duration = Duration::from_secs(145);
@@ -314,12 +314,13 @@ impl fmt::Debug for ActionId {
 ///
 /// [`Self::COMMAND`] and [`Self::TOOL`] are the kinds this build knows. A value outside the list
 /// exists only in an action a newer build wrote: the receiver answers it as
-/// [`ActionAnswer::Unsupported`] rather than run it as a command, and the kind travels with the
-/// action to the machine's own code so the seam can carry a further kind later. Screen input is
-/// not built here: a picture of a screen is [`crate::peer::screen`]'s, and a click or a key is
-/// separate work.
+/// [`ActionAnswer::Unsupported`] rather than run it as a command. Screen input is not built here:
+/// a picture of a screen is the screen layer's, and a click or a key is separate work.
+///
+/// Crate-internal: a product names an action by its verb — [`Machine::request`] for a command,
+/// [`Machine::invoke`] for a tool — and never supplies a kind.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct ActionKind(u8);
+pub(crate) struct ActionKind(u8);
 
 impl ActionKind {
     /// Run a command: the plan's "work on me".
@@ -372,24 +373,15 @@ pub(crate) struct Action {
 }
 
 impl Action {
-    /// Compose a command from its identifier, kind and body.
+    /// Compose a command from its identifier and body.
     ///
     /// # Errors
     ///
-    /// [`ActionError::UseInvoke`] when `kind` is [`ActionKind::TOOL`] — a tool call names its
-    /// tool, and [`Self::tool`] is how one is composed — and [`ActionError::Body`] when the body
-    /// is longer than [`MAX_ACTION_BODY_BYTES`].
-    pub(crate) fn new(
-        id: ActionId,
-        kind: ActionKind,
-        body: impl Into<Vec<u8>>,
-    ) -> Result<Self, ActionError> {
-        if kind == ActionKind::TOOL {
-            return Err(ActionError::UseInvoke);
-        }
+    /// [`ActionError::Body`] when the body is longer than [`MAX_ACTION_BODY_BYTES`].
+    pub(crate) fn command(id: ActionId, body: impl Into<Vec<u8>>) -> Result<Self, ActionError> {
         Ok(Self {
             id,
-            kind,
+            kind: ActionKind::COMMAND,
             body: checked_body(body)?,
             tool: None,
         })
@@ -496,6 +488,7 @@ fn checked_body(body: impl Into<Vec<u8>>) -> Result<Vec<u8>, ActionError> {
 /// an unknown, a slow-down, a full memory, an unrecorded execution, a busy memory and an
 /// unreadable frame are never merged into one "no".
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActionAnswer {
     /// The action ran and its result is here.
     Ran {
@@ -539,7 +532,7 @@ pub enum ActionAnswer {
     /// Too many actions in the window; wait this long before asking again.
     SlowDown {
         /// How long until the receiver's window turns: at least
-        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most [`ACTION_WINDOW`]. A
+        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most `ACTION_WINDOW`. A
         /// wait this machine writes is inside both, and a peer's answer is read into the same
         /// range.
         retry_after: Duration,
@@ -578,6 +571,31 @@ impl ActionAnswer {
     pub fn decode(bytes: &[u8]) -> Result<Self, ActionError> {
         wire::decode_answer(bytes)
     }
+
+    /// Whether a person's act can change this answer: the one question every failure answers the
+    /// same way.
+    ///
+    /// `None` when the answer is not a failure: a result that arrived, a repeat of an identifier
+    /// already executed, and a machine that declined to run it are what happened, not a refusal.
+    /// A refusal answers its step. A not-ready answers true, because a person names the assistant
+    /// the pair belongs to and the call may then be made. Everything else is a failure no person's
+    /// act changes.
+    #[must_use]
+    pub fn person_can_help(&self) -> Option<bool> {
+        match self {
+            Self::Ran { .. } | Self::RanNotCarried | Self::AlreadyExecuted | Self::NotRun => None,
+            Self::Refused { step } => Some(step.person_can_help()),
+            Self::NotReady => Some(true),
+            Self::Unsupported
+            | Self::NoSuchTool
+            | Self::Unknown
+            | Self::SlowDown { .. }
+            | Self::MemoryFull
+            | Self::NotRecorded
+            | Self::Busy
+            | Self::Unreadable => Some(false),
+        }
+    }
 }
 
 impl fmt::Debug for ActionAnswer {
@@ -610,6 +628,7 @@ impl fmt::Debug for ActionAnswer {
 
 /// What the machine's own code is handed for one action.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct Execution {
     /// The transport's attested peer: the author, taken from the connection.
     pub peer: Fingerprint,
@@ -617,8 +636,6 @@ pub struct Execution {
     pub pair: Pair,
     /// The operation's identifier, as the sender named it.
     pub id: ActionId,
-    /// What the action asks for.
-    pub kind: ActionKind,
     /// The body, exactly as the sender composed it.
     pub body: Vec<u8>,
     /// The tool this call names, exactly as this machine declared it, or `None` when the action is
@@ -633,7 +650,6 @@ impl fmt::Debug for Execution {
             .field("peer", &self.peer)
             .field("pair", &self.pair)
             .field("id", &self.id)
-            .field("kind", &self.kind)
             .field("body_len", &self.body.len())
             .field("tool", &self.tool)
             .finish()
@@ -642,6 +658,7 @@ impl fmt::Debug for Execution {
 
 /// What the machine's own code says it did.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Executed {
     /// It ran, and this is what came back.
     Ran {
@@ -660,7 +677,7 @@ pub type ExecutionFuture<'a> = Pin<Box<dyn Future<Output = Executed> + Send + 'a
 ///
 /// The crate never runs anything itself: it hands a command's body, or a tool's name and its
 /// body, to this and takes back whether it ran and what came back. The future is polled under
-/// [`EXECUTION_BUDGET`]; when the budget passes it is dropped and the sender is answered
+/// `EXECUTION_BUDGET`; when the budget passes it is dropped and the sender is answered
 /// [`ActionAnswer::Unknown`], because the action may already have run. A product that must let
 /// the work finish should hand it to its own task and await the outcome here, so a dropped future
 /// does not stop the work. A panic —
@@ -692,9 +709,9 @@ pub struct ActionMark {
 /// it.
 pub struct Actions {
     rights: Rights,
-    floor: Arc<dyn Floor + Send + Sync>,
-    moment: Arc<dyn Moment + Send + Sync>,
-    executor: Arc<dyn Executor + Send + Sync>,
+    floor: Arc<dyn Floor>,
+    moment: Arc<dyn Moment>,
+    executor: Option<Arc<dyn Executor>>,
     catalogue: Arc<Catalogue>,
     runtime: Arc<dyn Runtime>,
     store: store::ActionStore,
@@ -735,17 +752,19 @@ impl Actions {
         root: &Path,
         records: RecordStore,
         audit: AuditLog,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
-        executor: Arc<dyn Executor + Send + Sync>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        executor: Option<Arc<dyn Executor>>,
         catalogue: Arc<Catalogue>,
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self, ActionError> {
         let store = store::ActionStore::open(root)?;
+        let supplies = Supplies {
+            work: executor.is_some(),
+            ..Supplies::NONE
+        };
         Ok(Self {
-            // "Work on me" is always served: the executor is required and every machine runs
-            // work, so this layer carries no product surface that could be missing.
-            rights: Rights::new(records, audit, Supplies::NONE),
+            rights: Rights::new(records, audit, supplies, Arc::clone(&moment)),
             floor,
             moment,
             executor,
@@ -754,6 +773,12 @@ impl Actions {
             store,
             windows: Windows::new(),
         })
+    }
+
+    /// Whether this layer was handed an executor, which is the machine's "work on me" supply: the
+    /// tools layer is opened from the same answer, so the two cannot disagree.
+    pub(crate) const fn serves_work(&self) -> bool {
+        self.executor.is_some()
     }
 
     /// Ask `peer` to run one command, and answer what became of it.
@@ -765,8 +790,6 @@ impl Actions {
     /// withdrew, or a pair closed by three failed comparisons is refused before anything is
     /// sent. A body over [`MAX_ACTION_BODY_BYTES`] is refused, and an identifier already marked
     /// unknown for this peer is answered [`ActionAnswer::Unknown`] without being offered again.
-    /// An [`ActionKind::TOOL`] is refused here with [`ActionError::UseInvoke`]: a tool call names
-    /// its tool, and [`Machine::invoke`](crate::peer::Machine::invoke) is that verb.
     ///
     /// # Errors
     ///
@@ -782,10 +805,9 @@ impl Actions {
         endpoint: &Endpoint,
         peer: &Fingerprint,
         id: ActionId,
-        kind: ActionKind,
         body: &[u8],
     ) -> Result<ActionAnswer, ActionError> {
-        let action = Action::new(id, kind, body)?;
+        let action = Action::command(id, body)?;
         self.ask(connections, endpoint, peer, action).await
     }
 
@@ -886,7 +908,7 @@ impl Actions {
     /// The identifiers this machine sent to `peer` and never heard the result of.
     ///
     /// Read back after a restart, so the one trace that something may have run is not lost.
-    /// Marks past [`ACTION_MEMORY_RETENTION`] are not returned, and neither is a mark recorded
+    /// Marks past `ACTION_MEMORY_RETENTION` are not returned, and neither is a mark recorded
     /// before this machine's most recent withdrawal of trust in the peer.
     ///
     /// A mark is written when no answer comes back, including when the receiver answers that
@@ -912,7 +934,7 @@ impl Actions {
     ///
     /// The machine runner calls this for every peer on its own cadence — including a peer
     /// whose runner has ended — so a product does not have to call it; it is public for a
-    /// repair tool that wants a sweep at a moment of its own. The inbox also calls it once
+    /// repair tool that wants a sweep of its own. The inbox also calls it once
     /// every `SWEEP_EVERY` for the pairs it serves.
     ///
     /// # Errors
@@ -1030,7 +1052,7 @@ impl Actions {
                     &*self.runtime,
                     send,
                     &ActionAnswer::Refused {
-                        step: refusal.step(),
+                        step: refusal.wire_step(),
                     },
                 )
                 .await;
@@ -1126,7 +1148,6 @@ impl Actions {
             peer,
             pair,
             id,
-            kind: action.kind(),
             body: action.body().to_vec(),
             tool: tool.map(|tool| tool.name().to_owned()),
         };
@@ -1145,12 +1166,15 @@ impl Actions {
     ) -> Result<(), ActionError> {
         let peer = execution.peer;
         let id = execution.id;
+        let executor = self
+            .executor
+            .as_ref()
+            .expect("the decision refuses WORK when this machine has no executor");
         let ran = timeout(&*self.runtime, EXECUTION_BUDGET, async {
             // The product's `execute` may panic before it returns a future as well as while
             // the future is polled; both are caught here, so neither escapes as a silent
             // task death.
-            let Ok(future) =
-                panic::catch_unwind(AssertUnwindSafe(|| self.executor.execute(execution)))
+            let Ok(future) = panic::catch_unwind(AssertUnwindSafe(|| executor.execute(execution)))
             else {
                 return Err(());
             };
@@ -1341,10 +1365,11 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
 
 /// What is wrong with the bytes of an action's memory.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActionMalformed {
     /// The file is empty.
     Empty,
-    /// The file is longer than [`MAX_ACTIONS_BYTES`].
+    /// The file is longer than `MAX_ACTIONS_BYTES`.
     TooLarge {
         /// How many bytes the file has.
         bytes: u64,
@@ -1368,6 +1393,7 @@ impl fmt::Display for ActionMalformed {
 
 /// Why an action could not be asked, remembered, read or believed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum ActionError {
     /// The storage root does not exist, or is not a directory. It is never created here, so this is
     /// `Actions::open`'s loud refusal and not a state a retry passes.
@@ -1386,15 +1412,12 @@ pub enum ActionError {
         path: PathBuf,
         reason: ActionMalformed,
     },
-    /// The memory would be larger than [`MAX_ACTIONS_BYTES`], so it was not written.
+    /// The memory would be larger than `MAX_ACTIONS_BYTES`, so it was not written.
     TooLarge { path: PathBuf, bytes: u64 },
     /// The pair is not working, in the one vocabulary.
     Refused(Refusal),
     /// The body is longer than [`MAX_ACTION_BODY_BYTES`].
     Body { bytes: usize, limit: usize },
-    /// A tool call was asked for through the command verb. A tool call names its tool, so it is
-    /// asked for with [`Machine::invoke`](crate::peer::Machine::invoke), which carries the name.
-    UseInvoke,
     /// The name cannot name a tool: it is empty, longer than
     /// [`MAX_TOOL_NAME_BYTES`](crate::peer::MAX_TOOL_NAME_BYTES), or holds a character that is not
     /// an ASCII letter, digit, `-` or `_`. It is refused before anything is sent.
@@ -1406,7 +1429,7 @@ pub enum ActionError {
     /// is returned instead. This layer keeps no mark for the request, and the same call is worth
     /// making again.
     NotSent { peer: Fingerprint },
-    /// No connection to the pair was ready to carry the action within [`ACTION_BUDGET`]: a kept
+    /// No connection to the pair was ready to carry the action within `ACTION_BUDGET`: a kept
     /// connection's binding exchange did not finish, or the dial kept landing on connections that
     /// did not stay live. The request was not offered, and nothing was held.
     Unprepared { peer: Fingerprint },
@@ -1461,7 +1484,8 @@ impl ActionError {
     /// is not here: it is
     /// `Actions::open`'s refusal of a root that is not a directory. Everything else is a decision,
     /// [`Self::Untraced`] above all: an action that may have run cannot be run again under a new
-    /// identifier.
+    /// identifier. An access list the platform refused to read is the one [`Self::Insecure`] that
+    /// is a fault of the moment: the rule has no finding, and reading it again may have one.
     #[must_use]
     pub fn deferrable(&self) -> bool {
         match self {
@@ -1472,12 +1496,11 @@ impl ActionError {
             Self::Record(error) => error.deferrable(),
             Self::Audit(error) => error.deferrable(),
             Self::Rights(error) => error.deferrable(),
-            Self::Insecure { .. }
-            | Self::Malformed { .. }
+            Self::Insecure { reason, .. } => !reason.person_can_help(),
+            Self::Malformed { .. }
             | Self::TooLarge { .. }
             | Self::RootMissing { .. }
             | Self::Body { .. }
-            | Self::UseInvoke
             | Self::ToolName(..)
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
@@ -1498,7 +1521,7 @@ impl fmt::Display for ActionError {
             ),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Insecure { path, reason } => {
-                write!(f, "{} is not private: {reason}", path.display())?;
+                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
                 match reason.remedy(path) {
                     Some(command) => write!(f, "; {command}"),
                     None => Ok(()),
@@ -1516,7 +1539,6 @@ impl fmt::Display for ActionError {
             Self::Body { bytes, limit } => {
                 write!(f, "the body is {bytes} bytes, more than {limit}")
             }
-            Self::UseInvoke => f.write_str("a tool call is asked for by name: use Machine::invoke"),
             Self::ToolName(error) => error.fmt(f),
             Self::NotSent { peer } => write!(
                 f,
@@ -1566,7 +1588,6 @@ impl std::error::Error for ActionError {
             | Self::TooLarge { .. }
             | Self::Refused(_)
             | Self::Body { .. }
-            | Self::UseInvoke
             | Self::NotSent { .. }
             | Self::Unprepared { .. }
             | Self::Busy { .. }
@@ -1600,5 +1621,49 @@ impl From<AuditError> for ActionError {
 impl From<RightsError> for ActionError {
     fn from(error: RightsError) -> Self {
         Self::Rights(error)
+    }
+}
+
+impl ActionError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry; an action this
+    /// machine could not send, prepare or trace, an executor that failed, a root the host mistyped,
+    /// a body the host composed past the cap and a tool name the host declared are the host's or
+    /// this machine's, not an act the product offers a person. Everything else is a person's to
+    /// repair.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Refused(refusal) => refusal.person_can_help(),
+            Self::Record(error) => error.person_can_help(),
+            Self::Audit(error) => error.person_can_help(),
+            Self::Rights(error) => error.person_can_help(),
+            Self::Insecure { reason, .. } => reason.person_can_help(),
+            Self::Malformed { reason, .. } => reason.person_can_help(),
+            Self::Frame { reason } => reason.person_can_help(),
+            Self::ToolName(reason) => reason.person_can_help(),
+            Self::NotSent { .. }
+            | Self::Unprepared { .. }
+            | Self::Untraced { .. }
+            | Self::Execution { .. }
+            | Self::RootMissing { .. }
+            | Self::Body { .. } => false,
+            _ => !self.deferrable(),
+        }
+    }
+}
+
+impl ActionMalformed {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A file this layer cannot read at all is a person's to clear; a fault in its framing is the
+    /// framing's own answer, which is no person's.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        match self {
+            Self::Framing(reason) => reason.person_can_help(),
+            _ => true,
+        }
     }
 }

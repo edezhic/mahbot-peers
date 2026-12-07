@@ -13,8 +13,8 @@ use mahbot_peers::internals::peer::ActionError;
 use mahbot_peers::internals::peer::MAX_ACTIONS_BYTES;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, ActionKind, Authority, Capability,
-    EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES, NoFloor, Timestamp,
+    ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, Authority, Capability, EXECUTION_BUDGET,
+    MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES, NoFloor, Timestamp,
 };
 
 use crate::beacon::TestBeacon;
@@ -277,17 +277,9 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.fingerprint();
         let asked = tokio::spawn(async move {
-            actions::request(
-                &actions,
-                &connections,
-                &endpoint,
-                &peer,
-                id(1),
-                ActionKind::COMMAND,
-                b"echo",
-            )
-            .await
-            .map_err(|error| error.to_string())
+            actions::request(&actions, &connections, &endpoint, &peer, id(1), b"echo")
+                .await
+                .map_err(|error| error.to_string())
         });
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
         // The laptop is gone before the answer reaches it: the action ran and nobody heard.
@@ -379,17 +371,9 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
         let endpoint = ready.laptop_managed.endpoint.clone();
         let peer = ready.main.fingerprint();
         let first = tokio::spawn(async move {
-            actions::request(
-                &actions,
-                &connections,
-                &endpoint,
-                &peer,
-                id(1),
-                ActionKind::COMMAND,
-                b"echo",
-            )
-            .await
-            .map_err(|error| error.to_string())
+            actions::request(&actions, &connections, &endpoint, &peer, id(1), b"echo")
+                .await
+                .map_err(|error| error.to_string())
         });
         // The identifier is remembered before the run it describes, so the repeat below is
         // answered while the first execution is still holding.
@@ -619,10 +603,10 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
                 body.len()
             ));
         }
-        if one.kind != ActionKind::COMMAND {
+        if one.tool.is_some() {
             return Err(format!(
-                "the action was handed over as `{}`, not a command",
-                one.kind
+                "the action was handed over as the tool {:?}, not a command",
+                one.tool
             ));
         }
         if one.peer != ready.laptop.fingerprint() {
@@ -698,29 +682,22 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
         // The withdrawal is one second after the first run, so the record's moment — not the
         // sweep's own period, which is longer — is what forgets the identifier.
         sim.clock().advance(Duration::from_secs(1)).await;
-        let after = NOW.plus(Duration::from_secs(1));
         let egor = person("egor")?;
         ready
             .main
             .rights()?
-            .withdraw_trust(&ready.laptop.fingerprint(), egor.clone(), after)
+            .withdraw_trust(&ready.laptop.fingerprint(), egor.clone())
             .map_err(|error| error.to_string())?;
         let pair = pair(&ready.laptop, &label("admin")?);
         ready
             .main
             .rights()?
-            .restore_trust(&pair, egor.clone(), after)
+            .restore_trust(&pair, egor.clone())
             .map_err(|error| error.to_string())?;
         ready
             .main
             .rights()?
-            .grant(
-                &pair,
-                Capability::WORK,
-                Authority::Person(egor),
-                None,
-                after,
-            )
+            .grant(&pair, Capability::WORK, Authority::Person(egor), None)
             .map_err(|error| error.to_string())?;
         ready
             .main_messages

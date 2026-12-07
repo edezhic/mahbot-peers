@@ -14,11 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Account, Act, ActionAnswer, ActionId, ActionKind, Authority, Binding, Capability, Catalogue,
-    DropReason, Dropped, Envelope, Instance, Issuer, Label, Link, Listing, MESSAGE_RETENTION,
-    MessageError, NoFloor, Opening, Outcome, Pair, PersonName, QueueState, Recovery, Refusal,
-    RefusedReason, Registration, Standing, TRANSFER_WAIT, Tool, TransferName, TransferOutcome,
-    TransferState, TunnelReason,
+    Account, Act, ActionAnswer, ActionId, Authority, Binding, Capability, Catalogue, DropReason,
+    Dropped, Envelope, Instance, Issuer, Label, Listing, MessageError, NoFloor, Opening, Outcome,
+    Pair, PersonName, QueueState, Recovery, Refusal, RefusedReason, Registration, RightsError,
+    Standing, Step, Tool, TransferName, TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Comparison, Person};
@@ -38,6 +37,7 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
+use super::support::{MESSAGE_RETENTION, TRANSFER_WAIT, right_standing};
 
 /// Two machines a person pairs through the seam, each with its machine runner.
 struct SeamPair {
@@ -71,8 +71,8 @@ impl SeamPair {
 
     /// Two machines registered, paired and running, each serving the catalogue it declares.
     async fn start_catalogued(
-        source: Option<Arc<dyn mahbot_peers::peer::Source + Send + Sync>>,
-        sink: Option<Arc<dyn mahbot_peers::peer::Sink + Send + Sync>>,
+        source: Option<Arc<dyn mahbot_peers::peer::Source>>,
+        sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
         left: Catalogue,
         right: Catalogue,
     ) -> Result<Self, String> {
@@ -138,7 +138,7 @@ impl SeamPair {
     /// one serving `sink` and `right_tools` and taking messages into the sink this fixture keeps.
     async fn registered_with_tools(
         left: Supplies,
-        sink: Option<Arc<dyn mahbot_peers::peer::Sink + Send + Sync>>,
+        sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
         right_tools: Catalogue,
     ) -> Result<Self, String> {
         Self::assemble(
@@ -184,16 +184,14 @@ impl SeamPair {
         left_binding: Option<Binding>,
         left: Supplies,
         right_binding: Option<Binding>,
-        right_sink: Option<Arc<dyn mahbot_peers::peer::Sink + Send + Sync>>,
+        right_sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
         right_tools: Catalogue,
     ) -> Result<Self, String> {
         let deliveries = Collected::new();
         let right = Supplies {
             sink: right_sink,
             tools: right_tools,
-            deliveries: Some(
-                Arc::clone(&deliveries) as Arc<dyn mahbot_peers::peer::Deliveries + Send + Sync>
-            ),
+            deliveries: Some(Arc::clone(&deliveries) as Arc<dyn mahbot_peers::peer::Deliveries>),
             ..Supplies::default()
         };
         let scaffold = pairing::scaffold()?;
@@ -245,7 +243,7 @@ impl SeamPair {
                     right.assistant() == claim.fact().assistant()
                         && right.capability() == Capability::WRITE
                         && *right.issuer() == Issuer::Default
-                        && right.standing(NOW) == Standing::Live
+                        && right_standing(right, NOW) == Standing::Live
                 }) {
                     return Ok::<_, String>(claim);
                 }
@@ -439,7 +437,7 @@ pub(crate) fn a_machine_runner_pairs_and_speaks() -> Result<(), String> {
         let body = b"the seam carries this";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, body)
+            .send(&pair.right.fingerprint(), body)
             .map_err(|error| error.to_string())?;
         pair.drained(&pair.left_runner, &pair.right).await?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
@@ -482,7 +480,7 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
         let body = b"the ceremony leaves a pair that speaks";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, body)
+            .send(&pair.right.fingerprint(), body)
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -527,7 +525,7 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
         let body = b"a pair whose record was hidden still speaks";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, body)
+            .send(&pair.right.fingerprint(), body)
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -562,9 +560,7 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
     block_on(async {
         let left_mail = Collected::new();
         let left = Supplies {
-            deliveries: Some(
-                Arc::clone(&left_mail) as Arc<dyn mahbot_peers::peer::Deliveries + Send + Sync>
-            ),
+            deliveries: Some(Arc::clone(&left_mail) as Arc<dyn mahbot_peers::peer::Deliveries>),
             ..Supplies::default()
         };
         let pair = SeamPair::registered_unbound(left).await?;
@@ -624,7 +620,7 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
         let body = b"an unbound machine speaks under the default";
         pair.left_runner
             .machine
-            .send(&peer, NOW, body)
+            .send(&peer, body)
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -633,7 +629,7 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
         let reply = b"and it takes what the bound one sends";
         pair.right_runner
             .machine
-            .send(&pair.left.fingerprint(), NOW, reply)
+            .send(&pair.left.fingerprint(), reply)
             .map_err(|error| error.to_string())?;
         pair.receives(&left_mail, &pair.right, reply).await?;
         Ok(())
@@ -661,12 +657,11 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
             Account::new("laptop-account").map_err(|error| error.to_string())?,
             Instance::new("laptop-instance").map_err(|error| error.to_string())?,
             claim.fact().assistant().clone(),
-            NOW,
         );
         pair.left_runner
             .machine
             .rights()
-            .bind(&peer, binding, NOW)
+            .bind(&peer, binding)
             .map_err(|error| error.to_string())?;
         let bound = pair
             .left_runner
@@ -724,7 +719,6 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
                 Capability::WORK,
                 Authority::Person(person_name("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         if granted.capability() != Capability::WORK {
@@ -744,7 +738,7 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
         let body = b"the bound pair still speaks";
         pair.left_runner
             .machine
-            .send(&peer, NOW, body)
+            .send(&peer, body)
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -769,11 +763,7 @@ pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> 
         let envelope = pair
             .right_runner
             .machine
-            .send(
-                &pair.left.fingerprint(),
-                NOW,
-                b"nobody is here to take this",
-            )
+            .send(&pair.left.fingerprint(), b"nobody is here to take this")
             .map_err(|error| error.to_string())?;
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.rounds().await;
@@ -807,7 +797,7 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         let early = b"no row, and it still speaks";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, early)
+            .send(&pair.right.fingerprint(), early)
             .map_err(|error| error.to_string())?;
         pair.drained(&pair.left_runner, &pair.right).await?;
         pair.receives(&pair.right_deliveries, &pair.left, early)
@@ -827,7 +817,6 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
                 Capability::WRITE,
                 Authority::Person(owner),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         // A message from the pair is refused at use: the row is on file, and this machine has
@@ -835,11 +824,7 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         let envelope = pair
             .right_runner
             .machine
-            .send(
-                &pair.left.fingerprint(),
-                NOW,
-                b"a row this machine cannot serve",
-            )
+            .send(&pair.left.fingerprint(), b"a row this machine cannot serve")
             .map_err(|error| error.to_string())?;
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.rounds().await;
@@ -872,7 +857,7 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         let body = b"a machine that takes no message still speaks";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, body)
+            .send(&pair.right.fingerprint(), body)
             .map_err(|error| error.to_string())?;
         pair.drained(&pair.left_runner, &pair.right).await?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
@@ -910,7 +895,7 @@ pub(crate) fn a_refused_message_is_never_offered_again() -> Result<(), String> {
         let envelope = pair
             .right_runner
             .machine
-            .send(&peer, NOW, b"nobody is here to take this")
+            .send(&peer, b"nobody is here to take this")
             .map_err(|error| error.to_string())?;
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.refused_once(&envelope, |refusal| {
@@ -997,13 +982,12 @@ pub(crate) fn a_withdrawn_write_does_not_stop_the_sender() -> Result<(), String>
                 &Pair::of_claim(&claim),
                 Capability::WRITE,
                 person_name("egor")?,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let peer = pair.right.fingerprint();
         pair.left_runner
             .machine
-            .send(&peer, NOW, b"offered though the inbound row is gone")
+            .send(&peer, b"offered though the inbound row is gone")
             .map_err(|error| error.to_string())?;
         let state = pair
             .left_runner
@@ -1045,7 +1029,7 @@ pub(crate) fn a_claim_read_over_an_unreadable_record_is_the_reads_fault() -> Res
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
         std::fs::create_dir(&path).map_err(io_error)?;
         match runner.machine.claim(&peer.fingerprint()) {
-            Err(Refusal::Unreadable { .. }) => Ok(()),
+            Err(Refusal::RecordUnusable { .. }) => Ok(()),
             other => Err(format!(
                 "a claim read over an unreadable record answered {other:?}, not the record's \
                  unreadable refusal"
@@ -1135,7 +1119,7 @@ pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> R
         let envelope = pair
             .right_runner
             .machine
-            .send(&peer, NOW, b"named, but no write to me yet")
+            .send(&peer, b"named, but no write to me yet")
             .map_err(|error| error.to_string())?;
         pair.drained(&pair.right_runner, &pair.left).await?;
         pair.refused_once(&envelope, |refusal| {
@@ -1164,7 +1148,7 @@ pub(crate) fn a_never_named_pair_expires_a_message_through_the_runners() -> Resu
         let envelope = pair
             .left_runner
             .machine
-            .send(&peer, NOW, b"for a pair nothing ever names")
+            .send(&peer, b"for a pair nothing ever names")
             .map_err(|error| error.to_string())?;
         let state = pair
             .left_runner
@@ -1235,7 +1219,7 @@ pub(crate) fn withdrawal_stops_the_peer_runner() -> Result<(), String> {
         pair.left_runner
             .machine
             .rights()
-            .withdraw_trust(&pair.right.fingerprint(), person_name("egor")?, NOW)
+            .withdraw_trust(&pair.right.fingerprint(), person_name("egor")?)
             .map_err(|error| error.to_string())?;
         let reason = within(&pair.sim, SEAM_BUDGET, pair.left_runner.wait_end())
             .await?
@@ -1250,7 +1234,7 @@ pub(crate) fn withdrawal_stops_the_peer_runner() -> Result<(), String> {
                 if pair
                     .right_runner
                     .peer_state(&pair.left)
-                    .is_some_and(|state| state.link == Link::Down)
+                    .is_some_and(|state| state.route.is_none())
                 {
                     return Ok::<(), String>(());
                 }
@@ -1308,7 +1292,7 @@ pub(crate) fn a_second_peer_runner_starts_nothing() -> Result<(), String> {
         let body = b"one reader is enough";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, body)
+            .send(&pair.right.fingerprint(), body)
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -1331,7 +1315,7 @@ pub(crate) fn a_cancelled_runner_lets_go() -> Result<(), String> {
         within(&pair.sim, SEAM_BUDGET, async {
             loop {
                 if let Some(state) = peer.state()
-                    && state.link == Link::Down
+                    && state.route.is_none()
                     && matches!(state.recovery, Recovery::Idle)
                 {
                     return Ok::<(), String>(());
@@ -1345,7 +1329,7 @@ pub(crate) fn a_cancelled_runner_lets_go() -> Result<(), String> {
         within(&pair.sim, SEAM_BUDGET, async {
             loop {
                 if peer.state().is_some_and(|state| {
-                    state.link == Link::Up && state.recovery == Recovery::Connected
+                    state.route.is_some() && state.recovery == Recovery::Connected
                 }) {
                     return Ok::<(), String>(());
                 }
@@ -1359,7 +1343,7 @@ pub(crate) fn a_cancelled_runner_lets_go() -> Result<(), String> {
         let body = b"after the cancellation";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, body)
+            .send(&pair.right.fingerprint(), body)
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -1395,7 +1379,7 @@ pub(crate) fn a_cancelled_dial_is_idle() -> Result<(), String> {
         within(&pair.sim, SEAM_BUDGET, async {
             loop {
                 let state = peer.state().ok_or("the peer runner has no state")?;
-                if matches!(state.recovery, Recovery::Idle) && state.link == Link::Down {
+                if matches!(state.recovery, Recovery::Idle) && state.route.is_none() {
                     return Ok::<(), String>(());
                 }
                 tokio::task::yield_now().await;
@@ -1430,7 +1414,7 @@ pub(crate) fn a_runner_restarts_after_a_decision() -> Result<(), String> {
         pair.left_runner
             .machine
             .rights()
-            .withdraw_trust(&pair.right.fingerprint(), person_name("egor")?, NOW)
+            .withdraw_trust(&pair.right.fingerprint(), person_name("egor")?)
             .map_err(|error| error.to_string())?;
         let reason = within(&pair.sim, SEAM_BUDGET, pair.left_runner.wait_end())
             .await?
@@ -1444,14 +1428,14 @@ pub(crate) fn a_runner_restarts_after_a_decision() -> Result<(), String> {
         pair.left_runner
             .machine
             .rights()
-            .restore_trust(&pair.sending_pair()?, person_name("egor")?, NOW)
+            .restore_trust(&pair.sending_pair()?, person_name("egor")?)
             .map_err(|error| error.to_string())?;
         pair.left_runner.run_peer(&pair.right)?;
         pair.connected().await?;
         let body = b"after the decision";
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, body)
+            .send(&pair.right.fingerprint(), body)
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
@@ -1469,7 +1453,7 @@ pub(crate) fn a_restored_pair_is_idle_before_restart() -> Result<(), String> {
         pair.left_runner
             .machine
             .rights()
-            .withdraw_trust(&pair.right.fingerprint(), person_name("egor")?, NOW)
+            .withdraw_trust(&pair.right.fingerprint(), person_name("egor")?)
             .map_err(|error| error.to_string())?;
         let reason = within(&pair.sim, SEAM_BUDGET, pair.left_runner.wait_end())
             .await?
@@ -1489,7 +1473,7 @@ pub(crate) fn a_restored_pair_is_idle_before_restart() -> Result<(), String> {
         pair.left_runner
             .machine
             .rights()
-            .restore_trust(&pair.sending_pair()?, person_name("egor")?, NOW)
+            .restore_trust(&pair.sending_pair()?, person_name("egor")?)
             .map_err(|error| error.to_string())?;
         let restored = peer.state().ok_or("the peer runner has no state")?;
         if !matches!(restored.recovery, Recovery::Idle) {
@@ -1502,13 +1486,13 @@ pub(crate) fn a_restored_pair_is_idle_before_restart() -> Result<(), String> {
     })
 }
 
-/// The machine's state names its identity, its registration and its paired peer.
+/// The machine's own identity and its state are both true when read.
 pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
         let state = pair.left_runner.state();
-        if state.identity != pair.left.fingerprint() {
-            return Err("the state names another identity".to_owned());
+        if pair.left_runner.machine.identity() != pair.left.fingerprint() {
+            return Err("the machine names another identity".to_owned());
         }
         if state.registration != Some(Registration::Registered) {
             return Err(format!(
@@ -1538,9 +1522,9 @@ pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
     })
 }
 
-/// The peer's state, read through `Peer::state`, shows the link, the recovery — including the
-/// named moment a `Waiting` dial waits for and the last refusal — the rights and the queue, and
-/// drops a tunnel's refusal once a direct path carries the pair.
+/// The peer's state, read through `Peer::state`, shows the route, the recovery — including how
+/// long a `Waiting` dial waits and the last refusal — the rights and the queue, and drops a
+/// tunnel's refusal once a direct path carries the pair.
 pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
     block_on(async {
         // One keeper only: the other side must not reconnect while this side's dial is made to
@@ -1549,12 +1533,12 @@ pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
         pair.connected().await?;
         pair.left_runner
             .machine
-            .send(&pair.right.fingerprint(), NOW, b"queued")
+            .send(&pair.right.fingerprint(), b"queued")
             .map_err(|error| error.to_string())?;
         let peer = pair.left_runner.peer(&pair.right)?;
         let state = peer.state().ok_or("the peer runner has no state")?;
-        if state.link != Link::Up {
-            return Err(format!("the link reads {:?}", state.link));
+        if state.route.is_none() {
+            return Err("the pair has no live route".to_owned());
         }
         if !matches!(state.recovery, Recovery::Connected) {
             return Err(format!("the recovery reads {:?}", state.recovery));
@@ -1585,10 +1569,10 @@ pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
                 let state = peer.state().ok_or("the peer runner has no state")?;
                 match state.recovery {
                     Recovery::Waiting {
-                        until,
+                        after,
                         last: Some(_),
                         ..
-                    } => return Ok(until),
+                    } => return Ok(after),
                     Recovery::Waiting { last: None, .. }
                     | Recovery::Dialling { .. }
                     | Recovery::Idle
@@ -1610,7 +1594,7 @@ pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
         within(&pair.sim, SEAM_BUDGET, async {
             loop {
                 let state = peer.state().ok_or("the peer runner has no state")?;
-                if state.link == Link::Up && matches!(state.recovery, Recovery::Connected) {
+                if state.route.is_some() && matches!(state.recovery, Recovery::Connected) {
                     return Ok::<(), String>(());
                 }
                 tokio::task::yield_now().await;
@@ -1637,7 +1621,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::NotPaired,
         Refusal::TrustWithdrawn,
         Refusal::Closed,
-        Refusal::Unreadable {
+        Refusal::RecordUnusable {
             detail: "a record another writer holds".to_owned(),
         },
         Refusal::RightWithdrawn { at: NOW },
@@ -1645,13 +1629,9 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::NoRight {
             capability: Capability::WORK,
         },
-        Refusal::Floor {
-            reason: "the host's own policy".to_owned(),
-        },
         Refusal::Layer {
-            detail: "a queue this build cannot read".to_owned(),
+            detail: "a layer decision a person repairs".to_owned(),
         },
-        Refusal::Nowhere,
     ];
     for reason in &decided_by_a_person {
         if !reason.person_can_help() {
@@ -1681,6 +1661,10 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::Momentary {
             detail: "a lock".to_owned(),
         },
+        // A queue this build cannot read is no decision of a person's: it is a fault.
+        Refusal::Failed {
+            detail: "a queue this build cannot read".to_owned(),
+        },
         // The beacon is the network's: it may be unreachable, full, or paired with the wrong
         // machine, and no act of a person's changes that.
         Refusal::Tunnel {
@@ -1689,6 +1673,17 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::TunnelLost {
             cause: "the beacon went away".to_owned(),
         },
+        // The floor and this machine's own supplies are the host's configuration, not a person's
+        // act: the product changes them, and no person gives the machine a different one.
+        Refusal::Floor {
+            reason: "the host's own policy".to_owned(),
+        },
+        Refusal::NotSupplied {
+            capability: Capability::WORK,
+        },
+        Refusal::FloorBroken,
+        // No beacon configured is a configuration the host passed, not a person's act.
+        Refusal::Nowhere,
     ];
     for reason in &decided_by_the_world {
         if reason.person_can_help() {
@@ -1706,7 +1701,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             unpaired
                 .left_runner
                 .machine
-                .send(&unpaired.right.fingerprint(), NOW, b"x"),
+                .send(&unpaired.right.fingerprint(), b"x"),
             Refusal::NotPaired,
             "a peer this machine has no record of",
         )?;
@@ -1741,7 +1736,7 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             unpaired
                 .left_runner
                 .machine
-                .send(&unpaired.right.fingerprint(), NOW, b"x"),
+                .send(&unpaired.right.fingerprint(), b"x"),
             Refusal::Closed,
             "a pair three rejected comparisons closed",
         )?;
@@ -1751,13 +1746,13 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             .left_runner
             .machine
             .rights()
-            .withdraw_trust(&paired.right.fingerprint(), person_name("egor")?, NOW)
+            .withdraw_trust(&paired.right.fingerprint(), person_name("egor")?)
             .map_err(|error| error.to_string())?;
         expect_refusal(
             paired
                 .left_runner
                 .machine
-                .send(&paired.right.fingerprint(), NOW, b"x"),
+                .send(&paired.right.fingerprint(), b"x"),
             Refusal::TrustWithdrawn,
             "a pair whose trust a person withdrew",
         )?;
@@ -1940,7 +1935,6 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
                 Capability::WORK,
                 Authority::Person(egor.clone()),
                 Some(Duration::from_secs(60)),
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let state = pair
@@ -1957,7 +1951,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         pair.right_runner
             .machine
             .rights()
-            .withdraw(&pair_right, Capability::WORK, egor.clone(), NOW)
+            .withdraw(&pair_right, Capability::WORK, egor.clone())
             .map_err(|error| error.to_string())?;
         let state = pair
             .right_runner
@@ -1974,7 +1968,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         pair.right_runner
             .machine
             .rights()
-            .bind(&pair.left.fingerprint(), binding("another-assistant")?, NOW)
+            .bind(&pair.left.fingerprint(), binding("another-assistant")?)
             .map_err(|error| error.to_string())?;
         if !pair.right_runner.state().peers.iter().any(|held| {
             held.peer == pair.left.fingerprint()
@@ -1988,12 +1982,12 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         pair.left_runner
             .machine
             .rights()
-            .withdraw_trust(&pair.right.fingerprint(), egor.clone(), NOW)
+            .withdraw_trust(&pair.right.fingerprint(), egor.clone())
             .map_err(|error| error.to_string())?;
         pair.left_runner
             .machine
             .rights()
-            .restore_trust(&pair.sending_pair()?, egor.clone(), NOW)
+            .restore_trust(&pair.sending_pair()?, egor.clone())
             .map_err(|error| error.to_string())?;
         let entries = pair
             .right_runner
@@ -2013,7 +2007,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
             locked
                 .left_runner
                 .machine
-                .send(&locked.right.fingerprint(), NOW, b"x"),
+                .send(&locked.right.fingerprint(), b"x"),
             Refusal::Closed,
             "a pair three rejected comparisons closed",
         )?;
@@ -2021,13 +2015,13 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
             .left_runner
             .machine
             .rights()
-            .clear_attempt_lock(&locked.right.fingerprint(), egor, NOW)
+            .clear_attempt_lock(&locked.right.fingerprint(), egor)
             .map_err(|error| error.to_string())?;
         expect_refusal(
             locked
                 .left_runner
                 .machine
-                .send(&locked.right.fingerprint(), NOW, b"x"),
+                .send(&locked.right.fingerprint(), b"x"),
             Refusal::NotPaired,
             "a pair whose attempt lock a person cleared",
         )?;
@@ -2049,7 +2043,6 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
                 Capability::WORK,
                 Authority::Person(person_name("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let answer = within(&pair.sim, SEAM_BUDGET, async {
@@ -2058,7 +2051,6 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
                 .request(
                     &pair.right.fingerprint(),
                     ActionId::from_bytes([0x11; 16]),
-                    ActionKind::COMMAND,
                     b"do the thing",
                 )
                 .await
@@ -2091,7 +2083,6 @@ pub(crate) fn a_product_declares_tools_and_a_peer_lists_them() -> Result<(), Str
                 Capability::WORK,
                 Authority::Person(person_name("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let listing = within(
@@ -2129,7 +2120,6 @@ pub(crate) fn a_product_declares_tools_and_a_peer_lists_them() -> Result<(), Str
                 Capability::WORK,
                 Authority::Person(person_name("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let empty = within(
@@ -2146,6 +2136,135 @@ pub(crate) fn a_product_declares_tools_and_a_peer_lists_them() -> Result<(), Str
             other => {
                 return Err(format!(
                     "the left machine answered {other:?}, not the empty catalogue it declared"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A machine with no action executor serves no "work on me": a person's grant is refused as
+/// [`RightsError::NotSupplied`], and a peer's listing or tool call is refused at use at the floor
+/// step.
+pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -> Result<(), String>
+{
+    block_on(async {
+        let scaffold = pairing::scaffold()?;
+        let left_runner = pairing::runner(
+            &scaffold.sim,
+            &scaffold.beacon,
+            &scaffold.left,
+            Supplies::default(),
+            Some(binding(LEFT_ASSISTANT)?),
+            &scaffold.executions,
+        )?;
+        let right_runner = Runner::start_without_executor(
+            &scaffold.sim,
+            Some(&scaffold.beacon),
+            &scaffold.right,
+            Supplies {
+                tools: Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]),
+                ..Supplies::default()
+            },
+            Some(binding(RIGHT_ASSISTANT)?),
+        )?;
+        left_runner.run();
+        right_runner.run();
+        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
+        pairing::ceremony(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.right,
+            Shown::accepting(),
+            Shown::accepting(),
+        )
+        .await?;
+        left_runner.run_peer(&scaffold.right)?;
+        right_runner.run_peer(&scaffold.left)?;
+        pairing::connected(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.left,
+            &scaffold.right,
+        )
+        .await?;
+        let pair = Pair::new(
+            scaffold.left.fingerprint(),
+            &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
+        );
+        match right_runner.machine.rights().grant(
+            &pair,
+            Capability::WORK,
+            Authority::Person(person_name("egor")?),
+            None,
+        ) {
+            Err(RightsError::NotSupplied { capability }) if capability == Capability::WORK => {}
+            other => {
+                return Err(format!(
+                    "a grant of `work on me` on a machine with no executor was answered {other:?}"
+                ));
+            }
+        }
+        let listing = within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_tools(&scaffold.right.fingerprint()),
+        )
+        .await?;
+        // The listing answers the failure question too, and with the answer the refusal it came
+        // from gives: an absent executor is not a person's to give the machine.
+        match &listing {
+            Ok(Listing::Refused { step: Step::Floor }) => {
+                let refusal = Refusal::NotSupplied {
+                    capability: Capability::WORK,
+                };
+                if listing.as_ref().ok().and_then(Listing::person_can_help)
+                    != Some(refusal.person_can_help())
+                {
+                    return Err(
+                        "a listing refused for a missing executor does not answer as the refusal \
+                         it came from"
+                            .to_owned(),
+                    );
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a listing asked of a machine with no executor was answered {other:?}"
+                ));
+            }
+        }
+        let id = ActionId::from_bytes([0x5a; 16]);
+        let answer = within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .invoke(&scaffold.right.fingerprint(), id, "read-file", b"body"),
+        )
+        .await?;
+        match &answer {
+            Ok(ActionAnswer::Refused { step: Step::Floor }) => {
+                let refusal = Refusal::NotSupplied {
+                    capability: Capability::WORK,
+                };
+                if answer.as_ref().ok().and_then(ActionAnswer::person_can_help)
+                    != Some(refusal.person_can_help())
+                {
+                    return Err(
+                        "a tool call refused for a missing executor does not answer as the \
+                         refusal it came from"
+                            .to_owned(),
+                    );
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a tool call asked of a machine with no executor was answered {other:?}"
                 ));
             }
         }
@@ -2171,7 +2290,6 @@ pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() 
                 Capability::WORK,
                 Authority::Person(person_name("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let id = ActionId::from_bytes([0x21; 16]);
@@ -2355,7 +2473,6 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
                 Capability::PUT_FILES,
                 Authority::Person(person_name("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let name = TransferName::new("seam-file").map_err(|error| error.to_string())?;
@@ -2422,7 +2539,6 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
                 Capability::PUT_FILES,
                 Authority::Person(person_name("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let name = TransferName::new("cadence-file").map_err(|error| error.to_string())?;
@@ -2515,7 +2631,6 @@ pub(crate) fn a_right_lapses_on_time() -> Result<(), String> {
                 Capability::WORK,
                 Authority::Person(person_name("egor")?),
                 Some(Duration::from_secs(2)),
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         within(&pair.sim, SEAM_BUDGET, async {
@@ -2561,7 +2676,7 @@ pub(crate) fn a_pair_comes_back_by_itself() -> Result<(), String> {
         if pair
             .left_runner
             .peer_state(&pair.right)
-            .is_some_and(|state| state.link == Link::Up)
+            .is_some_and(|state| state.route.is_some())
         {
             return Err("the link stayed up while every datagram was dropped".to_owned());
         }
@@ -2571,11 +2686,11 @@ pub(crate) fn a_pair_comes_back_by_itself() -> Result<(), String> {
                 if pair
                     .left_runner
                     .peer_state(&pair.right)
-                    .is_some_and(|state| state.link == Link::Up)
+                    .is_some_and(|state| state.route.is_some())
                     && pair
                         .right_runner
                         .peer_state(&pair.left)
-                        .is_some_and(|state| state.link == Link::Up)
+                        .is_some_and(|state| state.route.is_some())
                 {
                     return Ok::<(), String>(());
                 }
@@ -2606,7 +2721,7 @@ pub(crate) fn a_momentary_fault_does_not_end_the_runner() -> Result<(), String> 
                 if pair
                     .left_runner
                     .peer_state(&pair.right)
-                    .is_some_and(|state| state.link == Link::Up)
+                    .is_some_and(|state| state.route.is_some())
                 {
                     return Ok::<(), String>(());
                 }
@@ -2826,7 +2941,7 @@ async fn wait_registered(sim: &Sim, runner: &Runner) -> Result<(), String> {
     .await?
 }
 
-/// A deferrable record fault reads as `Momentary`, not `Unreadable`, from the machine's state
+/// A deferrable record fault reads as `Momentary`, not `RecordUnusable`, from the machine's state
 /// and its peer lookup: a product that retries outlasts it. A records directory that cannot be
 /// listed is that read's own answer, so the peer list is empty and says why.
 pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String> {
@@ -3039,7 +3154,6 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
                 Capability::WORK,
                 Authority::Person(egor),
                 Some(Duration::from_secs(1)),
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         // The machine stops before its cadence can run, and the term passes while it is off.
@@ -3062,9 +3176,7 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
             Some(&beacon),
             &right,
             crate::runner::Supplies {
-                deliveries: Some(
-                    right_deliveries as Arc<dyn mahbot_peers::peer::Deliveries + Send + Sync>,
-                ),
+                deliveries: Some(right_deliveries as Arc<dyn mahbot_peers::peer::Deliveries>),
                 ..Default::default()
             },
             executions,

@@ -272,9 +272,9 @@ impl Root {
         &self,
         records: RecordStore,
         audit: AuditLog,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
-        deliveries: Arc<dyn Deliveries + Send + Sync>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        deliveries: Arc<dyn Deliveries>,
         runtime: Arc<dyn quinn::Runtime>,
     ) -> Result<Messages, String> {
         self.ensure_alive().map_err(|error| error.to_string())?;
@@ -462,9 +462,9 @@ impl Root {
         &self,
         records: RecordStore,
         audit: AuditLog,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
-        executor: Arc<dyn Executor + Send + Sync>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        executor: Arc<dyn Executor>,
         catalogue: Arc<Catalogue>,
         runtime: Arc<dyn quinn::Runtime>,
     ) -> Result<Actions, String> {

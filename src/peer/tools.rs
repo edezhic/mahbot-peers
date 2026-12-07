@@ -66,9 +66,9 @@
 //! exactly as an action's is. A dial's named failure is never "not reached": a wrong key, or a
 //! beacon that would not carry the pair, is the answer the caller is shown.
 //!
-//! A listing has its own per-peer window, [`LISTING_WINDOW`] and [`MAX_LISTINGS_PER_WINDOW`], so
+//! A listing has its own per-peer window, `LISTING_WINDOW` and `MAX_LISTINGS_PER_WINDOW`, so
 //! a peer that asks too often is slowed rather than served without limit; its own caller-side
-//! wait is [`LISTING_BUDGET`]. A flood of listings cannot throttle the same peer's messages,
+//! wait is `LISTING_BUDGET`. A flood of listings cannot throttle the same peer's messages,
 //! actions or transfers.
 //!
 //! # A tool call is an action
@@ -77,12 +77,12 @@
 //! operation's identifier, the receiver remembers what it ran, a repeat of one that ran answers
 //! "already executed", an unknown outcome is marked durably and never retried by this crate.
 //! Every bound is the action layer's, stated once in [`peer::actions`](crate::peer::actions):
-//! [`ACTION_BUDGET`](crate::peer::ACTION_BUDGET), [`ACTION_WINDOW`](crate::peer::ACTION_WINDOW),
-//! [`MAX_ACTIONS_PER_WINDOW`](crate::peer::MAX_ACTIONS_PER_WINDOW),
+//! `ACTION_BUDGET`, `ACTION_WINDOW`,
+//! `MAX_ACTIONS_PER_WINDOW`,
 //! [`MAX_ACTION_BODY_BYTES`](crate::peer::MAX_ACTION_BODY_BYTES),
 //! [`MAX_RESULT_BYTES`](crate::peer::MAX_RESULT_BYTES),
-//! [`EXECUTION_BUDGET`](crate::peer::EXECUTION_BUDGET) and
-//! [`ACTION_MEMORY_RETENTION`](crate::peer::ACTION_MEMORY_RETENTION) — which is what "already
+//! `EXECUTION_BUDGET` and
+//! `ACTION_MEMORY_RETENTION` — which is what "already
 //! executed" is actually worth.
 //!
 //! The executor is handed the tool's name and the body. The name travels beside the body, never
@@ -135,7 +135,7 @@ pub const MAX_CATALOGUE_BYTES: usize = 32 * 1024;
 ///
 /// One listing has one bound, and everything the crate waits for on the person's behalf is inside
 /// it: reading the record, reaching the pair and reading the answer. It is the record read's own
-/// window plus one dial, exactly as [`ACTION_BUDGET`](crate::peer::ACTION_BUDGET) is, because a
+/// window plus one dial, exactly as `ACTION_BUDGET` is, because a
 /// listing is the same shape of request.
 pub const LISTING_BUDGET: Duration = Duration::from_secs(145);
 // The published total is the two halves, as the action budget's is: a stage added to either
@@ -158,7 +158,7 @@ const _: () = assert!(
 /// The window a receiver counts one peer's listings in.
 pub const LISTING_WINDOW: Duration = Duration::from_secs(60);
 
-/// How many listings one peer may ask for per [`LISTING_WINDOW`].
+/// How many listings one peer may ask for per `LISTING_WINDOW`.
 pub const MAX_LISTINGS_PER_WINDOW: u32 = 30;
 
 /// The most bytes a listing request may occupy on the wire.
@@ -489,7 +489,7 @@ pub enum Listing {
     /// Neither a binding the receiving machine decided for the pair nor a claim from the caller
     /// has reached it: the caller may ask again once one has.
     NotReady,
-    /// The pair could not be reached: no connection was ready within [`LISTING_BUDGET`], the
+    /// The pair could not be reached: no connection was ready within `LISTING_BUDGET`, the
     /// request or its answer did not complete, an answer that arrived is not one this build
     /// reads, or the receiver said nothing — a request it cannot read, or a record it cannot
     /// read. Nothing is held, so the same call is worth making again. A dial that came back with a
@@ -499,7 +499,7 @@ pub enum Listing {
     SlowDown {
         /// How long until the receiver's window turns: at least
         /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most
-        /// [`LISTING_WINDOW`].
+        /// `LISTING_WINDOW`.
         retry_after: Duration,
     },
     /// The receiving machine refused it, at this step. The step is all the sender is told: why is
@@ -526,6 +526,23 @@ impl Listing {
             _ => None,
         }
     }
+
+    /// Whether a person's act can change this answer: the one question every failure answers the
+    /// same way.
+    ///
+    /// `None` when the answer is not a failure: a catalogue that arrived is what happened, not a
+    /// refusal. A refusal answers its step. A not-ready answers true, because a person names the
+    /// assistant the pair belongs to and the listing may then be made. A slow-down and a pair that
+    /// was not reached are failures no person's act changes.
+    #[must_use]
+    pub fn person_can_help(&self) -> Option<bool> {
+        match self {
+            Self::Catalogue(_) => None,
+            Self::Refused { step } => Some(step.person_can_help()),
+            Self::NotReady => Some(true),
+            Self::NotReached | Self::SlowDown { .. } => Some(false),
+        }
+    }
 }
 
 /// The tools layer of one machine: the catalogue it serves and the window it answers in.
@@ -539,8 +556,8 @@ impl Listing {
 pub(crate) struct Tools {
     catalogue: Arc<Catalogue>,
     rights: Rights,
-    floor: Arc<dyn Floor + Send + Sync>,
-    moment: Arc<dyn Moment + Send + Sync>,
+    floor: Arc<dyn Floor>,
+    moment: Arc<dyn Moment>,
     runtime: Arc<dyn Runtime>,
     /// The receiver's token buckets, one per peer, in memory only.
     windows: Windows,
@@ -570,17 +587,20 @@ impl Tools {
     pub(crate) fn open(
         records: RecordStore,
         audit: AuditLog,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        work: bool,
         catalogue: Arc<Catalogue>,
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self, ToolError> {
         catalogue.validate()?;
+        let supplies = Supplies {
+            work,
+            ..Supplies::NONE
+        };
         Ok(Self {
             catalogue,
-            // A tool call is work, which every machine serves: this layer carries no other
-            // capability and no product surface that could be missing.
-            rights: Rights::new(records, audit, Supplies::NONE),
+            rights: Rights::new(records, audit, supplies, Arc::clone(&moment)),
             floor,
             moment,
             runtime,
@@ -600,7 +620,7 @@ impl Tools {
     /// # Errors
     ///
     /// The record's refusals — [`Refusal::NotPaired`], [`Refusal::TrustWithdrawn`],
-    /// [`Refusal::Closed`] and [`Refusal::Unreadable`] — a record whose read is still failing
+    /// [`Refusal::Closed`] and [`Refusal::RecordUnusable`] — a record whose read is still failing
     /// when the read's own window ends, and the dial's own named failures, in the same vocabulary.
     /// A request or answer that does not complete is [`Listing::NotReached`], and so is an answer
     /// that arrived and is not one this build reads, or a receiver that cannot read its own
@@ -693,7 +713,7 @@ impl Tools {
             // the right sees all of it, and only execution can be filtered per pair.
             Admission::Allowed { .. } => wire::catalogue(&self.catalogue),
             Admission::Unbound => wire::not_ready(),
-            Admission::Refused(refusal) => wire::refused(refusal.step()),
+            Admission::Refused(refusal) => wire::refused(refusal.wire_step()),
         };
         stream::write_reply(&*self.runtime, send, &answer, stream::REQUEST_BUDGET).await;
         Ok(())
@@ -724,5 +744,25 @@ async fn offer(
         }
         | stream::Exchange::Answered(bytes) => wire::decode_listing(&bytes),
         stream::Exchange::Sent { answer: None } | stream::Exchange::NotSent => None,
+    }
+}
+
+impl ToolError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A catalogue the host declared is the host's to correct, so no person's act changes it.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}
+
+impl ToolNameError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A tool name the host declared is the host's to correct, so no person's act changes it.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
     }
 }

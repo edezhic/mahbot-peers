@@ -12,10 +12,10 @@ use mahbot_peers::internals::beacon::Beacon;
 use mahbot_peers::internals::net::TransportError;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    ADDRESS_FRESH, ActionError, ActionId, ActionKind, ConnectFailure, Connections, KEEPER_SETTLE,
-    Moment, NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP,
-    RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Started,
-    StopCause, TRUST_POLL, Timestamp, TunnelReason, VANISH_BOUND, Vanish,
+    ADDRESS_FRESH, ActionError, ActionId, ConnectFailure, Connections, KEEPER_SETTLE, Moment,
+    NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET,
+    RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Started, StopCause, TRUST_POLL,
+    Timestamp, TunnelReason, VANISH_BOUND, Vanish,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
@@ -117,6 +117,7 @@ impl Managed {
             Arc::new(mahbot_peers::internals::peer::rights::new(
                 store.clone(),
                 machine.audit().map_err(|error| error.to_string())?,
+                crate::messages::layer_moment(machine.clock.clone()),
             )),
         );
         // One accept loop: it hands each incoming connection to a task of its own, so a
@@ -520,10 +521,9 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let store = machine.records();
         for idle in [KEEPER_SETTLE, KEEPER_SETTLE - Duration::from_secs(1)] {
-            let transport = mahbot_peers::internals::net::Transport {
-                idle_timeout: idle,
-                keep_alive: None,
-            };
+            let transport = mahbot_peers::internals::net::Transport::default()
+                .with_idle_timeout(idle)
+                .with_keep_alive(None);
             match Connections::new(
                 &machine.identity,
                 store.clone(),
@@ -553,10 +553,9 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
         // closed and re-dialled on every timeout.
         let idle = KEEPER_SETTLE + Duration::from_secs(1);
         for keep_alive in [idle, idle + Duration::from_secs(1)] {
-            let transport = mahbot_peers::internals::net::Transport {
-                idle_timeout: idle,
-                keep_alive: Some(keep_alive),
-            };
+            let transport = mahbot_peers::internals::net::Transport::default()
+                .with_idle_timeout(idle)
+                .with_keep_alive(Some(keep_alive));
             match Connections::new(
                 &machine.identity,
                 store.clone(),
@@ -582,10 +581,9 @@ pub(crate) fn manager_refuses_an_unwatchable_transport() -> Result<(), String> {
                 }
             }
         }
-        let transport = mahbot_peers::internals::net::Transport {
-            idle_timeout: idle,
-            keep_alive: Some(idle - Duration::from_secs(1)),
-        };
+        let transport = mahbot_peers::internals::net::Transport::default()
+            .with_idle_timeout(idle)
+            .with_keep_alive(Some(idle - Duration::from_secs(1)));
         Connections::new(
             &machine.identity,
             store,
@@ -1409,9 +1407,13 @@ pub(crate) fn closed_pair_is_not_trusted() -> Result<(), String> {
             return Err("the transport completed a handshake with a closed pair".to_owned());
         }
         // A person's clear on this machine reopens it, through the audited act.
-        mahbot_peers::internals::peer::rights::new(left_store.clone(), left.audit()?)
-            .clear_attempt_lock(&right.fingerprint(), person("egor")?, NOW)
-            .map_err(|error| error.to_string())?;
+        mahbot_peers::internals::peer::rights::new(
+            left_store.clone(),
+            left.audit()?,
+            crate::messages::layer_moment(left.clock.clone()),
+        )
+        .clear_attempt_lock(&right.fingerprint(), person("egor")?)
+        .map_err(|error| error.to_string())?;
         if !left_store.trusts(&right.fingerprint()) {
             return Err("a person's clear did not reopen the pair".to_owned());
         }
@@ -1662,7 +1664,7 @@ pub(crate) fn quiet_pair_stays_connected() -> Result<(), String> {
     // The manager refuses a keep-alive that is not below the timeout; that the
     // default has one at all is this case's own assertion.
     if mahbot_peers::internals::net::Transport::default()
-        .keep_alive
+        .keep_alive()
         .is_none()
     {
         return Err("the default transport has no keep-alive".to_owned());
@@ -1817,7 +1819,7 @@ pub(crate) fn an_unmeasured_silence_is_not_concluded() -> Result<(), String> {
             wait_connected(&sim, &managed_left.connections, &right.fingerprint(), None).await?;
         // The reader this manager started has not been heard from, so nothing here measures
         // the peer's silence and the reading says so.
-        let unmeasured = left.transport.idle_timeout + TRUST_POLL;
+        let unmeasured = left.transport.idle_timeout() + TRUST_POLL;
         let reading = managed_left.connections.vanish_bound();
         let Vanish::Unmeasured { bound } = reading else {
             return Err(format!(
@@ -4445,7 +4447,6 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
             &endpoint,
             &right.fingerprint(),
             ActionId::from_bytes([7u8; 16]),
-            ActionKind::COMMAND,
             b"a command",
         )
         .await;
@@ -4733,7 +4734,7 @@ pub(crate) fn a_withdrawn_pair_is_never_retried() -> Result<(), String> {
         wait_connected(&sim, &managed_left.connections, &right.fingerprint(), None).await?;
         // A person on the left withdraws the machine it is connected to.
         left.rights()?
-            .withdraw_trust(&right.fingerprint(), person("egor")?, NOW)
+            .withdraw_trust(&right.fingerprint(), person("egor")?)
             .map_err(|error| error.to_string())?;
         // The keeper closes what is live and stops, naming the withdrawal rather than a
         // lost path.
@@ -4842,7 +4843,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let egor = person("egor")?;
         left.rights()?
-            .withdraw_trust(&right.fingerprint(), egor.clone(), NOW)
+            .withdraw_trust(&right.fingerprint(), egor.clone())
             .map_err(|error| error.to_string())?;
         // A service asks for a dial: it is told why the pair cannot be dialled, and the
         // state it is told about is the stop this call wrote.
@@ -4880,7 +4881,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         }
         // A person restores the trust.
         left.rights()?
-            .restore_trust(&pair(&right, &label("admin")?), egor, NOW)
+            .restore_trust(&pair(&right, &label("admin")?), egor)
             .map_err(|error| error.to_string())?;
         // The next ask dials, and the pair is live and carries.
         let (state, failed) = within(
@@ -4918,11 +4919,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         // with no keeper running.
         let keeper = spawn_keeper(&managed_left, &right);
         left.rights()?
-            .withdraw_trust(
-                &right.fingerprint(),
-                person("egor")?,
-                NOW.plus(Duration::from_secs(1)),
-            )
+            .withdraw_trust(&right.fingerprint(), person("egor")?)
             .map_err(|error| error.to_string())?;
         let stopped = within(&sim, Duration::from_secs(30), keeper)
             .await?
@@ -4944,11 +4941,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
             ));
         }
         left.rights()?
-            .restore_trust(
-                &pair(&right, &label("admin")?),
-                person("egor")?,
-                NOW.plus(Duration::from_secs(2)),
-            )
+            .restore_trust(&pair(&right, &label("admin")?), person("egor")?)
             .map_err(|error| error.to_string())?;
         let (state, failed) = within(
             &sim,
@@ -4973,11 +4966,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         // either, even though no `ensure` re-opened it.
         managed_left.connections.disconnect(&right.fingerprint());
         left.rights()?
-            .withdraw_trust(
-                &right.fingerprint(),
-                person("egor")?,
-                NOW.plus(Duration::from_secs(3)),
-            )
+            .withdraw_trust(&right.fingerprint(), person("egor")?)
             .map_err(|error| error.to_string())?;
         let keeper = spawn_keeper(&managed_left, &right);
         let stopped = within(&sim, Duration::from_secs(30), keeper)
@@ -4987,11 +4976,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
             return Err(format!("the second keeper ended `{stopped}`, not a stop"));
         }
         left.rights()?
-            .restore_trust(
-                &pair(&right, &label("admin")?),
-                person("egor")?,
-                NOW.plus(Duration::from_secs(4)),
-            )
+            .restore_trust(&pair(&right, &label("admin")?), person("egor")?)
             .map_err(|error| error.to_string())?;
         managed_left
             .connections
@@ -6930,7 +6915,7 @@ pub(crate) fn a_pair_nothing_asks_about_is_released() -> Result<(), String> {
             // The fresh episode's first dial may still be in flight, or it may have completed and
             // left the pair waiting. Either way it is dial 1, and its last refusal is the fresh
             // one — the tunnel's or the direct path's — not the released run's.
-            Recovery::Dialling { dial: 1 } => {}
+            Recovery::Dialling { dial: 1, .. } => {}
             Recovery::Waiting {
                 dial: 1,
                 last:

@@ -13,7 +13,10 @@ use mahbot_peers::internals::identity::PeerId;
 #[cfg(unix)]
 pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;
+use mahbot_peers::internals::peer::refusal_step;
+pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
 use mahbot_peers::internals::peer::{ConnectFailure, Connections, Presence, Recovery, StopCause};
+pub(crate) use mahbot_peers::internals::peer::{MESSAGE_RETENTION, TRANSFER_WAIT};
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
     Account, Act, AuditLog, Binding, Capability, Catalogue, Floor, Instance, Label, Pair, Refusal,
@@ -30,7 +33,6 @@ use crate::messages::Messaging;
 use crate::sim::{Sim, within};
 
 use super::connection::Managed;
-use super::peer::NOW;
 use super::rights::{label, paired_machines, wait_claim};
 
 pub(crate) fn io_error(error: io::Error) -> String {
@@ -169,7 +171,6 @@ pub(super) fn binding(account: &str, instance: &str, assistant: &Label) -> Resul
         Account::new(account).map_err(|error| error.to_string())?,
         Instance::new(instance).map_err(|error| error.to_string())?,
         assistant.clone(),
-        NOW,
     ))
 }
 
@@ -216,7 +217,7 @@ pub(super) struct Ready {
 pub(super) async fn ready_without_tunnel(
     sim: &Sim,
     beacon: &TestBeacon,
-    floor: Arc<dyn Floor + Send + Sync>,
+    floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
     ready_bound(sim, beacon, false, floor, Catalogue::new(Vec::new()), false).await
 }
@@ -226,7 +227,7 @@ pub(super) async fn ready_without_tunnel(
 pub(super) async fn ready_with_catalogue_without_tunnel(
     sim: &Sim,
     beacon: &TestBeacon,
-    floor: Arc<dyn Floor + Send + Sync>,
+    floor: Arc<dyn Floor>,
     catalogue: Catalogue,
 ) -> Result<Ready, String> {
     ready_bound(sim, beacon, false, floor, catalogue, false).await
@@ -240,7 +241,7 @@ pub(super) async fn ready_with_catalogue_without_tunnel(
 pub(super) async fn connected(
     sim: &Sim,
     beacon: &TestBeacon,
-    floor: Arc<dyn Floor + Send + Sync>,
+    floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
     connect(
@@ -264,7 +265,7 @@ pub(super) async fn ready(
     sim: &Sim,
     beacon: &TestBeacon,
     bind_laptop: bool,
-    floor: Arc<dyn Floor + Send + Sync>,
+    floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
     ready_bound(
         sim,
@@ -282,7 +283,7 @@ pub(super) async fn ready(
 pub(super) async fn ready_with_catalogue(
     sim: &Sim,
     beacon: &TestBeacon,
-    floor: Arc<dyn Floor + Send + Sync>,
+    floor: Arc<dyn Floor>,
     catalogue: Catalogue,
 ) -> Result<Ready, String> {
     ready_bound(sim, beacon, false, floor, catalogue, true).await
@@ -294,13 +295,13 @@ async fn ready_bound(
     sim: &Sim,
     beacon: &TestBeacon,
     bind_laptop: bool,
-    floor: Arc<dyn Floor + Send + Sync>,
+    floor: Arc<dyn Floor>,
     catalogue: Catalogue,
     tunnel: bool,
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
-        .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+        .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
         .map_err(|error| error.to_string())?;
     if bind_laptop {
         laptop
@@ -312,7 +313,6 @@ async fn ready_bound(
                     "laptop-instance",
                     &label("laptop-assistant")?,
                 )?,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
     }
@@ -339,7 +339,7 @@ async fn connect(
     beacon: &TestBeacon,
     main: Machine,
     laptop: Machine,
-    floor: Arc<dyn Floor + Send + Sync>,
+    floor: Arc<dyn Floor>,
     main_catalogue: Catalogue,
     tunnel: bool,
 ) -> Result<Ready, String> {
@@ -485,10 +485,7 @@ pub(crate) fn socket(port: u16) -> SocketAddr {
 }
 
 pub(crate) fn source(path: &str, text: &str) -> Source {
-    Source {
-        path: path.to_owned(),
-        text: text.to_owned(),
-    }
+    Source::new(path, text)
 }
 
 /// A private temporary directory for a case that needs a storage root of its own
@@ -632,10 +629,10 @@ pub(super) async fn floor_refused(
             _ => None,
         })
         .ok_or_else(|| "the receiver recorded no refusal of the message".to_owned())?;
-    if refusal.step() != Step::Floor {
+    if refusal_step(&refusal) != Step::Floor {
         return Err(format!(
             "the receiver recorded the refusal at the `{}` step, not the floor",
-            refusal.step()
+            refusal_step(&refusal)
         ));
     }
     match &refusal {

@@ -16,6 +16,10 @@ use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig, IdleTimeout, Runtime};
 use crate::identity::Identity;
 use crate::tls::{self, PeerPolicy, Refusal};
 
+/// The TLS configuration's own error, named here because [`TransportError::Tls`] carries it and a
+/// product must be able to match on it.
+pub use rustls::Error as TlsError;
+
 /// The name rustls is given for a peer connection. With raw public keys the name
 /// is not what identifies the peer — the pinned fingerprint is — so it only has to
 /// be a valid DNS name.
@@ -96,20 +100,13 @@ pub const MAX_STREAMS: u32 = 16;
 ///
 /// The flow-control credit is not a field here: `Self::endpoint` sets it to
 /// `MAX_BUFFERED_BYTES`, `MAX_STREAM_BYTES` and `MAX_STREAMS` for every endpoint it
-/// builds, so a product that constructs this struct as it always has gets the correct
-/// numbers without asking. A product that builds its own [`quinn::TransportConfig`] gets
-/// whatever it sets, and these bounds do not apply to it.
-#[derive(Clone, Debug)]
+/// builds, so every endpoint this crate builds carries the same flow control. A product that
+/// builds its own [`quinn::TransportConfig`] gets whatever it sets, and these bounds do not
+/// apply to it.
+#[derive(Clone, Copy, Debug)]
 pub struct Transport {
-    /// How long a connection may carry nothing before QUIC gives up on it.
-    ///
-    /// The timeout that applies is the smaller of the two machines' values, so the
-    /// shorter one governs both ends.
-    pub idle_timeout: Duration,
-    /// How often this machine pings a quiet connection, or `None` to send none.
-    ///
-    /// A value that is not shorter than [`Self::idle_timeout`] would not be effective.
-    pub keep_alive: Option<Duration>,
+    idle_timeout: Duration,
+    keep_alive: Option<Duration>,
 }
 
 impl Default for Transport {
@@ -121,6 +118,39 @@ impl Default for Transport {
             // re-dialled. A caller that wants the bare timeout states `None`.
             keep_alive: Some(DEFAULT_KEEP_ALIVE),
         }
+    }
+}
+
+impl Transport {
+    /// How long a connection may carry nothing before QUIC gives up on it.
+    ///
+    /// The timeout that applies is the smaller of the two machines' values, so the
+    /// shorter one governs both ends.
+    #[must_use]
+    pub const fn idle_timeout(self) -> Duration {
+        self.idle_timeout
+    }
+
+    /// The same transport with this idle timeout.
+    #[must_use]
+    pub const fn with_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        self.idle_timeout = idle_timeout;
+        self
+    }
+
+    /// How often this machine pings a quiet connection, or `None` to send none.
+    ///
+    /// A value that is not shorter than [`Self::idle_timeout`] would not be effective.
+    #[must_use]
+    pub const fn keep_alive(self) -> Option<Duration> {
+        self.keep_alive
+    }
+
+    /// The same transport with this keep-alive.
+    #[must_use]
+    pub const fn with_keep_alive(mut self, keep_alive: Option<Duration>) -> Self {
+        self.keep_alive = keep_alive;
+        self
     }
 }
 
@@ -183,6 +213,8 @@ impl Transport {
         me: &Identity,
         policy: Arc<dyn PeerPolicy>,
     ) -> Result<Endpoint, TransportError> {
+        // The runtime is the caller's: an endpoint is built inside it, and `Machine::open` is where
+        // a host reads that rule.
         let mut transport = quinn::TransportConfig::default();
         transport.max_idle_timeout(Some(
             IdleTimeout::try_from(self.idle_timeout).map_err(|_| TransportError::IdleTimeout)?,
@@ -238,9 +270,12 @@ impl Transport {
 
 /// Why an endpoint could not be built, or why a transport the manager cannot use was refused.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TransportError {
     Io(io::Error),
-    Tls(rustls::Error),
+    /// The TLS configuration the endpoint is built over failed, in [`TlsError`]'s own words.
+    Tls(TlsError),
+    /// The idle timeout does not fit a QUIC variable integer.
     IdleTimeout,
     /// The idle timeout is not longer than the manager's settle window: a connection could
     /// time out before the keeper had a chance to judge it.
@@ -289,5 +324,17 @@ impl From<io::Error> for TransportError {
 impl From<rustls::Error> for TransportError {
     fn from(error: rustls::Error) -> Self {
         Self::Tls(error)
+    }
+}
+
+impl TransportError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A transport the host passed is the host's to correct, and a socket or a TLS configuration
+    /// that failed is the moment's — the machine retries it. No person's act gives the machine a
+    /// different transport.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
     }
 }

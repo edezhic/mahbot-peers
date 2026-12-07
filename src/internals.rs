@@ -12,6 +12,51 @@ pub mod beacon {
 pub mod identity {
     pub use crate::identity::{Identity, PeerId, PublicKey};
 
+    /// The access rule's machinery — the objects, accounts, entries and access lists it judges —
+    /// which the published crate keeps to itself and a rig case decides as data on every host.
+    pub mod access {
+        pub use crate::identity::access::*;
+
+        /// The refusal a symbolic link at the key's slot is answered with.
+        #[must_use]
+        pub fn symbolic_link() -> crate::identity::access::Insecurity {
+            crate::identity::access::Insecurity::of(&crate::identity::access::Cause::Link)
+        }
+
+        /// The refusal a key's slot that holds something other than a regular file is answered
+        /// with.
+        #[must_use]
+        pub fn not_a_regular_file() -> crate::identity::access::Insecurity {
+            crate::identity::access::Insecurity::of(&crate::identity::access::Cause::NotRegularFile)
+        }
+
+        /// The refusal a directory's slot that holds something other than a directory is answered
+        /// with.
+        #[must_use]
+        pub fn not_a_directory() -> crate::identity::access::Insecurity {
+            crate::identity::access::Insecurity::of(&crate::identity::access::Cause::NotDirectory)
+        }
+
+        /// The refusal an access list the platform refused to read is answered with: the one cause
+        /// that is not a privacy fault.
+        #[must_use]
+        pub fn unreadable_access(error: std::io::Error) -> crate::identity::access::Insecurity {
+            crate::identity::access::Insecurity::of(
+                &crate::identity::access::Cause::UnreadableAccess { error },
+            )
+        }
+
+        /// A root refusal about `path`, with the fact and no repair of its own.
+        #[must_use]
+        pub fn root_refusal(
+            path: std::path::PathBuf,
+            holder: bool,
+            reason: crate::identity::access::Insecurity,
+        ) -> crate::identity::access::RootRefusal {
+            crate::identity::access::RootRefusal::new(path, holder, reason)
+        }
+    }
+
     /// The length of the public key a machine presents.
     pub const PUBLIC_KEY_LEN: usize = crate::identity::PUBLIC_KEY_LEN;
 
@@ -70,22 +115,50 @@ pub mod tls {
 /// A closed name is re-exported where the rig uses it: at this module's root, or in the submodule
 /// that gathers one part of the layer.
 pub mod peer {
+    /// The wire's step for a refusal, for the rig that asserts the step a refusal reaches.
+    ///
+    /// A product never asks this: it asks
+    /// [`Refusal::person_can_help`](crate::peer::Refusal::person_can_help) for a refusal it holds,
+    /// or [`Step::person_can_help`](crate::peer::Step::person_can_help) for the step an answer
+    /// carries.
+    #[must_use]
+    pub fn refusal_step(refusal: &crate::peer::Refusal) -> crate::peer::Step {
+        refusal.wire_step()
+    }
     pub use crate::peer::access::MAX_LABEL_BYTES;
-    pub use crate::peer::actions::MAX_ACTIONS_BYTES;
+    pub use crate::peer::actions::{
+        ACTION_BUDGET, ACTION_MEMORY_RETENTION, ACTION_WINDOW, EXECUTION_BUDGET, MAX_ACTIONS_BYTES,
+        MAX_ACTIONS_PER_WINDOW,
+    };
     pub use crate::peer::binding::EXCHANGE_BUDGET;
     pub use crate::peer::connect::{
         ADDRESS_FRESH, Connections, DIAL_BUDGET, KEEPER_SETTLE, RECOVERY_FORGET, Started,
         TRUST_POLL, VANISH_BOUND, Vanish,
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
-    pub use crate::peer::messages::MAX_MESSAGES_BYTES;
+    pub use crate::peer::messages::{
+        MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MAX_RECEIPTS, MESSAGE_BUDGET, MESSAGE_RETENTION,
+        MESSAGE_WINDOW, TAKEN_RETENTION,
+    };
     pub use crate::peer::presence::{MAX_HELD, MAX_PENDING, Presence};
-    pub use crate::peer::record::{MAX_RECORD_BYTES, RecordStore};
+    pub use crate::peer::record::{
+        Attempt, MAX_HELD_PEERS, MAX_RECORD_BYTES, MAX_REMEMBERED_ADDRESSES, RecordStore,
+    };
     pub use crate::peer::recovery::{
         ConnectFailure, NotTrustedCause, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,
         Recovery, StopCause,
     };
     pub use crate::peer::rights::decision::{Decision, Question, Speaker};
+    pub use crate::peer::screen::{
+        MAX_SCREEN_STARTS, SCREEN_SILENCE, SCREEN_STALL, SCREEN_START_BUDGET, SCREEN_START_WINDOW,
+    };
+    pub use crate::peer::tools::{LISTING_BUDGET, LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW};
+    pub use crate::peer::transfer::{
+        MAX_PUBLISHED_NAMES, MAX_TRANSFER_RESUMES, MAX_TRANSFER_STARTS, Offering, TRANSFER_CHUNK,
+        TRANSFER_STALL, TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT,
+        UNFINISHED_DIR,
+    };
+    pub use crate::peer::traverse::{MAX_CANDIDATES, PUNCH_REARM};
     /// The public seam as well, so a rig case names a peer type once: the glob is what a consumer
     /// gets, and the explicit names above are the ones it does not.
     pub use crate::peer::*;
@@ -117,6 +190,15 @@ pub mod peer {
         peer: &crate::identity::PeerId,
     ) -> Option<ConnectFailure> {
         connections.last_failure(peer)
+    }
+
+    /// The decision moment a fact carries, for a case that reads one outside a claim.
+    ///
+    /// A product reads it on the claim it receives ([`crate::peer::Claim::decided_at`]); the
+    /// binding it built has no decision moment of its own until the machine stamps it.
+    #[must_use]
+    pub fn fact_decided_at(fact: &crate::peer::access::Fact) -> crate::peer::Timestamp {
+        fact.decided_at()
     }
 
     /// The tunnel's synthetic far end, which a case asserts is never dialled and never written to a
@@ -165,14 +247,21 @@ pub mod peer {
             root: &Path,
             records: RecordStore,
             audit: AuditLog,
-            floor: Arc<dyn Floor + Send + Sync>,
-            moment: Arc<dyn Moment + Send + Sync>,
-            executor: Arc<dyn Executor + Send + Sync>,
+            floor: Arc<dyn Floor>,
+            moment: Arc<dyn Moment>,
+            executor: Arc<dyn Executor>,
             catalogue: Arc<Catalogue>,
             runtime: Arc<dyn Runtime>,
         ) -> Result<Actions, ActionError> {
             Actions::open(
-                root, records, audit, floor, moment, executor, catalogue, runtime,
+                root,
+                records,
+                audit,
+                floor,
+                moment,
+                Some(executor),
+                catalogue,
+                runtime,
             )
         }
 
@@ -191,12 +280,9 @@ pub mod peer {
             endpoint: &quinn::Endpoint,
             peer: &crate::identity::Fingerprint,
             id: crate::peer::actions::ActionId,
-            kind: crate::peer::actions::ActionKind,
             body: &[u8],
         ) -> Result<crate::peer::actions::ActionAnswer, crate::peer::actions::ActionError> {
-            actions
-                .request(connections, endpoint, peer, id, kind, body)
-                .await
+            actions.request(connections, endpoint, peer, id, body).await
         }
 
         /// Ask `peer` to run one of its declared tools, exactly as the machine runner's verb
@@ -266,12 +352,13 @@ pub mod peer {
             pub fn open(
                 records: RecordStore,
                 audit: AuditLog,
-                floor: Arc<dyn Floor + Send + Sync>,
-                moment: Arc<dyn Moment + Send + Sync>,
+                floor: Arc<dyn Floor>,
+                moment: Arc<dyn Moment>,
+                work: bool,
                 catalogue: Arc<Catalogue>,
                 runtime: Arc<dyn Runtime>,
             ) -> Result<Self, ToolError> {
-                Tools::open(records, audit, floor, moment, catalogue, runtime)
+                Tools::open(records, audit, floor, moment, work, catalogue, runtime)
                     .map(|tools| Self(Arc::new(tools)))
             }
 
@@ -388,9 +475,9 @@ pub mod peer {
             root: &Path,
             records: RecordStore,
             audit: AuditLog,
-            floor: Arc<dyn Floor + Send + Sync>,
-            moment: Arc<dyn Moment + Send + Sync>,
-            deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
+            floor: Arc<dyn Floor>,
+            moment: Arc<dyn Moment>,
+            deliveries: Option<Arc<dyn Deliveries>>,
             runtime: Arc<dyn Runtime>,
         ) -> Result<Messages, MessageError> {
             Messages::open(root, records, audit, floor, moment, deliveries, runtime)
@@ -406,10 +493,9 @@ pub mod peer {
         pub fn send(
             messages: &Messages,
             peer: &crate::identity::Fingerprint,
-            composed_at: crate::peer::record::Timestamp,
             body: &[u8],
         ) -> Result<crate::peer::messages::Envelope, MessageError> {
-            messages.send(peer, composed_at, body)
+            messages.send(peer, body)
         }
     }
 
@@ -519,15 +605,35 @@ pub mod peer {
 
         /// The decision over `records` and `audit`, serving every capability.
         #[must_use]
-        pub fn new(records: RecordStore, audit: AuditLog) -> Rights {
-            Rights::new(records, audit, Supplies::ALL)
+        pub fn new(
+            records: RecordStore,
+            audit: AuditLog,
+            moment: std::sync::Arc<dyn crate::peer::moment::Moment>,
+        ) -> Rights {
+            Rights::new(records, audit, Supplies::ALL, moment)
         }
 
-        /// The decision over `records` and `audit`, serving none of the three capabilities that
+        /// The decision over `records` and `audit`, serving none of the four capabilities that
         /// need a product surface.
         #[must_use]
-        pub fn unserved(records: RecordStore, audit: AuditLog) -> Rights {
-            Rights::new(records, audit, Supplies::NONE)
+        pub fn unserved(
+            records: RecordStore,
+            audit: AuditLog,
+            moment: std::sync::Arc<dyn crate::peer::moment::Moment>,
+        ) -> Rights {
+            Rights::new(records, audit, Supplies::NONE, moment)
+        }
+
+        /// Where one row stands at `now`, as the crate decides it.
+        ///
+        /// The product's spelling is [`Rights::standing`], which reads the machine's own clock;
+        /// this is the rig's, which states the moment a case means.
+        #[must_use]
+        pub fn right_standing(
+            right: &crate::peer::access::Right,
+            now: crate::peer::record::Timestamp,
+        ) -> crate::peer::access::Standing {
+            right.standing(now)
         }
 
         /// The log this decision writes to, exactly as the machine runner's verb does.
@@ -556,9 +662,9 @@ pub mod peer {
         pub fn open(
             records: RecordStore,
             audit: AuditLog,
-            floor: Arc<dyn Floor + Send + Sync>,
-            moment: Arc<dyn Moment + Send + Sync>,
-            sink: Option<Arc<dyn Sink + Send + Sync>>,
+            floor: Arc<dyn Floor>,
+            moment: Arc<dyn Moment>,
+            sink: Option<Arc<dyn Sink>>,
             runtime: Arc<dyn Runtime>,
         ) -> Transfers {
             Transfers::open(records, audit, floor, moment, sink, runtime)
@@ -571,7 +677,7 @@ pub mod peer {
         ///
         /// # Errors
         ///
-        /// Any [`crate::peer::transfer::TransferError`]: an empty file, the record's refusal, or a limit this machine
+        /// Any [`crate::peer::TransferError`]: an empty file, the record's refusal, or a limit this machine
         /// has already reached with the peer.
         pub fn send(
             transfers: &Arc<Transfers>,
@@ -594,7 +700,7 @@ pub mod peer {
         use crate::peer::moment::Moment;
         use crate::peer::record::RecordStore;
         use crate::peer::rights::Floor;
-        use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
+        use crate::peer::screen::{Capture, Frames, ViewRefusal, Views, Want, Watcher};
 
         /// The screen layer over `records` and `audit`, serving `capture`.
         #[must_use]
@@ -605,11 +711,11 @@ pub mod peer {
         pub fn open(
             records: RecordStore,
             audit: AuditLog,
-            floor: Arc<dyn Floor + Send + Sync>,
-            moment: Arc<dyn Moment + Send + Sync>,
-            capture: Option<Arc<dyn Capture + Send + Sync>>,
-            frames: Option<Arc<dyn Frames + Send + Sync>>,
-            watcher: Option<Arc<dyn Watcher + Send + Sync>>,
+            floor: Arc<dyn Floor>,
+            moment: Arc<dyn Moment>,
+            capture: Option<Arc<dyn Capture>>,
+            frames: Option<Arc<dyn Frames>>,
+            watcher: Option<Arc<dyn Watcher>>,
             runtime: Arc<dyn Runtime>,
         ) -> Views {
             Views::open(
@@ -624,13 +730,13 @@ pub mod peer {
         ///
         /// # Errors
         ///
-        /// Any [`crate::peer::screen::ViewRefusal`].
+        /// Any [`crate::peer::ViewRefusal`].
         pub async fn start(
             views: &Arc<Views>,
             connections: &Arc<crate::peer::connect::Connections>,
             peer: &crate::identity::Fingerprint,
             want: Want,
-        ) -> Result<View, ViewRefusal> {
+        ) -> Result<crate::peer::screen::ViewStart, ViewRefusal> {
             views.start(connections, peer, want).await
         }
     }

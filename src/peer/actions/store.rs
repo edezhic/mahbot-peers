@@ -17,7 +17,7 @@
 //!
 //! - **Atomic publish.** A memory is written beside its own path, flushed, and published by
 //!   one rename, so a reader never sees a half-written file and a crash leaves the previous
-//!   memory in place. A file that would pass [`MAX_ACTIONS_BYTES`] is refused before the
+//!   memory in place. A file that would pass `MAX_ACTIONS_BYTES` is refused before the
 //!   temporary file is written, so this build never publishes a file it cannot read back.
 //! - **One writer at a time, on this machine and on the root.** This process writes one memory
 //!   at a time: a mutex is held across the whole read-modify-publish, and one lock file per

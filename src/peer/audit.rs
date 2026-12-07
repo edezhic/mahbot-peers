@@ -3,9 +3,10 @@
 //! # What it holds
 //!
 //! Every act [`Act`] names, with the moment it happened and, where the act has one, the right it
-//! was decided under. The moment is the caller's, like every other moment this crate records. A
-//! message's body, an action's body, a file's bytes and a screen's frames are never here: an
-//! entry names the envelope, the operation, the transfer's name or the view's size and pace, so
+//! was decided under. The moment is the machine's, from the clock it was given, like every other
+//! moment this crate records. A message's body, an action's body, a file's bytes and a screen's
+//! frames are never here: an entry names the envelope, the operation, the transfer's name or the
+//! view's size and pace, so
 //! the log says what happened without keeping what was said, what was asked, what was moved or
 //! what was shown.
 //!
@@ -277,14 +278,14 @@ mod code {
 /// The reason bytes an [`Act::Refused`] row carries, one per fact a refusal row can name.
 ///
 /// A closed set: a byte outside it is not a refusal this build can read. A row naming
-/// [`Refusal::Unreadable`] is only ever read back: a record that cannot be read is answered to
-/// the peer and never recorded.
+/// [`Refusal::RecordUnusable`] is only ever read back: a record that is not one this machine may
+/// use is answered to the peer and never recorded.
 mod refusal_code {
     pub const NOT_AUTHENTICATED: u8 = 1;
     pub const NOT_PAIRED: u8 = 2;
     pub const CLOSED: u8 = 3;
     pub const TRUST_WITHDRAWN: u8 = 4;
-    pub const UNREADABLE: u8 = 5;
+    pub const RECORD_UNUSABLE: u8 = 5;
     pub const NO_RIGHT: u8 = 6;
     pub const RIGHT_WITHDRAWN: u8 = 7;
     pub const RIGHT_ENDED: u8 = 8;
@@ -328,10 +329,10 @@ mod entry_tag {
     pub const ACT: u8 = 0x02;
 }
 
-/// One thing that happened, and when the caller says it did.
+/// One thing that happened, and when the machine's clock says it did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// The moment, supplied by the caller.
+    /// The moment the machine stamped it, from the clock it was given.
     pub at: Timestamp,
     /// What was decided.
     pub act: Act,
@@ -339,6 +340,7 @@ pub struct Entry {
 
 /// What a write or a question decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Act {
     /// A right was created, widened or restored.
     ///
@@ -517,6 +519,7 @@ pub enum Act {
 /// guessed. The entry is kept as [`Act::Unrecognised`] — the act's code without its fields —
 /// so a newer build's reason costs the detail of that one entry, never the log.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RefusedReason {
     /// The receiver decided against the message: its rights, or its floor.
     Rights,
@@ -539,11 +542,22 @@ impl fmt::Display for RefusedReason {
 /// this machine's own doing: a peer's answer never drops a message, so it never writes one of
 /// these.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DropReason {
     /// The message waited past the layer's retention.
     Expired,
     /// This machine's trust in the peer was withdrawn, so its queue went with it.
     TrustWithdrawn,
+}
+
+impl DropReason {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A withdrawn trust is a person's; the retention passing is a moment's.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        matches!(self, Self::TrustWithdrawn)
+    }
 }
 
 /// One dropped message, named without its body.
@@ -631,6 +645,7 @@ impl Act {
 
 /// How a grant changed the pair's rights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum GrantKind {
     /// The pair had no row for the capability.
     Created,
@@ -649,6 +664,7 @@ pub enum GrantKind {
 /// a variant and a byte without reshaping the record: the log keeps the reason, and a
 /// reason a newer build wrote is kept as the act's code.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WriteRefusal {
     /// The write was attributed to a peer. Only this machine's person may write a
     /// right.
@@ -2276,7 +2292,7 @@ fn put_refusal(
     refusal: &Refusal,
 ) -> Result<(), String> {
     put_capability(act, pair, capability)?;
-    put_field(act, field_tag::STEP, &[refusal.step().as_byte()])?;
+    put_field(act, field_tag::STEP, &[refusal.wire_step().as_byte()])?;
     let reason = match refusal {
         Refusal::NotAuthenticated => refusal_code::NOT_AUTHENTICATED,
         Refusal::NotPaired => refusal_code::NOT_PAIRED,
@@ -2284,7 +2300,7 @@ fn put_refusal(
         Refusal::TrustWithdrawn => refusal_code::TRUST_WITHDRAWN,
         // No live decision records this: a record read failure is a `RightsError`. The arm keeps
         // the mapping total, beside the code that reads it back.
-        Refusal::Unreadable { .. } => refusal_code::UNREADABLE,
+        Refusal::RecordUnusable { .. } => refusal_code::RECORD_UNUSABLE,
         Refusal::NoRight { .. } => refusal_code::NO_RIGHT,
         Refusal::RightWithdrawn { .. } => refusal_code::RIGHT_WITHDRAWN,
         Refusal::RightEnded { .. } => refusal_code::RIGHT_ENDED,
@@ -2553,7 +2569,7 @@ fn refusal_of(fields: &Fields) -> Result<Refusal, String> {
         (Step::Authenticate, refusal_code::TRUST_WITHDRAWN) => Ok(Refusal::TrustWithdrawn),
         // The log records the act, not the record's words: the detail is not stored, so a
         // refusal read back names the fact with an empty detail.
-        (Step::Authenticate, refusal_code::UNREADABLE) => Ok(Refusal::Unreadable {
+        (Step::Authenticate, refusal_code::RECORD_UNUSABLE) => Ok(Refusal::RecordUnusable {
             detail: String::new(),
         }),
         (Step::Right, refusal_code::NO_RIGHT) => Ok(Refusal::NoRight {
@@ -2578,6 +2594,7 @@ fn refusal_of(fields: &Fields) -> Result<Refusal, String> {
 
 /// Why the log could not be read, written or believed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum AuditError {
     /// The storage root does not exist. It is never created here, so this is `AuditLog::open`'s
     /// loud refusal and not a state a retry passes.
@@ -2603,7 +2620,7 @@ impl AuditError {
     /// Whether this is a fault of the moment that another attempt may pass, rather than a
     /// decision a person must act on.
     ///
-    /// The name is [`crate::peer::record::RecordError::deferrable`]'s, so one word means one
+    /// The name is [`crate::peer::RecordError::deferrable`]'s, so one word means one
     /// thing across the crate, and the rule is that one: what this machine could not reach this
     /// instant is retried, and a state somebody must change is not. Two answers are a fault of the
     /// moment: [`Self::Unreadable`] is the operating system refusing the read — the bytes were not
@@ -2615,10 +2632,16 @@ impl AuditError {
     /// rather than retry.
     ///
     /// Everything else is a decision: a log another account can read, bytes that are not a log,
-    /// and a file or an entry past what this build can read.
+    /// and a file or an entry past what this build can read. An access list the platform refused to
+    /// read is the one [`Self::Insecure`] that is a fault of the moment: the rule has no finding,
+    /// and reading it again may have one.
     #[must_use]
     pub fn deferrable(&self) -> bool {
-        matches!(self, Self::Unreadable { .. } | Self::Io { .. })
+        match self {
+            Self::Unreadable { .. } | Self::Io { .. } => true,
+            Self::Insecure { reason, .. } => !reason.person_can_help(),
+            Self::RootMissing { .. } | Self::Malformed { .. } | Self::TooLarge { .. } => false,
+        }
     }
 }
 
@@ -2634,7 +2657,7 @@ impl fmt::Display for AuditError {
                 write!(f, "{} cannot be read: {source}", path.display())
             }
             Self::Insecure { path, reason } => {
-                write!(f, "{} is not private: {reason}", path.display())?;
+                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
                 if let Some(remedy) = reason.remedy(path) {
                     write!(f, "; {remedy}")?;
                 }
@@ -2668,5 +2691,43 @@ impl std::error::Error for AuditError {
             | Self::Malformed { .. }
             | Self::TooLarge { .. } => None,
         }
+    }
+}
+
+impl AuditError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry, a root the host
+    /// mistyped is the host's to correct, and an access rule that refused the log answers as its
+    /// reason does — an access list the platform could not read is the moment's too. Everything
+    /// else is a person's to repair.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Insecure { reason, .. } => reason.person_can_help(),
+            Self::RootMissing { .. } => false,
+            other => !other.deferrable(),
+        }
+    }
+}
+
+impl WriteRefusal {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}
+
+impl RefusedReason {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// The reason is the receiver's own decision, and a floor it was given or a supply it does not
+    /// have decides as many of those as a right a person could grant. The answer that holds for
+    /// every refusal this reason stands for is that no person's act is promised to change it; the
+    /// refusal's own answer says which, where a host has the refusal.
+    #[must_use]
+    pub const fn person_can_help(self) -> bool {
+        false
     }
 }

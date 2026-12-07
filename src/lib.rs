@@ -14,14 +14,11 @@
 mod beacon;
 // Lowercase hex, shared by the identity's rendering and the record's file name.
 mod hex;
-// The per-instance post-quantum identity, the digest that names it and its key file.
+// The per-instance post-quantum identity, the digest that names it, its key file and the
+// access rule's refusals and repairs.
 pub mod identity;
 // Endpoint construction over a datagram socket and a clock, both injected.
 mod net;
-
-// The transport a machine's endpoint is built from, and its refusal: a product may tune
-// the idle timeout and the keep-alive, so the type is part of the seam.
-pub use net::{Transport, TransportError};
 // The one write and read path the crate's private files share.
 mod private;
 // The peer layer: the durable peer record and its two levels, the acquaintance

@@ -14,8 +14,7 @@
 
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    Act, ActionAnswer, ActionError, ActionId, ActionKind, Authority, Capability, Limits, NoFloor,
-    Step,
+    Act, ActionAnswer, ActionError, ActionId, Authority, Capability, Limits, NoFloor, Step,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,8 +28,7 @@ use super::super::support::{
     connected, field, holds_bytes, io_error, pair, single_ending, wait_live,
 };
 use super::{
-    ACTION_MAGIC, ACTION_VERSION, NOW, PROMPT, bind_and_grant, id, offer_bytes, ran_with, ready,
-    request,
+    ACTION_MAGIC, ACTION_VERSION, PROMPT, bind_and_grant, id, offer_bytes, ran_with, ready, request,
 };
 
 /// A refusal names the step that refused it and is not remembered: the same operation, under the
@@ -50,7 +48,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
         ready
             .main
             .rights()?
-            .withdraw(&pair, Capability::WORK, egor.clone(), NOW)
+            .withdraw(&pair, Capability::WORK, egor.clone())
             .map_err(|error| error.to_string())?;
         let refused = request(&ready, id(1), b"echo").await?;
         let step = match &refused {
@@ -87,7 +85,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
         ready
             .main
             .rights()?
-            .grant(&pair, Capability::WORK, Authority::Person(egor), None, NOW)
+            .grant(&pair, Capability::WORK, Authority::Person(egor), None)
             .map_err(|error| error.to_string())?;
         let again = request(&ready, id(1), b"echo").await?;
         if !ran_with(&again, b"ok") {
@@ -210,6 +208,11 @@ pub(crate) fn an_unbound_pair_is_not_ready_and_runs_once_bound() -> Result<(), S
                 "an action to an unbound pair was answered `{unbound:?}`, not not-ready"
             ));
         }
+        if unbound.person_can_help() != Some(true) {
+            return Err(
+                "a not-ready action does not say a person can name the assistant".to_owned(),
+            );
+        }
         let ran = ready.main_messages.executions.count();
         if ran != 0 {
             return Err(format!(
@@ -244,7 +247,7 @@ pub(crate) fn a_closed_pair_is_refused_before_the_dial() -> Result<(), String> {
             .serve(&ready.main_managed.connections, &ready.laptop);
         // Three failed comparisons close the laptop's pair, and nothing is left to dial with.
         let store = ready.laptop.records();
-        for _ in 0..Limits::default().max_failures {
+        for _ in 0..Limits::default().max_failures() {
             store
                 .record_failure(&ready.main.fingerprint())
                 .map_err(|error| error.to_string())?;
@@ -260,7 +263,6 @@ pub(crate) fn a_closed_pair_is_refused_before_the_dial() -> Result<(), String> {
             &ready.laptop_managed.endpoint,
             &ready.main.fingerprint(),
             id(1),
-            ActionKind::COMMAND,
             b"echo",
         )
         .await;
@@ -433,7 +435,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
         ready
             .main
             .rights()?
-            .withdraw(&pair, Capability::WORK, egor.clone(), NOW)
+            .withdraw(&pair, Capability::WORK, egor.clone())
             .map_err(|error| error.to_string())?;
         let refused = offer_bytes(&connection, &unknown_kind(id(9))).await?;
         match &refused {
@@ -448,7 +450,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
         ready
             .main
             .rights()?
-            .grant(&pair, Capability::WORK, Authority::Person(egor), None, NOW)
+            .grant(&pair, Capability::WORK, Authority::Person(egor), None)
             .map_err(|error| error.to_string())?;
         let action = id(1);
         let answer = offer_bytes(&connection, &unknown_kind(action)).await?;
@@ -611,11 +613,7 @@ pub(crate) fn a_sweep_of_a_held_memory_is_busy() -> Result<(), String> {
         ready
             .main
             .rights()?
-            .withdraw_trust(
-                &ready.laptop.fingerprint(),
-                egor,
-                NOW.plus(Duration::from_secs(1)),
-            )
+            .withdraw_trust(&ready.laptop.fingerprint(), egor)
             .map_err(|error| error.to_string())?;
         let held = ready
             .main

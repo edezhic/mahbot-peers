@@ -12,11 +12,12 @@
 //! what it is: it contains the forbidden constructs as data, and a checker's own
 //! pattern list is not evidence.
 //!
-//! Three source files beyond this one are exempt from some invariants, and the
-//! exemption is data too: the beacon server's process entry point binds a real
-//! socket, reads the environment and reads the wall clock, because that is what a
-//! process entry point is for; and the binding exchange and the inbox are the two
-//! places the pair's connection is accepted, each with one `accept_bi` call site.
+//! Five source files beyond this one are exempt from some invariants, and the
+//! exemption is data too: the beacon server's process entry point and the executable
+//! example each bind a real socket, read the environment and read the wall clock, because
+//! that is what a host's entry point is for; the binding exchange and the inbox are the two
+//! places the pair's connection is accepted, each with one `accept_bi` call site; and the
+//! unix creator opens a writable handle to create a file that is not there.
 //! [`EXEMPT`] names every one of them, the invariants it does not answer to, and
 //! why; every other invariant judges them like any other source, so the entry
 //! point's key handling is scanned. The summary check proves the list is exactly
@@ -25,12 +26,30 @@
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// One source file as the checks see it: a display path and its text.
 #[derive(Clone, Debug)]
 pub struct Source {
     pub path: String,
     pub text: String,
+    /// What a host can reach in the crate's tree, read once for a whole scan: a check that judges
+    /// reachability reads this rather than re-walking `src/` for every file. `None` for a source no
+    /// tree holds — a control or a case's own text — which is judged as a crate root, where every
+    /// top-level `pub` item is reachable by definition.
+    reachable: Option<Arc<crate::inventory::Reachable>>,
+}
+
+impl Source {
+    /// A source no tree holds: a control's snippet or a case's own text, judged as a crate root.
+    #[must_use]
+    pub fn new(path: &str, text: &str) -> Self {
+        Self {
+            path: path.to_owned(),
+            text: text.to_owned(),
+            reachable: None,
+        }
+    }
 }
 
 /// One place an invariant does not hold.
@@ -97,6 +116,9 @@ pub enum Violation {
     NoInvariants,
     /// The scan covered no files at all, so every invariant passed vacuously.
     ScannedNothing,
+    /// The reachability surface read no type at all, so the checks that judge reachability passed
+    /// over every declaration without seeing one.
+    ReachabilityEmpty,
     /// A scoped invariant found no file in its scope, so it checked nothing.
     ScopeNotFound {
         invariant: &'static str,
@@ -118,6 +140,10 @@ impl fmt::Display for Violation {
             Self::Duplicate(id) => write!(f, "invariant {id} is listed twice"),
             Self::NoInvariants => f.write_str("the invariant list is empty"),
             Self::ScannedNothing => f.write_str("the scan covered no source files"),
+            Self::ReachabilityEmpty => f.write_str(
+                "the reachability surface read no public type, so the checks that judge \
+                 reachability saw nothing",
+            ),
             Self::ScopeNotFound { invariant } => {
                 write!(f, "invariant {invariant} found no file in its scope")
             }
@@ -134,6 +160,10 @@ impl fmt::Display for Violation {
 /// What the scan found.
 pub type Report = crate::report::Report<Violation>;
 
+/// The path the scan gives its own control snippet. It is not a workspace file, so a checker that
+/// needs the crate's surface judges the snippet as a crate root rather than looking it up.
+const CONTROL_PATH: &str = "<control>";
+
 /// Check every invariant over every source, and prove each check awake with its
 /// control. An empty source list is a violation, not a pass.
 #[must_use]
@@ -145,6 +175,15 @@ pub fn check(invariants: &[Invariant], sources: &[Source]) -> Report {
     if sources.is_empty() {
         report.violations.push(Violation::ScannedNothing);
     }
+    // A reachability surface that read no type is the same empty scan: both checks that judge
+    // reachability would pass over every declaration without seeing one.
+    if sources
+        .iter()
+        .filter_map(|source| source.reachable.as_deref())
+        .any(|reachable| reachable.enums.is_empty() || reachable.types.is_empty())
+    {
+        report.violations.push(Violation::ReachabilityEmpty);
+    }
     for (index, invariant) in invariants.iter().enumerate() {
         if invariants[..index]
             .iter()
@@ -152,10 +191,7 @@ pub fn check(invariants: &[Invariant], sources: &[Source]) -> Report {
         {
             report.violations.push(Violation::Duplicate(invariant.id));
         }
-        let control = Source {
-            path: "<control>".to_owned(),
-            text: invariant.control.to_owned(),
-        };
+        let control = Source::new(CONTROL_PATH, invariant.control);
         if (invariant.check)(&control).is_empty() {
             report.violations.push(Violation::ControlNotCaught {
                 invariant: invariant.id,
@@ -222,9 +258,13 @@ pub const CLOCK_FILE: &str = "harness/src/clock.rs";
 /// not evidence.
 pub const TABLE_FILE: &str = "harness/src/invariants.rs";
 
-/// The beacon server's process entry point: the one file exempt from ambient reads,
+/// The beacon server's process entry point: one of the two files exempt from ambient reads,
 /// real sockets and the wall clock.
 pub const ENTRY_FILE: &str = "beacon-server/src/main.rs";
+
+/// The executable example's entry point: the other file exempt from ambient reads, real sockets
+/// and the wall clock. It is a host, not the library, so it is scanned for everything else.
+pub const EXAMPLE_FILE: &str = "example/src/main.rs";
 
 /// The binding exchange: it takes the first stream a kept connection carries, on the side that
 /// accepted the connection.
@@ -279,6 +319,15 @@ pub const EXEMPT: &[Exemption] = &[
         reason: "the process entry point: it binds the UDP socket, reads the listening address and the directory holding its key from the command line, owns the executor and the wall clock. Everything else is scanned here like anywhere: how the command line is read, what it means and how the server is configured are pure functions in `mahbot-beacon`, and the key file is the peer library's `identity.key`, reached only through `keyfile::load_or_create` — so it stays under `identity.key_is_never_replaced`, `identity.key_file_name_is_one_place` and `identity.key_is_minted_in_one_place`, as a machine's identity is.",
     },
     Exemption {
+        path: EXAMPLE_FILE,
+        exempt_from: &[
+            "workspace.no_ambient_configuration",
+            "workspace.no_real_sockets",
+            "workspace.single_source_of_time",
+        ],
+        reason: "the executable example: a host's process entry point, which binds a loopback socket, reads the storage root and an optional peer fingerprint from the command line and owns the wall clock. It is the one runnable illustration of the seam, not the library: every other invariant scans it, so it cannot keep process-global state or spawn a process, and it reaches the key only through the library's `Machine::open`, which mints `identity.key` when the root has none — so it is not a second mint site.",
+    },
+    Exemption {
         path: BINDING_FILE,
         exempt_from: &["peer.one_stream_acceptor"],
         reason: "one of the pair's two stream acceptors: the binding exchange takes the first stream a kept connection carries, on the side that accepted the connection. It answers `peer.one_acceptor_per_file` with exactly one `accept_bi` call site, and every other invariant scans it like any other source.",
@@ -329,14 +378,14 @@ pub const IDENTITY_SCOPE: &[&str] = &["src/identity.rs", "src/identity/"];
 /// key-name invariant by being forgotten here.
 pub const SHIPPED_SCOPE: &[&str] = &["src/", "beacon/", "beacon-server/"];
 
-/// The scanned trees that are not shipped library code: the test rig, the Windows
-/// type-check crate, and the root package's dev targets and build script.
+/// The scanned trees that are not shipped library code: the test rig, the Windows type-check
+/// crate, the executable example, and the root package's dev targets and build script.
 pub const UNSHIPPED_SCOPE: &[&str] = &[
     "harness/",
     "windows-check/",
+    "example/",
     "tests/",
     "benches/",
-    "examples/",
     "build.rs",
 ];
 
@@ -445,6 +494,20 @@ pub const INVARIANTS: &[Invariant] = &[
         scope: &[],
         control: r#"let out = std::process::Command::new("git").output()?;"#,
         check: no_external_processes,
+    },
+    Invariant {
+        id: "workspace.public_enums_are_marked",
+        claim: "every enum a host can reach carries `#[non_exhaustive]`, so a host's match always has a wildcard and the compiler never silently misses a variant a later build adds",
+        scope: &["src/"],
+        control: "pub enum Unmarked { One }",
+        check: public_enums_are_marked,
+    },
+    Invariant {
+        id: "workspace.every_failure_answers_person_can_help",
+        claim: "every host-reachable type whose name marks it as a failure — `*Error`, `*Refusal`, `*Failure`, `*Malformed`, `*Reason` — or as an outcome or reason a state answer carries answers `person_can_help`, so the one question about failure has one place to ask it",
+        scope: &["src/"],
+        control: "pub enum SomethingError { One }\npub enum OtherError { Two }\nimpl OtherError {\n    fn person_can_help(&self) -> bool { true }\n}\n",
+        check: every_failure_answers_person_can_help,
     },
     Invariant {
         id: "harness.handle_names_no_path",
@@ -591,6 +654,9 @@ pub fn workspace_sources() -> Vec<Source> {
     let workspace_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .expect("the harness sits in the workspace");
+    // Read once: a reachability check that re-walked `src/` per file would cost the scan the tree
+    // once for every file that declares a public type.
+    let reachable = crate::inventory::reachable().map(Arc::new);
     let mut sources = Vec::new();
     for file in rs_files_under(workspace_dir) {
         let relative = file
@@ -607,6 +673,7 @@ pub fn workspace_sources() -> Vec<Source> {
         sources.push(Source {
             path: relative,
             text,
+            reachable: reachable.clone(),
         });
     }
     sources.sort_by(|left, right| left.path.cmp(&right.path));
@@ -735,6 +802,165 @@ fn no_real_sockets(source: &Source) -> Vec<Finding> {
             "from_raw_fd",
         ],
     )
+}
+
+/// Every enum a host can reach carries `#[non_exhaustive]`, so a host's match always has a
+/// wildcard and the compiler never silently misses a variant a later build adds.
+fn public_enums_are_marked(source: &Source) -> Vec<Finding> {
+    let Some(found) = reachable_types_in(source) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for (index, _, _) in found.types.iter().filter(|(_, _, is_enum)| *is_enum) {
+        let marked = found.lines[..*index].iter().rev().take_while(|earlier| {
+            let earlier = earlier.trim_start();
+            earlier.starts_with("#[")
+                || earlier.starts_with("///")
+                || earlier.starts_with("//")
+                || earlier.is_empty()
+        });
+        if !marked
+            .into_iter()
+            .any(|earlier| earlier.contains("#[non_exhaustive]"))
+        {
+            findings.push(Finding {
+                path: source.path.clone(),
+                line: index + 1,
+                detail: "an enum a host can reach is not marked `#[non_exhaustive]`".to_owned(),
+            });
+        }
+    }
+    findings
+}
+
+/// The failure types a host can reach answer the one question about failure: a type whose name
+/// marks it as a failure, or as a state answer's outcome, and which never says whether a person's
+/// act changes it fails.
+fn every_failure_answers_person_can_help(source: &Source) -> Vec<Finding> {
+    let Some(found) = reachable_types_in(source) else {
+        return Vec::new();
+    };
+    let mut findings = Vec::new();
+    for (index, name, _) in &found.types {
+        if !answers_the_person_question(name) {
+            continue;
+        }
+        if !declares_person_can_help(&found.lines, name) {
+            findings.push(Finding {
+                path: source.path.clone(),
+                line: index + 1,
+                detail: format!("`{name}` is a failure type with no `person_can_help`"),
+            });
+        }
+    }
+    findings
+}
+
+/// The `pub enum` and `pub struct` declarations a host can reach in one source, with the source's
+/// lines.
+struct ReachableTypes<'a> {
+    lines: Vec<&'a str>,
+    /// Each reachable declaration's line index, name, and whether it is an enum.
+    types: Vec<(usize, String, bool)>,
+}
+
+/// The `pub enum` and `pub struct` declarations a host can reach in one source.
+///
+/// Reachability is the crate's own module walk, the one the inventory reads: a type in a module no
+/// host can name — the rights decision's `Speaker`, behind a `pub(crate) mod` — is not one a host
+/// matches, while one a reachable module re-exports is. A source no tree holds is judged as a
+/// crate root, where every top-level `pub` item is reachable by definition. `None` when the source
+/// declares no public type at all, so the walk is not run for a file it cannot judge.
+fn reachable_types_in(source: &Source) -> Option<ReachableTypes<'_>> {
+    let lines: Vec<&str> = source.text.lines().collect();
+    let mut declared = Vec::new();
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if let Some(rest) = trimmed.strip_prefix("pub enum ") {
+            declared.push((index, type_name(rest), true));
+        } else if let Some(rest) = trimmed.strip_prefix("pub struct ") {
+            declared.push((index, type_name(rest), false));
+        }
+    }
+    if declared.is_empty() {
+        return None;
+    }
+    let Some(reachable) = source.reachable.as_deref() else {
+        return Some(ReachableTypes {
+            lines,
+            types: declared,
+        });
+    };
+    // Both checks that read this are scoped to `src/`, so the module is always derived; a path
+    // outside it would be looked up under the crate root's own key, which is where a declaration
+    // at the crate root lives.
+    let module = crate::inventory::module_of_source(&source.path).unwrap_or_default();
+    let types = declared
+        .into_iter()
+        .filter(|(_, name, is_enum)| {
+            let key = (module.clone(), name.clone());
+            if *is_enum {
+                reachable.enums.contains(&key)
+            } else {
+                reachable.types.contains(&key)
+            }
+        })
+        .collect();
+    Some(ReachableTypes { lines, types })
+}
+
+/// The name a `pub enum` or `pub struct` declaration line opens with.
+fn type_name(rest: &str) -> String {
+    rest.chars()
+        .take_while(|character| character.is_alphanumeric() || *character == '_')
+        .collect()
+}
+
+/// Whether the `impl {name}` block of a type declares `person_can_help`: a method in the type's
+/// own block, not in a sibling type's.
+fn declares_person_can_help(lines: &[&str], name: &str) -> bool {
+    let header = format!("impl {name} {{");
+    for (index, line) in lines.iter().enumerate() {
+        let trimmed = line.trim_start();
+        if !trimmed.starts_with(&header) {
+            continue;
+        }
+        let indent = line.len() - trimmed.len();
+        for held in &lines[index + 1..] {
+            let held_trimmed = held.trim_start();
+            if held_trimmed == "}" && held.len() - held_trimmed.len() == indent {
+                break;
+            }
+            if held_trimmed.contains("fn person_can_help") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The names a failure type goes by: an error, a refusal, a failure, a malformed payload, and the
+/// outcome and reason types a host receives from a state answer.
+///
+/// The name is the matcher: a reachable type named in none of these shapes is not judged, so a
+/// failure type called something else would escape both this check and the enum-marker one. The
+/// vocabulary is this crate's, and every name in it is listed here.
+fn answers_the_person_question(name: &str) -> bool {
+    name.ends_with("Error")
+        || name.ends_with("Refusal")
+        || name.ends_with("Failure")
+        || name.ends_with("Malformed")
+        || name.ends_with("Reason")
+        || matches!(
+            name,
+            "Insecurity"
+                | "FramingFault"
+                | "Step"
+                | "ActionAnswer"
+                | "Listing"
+                | "TransferLimit"
+                | "ViewOutcome"
+        )
 }
 
 fn no_external_processes(source: &Source) -> Vec<Finding> {

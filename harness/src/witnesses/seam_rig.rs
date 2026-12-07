@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Authority, Capability, Executor, Label, Link, NoFloor, Opening, Outcome, Pair, Recovery,
-    Refusal, Registration, TunnelReason,
+    Authority, Capability, Executor, Label, NoFloor, Opening, Outcome, Pair, Recovery, Refusal,
+    Registration, TunnelReason,
 };
 
 use crate::actions::Executions;
@@ -38,10 +38,9 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
         store
             .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
-        let limits = mahbot_peers::peer::Limits {
-            max_failures: 3,
-            attempt_lifetime: Duration::from_secs(1),
-        };
+        let limits = mahbot_peers::peer::Limits::default()
+            .with_max_failures(3)
+            .with_attempt_lifetime(Duration::from_secs(1));
         let store = machine
             .records_with(limits)
             .map_err(|error| error.to_string())?;
@@ -87,7 +86,7 @@ pub(crate) fn a_disproved_pair_keeps_trying() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let impostor = sim.machine().map_err(io_error)?;
         let executions = Executions::new(sim.clock().runtime());
-        let executor = || Arc::clone(&executions) as Arc<dyn Executor + Send + Sync>;
+        let executor = || Arc::clone(&executions) as Arc<dyn Executor>;
         let left_runner = Runner::start(
             &sim,
             Some(&beacon),
@@ -141,7 +140,7 @@ pub(crate) fn a_disproved_pair_keeps_trying() -> Result<(), String> {
             loop {
                 if left_runner
                     .peer_state(&peer)
-                    .is_some_and(|state| state.link == Link::Up)
+                    .is_some_and(|state| state.route.is_some())
                 {
                     return Ok::<(), String>(());
                 }
@@ -255,7 +254,6 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
                 Capability::WORK,
                 Authority::Person(person_name("egor")?),
                 Some(Duration::from_secs(1)),
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let runner = Runner::start(
@@ -413,7 +411,7 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
         left_runner
             .machine
             .rights()
-            .withdraw_trust(&right.fingerprint(), person_name("egor")?, NOW)
+            .withdraw_trust(&right.fingerprint(), person_name("egor")?)
             .map_err(|error| error.to_string())?;
         within(&sim, SEAM_BUDGET, left_runner.wait_end())
             .await?
@@ -449,10 +447,9 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
-        let limits = mahbot_peers::peer::Limits {
-            max_failures: 3,
-            attempt_lifetime: Duration::from_secs(1),
-        };
+        let limits = mahbot_peers::peer::Limits::default()
+            .with_max_failures(3)
+            .with_attempt_lifetime(Duration::from_secs(1));
         let store = machine
             .records_with(limits)
             .map_err(|error| error.to_string())?;

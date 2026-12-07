@@ -70,8 +70,8 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::actions::{self, ANSWER_BYTES};
 use mahbot_peers::internals::peer::{
-    ACTION_ID_BYTES, ActionAnswer, ActionId, ActionKind, Authority, Capability, Execution, Floor,
-    Pair, Timestamp,
+    ACTION_ID_BYTES, ActionAnswer, ActionId, Authority, Capability, Execution, Floor, Pair,
+    Timestamp,
 };
 use quinn::Connection;
 
@@ -107,7 +107,7 @@ pub(super) fn ran_with(outcome: &ActionAnswer, expected: &[u8]) -> bool {
 pub(super) async fn ready(
     sim: &Sim,
     beacon: &TestBeacon,
-    floor: Arc<dyn Floor + Send + Sync>,
+    floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
     let ready = super::support::ready(sim, beacon, false, floor).await?;
     let admin = label("admin")?;
@@ -119,7 +119,6 @@ pub(super) async fn ready(
             Capability::WORK,
             Authority::Person(person("egor")?),
             None,
-            NOW,
         )
         .map_err(|error| error.to_string())?;
     // The laptop holds the same right for the pair its claim names, so a case can ask in
@@ -132,7 +131,6 @@ pub(super) async fn ready(
             Capability::WORK,
             Authority::Person(person("egor")?),
             None,
-            NOW,
         )
         .map_err(|error| error.to_string())?;
     Ok(ready)
@@ -145,7 +143,7 @@ pub(super) fn bind_and_grant(ready: &Ready) -> Result<Pair, String> {
     ready
         .main
         .rights()?
-        .bind(&ready.laptop.fingerprint(), main_binding(&admin)?, NOW)
+        .bind(&ready.laptop.fingerprint(), main_binding(&admin)?)
         .map_err(|error| error.to_string())?;
     ready
         .main
@@ -155,7 +153,6 @@ pub(super) fn bind_and_grant(ready: &Ready) -> Result<Pair, String> {
             Capability::WORK,
             Authority::Person(person("egor")?),
             None,
-            NOW,
         )
         .map_err(|error| error.to_string())?;
     Ok(pair)
@@ -180,7 +177,6 @@ pub(super) async fn request(
         &ready.laptop_managed.endpoint,
         &ready.main.fingerprint(),
         id,
-        ActionKind::COMMAND,
         body,
     )
     .await

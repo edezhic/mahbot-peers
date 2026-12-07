@@ -235,6 +235,7 @@ impl Machine {
         Ok(mahbot_peers::internals::peer::rights::new(
             self.records.clone(),
             self.audit()?,
+            crate::messages::layer_moment(self.clock.clone()),
         ))
     }
 
@@ -251,9 +252,9 @@ impl Machine {
     /// The layer's refusal, as text: a gone root, an unreadable or insecure queue.
     pub fn messages(
         &self,
-        floor: Arc<dyn mahbot_peers::peer::Floor + Send + Sync>,
-        moment: Arc<dyn mahbot_peers::peer::Moment + Send + Sync>,
-        deliveries: Arc<dyn mahbot_peers::peer::Deliveries + Send + Sync>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn mahbot_peers::peer::Moment>,
+        deliveries: Arc<dyn mahbot_peers::peer::Deliveries>,
     ) -> Result<mahbot_peers::peer::Messages, String> {
         self.root.messages(
             self.records.clone(),
@@ -278,9 +279,9 @@ impl Machine {
     /// The layer's refusal, as text: a gone root, an unreadable or insecure memory.
     pub fn actions(
         &self,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
-        executor: Arc<dyn Executor + Send + Sync>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        executor: Arc<dyn Executor>,
         catalogue: Arc<Catalogue>,
     ) -> Result<Actions, String> {
         self.root.actions(
@@ -307,8 +308,9 @@ impl Machine {
     /// declaration rule.
     pub fn tools(
         &self,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        work: bool,
         catalogue: Arc<Catalogue>,
     ) -> Result<Layer, String> {
         Layer::open(
@@ -316,6 +318,7 @@ impl Machine {
             self.audit()?,
             floor,
             moment,
+            work,
             catalogue,
             self.clock.runtime(),
         )
@@ -334,9 +337,9 @@ impl Machine {
     /// The log's refusal, as text: a gone root, an unreadable or insecure log.
     pub fn transfers(
         &self,
-        floor: Arc<dyn mahbot_peers::peer::Floor + Send + Sync>,
-        moment: Arc<dyn mahbot_peers::peer::Moment + Send + Sync>,
-        sink: Option<Arc<dyn mahbot_peers::peer::Sink + Send + Sync>>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn mahbot_peers::peer::Moment>,
+        sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
     ) -> Result<mahbot_peers::peer::Transfers, String> {
         Ok(mahbot_peers::internals::peer::transfer::open(
             self.records.clone(),
@@ -380,14 +383,14 @@ impl Machine {
     /// Set the transport's idle timeout before the endpoint is first built.
     #[must_use]
     pub fn with_idle_timeout(mut self, timeout: std::time::Duration) -> Self {
-        self.transport.idle_timeout = timeout;
+        self.transport = self.transport.with_idle_timeout(timeout);
         self
     }
 
     /// Set the transport's keep-alive before the endpoint is first built.
     #[must_use]
     pub fn with_keep_alive(mut self, keep_alive: Option<std::time::Duration>) -> Self {
-        self.transport.keep_alive = keep_alive;
+        self.transport = self.transport.with_keep_alive(keep_alive);
         self
     }
 

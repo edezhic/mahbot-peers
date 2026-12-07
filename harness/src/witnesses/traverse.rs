@@ -1252,7 +1252,7 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
             async {
                 loop {
                     match manager.recovery(&peer.fingerprint()) {
-                        Recovery::Dialling { dial: later } if later > dial => {
+                        Recovery::Dialling { dial: later, .. } if later > dial => {
                             return Ok::<(), String>(());
                         }
                         Recovery::Waiting {
@@ -2354,7 +2354,7 @@ pub(crate) fn a_withdrawn_peer_s_payload_causes_no_dial() -> Result<(), String> 
         // passed — the dial took longer than it — so trust is the only thing left to refuse it.
         left.rights()
             .map_err(|error| error.to_string())?
-            .withdraw_trust(&right.fingerprint(), super::rights::person("egor")?, NOW)
+            .withdraw_trust(&right.fingerprint(), super::rights::person("egor")?)
             .map_err(|error| error.to_string())?;
         let mark = sim.link().trace().len();
         push(&sim, &beacon, &right, &left, &coordination_payload(&[bait])).await?;
@@ -2443,7 +2443,7 @@ pub(crate) fn a_refusal_is_answered_beside_a_live_connection() -> Result<(), Str
         // A person withdraws trust; no keeper runs, so the connection stays live.
         left.rights()
             .map_err(|error| error.to_string())?
-            .withdraw_trust(&right.fingerprint(), super::rights::person("egor")?, NOW)
+            .withdraw_trust(&right.fingerprint(), super::rights::person("egor")?)
             .map_err(|error| error.to_string())?;
         let answer = within(
             &sim,

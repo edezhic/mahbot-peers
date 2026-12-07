@@ -10,7 +10,7 @@
 //! right for this pair, the right was withdrawn, the right ended, the machine has no
 //! supply for it, or the floor refused it — and [`Refusal::FloorBroken`] when the floor
 //! panicked while it was asked. Each refusal belongs to exactly one step, so none can be
-//! reported as another's; [`Refusal::step`] is the one place that mapping lives.
+//! reported as another's; the refusal's wire step is the one place that mapping lives.
 //!
 //! Nothing executes here. The decision is an answer; whatever asked the question acts
 //! on it.
@@ -38,8 +38,9 @@
 //!
 //! A capability is granted, and exercised, only when this machine was given somewhere to carry it
 //! out: a delivery sink for "write to me", a file sink for "put files on me", a capture for "see
-//! the screen" (`Supplies`). The crate reads its own configuration for that — the three supplies
-//! the product handed [`Machine::open`](crate::peer::Machine::open) — and nothing else: it is this
+//! the screen", and an executor for "work on me" (`Supplies`). The crate reads its own
+//! configuration for that — the supplies the product handed
+//! [`Machine::open`](crate::peer::Machine::open) — and nothing else: it is this
 //! machine's fact about itself and not a claim about the peer, and a peer's claim still grants
 //! nothing. A grant this machine cannot serve is refused before anything is written
 //! ([`RightsError::NotSupplied`]), and a right granted earlier — on a machine that had the supply
@@ -65,13 +66,14 @@
 //! The record is re-read before every question and every write, so a right withdrawn
 //! or ended while a connection was up refuses the next question — including when the
 //! process that withdrew it is the other one the self-update window keeps on this
-//! root. The crate still reads no clock: every moment, including the moment a grant
-//! is dated and the moment an ending is noticed, is the caller's.
+//! root. The crate still reads no clock of its own: the host supplies one, and every moment this
+//! module writes — the moment a grant is dated and the moment an ending is noticed — is read from
+//! it.
 //!
 //! # The record of what happened
 //!
 //! Every grant, refusal, ending, withdrawal, return and attempt-lock clearing is
-//! appended to [`crate::peer::audit`] before the record changes, so a crash may leave an
+//! appended to `audit` before the record changes, so a crash may leave an
 //! entry for an act that did not land and never an act nobody recorded. The records' lock is
 //! taken before the entry, so an act that cannot have it is refused before anything is
 //! written: `Busy` is answered only by a writer that holds the records longer than a publish
@@ -80,7 +82,7 @@
 //! The entries a peer causes by asking can be caused again and again, so the log keeps them in a
 //! part of its own, with a budget the person's part cannot take: a peer that floods the log
 //! pushes its own earlier entries out and never a person's, and a person's own acts have room
-//! whatever the peers do, as [`crate::peer::audit`] states. A peer therefore cannot fill the log
+//! whatever the peers do, as `audit` states. A peer therefore cannot fill the log
 //! and take away the acts that stop it.
 
 use std::fmt;
@@ -93,6 +95,7 @@ use crate::peer::access::{
     Authority, Binding, Capability, Issuer, Pair, PersonName, Right, Standing,
 };
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind, WriteRefusal};
+use crate::peer::moment::Moment;
 use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::store::Locking;
 
@@ -170,13 +173,13 @@ pub(crate) use decision::{Decision, Question, Speaker};
 /// [`Decision`], because the floor is not applied here — the floor is what this machine allows
 /// others to do, not what it may do — and because the answer names the pair a message would travel
 /// under. The message layer's own question; a product asks
-/// [`crate::peer::messages::Messages::state`] instead, which is this answer for a queue.
+/// [`crate::peer::Messages::state`] instead, which is this answer for a queue.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum Writing {
     /// The pair may be written to, and this is the pair.
     Allowed(Pair),
     /// There is no pair this machine can offer under yet: neither a binding this machine decided
-    /// nor a claim has arrived. [`crate::peer::messages::QueueState::WaitingForPair`] states which
+    /// nor a claim has arrived. [`crate::peer::QueueState::WaitingForPair`] states which
     /// pairs those are.
     Unbound,
     /// The machine is not trusted: no pairing, a closed pair, or a withdrawn trust.
@@ -266,7 +269,7 @@ pub(crate) enum Recheck {
 /// The floor is asked with no lock held, so a floor that blocks delays only the caller it was
 /// asked for, and it is asked inside a catch: a floor that panics is answered as
 /// [`Refusal::FloorBroken`] and the pair's service goes on.
-pub trait Floor {
+pub trait Floor: Send + Sync {
     /// `None` when the floor keeps what the right gives, the host's own words when it
     /// does not.
     fn refuses(&self, pair: &Pair, capability: Capability) -> Option<String>;
@@ -274,7 +277,7 @@ pub trait Floor {
 
 impl<F> Floor for F
 where
-    F: Fn(&Pair, Capability) -> Option<String>,
+    F: Fn(&Pair, Capability) -> Option<String> + Send + Sync,
 {
     fn refuses(&self, pair: &Pair, capability: Capability) -> Option<String> {
         self(pair, capability)
@@ -294,17 +297,20 @@ impl Floor for NoFloor {
 
 /// What this machine can carry out: one supply per capability that needs one.
 ///
-/// Three capabilities are served by a product's supply and two are not. "Write to me" needs a
-/// delivery sink, "put files on me" a file sink and "see the screen" a capture; "work on me" is
-/// always served, because [`MachineConfig::executor`](crate::peer::MachineConfig::executor) is
-/// required and every machine runs work; and "take files from me" is always served because
-/// nothing serves it and the rule deliberately does not apply to it. A capability byte this build
-/// does not know is served too: a right for one grants nothing, so it needs no supply.
+/// Four capabilities are served by a product's supply and one is not. "Write to me" needs a
+/// delivery sink, "put files on me" a file sink, "see the screen" a capture and "work on me" an
+/// executor; "take files from me" is always served because nothing serves it and the rule
+/// deliberately does not apply to it. A capability byte this build does not know is served too: a
+/// right for one grants nothing, so it needs no supply.
 ///
-/// The crate reads its own configuration for this — the three supplies the product handed
+/// The crate reads its own configuration for this — the supplies the product handed
 /// [`Machine::open`](crate::peer::Machine::open) — and nothing else. It is this machine's fact
 /// about itself, never a claim about the peer, and a peer's claim still grants nothing.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "one flag per capability a product supplies: the decision reads each on its own"
+)]
 pub(crate) struct Supplies {
     /// The delivery sink: whether this machine can take a message.
     pub(crate) write: bool,
@@ -312,6 +318,8 @@ pub(crate) struct Supplies {
     pub(crate) put_files: bool,
     /// The capture: whether this machine can show its screen.
     pub(crate) see_screen: bool,
+    /// The executor: whether this machine can run work.
+    pub(crate) work: bool,
 }
 
 impl Supplies {
@@ -321,15 +329,17 @@ impl Supplies {
         write: true,
         put_files: true,
         see_screen: true,
+        work: true,
     };
 
-    /// None of the three supplies a product surface gives. A layer whose capability is served
-    /// without one — the executor is required, and "take files from me" is served by nothing —
-    /// states this, and a machine with no delivery sink, file sink or capture is the same value.
+    /// None of the four supplies a product surface gives. A layer whose capability is served
+    /// without one — "take files from me" is served by nothing — states this, and a machine with
+    /// no delivery sink, file sink, capture or executor is the same value.
     pub(crate) const NONE: Self = Self {
         write: false,
         put_files: false,
         see_screen: false,
+        work: false,
     };
 
     /// Whether this machine can carry `capability` out.
@@ -339,10 +349,10 @@ impl Supplies {
             Capability::WRITE => self.write,
             Capability::PUT_FILES => self.put_files,
             Capability::SEE_SCREEN => self.see_screen,
-            // `WORK` is always served, because `MachineConfig::executor` is required; `TAKE_FILES`
-            // is always served because nothing serves it and the rule deliberately does not apply
-            // to it; and a capability this build does not know grants nothing, so it needs no
-            // supply either.
+            Capability::WORK => self.work,
+            // `TAKE_FILES` is always served because nothing serves it and the rule deliberately
+            // does not apply to it, and a capability this build does not know grants nothing, so
+            // it needs no supply either.
             _ => true,
         }
     }
@@ -366,6 +376,7 @@ pub struct Restored {
 /// What the default's one act did for a pair a person brought back, which the returned
 /// [`Restored`] states rather than leaving to a `None`.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum DefaultAct {
     /// The pair holds this right now: this act created it, or it was already on file — a person's
     /// row, or the default's own from a crash before its marker was written. The right's issuer
@@ -403,6 +414,8 @@ pub struct Rights {
     /// What this machine can carry out, fixed for this handle's life: a capability with no supply
     /// is refused when it is granted and again when it is used.
     supplies: Supplies,
+    /// The clock every act is stamped from: the one this machine was given.
+    moment: Arc<dyn Moment>,
     /// The act lock: one act — a check and the writes it leads to — at a time for one
     /// `Rights` and its clones, so two callers of one value cannot interleave a
     /// default's check with a person's grant. Two `Rights` built separately over one
@@ -413,18 +426,24 @@ pub struct Rights {
 }
 
 impl Rights {
-    /// Build the decision over a record, the log that records it, and what this machine can
-    /// serve.
+    /// Build the decision over a record, the log that records it, what this machine can serve and
+    /// the clock it stamps every act from.
     ///
     /// Crate-internal: a product gets its rights from the machine runner, which is the one
     /// handle whose withdrawal closes the pair, and which computes the supplies from its own
     /// configuration. The rig builds one over a store it already has.
     #[must_use]
-    pub(crate) fn new(records: RecordStore, audit: AuditLog, supplies: Supplies) -> Self {
+    pub(crate) fn new(
+        records: RecordStore,
+        audit: AuditLog,
+        supplies: Supplies,
+        moment: Arc<dyn Moment>,
+    ) -> Self {
         Self {
             records,
             audit,
             supplies,
+            moment,
             acts: Arc::new(Mutex::new(())),
         }
     }
@@ -468,7 +487,7 @@ impl Rights {
     /// The sender's question, answered from one fresh read of the record: the record must be
     /// trusted, and it must name a pair — the binding's when this machine decided one, the claim's
     /// otherwise. Only a pair nothing has named is [`Writing::Unbound`];
-    /// [`crate::peer::messages::QueueState::WaitingForPair`] states which pairs those are.
+    /// [`crate::peer::QueueState::WaitingForPair`] states which pairs those are.
     ///
     /// Nothing else is asked, on any machine: a row is an inbound grant, saying what the peer may do
     /// here, and never a permission this machine needs in order to speak. A pair's "write to me"
@@ -619,7 +638,7 @@ impl Rights {
     /// # Errors
     ///
     /// The record's own refusal.
-    pub(crate) fn standing(
+    pub(crate) fn recheck(
         &self,
         peer: &Fingerprint,
         pair: &Pair,
@@ -662,13 +681,13 @@ impl Rights {
         pair: &Pair,
         now: Timestamp,
     ) -> Result<Recheck, RightsError> {
-        self.standing(peer, pair, Capability::SEE_SCREEN, now)
+        self.recheck(peer, pair, Capability::SEE_SCREEN, now)
     }
 
     /// The one admission every service asks: a fresh record, the pair it names, the decision.
     ///
     /// Only a pair nothing has named is [`Admission::Unbound`]; see
-    /// [`crate::peer::messages::QueueState::WaitingForPair`].
+    /// [`crate::peer::QueueState::WaitingForPair`].
     fn admission(
         &self,
         peer: &Fingerprint,
@@ -786,7 +805,7 @@ impl Rights {
         // A change to the right that landed while the floor was being asked wins over the floor's
         // answer: the record is read again, and a withdrawal, an ending, a rebind or a record that
         // no longer supports the pair is the answer.
-        match self.standing(pair.peer(), pair, question.capability, now)? {
+        match self.recheck(pair.peer(), pair, question.capability, now)? {
             Recheck::Holds => {}
             Recheck::Withdrawn { at } => {
                 return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked);
@@ -875,8 +894,8 @@ impl Rights {
         capability: Capability,
         by: Authority,
         term: Option<Duration>,
-        now: Timestamp,
     ) -> Result<Right, RightsError> {
+        let now = self.moment.now();
         let _acts = self.acts();
         match by {
             Authority::Peer(peer) => {
@@ -1023,13 +1042,10 @@ impl Rights {
     /// The binding is this machine's own decision; the other side is shown it as a
     /// claim and allows nothing on its strength. A new assistant is a new pair, which
     /// starts from the default and inherits nothing from the pair the machine left.
-    pub fn bind(
-        &self,
-        peer: &Fingerprint,
-        binding: Binding,
-        now: Timestamp,
-    ) -> Result<Option<Right>, RightsError> {
+    pub fn bind(&self, peer: &Fingerprint, binding: Binding) -> Result<Option<Right>, RightsError> {
+        let now = self.moment.now();
         let _acts = self.acts();
+        let binding = binding.stamped(now);
         let pair = Pair::of_binding(*peer, &binding);
         self.paired(peer)?;
         self.records.set_binding(peer, binding)?;
@@ -1046,8 +1062,8 @@ impl Rights {
         pair: &Pair,
         capability: Capability,
         by: PersonName,
-        now: Timestamp,
     ) -> Result<Right, RightsError> {
+        let now = self.moment.now();
         let _acts = self.acts();
         let record = self.paired(pair.peer())?;
         let Some(right) = record.right(pair, capability).cloned() else {
@@ -1094,12 +1110,8 @@ impl Rights {
     ///
     /// The binding stays: the key did not change, so a return needs no new
     /// comparison.
-    pub fn withdraw_trust(
-        &self,
-        peer: &Fingerprint,
-        by: PersonName,
-        now: Timestamp,
-    ) -> Result<usize, RightsError> {
+    pub fn withdraw_trust(&self, peer: &Fingerprint, by: PersonName) -> Result<usize, RightsError> {
+        let now = self.moment.now();
         let _acts = self.acts();
         let record = self.existing(peer)?;
         if !record.is_paired() {
@@ -1186,12 +1198,8 @@ impl Rights {
     /// [`RightsError::Refused`] for a machine this one never paired,
     /// [`RightsError::NotWithdrawn`] for a return that is over, and the record's and
     /// the log's own errors.
-    pub fn restore_trust(
-        &self,
-        pair: &Pair,
-        by: PersonName,
-        now: Timestamp,
-    ) -> Result<Restored, RightsError> {
+    pub fn restore_trust(&self, pair: &Pair, by: PersonName) -> Result<Restored, RightsError> {
+        let now = self.moment.now();
         let _acts = self.acts();
         let record = self.existing(pair.peer())?;
         if !record.is_paired() {
@@ -1214,9 +1222,9 @@ impl Rights {
         let default = self.issue_default(&pair, now)?;
         let record = self.existing(pair.peer())?;
         let limits = self.records.limits();
-        let closed = (record.failures() >= limits.max_failures).then_some(Closed {
+        let closed = (record.failures() >= limits.max_failures()).then_some(Closed {
             failures: record.failures(),
-            max_failures: limits.max_failures,
+            max_failures: limits.max_failures(),
         });
         Ok(Restored { default, closed })
     }
@@ -1231,8 +1239,8 @@ impl Rights {
         &self,
         peer: &Fingerprint,
         by: PersonName,
-        now: Timestamp,
     ) -> Result<(), RightsError> {
+        let now = self.moment.now();
         let _acts = self.acts();
         let record = self.existing(peer)?;
         if record.failures() == 0 && record.attempt().is_none() {
@@ -1315,12 +1323,22 @@ impl Rights {
     }
 
     /// The rows of one pair that are live for this machine, read fresh: `live_rows` is the rule.
-    pub fn live(&self, pair: &Pair, now: Timestamp) -> Result<Vec<Right>, RightsError> {
+    pub fn live(&self, pair: &Pair) -> Result<Vec<Right>, RightsError> {
+        let now = self.moment.now();
         Ok(self
             .records
             .reread(pair.peer())?
             .map(|record| live_rows(record.rights_of(pair), self.supplies, now))
             .unwrap_or_default())
+    }
+
+    /// Where one row stands now, read against this machine's clock.
+    ///
+    /// The same rule [`Self::live`] applies to a whole pair, asked about one row a product is
+    /// showing.
+    #[must_use]
+    pub fn standing(&self, right: &Right) -> Standing {
+        right.standing(self.moment.now())
     }
 
     /// The log this decision writes.
@@ -1482,6 +1500,7 @@ fn issued(act: DefaultAct) -> Option<Right> {
 
 /// Why a write or a question could not be answered.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum RightsError {
     /// The record could not be read or written.
     Record(RecordError),
@@ -1594,5 +1613,24 @@ impl fmt::Debug for Rights {
             .field("audit", &self.audit)
             .field("supplies", &self.supplies)
             .finish_non_exhaustive()
+    }
+}
+
+impl RightsError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry; a trust that is
+    /// not withdrawn and a capability this machine cannot serve are not a person's to mend.
+    /// Everything else is a person's to repair.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Refused(refusal) => refusal.person_can_help(),
+            Self::Record(error) => error.person_can_help(),
+            Self::Audit(error) => error.person_can_help(),
+            Self::Write(refusal) => refusal.person_can_help(),
+            Self::NotWithdrawn { .. } | Self::NotSupplied { .. } => false,
+            _ => !self.deferrable(),
+        }
     }
 }

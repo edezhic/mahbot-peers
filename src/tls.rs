@@ -38,6 +38,7 @@ pub const ALPN: &[u8] = b"mahbot-peers/1";
 /// our own identity arriving from the network is a copy of this machine's storage
 /// root, which no amount of pairing can make into a second machine.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Refusal {
     /// The peer presented this machine's own key: a copy of the storage root, not
     /// another machine. Two peers with one identity are one machine, so the

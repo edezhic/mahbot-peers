@@ -20,8 +20,13 @@
 //! `keyfile::load_or_create`. The crate has no generator on its surface, so no caller can
 //! mint a fresh identity on every start by accident.
 
-/// Who may reach the key file and the storage root, and the rules that decide it.
-pub mod access;
+/// Who may reach the key file and the storage root, and the rules that decide it. Crate-internal:
+/// a product is shown the refusal and the repair, and the machinery that judges a mode, an
+/// access list or an owner is this crate's own.
+///
+/// Each platform's rules are gated with that platform, so a consumer build compiles the rules its
+/// own reader calls; the rig's build compiles every platform's, because it decides them as data.
+pub(crate) mod access;
 /// The key itself, declared once: what a default build and the rig's build share.
 ///
 /// Crate-visible rather than private because [`internals`](crate::internals) re-exports the
@@ -30,7 +35,7 @@ pub(crate) mod key;
 /// The key file under a storage root: its name, its format, and its one create.
 ///
 /// Crate-internal: [`crate::peer::paths::identity`] is the public spelling of the key's path, and
-/// the machine runner is what loads or mints the key. [`KeyFileError`] and [`Malformed`] are
+/// the machine runner is what loads or mints the key. [`KeyFileError`] and [`KeyFileMalformed`] are
 /// re-exported here, because [`crate::peer::MachineError`] names them.
 pub(crate) mod keyfile;
 
@@ -47,6 +52,7 @@ pub(crate) use key::SIGNATURE_LEN;
 pub use key::{Identity, PeerId, PublicKey};
 #[cfg(not(feature = "internals"))]
 pub(crate) use key::{Identity, PeerId, PublicKey};
-pub use keyfile::{KeyFileError, Malformed};
-// The storage root's own refusal, which `MachineError` names beside the key file's.
-pub use access::RootRefusal;
+pub use keyfile::{KeyFileError, Malformed as KeyFileMalformed};
+// What a host shows when the key or the storage root is not private, and the one repair it may
+// offer.
+pub use access::{Insecurity, Remedy, RootRefusal};

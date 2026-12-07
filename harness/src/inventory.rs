@@ -219,6 +219,47 @@ pub enum Violation {
     /// built on the mechanism, but its own text must exercise the published surface, so a case
     /// cannot reach a closed item the way a consumer cannot.
     SeamFileReachesInternals,
+    /// A public name a host can reach by more than one path.
+    NameHasTwoPaths {
+        name: String,
+        modules: Vec<String>,
+    },
+    /// A reachable type carries a type no public module exposes: a host can hold the value but
+    /// cannot name its type.
+    UnnameablePayload {
+        name: String,
+        held: String,
+    },
+    /// The one-path rule did not report a surface that exposes one name from two modules, so it
+    /// is blind and every clean surface passes it vacuously.
+    OnePathRuleBlind,
+    /// The one-path rule did not report a glob re-export that exposes a second path, so it is
+    /// blind to the shape a glob creates.
+    GlobRuleBlind,
+    /// The payload rule did not report a reachable type carrying a closed type, so it is blind.
+    PayloadRuleBlind,
+    /// The reachability walk did not treat a `pub enum` a closed module declares and a reachable
+    /// one re-exports as reachable, so both enum checks would pass over it.
+    ReexportRuleBlind,
+    /// The payload rule did not report a reachable type whose public method takes or returns a
+    /// closed type, so a public call's unnameable value passes it.
+    SignatureRuleBlind,
+    /// The reachability walk did not follow a re-export through two closed modules, so a type the
+    /// tree lifts that way is treated as unreachable and both enum checks pass over it.
+    TwoHopRuleBlind,
+    /// A converting failure type the completeness check names is not declared where it says, so
+    /// the check would cover none of its variants.
+    ConvertingFailureUnknown {
+        name: &'static str,
+    },
+    /// A variant of a converting failure type that the witness does not build, so nothing checks
+    /// that its answer matches the refusal it converts to.
+    VariantNotWitnessed {
+        name: &'static str,
+        variant: String,
+    },
+    /// The completeness rule did not report a variant the witness omits, so it is blind.
+    VariantRuleBlind,
     /// The published source could not be read, so a procedure naming a closed item would pass a
     /// scan that read nothing. A scan that saw no surface must not pass.
     SurfaceUnreadable,
@@ -317,6 +358,49 @@ impl fmt::Display for Violation {
             Self::SeamFileReachesInternals => {
                 f.write_str("the seam's case file names the rig's `internals` mechanism as code")
             }
+            Self::NameHasTwoPaths { name, modules } => write!(
+                f,
+                "`{name}` is reachable by {} public paths: {}",
+                modules.len(),
+                modules.join(", ")
+            ),
+            Self::UnnameablePayload { name, held } => write!(
+                f,
+                "`{name}` carries `{held}`, which no public module exposes: a host can hold the \
+                 value but cannot name its type"
+            ),
+            Self::OnePathRuleBlind => f.write_str(
+                "the one-path rule did not report a name two modules expose, so it is blind",
+            ),
+            Self::GlobRuleBlind => f.write_str(
+                "the one-path rule did not report a glob re-export that exposes a second path",
+            ),
+            Self::PayloadRuleBlind => f.write_str(
+                "the payload rule did not report a reachable type carrying a closed type",
+            ),
+            Self::ReexportRuleBlind => f.write_str(
+                "the reachability walk did not report a re-exported closed module's enum as \
+                 reachable, so it is blind",
+            ),
+            Self::SignatureRuleBlind => f.write_str(
+                "the payload rule did not report a public method carrying a closed type",
+            ),
+            Self::TwoHopRuleBlind => f.write_str(
+                "the reachability walk did not follow a re-export through two closed modules",
+            ),
+            Self::ConvertingFailureUnknown { name } => write!(
+                f,
+                "`{name}` is not declared where the completeness check looks for it, so none of its \
+                 variants is checked"
+            ),
+            Self::VariantNotWitnessed { name, variant } => write!(
+                f,
+                "`{name}::{variant}` is not built by the witness, so nothing checks that its answer \
+                 matches the refusal it converts to"
+            ),
+            Self::VariantRuleBlind => f.write_str(
+                "the completeness rule did not report a variant the witness omits, so it is blind",
+            ),
             Self::SurfaceUnreadable => {
                 f.write_str("the procedure scan cannot read the published source")
             }
@@ -344,6 +428,54 @@ pub fn capabilities() -> Vec<Capability> {
 
 /// The seam file's text, read when this file is compiled so the check never scans nothing.
 const SEAM_TEXT: &str = include_str!("witnesses/seam.rs");
+
+/// The witness that builds every variant of every failure type that converts to `Refusal`, read
+/// when this file is compiled so the completeness check never compares against nothing.
+const REFUSAL_WITNESS: &str = include_str!("witnesses/refusal.rs");
+
+/// The failure types a host can hold and that convert to `Refusal`, with the module that declares
+/// them: the list [`REFUSAL_WITNESS`] has to build every variant of, because the answer a host is
+/// given must be the answer of the refusal it converts to.
+///
+/// It is written here by hand rather than parsed out of the `impl From<…> for Refusal` blocks, so
+/// a new converting type is added here with its case. The beacon's own error is left out on
+/// purpose: it converts, but no public call returns it, so it is not a failure a host can hold.
+const CONVERTING_FAILURES: &[(&str, &str)] = &[
+    ("peer::actions", "ActionError"),
+    ("peer::messages", "MessageError"),
+    ("peer::record", "RecordError"),
+    ("peer::rights", "RightsError"),
+    ("peer::transfer", "TransferError"),
+];
+
+/// The variants of the converting failure types the witness does not name.
+///
+/// The witness builds each variant by hand, so it drifts the moment a variant is added. The
+/// declaration is the authority: a variant no case names is a variant whose answer nothing checks.
+fn converting_failure_violations(surface: &ClosedSurface, witness: &str) -> Vec<Violation> {
+    let mut found = Vec::new();
+    for (module, name) in CONVERTING_FAILURES {
+        let Some(variants) = surface
+            .variants
+            .get(&((*module).to_owned(), (*name).to_owned()))
+        else {
+            found.push(Violation::ConvertingFailureUnknown { name });
+            continue;
+        };
+        for variant in variants {
+            // The witness names a variant as `Type::Variant`: a name that only appears under
+            // another type — `RootMissing` is one of twelve names several layer errors share — is
+            // not a case that builds this one.
+            if !witness.contains(&format!("{name}::{variant}")) {
+                found.push(Violation::VariantNotWitnessed {
+                    name,
+                    variant: variant.clone(),
+                });
+            }
+        }
+    }
+    found
+}
 
 /// The one mechanism a rig case reaches, spelled as a case file spells it.
 const INTERNALS: &str = "mahbot_peers::internals";
@@ -419,9 +551,40 @@ struct ClosedSurface {
     /// Every item declared `pub(crate)` anywhere, and every top-level `pub` item of a module the
     /// crate keeps to itself.
     items: BTreeSet<String>,
-    /// Every item declared `pub` anywhere, and every name a reachable module re-exports: what
-    /// makes a bare name reachable after all.
+    /// Every item declared `pub` in a reachable module, and every name a reachable module
+    /// re-exports: what makes a bare name reachable.
     public_items: BTreeSet<String>,
+    /// Every name a reachable module exposes as a public path, keyed to the modules that expose
+    /// it: a name with two paths is a name a host cannot import twice.
+    exposed: BTreeMap<String, BTreeSet<String>>,
+    /// Every `pub enum` declared anywhere in the crate, keyed by the module that declares it and
+    /// its name: the declarations the reachability walk has to answer for.
+    enums: BTreeSet<(String, String)>,
+    /// The variant names each declared `pub enum` carries, keyed like [`Self::enums`]: the list a
+    /// witness that builds every variant has to cover.
+    variants: BTreeMap<(String, String), BTreeSet<String>>,
+    /// The module paths a reachable module globs (`pub use crate::peer::*`), each of which
+    /// exposes every `pub` name the source module declares.
+    globs: BTreeSet<(String, String)>,
+    /// Every named re-export's full alias path and the full path it reaches for
+    /// (`peer::transfer::SinkError` → `peer::transfer::sink::SinkError`), for every module: a
+    /// re-export chain may pass through a module the crate keeps to itself, and only the last hop
+    /// names the declaration.
+    chains: BTreeMap<String, String>,
+    /// The declaration paths a reachable module's re-export reaches once every hop is followed.
+    resolved: BTreeSet<String>,
+    /// Every name a module declares `pub`, reachable or not: what a glob exposes.
+    declared: BTreeMap<String, BTreeSet<String>>,
+    /// The type names each declared `pub enum`/`pub struct` carries in its body, keyed by
+    /// `(module, name)`: a reachable type whose payload names a type no public module exposes is
+    /// a value a host can hold but cannot name.
+    payloads: BTreeMap<(String, String), BTreeSet<String>>,
+    /// The type names a type's `pub fn` signatures carry, keyed by the module the `impl` block sits
+    /// in and the type's name: a public call that takes or returns a type no public module exposes
+    /// is the same unnameable value in another position. The block's module is the key because an
+    /// `impl` may sit elsewhere than the declaration; [`Self::resolve_signature_owners`] answers
+    /// the declaration it belongs to.
+    signature_payloads: BTreeMap<(String, String), BTreeSet<String>>,
     /// The module paths the crate keeps to itself, `peer::connect` and `beacon` included.
     closed: BTreeSet<String>,
     /// The names that are modules rather than items: a procedure naming a module alone spells a
@@ -475,20 +638,78 @@ impl ClosedSurface {
                 surface.modules.insert(name);
                 reachable.push((child, child_closed));
             }
-            surface.absorb(&text, closed);
+            surface.absorb(&text, &module, closed);
+            // The hop a re-export names is recorded for every module: a re-export chain may pass
+            // through a module the crate keeps to itself, and only its last hop names the
+            // declaration the reachability checks answer for.
+            surface.record_chains(&text, &module);
             // A name a reachable module re-exports is a name a consumer can write: the record's
             // own error type is `pub(crate)`-module machinery re-exported from `peer`, and a
             // procedure naming it is naming the published surface. `internals` is not reachable,
             // so what it re-exports stays closed.
-            if !closed && !module.starts_with("internals") {
-                surface.public_items.extend(reexports(&text));
+            if !closed {
+                surface.absorb_reexports(&text, &module);
             }
         }
+        surface.resolve_chains();
+        surface.resolve_signature_owners();
         Some(surface)
     }
 
-    /// Take one file's items and members, given whether the module it holds is reachable.
-    fn absorb(&mut self, text: &str, closed: bool) {
+    /// Follow every reachable module's re-export to the path that declares the name: a name a host
+    /// writes may be lifted through a module the crate keeps to itself, and the declaration the
+    /// reachability checks answer for is the last hop's.
+    fn resolve_chains(&mut self) {
+        let mut resolved = BTreeSet::new();
+        for (name, modules) in &self.exposed {
+            for module in modules {
+                let mut path = format!("{module}::{name}");
+                let mut seen = BTreeSet::new();
+                while let Some(next) = self.chains.get(&path) {
+                    if !seen.insert(path.clone()) {
+                        break;
+                    }
+                    path.clone_from(next);
+                }
+                resolved.insert(path);
+            }
+        }
+        self.resolved = resolved;
+    }
+
+    /// Answer, for each `impl` block, the module that declares the type it belongs to: a block may
+    /// sit in a module other than its type's, so the bare owner name it carries is resolved against
+    /// the declarations the walk found. An owner the block's own module declares is that one — the
+    /// shape a same-named type elsewhere in the tree must not borrow — and anything else falls back
+    /// to every module that declares the name, which judges one block against several same-named
+    /// types rather than missing one. An owner no module declares is a trait's blanket `impl`, which
+    /// has no payloads to judge.
+    fn resolve_signature_owners(&mut self) {
+        let declared: Vec<(String, String)> = self.payloads.keys().cloned().collect();
+        let mut resolved: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+        for (own, types) in std::mem::take(&mut self.signature_payloads) {
+            let holders = if self.payloads.contains_key(&own) {
+                vec![own]
+            } else {
+                declared
+                    .iter()
+                    .filter(|(_, name)| *name == own.1)
+                    .cloned()
+                    .collect()
+            };
+            for holder in holders {
+                resolved
+                    .entry(holder)
+                    .or_default()
+                    .extend(types.iter().cloned());
+            }
+        }
+        self.signature_payloads = resolved;
+    }
+
+    /// Take one file's items and members, given the module it holds and whether that module is
+    /// reachable.
+    fn absorb(&mut self, text: &str, module: &str, closed: bool) {
         let lines: Vec<&str> = text.lines().collect();
         let mut index = 0;
         while index < lines.len() {
@@ -504,7 +725,11 @@ impl ClosedSurface {
                     header.push_str(lines[body].trim());
                     body += 1;
                 }
-                if let Some(owner) = impl_owner(&header) {
+                if let Some(owner) = impl_owner(&header)
+                    && !header.trim_end().ends_with("{}")
+                {
+                    // A block on the header's own line — `impl Error for X {}` — has no body to
+                    // scan, and the next line is the next item rather than part of this one.
                     let mut inner = body;
                     while inner < lines.len() {
                         let held = lines[inner];
@@ -519,6 +744,10 @@ impl ClosedSurface {
                             let member = (owner.clone(), name);
                             if visibility == Visibility::Public {
                                 self.public_members.insert(member);
+                                self.signature_payloads
+                                    .entry((module.to_owned(), owner.clone()))
+                                    .or_default()
+                                    .extend(signature_types(&lines, inner));
                             } else {
                                 self.members.insert(member);
                             }
@@ -527,7 +756,28 @@ impl ClosedSurface {
                     }
                     index = inner;
                 }
-            } else if top_level && let Some((visibility, _, name)) = item(trimmed) {
+            } else if top_level && let Some((visibility, kind, name)) = item(trimmed) {
+                if visibility == Visibility::Public && kind == "enum" {
+                    self.enums.insert((module.to_owned(), name.clone()));
+                    self.variants.insert(
+                        (module.to_owned(), name.clone()),
+                        variant_names(&lines, index),
+                    );
+                }
+                if visibility == Visibility::Public {
+                    self.declared
+                        .entry(module.to_owned())
+                        .or_default()
+                        .insert(name.clone());
+                }
+                if matches!(visibility, Visibility::Public | Visibility::Crate)
+                    && matches!(kind, "enum" | "struct")
+                {
+                    self.payloads.insert(
+                        (module.to_owned(), name.clone()),
+                        body_types(&lines, index, kind),
+                    );
+                }
                 match visibility {
                     // A `pub` item of a module the crate keeps to itself is not reachable: the
                     // beacon's `Beacon` is `pub` and no consumer can name it. One a re-export
@@ -537,6 +787,15 @@ impl ClosedSurface {
                         self.items.insert(name);
                     }
                     Visibility::Public => {
+                        // A declaration in a reachable module is a path a host writes, the same
+                        // way a re-export is: one name declared here and re-exported there has
+                        // two paths, so both are recorded in the one map.
+                        if module != "peer::paths" {
+                            self.exposed
+                                .entry(name.clone())
+                                .or_default()
+                                .insert(module.to_owned());
+                        }
                         self.public_items.insert(name);
                     }
                     Visibility::Crate => {
@@ -547,6 +806,160 @@ impl ClosedSurface {
             }
             index += 1;
         }
+    }
+
+    /// Record one module's named re-export hops, reachable or not: a chain may pass through a
+    /// module the crate keeps to itself, so the hop is the alias path and the path it reaches for.
+    fn record_chains(&mut self, text: &str, module: &str) {
+        for reexport in reexports(text, module) {
+            if let Reexport::Named { name, path } = reexport {
+                self.chains.insert(format!("{module}::{name}"), path);
+            }
+        }
+    }
+
+    /// Take one reachable module's re-exports: every name it lifts is a path a host writes.
+    fn absorb_reexports(&mut self, text: &str, module: &str) {
+        if module.starts_with("internals") {
+            return;
+        }
+        for reexport in reexports(text, module) {
+            match reexport {
+                Reexport::Named { name, .. } => {
+                    // `peer::paths` is the one public module whose function names collide with
+                    // the modules they name, so it is the one exception to the one-path rule.
+                    if module != "peer::paths" {
+                        self.exposed
+                            .entry(name.clone())
+                            .or_default()
+                            .insert(module.to_owned());
+                    }
+                    self.public_items.insert(name);
+                }
+                Reexport::Glob { path } => {
+                    if module != "peer::paths" {
+                        self.globs.insert((module.to_owned(), path));
+                    }
+                }
+            }
+        }
+    }
+
+    /// A surface built from synthetic sources, for the controls: the declaration, the re-export
+    /// and the payload have to come out of the parser, not a hand-built map. A closed module
+    /// stands for the machinery a consumer cannot name.
+    fn scan(sources: &[(&str, &str, bool)]) -> Self {
+        let mut surface = Self::default();
+        for (module, text, closed) in sources {
+            surface.absorb(text, module, *closed);
+            surface.record_chains(text, module);
+            if !closed {
+                surface.absorb_reexports(text, module);
+            }
+        }
+        surface.resolve_chains();
+        surface.resolve_signature_owners();
+        surface
+    }
+
+    /// The names a reachable module exposes from more than one module, whether by declaring the
+    /// name `pub`, by re-exporting it, or by globbing a module that declares it: each has two
+    /// public paths, so a host that imports both modules by glob cannot compile, and which one a
+    /// bare name means is decided by accident.
+    fn duplicate_paths(&self) -> Vec<(String, Vec<String>)> {
+        let mut exposed = self.exposed.clone();
+        for (module, source) in &self.globs {
+            for name in self.declared.get(source).into_iter().flatten() {
+                exposed
+                    .entry(name.clone())
+                    .or_default()
+                    .insert(module.clone());
+            }
+        }
+        exposed
+            .iter()
+            .filter(|(_, modules)| modules.len() > 1)
+            .map(|(name, modules)| (name.clone(), modules.iter().cloned().collect()))
+            .collect()
+    }
+
+    /// The reachable public types that carry a type no public module exposes: the `Role` shape,
+    /// where a call returns a value a host can hold but cannot name. A type's body and its public
+    /// methods are both places a payload sits.
+    ///
+    /// Nameability is the name's: a reachable module exposes it, or a module that declares it is
+    /// reachable. The path is exact where the parser can follow it, but a re-export chain through
+    /// a closed module and a type a macro generates are both invisible to it, so a name a
+    /// reachable module exposes counts.
+    fn unreachable_payloads(&self) -> Vec<(String, String)> {
+        let mut declared: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+        for (module, name) in self.payloads.keys() {
+            declared
+                .entry(name.as_str())
+                .or_default()
+                .insert(module.as_str());
+        }
+        let mut found = Vec::new();
+        for ((module, name), types) in &self.payloads {
+            if !self.is_reachable(module, name) {
+                continue;
+            }
+            let mut held = types.clone();
+            if let Some(signature) = self.signature_payloads.get(&(module.clone(), name.clone())) {
+                held.extend(signature.iter().cloned());
+            }
+            for held in &held {
+                let Some(modules) = declared.get(held.as_str()) else {
+                    continue;
+                };
+                let nameable = self.public_items.contains(held)
+                    || modules
+                        .iter()
+                        .any(|declaring| self.is_reachable(declaring, held));
+                if !nameable {
+                    found.push((name.clone(), held.clone()));
+                }
+            }
+        }
+        found
+    }
+
+    /// Whether a declaration in `module` named `name` is a path a host can write.
+    fn is_reachable(&self, module: &str, name: &str) -> bool {
+        self.exposed
+            .get(name)
+            .is_some_and(|modules| modules.contains(module))
+            // A re-export lifted through one or more modules the crate keeps to itself: the hop a
+            // host writes names the last module, and the declaration is the one at the end.
+            || self.resolved.contains(&format!("{module}::{name}"))
+            // A reachable module that globs the declaring one exposes every name it declares.
+            || (self
+                .declared
+                .get(module)
+                .is_some_and(|names| names.contains(name))
+                && self.globs.iter().any(|(_, source)| source == module))
+    }
+
+    /// The enums a host can reach: a `pub enum` declared in a reachable module, or one a reachable
+    /// module re-exports from the module that declares it. The module is part of the key:
+    /// `peer`'s `Refusal` and the beacon wire's `Refusal` are different types, and a closed
+    /// module's `Refusal` is not reachable because `peer` re-exports its own.
+    fn reachable_enums(&self) -> BTreeSet<(String, String)> {
+        self.enums
+            .iter()
+            .filter(|(module, name)| self.is_reachable(module, name))
+            .cloned()
+            .collect()
+    }
+
+    /// Every type a host can reach, enums and structs alike: what a check that asks a question of
+    /// a failure type has to answer for.
+    fn reachable_types(&self) -> BTreeSet<(String, String)> {
+        self.payloads
+            .keys()
+            .filter(|(module, name)| self.is_reachable(module, name))
+            .cloned()
+            .collect()
     }
 
     /// The names one procedure's code spans spell that the published crate keeps to itself.
@@ -605,15 +1018,25 @@ impl ClosedSurface {
     }
 }
 
-/// The names one reachable module re-exports, as a `pub use` statement spells them.
+/// One `pub use` statement's contribution, as a reachable module spells it.
+enum Reexport {
+    /// A name the module lifts, and the full path it reaches for (`peer::Refusal`).
+    Named { name: String, path: String },
+    /// A module whose every `pub` name the statement exposes.
+    Glob { path: String },
+}
+
+/// The re-exports one reachable module spells, as its `pub use` statements write them.
 ///
-/// A glob re-export names nothing, and `self`/`super`/`crate` are path words rather than names;
-/// an `as` alias counts under the name a consumer writes. The statement may span lines, so the
-/// gather runs until the semicolon. A `pub use` behind a `#[cfg(feature = …)]` attribute is
-/// skipped: the name it lifts is not in a default build, so a consumer cannot write it. The
-/// crate's own `internals` feature is the case that matters, and the rule is stated for any
-/// feature gate rather than that one name.
-fn reexports(text: &str) -> Vec<String> {
+/// A named re-export carries the name a consumer writes and the full path the statement reaches
+/// for, so `Malformed as KeyFileMalformed` still lifts `identity::keyfile::Malformed` and a closed
+/// module's `TransportError` is reachable because `peer` re-exports it. A glob names no name but
+/// exposes every `pub` name of the module it reaches for. `self`/`super`/`crate` are path words
+/// rather than names. The statement may span lines, so the gather runs until the semicolon. A
+/// `pub use` behind a `#[cfg(feature = …)]` attribute is skipped: the name it lifts is not in a
+/// default build, so a consumer cannot write it. The crate's own `internals` feature is the case
+/// that matters, and the rule is stated for any feature gate rather than that one name.
+fn reexports(text: &str, module: &str) -> Vec<Reexport> {
     let lines: Vec<&str> = text.lines().collect();
     let mut names = Vec::new();
     let mut gated = false;
@@ -652,15 +1075,251 @@ fn reexports(text: &str) -> Vec<String> {
             continue;
         }
         let body = statement.split(';').next().unwrap_or(&statement);
-        for word in
-            body.split(|character: char| !character.is_ascii_alphanumeric() && character != '_')
-        {
-            if !matches!(word, "" | "self" | "super" | "crate" | "as" | "pub" | "use") {
-                names.push(word.to_owned());
+        // A `pub use path::{A, B}` statement: the group's path prefixes every name inside it.
+        let (prefix, inner) = match body.split_once('{') {
+            Some((prefix, rest)) => (
+                format!("{}::", prefix.trim().trim_end_matches("::")),
+                rest.split('}').next().unwrap_or(rest),
+            ),
+            None => (String::new(), body),
+        };
+        for item in inner.split(',') {
+            let item = item
+                .trim()
+                .trim_matches(|character| character == '{' || character == '}')
+                .trim();
+            if item.is_empty() {
+                continue;
+            }
+            let (source, alias) = match item.split_once(" as ") {
+                Some((source, alias)) => (source.trim(), Some(alias.trim())),
+                None => (item, None),
+            };
+            if source == "*" || source.ends_with("::*") {
+                let path = source.trim_end_matches('*').trim_end_matches("::").trim();
+                let path = resolve_path(path, module);
+                if !path.is_empty() {
+                    names.push(Reexport::Glob { path });
+                }
+                continue;
+            }
+            let full = if prefix.is_empty() || source.contains("::") {
+                source.to_owned()
+            } else {
+                format!("{prefix}{source}")
+            };
+            let path = resolve_path(&full, module);
+            let name = alias.map_or_else(
+                || {
+                    source
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(source)
+                        .trim()
+                        .to_owned()
+                },
+                ToOwned::to_owned,
+            );
+            if !name.is_empty()
+                && !path.is_empty()
+                && !matches!(name.as_str(), "self" | "super" | "crate" | "*")
+            {
+                names.push(Reexport::Named { name, path });
             }
         }
     }
     names
+}
+
+/// The module path a `pub use` item reaches for, with `crate`/`self`/`super` resolved against the
+/// module that spells it and a relative path prefixed with that module.
+fn resolve_path(path: &str, module: &str) -> String {
+    let path = path
+        .trim()
+        .trim_matches(|character| character == '{' || character == '}')
+        .trim();
+    if let Some(rest) = path.strip_prefix("crate::") {
+        return rest.to_owned();
+    }
+    if let Some(rest) = path.strip_prefix("self::") {
+        return if rest.is_empty() {
+            module.to_owned()
+        } else {
+            format!("{module}::{rest}")
+        };
+    }
+    if let Some(rest) = path.strip_prefix("super::") {
+        let parent = module.rsplit_once("::").map_or("", |(parent, _)| parent);
+        return if rest.is_empty() {
+            parent.to_owned()
+        } else {
+            format!("{parent}::{rest}")
+        };
+    }
+    match path {
+        "self" => module.to_owned(),
+        "super" => module
+            .rsplit_once("::")
+            .map_or_else(String::new, |(parent, _)| parent.to_owned()),
+        _ if module.is_empty() => path.to_owned(),
+        _ => format!("{module}::{path}"),
+    }
+}
+
+/// The variant names a `pub enum` declaration carries: each item of its body, without the payload,
+/// the attributes and the comments. A declaration written on one line is read between its braces,
+/// and a body item indented further than one level is a field of a variant, not a variant.
+fn variant_names(lines: &[&str], start: usize) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    let header = lines[start];
+    if let (Some(open), Some(close)) = (header.find('{'), header.rfind('}'))
+        && close > open
+    {
+        for item in header[open + 1..close].split(',') {
+            if let Some(name) = variant_name(item) {
+                names.insert(name);
+            }
+        }
+        return names;
+    }
+    let indent = header.len() - header.trim_start().len();
+    for line in &lines[start + 1..] {
+        let own = line.len() - line.trim_start().len();
+        if own == indent && line.trim() == "}" {
+            break;
+        }
+        // A variant sits one level in; a field of one sits two, so its type is not read as one.
+        if own != indent + 4 {
+            continue;
+        }
+        if let Some(name) = variant_name(line) {
+            names.insert(name);
+        }
+    }
+    names
+}
+
+/// The variant name one body line begins with, or `None` for a comment, an attribute, a field or a
+/// brace: a variant is the only item of an enum's body that starts with a capital.
+fn variant_name(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with("//") || trimmed.starts_with("#[") {
+        return None;
+    }
+    let name: String = trimmed
+        .chars()
+        .take_while(|character| character.is_ascii_alphanumeric() || *character == '_')
+        .collect();
+    name.chars()
+        .next()
+        .is_some_and(char::is_uppercase)
+        .then_some(name)
+}
+
+/// The type names a top-level `pub enum`/`pub struct` carries in its body: an enum's variant
+/// payloads and a struct's `pub` fields. Comments and attributes are skipped; only the type
+/// position of each field is read, so a field or variant name is not mistaken for a type.
+fn body_types(lines: &[&str], start: usize, kind: &str) -> BTreeSet<String> {
+    let mut types = BTreeSet::new();
+    for (offset, line) in lines[start..].iter().enumerate() {
+        if offset > 0 && !line.starts_with(char::is_whitespace) {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.starts_with("///") || trimmed.starts_with("//") || trimmed.starts_with("#[") {
+            continue;
+        }
+        if kind == "struct" && offset > 0 && !trimmed.starts_with("pub ") {
+            continue;
+        }
+        field_types(trimmed, &mut types);
+    }
+    types
+}
+
+/// The type names one field or variant line carries: inside a tuple payload's `(...)`, or after
+/// each named field's `:`. The name before a `:` is the field's, not a type.
+fn field_types(line: &str, into: &mut BTreeSet<String>) {
+    // A tuple payload — `Variant(Type)` or `pub struct Foo(Type)` — names no field, so the whole
+    // parenthesised part is type.
+    if let (Some(open), Some(close)) = (line.find('('), line.rfind(')'))
+        && close > open
+    {
+        collect_types(&line[open + 1..close], into);
+        return;
+    }
+    for field in split_fields(line) {
+        if let Some((_, held)) = field.split_once(':')
+            && !held.starts_with(':')
+        {
+            collect_types(held, into);
+        }
+    }
+}
+
+/// Split a field line on the commas that are not inside `<>`, `()`, `[]` or `{}`, after stripping
+/// the braces of a variant's own body.
+fn split_fields(line: &str) -> Vec<&str> {
+    let line = line
+        .trim()
+        .trim_start_matches('{')
+        .trim_end_matches('}')
+        .trim_end_matches(',');
+    let mut fields = Vec::new();
+    let mut depth = 0i32;
+    let mut start = 0;
+    for (index, character) in line.char_indices() {
+        match character {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth -= 1,
+            ',' if depth == 0 => {
+                fields.push(&line[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    fields.push(&line[start..]);
+    fields
+}
+
+/// The type names one `pub fn` signature carries: the capitalised words inside its parameter list
+/// and its return type. A function's own name and its parameter names are lower-case, so they are
+/// not read as types, and a generic parameter or a bound the crate does not declare is dropped by
+/// the caller's lookup.
+fn signature_types(lines: &[&str], start: usize) -> BTreeSet<String> {
+    let mut signature = String::new();
+    let mut depth = 0i32;
+    for line in &lines[start..] {
+        signature.push_str(line);
+        signature.push(' ');
+        depth += line.matches('(').count() as i32 - line.matches(')').count() as i32;
+        if depth <= 0 && (line.contains('{') || line.contains(';')) {
+            break;
+        }
+        if signature.len() > 4096 {
+            break;
+        }
+    }
+    let mut words = BTreeSet::new();
+    collect_types(&signature, &mut words);
+    words.retain(|word| word.starts_with(char::is_uppercase));
+    words
+}
+
+/// The identifiers one type position spells, for [`field_types`].
+fn collect_types(line: &str, into: &mut BTreeSet<String>) {
+    let mut word = String::new();
+    for character in line.chars() {
+        if character.is_alphanumeric() || character == '_' {
+            word.push(character);
+        } else if !word.is_empty() {
+            into.insert(std::mem::take(&mut word));
+        }
+    }
+    if !word.is_empty() {
+        into.insert(word);
+    }
 }
 
 /// Whether an attribute, whole, gates its item behind a feature.
@@ -807,10 +1466,18 @@ fn item(trimmed: &str) -> Option<(Visibility, &str, String)> {
     } else {
         (Visibility::Private, trimmed)
     };
-    let mut words = rest.split_whitespace();
+    let mut words = rest.split_whitespace().peekable();
     let mut word = words.next()?;
-    // Modifiers come before the keyword: `const fn`, `async fn`, `unsafe fn`.
-    while matches!(word, "const" | "async" | "unsafe" | "default") || word.starts_with('"') {
+    // Modifiers come before the keyword: `const fn`, `async fn`, `unsafe fn`. A `const` that is
+    // not followed by a function is the keyword itself — `pub const LIMIT: u32` declares a
+    // constant, and a constant is a public name like any other.
+    while matches!(word, "async" | "unsafe" | "default")
+        || word.starts_with('"')
+        || (word == "const"
+            && words
+                .peek()
+                .is_some_and(|next| matches!(*next, "fn" | "unsafe" | "async" | "extern")))
+    {
         word = words.next()?;
     }
     if !matches!(
@@ -876,6 +1543,36 @@ fn impl_owner(header: &str) -> Option<String> {
 #[must_use]
 pub(crate) fn private_names_in(how: &str) -> Option<Vec<String>> {
     Some(ClosedSurface::read()?.private_names(how))
+}
+
+/// The types a host can reach, as the crate's own sources spell them, read once for a whole scan:
+/// a `pub` type in a module a consumer can name, or one a reachable module re-exports.
+#[derive(Clone, Debug)]
+pub(crate) struct Reachable {
+    /// The `pub enum` declarations, which a marker check answers for.
+    pub(crate) enums: BTreeSet<(String, String)>,
+    /// Every `pub` enum and struct, which a check asking a failure type a question answers for.
+    pub(crate) types: BTreeSet<(String, String)>,
+}
+
+/// What a host can reach in the crate's own sources, or `None` when `src/` cannot be read: a caller
+/// then judges every declaration rather than passing over a surface it never saw.
+#[must_use]
+pub(crate) fn reachable() -> Option<Reachable> {
+    let surface = ClosedSurface::read()?;
+    Some(Reachable {
+        enums: surface.reachable_enums(),
+        types: surface.reachable_types(),
+    })
+}
+
+/// The module a `src/` source path holds, for a caller that has a scanned [`Source`] rather than
+/// the absolute file the surface walk read.
+///
+/// [`Source`]: crate::invariants::Source
+#[must_use]
+pub(crate) fn module_of_source(path: &str) -> Option<String> {
+    module_of(std::path::Path::new("src"), std::path::Path::new(path))
 }
 
 /// The claims only one platform can decide, for this host.
@@ -1257,7 +1954,7 @@ const UNIX_STATE_WHY: &str = "each case puts a directory into a state the operat
 const MISSING_DIRECTORY_CLAIM: &str = "a `peers/` directory that is not there this instant answers `RecordError::Gone` rather than an absent record, so a dial defers instead of refusing, the pair is not stopped, and once the directory is back the same dial reaches the peer and the record still says the pair is paired";
 
 /// The claim about a state read over a records directory that is not there this instant.
-const MOMENTARY_STATE_CLAIM: &str = "a machine's state and its peer lookup answer a deferrable record fault — a `peers/` directory that is momentarily gone — as `Refusal::Momentary`, not `Unreadable`, so the product knows a retry can outlast it; the peer list is that read's own answer, so an unlistable directory answers no peers and says why in `MachineState::unread`, never in `MachineState::trouble`";
+const MOMENTARY_STATE_CLAIM: &str = "a machine's state and its peer lookup answer a deferrable record fault — a `peers/` directory that is momentarily gone — as `Refusal::Momentary`, not `Refusal::RecordUnusable`, so the product knows a retry can outlast it; the peer list is that read's own answer, so an unlistable directory answers no peers and says why in `MachineState::unread`, never in `MachineState::trouble`";
 
 /// The claim about a fault of the moment inside a running peer runner.
 const MOMENTARY_RUNNER_CLAIM: &str = "a fault of the moment — a records directory that is gone — is retried inside the peer runner and never ends it: the runner is still running while the fault lasts, and the pair is live again once it passes";
@@ -1388,7 +2085,7 @@ const ACTIONS_PRIVATE_HOW: &str = "In a scratch root, run the case `an_action_fi
 const ACTIONS_UNTRACED_CLAIM: &str = "an unknown outcome whose trace cannot be kept answers a fault that names both the outcome and the storage refusal, and the receiver's journal still answers a repeat as already executed";
 
 /// What a host that can produce [`ACTIONS_UNTRACED_CLAIM`] does.
-const ACTIONS_UNTRACED_HOW: &str = "In a scratch root, run the case `an_untraceable_unknown_names_both_outcomes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, holds the receiving machine's execution past `EXECUTION_BUDGET`, makes the sender's `actions/` directory readable but not writable with `chmod 500`, and asks one action; the call answers a fault naming both outcomes, and `chmod 700` on the same directory lets a repeat be answered as already executed.";
+const ACTIONS_UNTRACED_HOW: &str = "In a scratch root, run the case `an_untraceable_unknown_names_both_outcomes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, holds the receiving machine's execution past its 60-second budget, makes the sender's `actions/` directory readable but not writable with `chmod 500`, and asks one action; the call answers a fault naming both outcomes, and `chmod 700` on the same directory lets a repeat be answered as already executed.";
 
 /// What a host that can produce [`UNREADABLE_RECORD_CLAIM`] does.
 const UNREADABLE_RECORD_HOW: &str = "In a scratch root, run the case `an_unreadable_record_is_not_an_unpaired_machine` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, `chmod 644` on the peer's record file in the scratch root, and dials, which refuses with `not trusted: its record cannot be read` and names the record. `chmod 600` on the same file in the same scratch root makes the same dial connect.";
@@ -1406,7 +2103,7 @@ const DEFERRED_RECORD_CLAIM: &str = "a record read the operating system refused 
 const RECORD_FAULT_WHY: &str = "the case produces the fault by putting an empty directory where the records directory belongs and closing it to every account, so a record read through it is refused by the operating system before a byte is seen. A unix host answers that as an I/O fault. Whether a Windows host does the same is unverified: this workspace has no Windows host, and the reader answers only a missing path as \"no record\", so a host that reports this path as one that does not resolve would see a refusal instead of the deferral. The directory that carries the fault is `peers/` itself, not a record's own path: a directory at a record's path is a different state — the reader refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a decision rather than a deferral. The fault cannot be arranged on such a host without an access-list edit, and this suite builds none. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
 
 /// What a host that can put a queue and a records directory out of reach does.
-const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_decision_outlives_its_round` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines and runs both services; it queues one message on the receiving machine and makes that queue unreadable, so each of the receiving service's rounds ends on the message layer's `Io` and the service sleeps its poll; it moves the receiving machine's `peers` directory aside so a first transfer's stream task meets `RecordError::Gone` and files that fault of the moment; it puts the directory back and replaces the audit log with bytes that are not a log, so a second transfer's stream task meets `TransferError::Audit(Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and the peer runner's reading service ends with the transfer layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
+const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_decision_outlives_its_round` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines and runs both services; it queues one message on the receiving machine and makes that queue unreadable, so each of the receiving service's rounds ends on the message layer's `Io` and the service sleeps its poll; it moves the receiving machine's `peers` directory aside so a first transfer's stream task meets `RecordError::Gone` and files that fault of the moment; it puts the directory back and replaces the audit log with bytes that are not a log, so a second transfer's stream task meets `TransferError::Audit(AuditError::Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and the peer runner's reading service ends with the transfer layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
 
 /// What a host that can produce [`TRANSIENT_RECORD_CLAIM`] does.
 const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and dials — the answer is `Refusal::Momentary` naming the record, the keeper keeps running, the dial count does not advance, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
@@ -1543,7 +2240,7 @@ const MACOS_ROOT_HOW: &str = concat!(
     loopback_port!(),
     "(1) A scratch root with no key yet, never the product's own: `root=\"$(mktemp -d)/sharing\"` and `mkdir -p \"$root\"`. ",
     "(2) `chmod +a 'everyone allow read,file_inherit,directory_inherit' \"$root\"` and `ls -led \"$root\"` to see the entry every new file inside it inherits. ",
-    "(3) Run `target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"`: it must refuse, naming that root, saying extended access entries allow an account other than the owner, that no key was written and that the directory is what has to change, and appending `chmod -N` with the root's path; `ls -A \"$root\"` must be empty — no key, not even a temporary. ",
+    "(3) Run `target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"`: it must refuse, naming that root, saying extended access entries allow an account other than the owner, that no key was written and that the directory or its owner is what has to change, and appending `chmod -N` with the root's path; `ls -A \"$root\"` must be empty — no key, not even a temporary. ",
     "(4) `chmod -N \"$root\"`, then the same command again: it prints `identity …`, and `ls -A \"$root\"` now holds exactly `identity.key`. ",
     "Ctrl-C, then `rm -rf \"$(dirname \"$root\")\"`.",
 );
@@ -1571,7 +2268,7 @@ const WINDOWS_DACL_HOW: &str = concat!(
     "`dir /q \"%key%\"` names the account you ran as in the owner column, and `icacls \"%key%\"` lists that account and the two built-in accounts — the ones `S-1-5-18` and `S-1-5-32-544` name, spelled as this machine spells them — with full control and no (I) inherited mark: a protected list written by the create. ",
     "(4) `cargo test -p mahbot-peers-harness` — this harness's first Windows build — runs the rule and every all-host key-file case against the real reader and writer. The rest produces, one at a time, the states no case can: a command creates a state, the next clears it, and the run after the clearing prints the same `identity …` line again. ",
     "(5) With the key from (3), a fourth account: `icacls \"%key%\" /grant \"*S-1-1-0\":R` grants Everyone by its SID, so the command reads the same whatever the display language. ",
-    "The same command must refuse, naming that SID's account as this machine spells it (`Everyone` on an English install) and saying that account is neither the owner, SYSTEM nor Administrators. The message appends no command; `identity::access` gives the reason and the repair, and `icacls \"%key%\" /remove:g \"*S-1-1-0\"` removes the entry in that one call, after which the same command prints the same `identity …` line. ",
+    "The same command must refuse, naming that SID's account as this machine spells it (`Everyone` on an English install) and saying that account is neither the owner, SYSTEM nor Administrators. The message appends no command; `identity::Insecurity` gives the fact and `identity::Remedy` the repair, and `icacls \"%key%\" /remove:g \"*S-1-1-0\"` removes the entry in that one call, after which the same command prints the same `identity …` line. ",
     "(6) With the key from (3), an absent list, which no `icacls` flag writes: run `powershell` from this command prompt — the child inherits `%key%` as `$env:key` — and in it run ",
     "`$sig = '[DllImport(\"advapi32.dll\", SetLastError=true, CharSet=System.Runtime.InteropServices.CharSet.Unicode)] public static extern uint SetNamedSecurityInfo(string p, int t, uint s, System.IntPtr o, System.IntPtr g, System.IntPtr d, System.IntPtr sa);'`, ",
     "`$adv = Add-Type -MemberDefinition $sig -Name Adv -Namespace Win32 -PassThru`, then ",
@@ -2226,7 +2923,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.rights.not_supplied_grant",
-        "a person's grant of a capability this machine cannot carry out is refused as `RightsError::NotSupplied` before anything is written — no row and no log entry — for each of the three supplies (no delivery sink, no file sink, no capture), while `work on me` is always served because the executor is required and `take files from me` is always served because nothing serves it and the rule deliberately does not apply",
+        "a person's grant of a capability this machine cannot carry out is refused as `RightsError::NotSupplied` before anything is written — no row and no log entry — for each of the four supplies (no delivery sink, no file sink, no capture, no executor), while `take files from me` is always served because nothing serves it and the rule deliberately does not apply",
     ),
     Capability::witnessed(
         "library.peer.rights.not_supplied_at_use",
@@ -2392,11 +3089,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.audit.every_act",
-        "one run's grant, refusal, ending, withdrawal, trust withdrawal, trust return and attempt-lock clearing each appear in the log at the caller's moment, with the person's name where a person acted",
+        "one run's grant, refusal, ending, withdrawal, trust withdrawal, trust return and attempt-lock clearing each appear in the log at the machine's own moment, with the person's name where a person acted",
     ),
     Capability::witnessed(
         "library.peer.audit.refusal_codes",
-        "the authenticate step's four untrusted reasons are kept apart in the log: a decision that finds no record, a closed pair or a withdrawn trust each writes its own reason byte and reads back as that same refusal, and a row carrying the unreadable reason reads back as `Refusal::Unreadable` with no detail, because the log records the act and not the record's words",
+        "the authenticate step's four untrusted reasons are kept apart in the log: a decision that finds no record, a closed pair or a withdrawn trust each writes its own reason byte and reads back as that same refusal, and a row carrying the unreadable reason reads back as `Refusal::RecordUnusable` with no detail, because the log records the act and not the record's words",
     ),
     Capability::witnessed(
         "library.peer.audit.already_held",
@@ -2594,7 +3291,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.messages.composed_moment",
-        "the moment a message says it was composed is a remark: the queue orders by count and measures retention from when it stored the message",
+        "the machine stamps a message's composed moment from its own clock, and the queue orders by count and measures retention from that same moment",
     ),
     Capability::witnessed(
         "library.peer.messages.closed_pair",
@@ -3370,7 +4067,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.identity.access.unix_rule",
-        "the unix rule refuses group and other bits on a file before ownership and accepts owner-only modes including read-only, refuses a directory another account may write in or one its owner cannot read and search, accepts a sticky directory that holds a storage root, refuses another owner as ownership, and reports the more useful of the two facts when both hold; the mode refusals — a file's `chmod 600`, a directory's `chmod 700` and the holder's `chmod go-w` — the two shapes both readers refuse (a symbolic link and a non-regular file) and the storage root's unix clauses print the documented wording on every host",
+        "the unix rule refuses group and other bits on a file before ownership and accepts owner-only modes including read-only, refuses a directory another account may write in or one its owner cannot read and search, accepts a sticky directory that holds a storage root, refuses another owner as ownership, and reports the more useful of the two facts when both hold; the mode refusals — a file's `chmod 600`, a directory's `chmod 700` and the holder's `chmod go-w` — the two shapes both readers refuse (a symbolic link and a non-regular file) and the storage root's unix clauses print the documented wording on every host, including a root whose access list the platform would not read, which is called unjudged and given no repair",
     ),
     Capability::witnessed(
         "library.identity.access.extended_rule",
@@ -3940,7 +4637,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.tunnel.reasons",
-        "every answer a beacon can give a tunnel request reaches the product as its own reason with its own words: a peer that was not asking, a beacon at its limits, one already carrying this pair and one refusing this machine's consent are four facts, each named by `TunnelReason` and by the refusal's text, and no two read the same",
+        "the beacon's answers to a tunnel request reach the product as their own facts with their own words: `NotAsked`, `AtCapacity` and `Refused` are three refusals, each named by `TunnelReason`, and the beacon's answer that it already carries the pair is the status `ConnectFailure::Carried` describes, which reaches the product as a moment and not as a refusal; no two of the four answers read the same",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.carried_no_dial",
+        "the beacon's answer that it already carries this pair is a status and not a failed dial: the attempt spends no dial of the recovery episode, is never the pair's last failure and leaves the reason the pair already had where it was, and after more attempts than an episode holds the pair is still waiting to dial with the count the earlier failure left, one keeper round away each time, and the answer is the carried status every time rather than a refused tunnel — so a beacon that keeps answering it cannot use an episode up",
     ),
     Capability::witnessed(
         "library.peer.tunnel.asks_apart",
@@ -4076,15 +4777,19 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.seam.machine_state",
-        "the machine's state names its identity and its one rendering, its beacon registration and the peers a person paired with the assistant each is bound to, true when it is read",
+        "the machine's state names its beacon registration and the peers a person paired with the assistant each is bound to, true when it is read",
     ),
     Capability::witnessed(
         "library.peer.seam.peer_state",
-        "the peer's state shows the link, the recovery — `Connected` while live and a `Waiting` with the named moment it waits for and the last refusal while the peer is away — the rights the pair holds per assistant with which of them are live here, and how much is waiting to be sent",
+        "the peer's state shows the route, the recovery — `Connected` while live and a `Waiting` with how long until the next try and the last refusal while the peer is away — the rights the pair holds per assistant with which of them are live here, and how much is waiting to be sent",
     ),
     Capability::witnessed(
         "library.peer.seam.one_vocabulary",
         "the seam presents one reason per fact in one vocabulary — a send to a peer this machine has no record of, to a pair three rejected comparisons closed and to a pair whose trust was withdrawn are each answered with that reason and nothing else — says for every reason whether a person's act can help, and names a peer with the one 64-character rendering of its key",
+    ),
+    Capability::witnessed(
+        "library.peer.seam.one_answer",
+        "every failure a host can hold answers `person_can_help` exactly as the refusal it converts to answers it — every variant of the record, message, action, transfer and rights layers' errors — and each fact this crate decides answers that no person's act changes it: a missing storage root or log, a body past its cap, a full queue, a tool's or a transfer's name, a label, a destination whose access the platform would not judge, and a message the receiver refused. A cause that could not be judged is still a moment rather than a fault to repair, reaching the product as `Refusal::Momentary`; the two names a host can pass and this machine cannot use print one sentence; and a right whose term passed answers the same in the state it leaves and in the refusal that names it",
     ),
     Capability::witnessed(
         "library.peer.seam.paths",
@@ -4536,6 +5241,123 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
     let surface = ClosedSurface::read();
     if surface.is_none() {
         report.violations.push(Violation::SurfaceUnreadable);
+    }
+    if let Some(surface) = &surface {
+        for (name, modules) in surface.duplicate_paths() {
+            report
+                .violations
+                .push(Violation::NameHasTwoPaths { name, modules });
+        }
+        for (name, held) in surface.unreachable_payloads() {
+            report
+                .violations
+                .push(Violation::UnnameablePayload { name, held });
+        }
+        report
+            .violations
+            .extend(converting_failure_violations(surface, REFUSAL_WITNESS));
+    }
+    // The one-path rule's own controls: each shape the rule exists for must be reported, and the
+    // declaration, the re-export, the glob and the payload must be what the parser found.
+    let declared_then_reexported = ClosedSurface::scan(&[
+        ("one", "pub enum Twice { One }\n", false),
+        ("other", "pub use crate::one::Twice;\n", false),
+    ]);
+    if declared_then_reexported.duplicate_paths().is_empty() {
+        report.violations.push(Violation::OnePathRuleBlind);
+    }
+    let globbed = ClosedSurface::scan(&[
+        ("one", "pub enum Twice { One }\n", false),
+        ("other", "pub use crate::one::*;\n", false),
+    ]);
+    if globbed.duplicate_paths().is_empty() {
+        report.violations.push(Violation::GlobRuleBlind);
+    }
+    let closed_payload = ClosedSurface::scan(&[
+        ("one", "pub enum Hidden { A }\n", true),
+        ("two", "pub enum Shown { A(Hidden) }\n", false),
+    ]);
+    if closed_payload.unreachable_payloads().is_empty() {
+        report.violations.push(Violation::PayloadRuleBlind);
+    }
+    // The third shape: a type a closed module declares and a reachable one re-exports is a path a
+    // host writes, so both enum checks have to judge it.
+    let closed_reexported = ClosedSurface::scan(&[
+        ("one", "pub enum Hidden { A }\n", true),
+        ("two", "pub use crate::one::Hidden;\n", false),
+    ]);
+    if !closed_reexported
+        .reachable_enums()
+        .contains(&("one".to_owned(), "Hidden".to_owned()))
+    {
+        report.violations.push(Violation::ReexportRuleBlind);
+    }
+    // The fourth shape: a public method that takes or returns a closed type is the same
+    // unnameable value as a field of one.
+    let closed_signature = ClosedSurface::scan(&[
+        ("one", "pub enum Hidden { A }\n", true),
+        (
+            "two",
+            "pub struct Shown;\nimpl Shown {\n    pub fn take(&self, hidden: Hidden) {}\n}\n",
+            false,
+        ),
+    ]);
+    if closed_signature.unreachable_payloads().is_empty() {
+        report.violations.push(Violation::SignatureRuleBlind);
+    }
+    // The two-hop shape: a closed module re-exporting from another closed one, which a reachable
+    // module then re-exports. Only the last hop names the declaration, and the tree lifts
+    // `SinkError`, `FramingFault` and `Route` exactly this way.
+    let two_hop = ClosedSurface::scan(&[
+        ("one", "pub enum Hidden { A }\n", true),
+        ("two", "pub use crate::one::Hidden;\n", true),
+        ("three", "pub use crate::two::Hidden;\n", false),
+    ]);
+    if !two_hop
+        .reachable_enums()
+        .contains(&("one".to_owned(), "Hidden".to_owned()))
+    {
+        report.violations.push(Violation::TwoHopRuleBlind);
+    }
+    // The completeness of the witness's hand-written list: one type's variant is witnessed under
+    // its own name while another type's same-named variant is not, so a check that looks for the
+    // bare name would pass. The reported names are asserted, not their count.
+    let bodies: Vec<(&str, String)> = CONVERTING_FAILURES
+        .iter()
+        .map(|(module, name)| {
+            (
+                *module,
+                format!("pub enum {name} {{\n    Own,\n    Shared,\n}}\n"),
+            )
+        })
+        .collect();
+    let sources: Vec<(&str, &str, bool)> = bodies
+        .iter()
+        .map(|(module, text)| (*module, text.as_str(), true))
+        .collect();
+    // Variants are reported in name order, so `Own` comes before `Shared`: the first type's
+    // `Shared` is witnessed and every other type's is not.
+    let expected: Vec<Violation> = CONVERTING_FAILURES
+        .iter()
+        .enumerate()
+        .flat_map(|(index, (_, name))| {
+            let mut held = vec![Violation::VariantNotWitnessed {
+                name,
+                variant: "Own".to_owned(),
+            }];
+            if index > 0 {
+                held.push(Violation::VariantNotWitnessed {
+                    name,
+                    variant: "Shared".to_owned(),
+                });
+            }
+            held
+        })
+        .collect();
+    if converting_failure_violations(&ClosedSurface::scan(&sources), "ActionError::Shared")
+        != expected
+    {
+        report.violations.push(Violation::VariantRuleBlind);
     }
     for (index, capability) in inventory.iter().enumerate() {
         if inventory[..index]

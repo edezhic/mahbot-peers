@@ -3,7 +3,7 @@
 //! # A dial is not an attempt
 //!
 //! One connection try is a *dial*. The word *attempt* already means a pairing attempt in
-//! this crate ([`crate::peer::record::Attempt`]) and is not used for these, so the two
+//! this crate ([`crate::peer::Attempt`]) and is not used for these, so the two
 //! cannot be confused in a state, a constant or a report.
 //!
 //! # An episode
@@ -15,6 +15,15 @@
 //! machine is running. That is the bound: a peer that keeps refusing is dialled at a decreasing
 //! rate and then once a minute, never at handshake rate, and the state says which of the two it
 //! is doing.
+//!
+//! # A status is not a failed dial
+//!
+//! One answer a dial can meet is neither a connection nor a failure: the beacon already carries
+//! this pair, so the attempt had nothing to pair with ([`ConnectFailure::Carried`]). It is a
+//! status, and it spends no dial of the episode and is never recorded as what the pair last met:
+//! the dial is given back and the next one waits one keeper round, as after a local fault, so a
+//! beacon that keeps answering it is asked once a round rather than at handshake rate and a pair
+//! whose own tunnel is being made is not pushed along the episode by the attempts that watched it.
 //!
 //! # A connection that carried nothing is paced, not counted
 //!
@@ -48,7 +57,7 @@
 //!   is a standing condition rather than news, so it moves the next dial to now without
 //!   resetting the count. The crate's own queue, its own transfer layer and its own punch
 //!   re-arm are what hand it in, and no other path does. The re-arm is rate-limited to one
-//!   per [`PUNCH_REARM`](crate::peer::PUNCH_REARM), and that interval is the only bound it
+//!   per `PUNCH_REARM`, and that interval is the only bound it
 //!   has: it moves a used-up episode's next dial like any other wait, so two machines that
 //!   both spent their episodes still meet each other's punch instead of falling back to two
 //!   independent once-a-minute dials. A peer that sends a list a second therefore cannot
@@ -77,6 +86,9 @@
 //! else entirely, and the peer's own key is still the only one this machine accepts. A tunnel the
 //! beacon ended is retried on the same footing: its quota is per tunnel and not per pair, so the
 //! next attempt opens a fresh one, and a beacon that went away may come back.
+//!
+//! The beacon's answer that it already carries the pair is retried too, and it is not a failure at
+//! all: see the module's *A status is not a failed dial* note.
 //!
 //! A refusal of trust is never retried, and neither is a pair with no beacon and no remembered
 //! address: the first is decided locally and only a person changes it, and the second is
@@ -194,19 +206,32 @@ pub enum ConnectFailure {
     /// may act on. A connection the pair had been using is reported here too when the beacon is
     /// what ended it, so a drop the beacon caused is never shown as the peer going away.
     TunnelEnded { peer: Fingerprint, cause: String },
-    /// The beacon would not carry the pair, or would not go on carrying it.
+    /// The beacon would not carry the pair.
     ///
     /// It is the one answer a dial reaches after every direct address failed and a usable
-    /// beacon refused, so it is not [`Self::NoDirectPath`]: there was a beacon to ask.
+    /// beacon refused, so it is not [`Self::NoDirectPath`]: there was a beacon to ask. A tunnel
+    /// the beacon stopped carrying is not this: it is [`Self::TunnelEnded`].
     TunnelRefused {
         peer: Fingerprint,
         reason: crate::peer::refusal::TunnelReason,
     },
+    /// The beacon already carries a tunnel for this pair, so this attempt had nothing to pair
+    /// with.
+    ///
+    /// Not [`Self::TunnelRefused`]: nothing was refused and no place was missing, and a direct
+    /// connection may still arrive. It is a status and not a failed dial — the module's *A status is
+    /// not a failed dial* note says what that costs, and its words are the one sentence every place
+    /// that words this answer uses. It names no peer: the beacon's registry is what answered.
+    Carried,
     /// There is no beacon configured and the record remembers no address, so this machine
     /// has nowhere to dial. Configuration, not a network state that can pass: a person
     /// configures a beacon or pairs again, and nothing here is retried.
     Nowhere { peer: Fingerprint },
 }
+
+/// The one sentence for a pair the beacon already carries, so the places that word it cannot drift
+/// apart: the dial's own answer, the refusal it becomes, and a beacon's refusal read on its own.
+pub(crate) const CARRIED: &str = "the beacon already carries this pair, so this request had nothing to pair with; the pair's own tunnel is live or being made";
 
 /// The one sentence for a pair with nowhere to dial, so the two places that say it cannot
 /// drift apart.
@@ -279,6 +304,7 @@ impl fmt::Display for ConnectFailure {
             Self::TunnelRefused { peer, reason } => {
                 write!(f, "the tunnel to {peer} did not come up: {reason}")
             }
+            Self::Carried => f.write_str(CARRIED),
         }
     }
 }
@@ -362,7 +388,8 @@ pub(crate) fn recheck(me: &PeerId) -> Duration {
 const RECHECK_SPREAD_MICROS: u64 =
     RECHECK_SPREAD.as_secs() * 1_000_000 + RECHECK_SPREAD.subsec_micros() as u64;
 
-/// How soon a dial deferred by a local fault is tried again.
+/// How soon a dial that met a fault of the moment — a local fault that deferred it, or a status the
+/// beacon answered — is tried again.
 ///
 /// One keeper round ([`TRUST_POLL`]), so the wait a caller takes after a fault is exactly the
 /// moment the policy named: short, because the fault is this machine's and may pass, and long
@@ -439,6 +466,10 @@ pub enum Recovery {
         /// used-up episode's re-check counts nothing — the cap is what that episode has — so it
         /// reports [`RECOVERY_DIALS`].
         dial: u32,
+        /// What the pair met before this dial, kept while this one runs so that a status answering
+        /// it — [`ConnectFailure::Carried`] — leaves the reason the pair already had as it was.
+        /// `None` when the pair has no earlier answer to give back: a fresh episode's first dial.
+        last: Option<ConnectFailure>,
     },
     /// The next dial is due at `until`.
     ///
@@ -452,10 +483,14 @@ pub enum Recovery {
         /// When the next dial is due.
         until: Instant,
         /// How many of this episode's dials reached nothing. A connection the pair held and never
-        /// used does not add one, and neither does a local fault that deferred a dial.
+        /// used does not add one, neither does a local fault that deferred a dial, and neither does
+        /// a status the beacon answered.
         dial: u32,
-        /// What the last one met. With `dial` at zero the wait was earned by something other than
-        /// a dial that reached nothing — a local fault, or a connection the pair did not use.
+        /// What the pair last met, kept so a reader is told the reason and not only the count. It
+        /// is not always what earned this wait: a status the beacon answered
+        /// ([`ConnectFailure::Carried`]) earns the wait without becoming the reason, so with `dial`
+        /// at zero this can be a local fault, a connection the pair did not use, or the reason the
+        /// pair had before a status gave the dial back.
         last: Option<ConnectFailure>,
     },
     /// This episode is used up. The pair is dialled again at `until`, one dial a re-check,
@@ -550,13 +585,19 @@ impl Recovery {
                 *until = now + recheck;
                 Some(*dials)
             }
-            Self::Waiting { dial, .. } => {
+            Self::Waiting { dial, last, .. } => {
                 let dial = dial.saturating_add(1);
-                *self = Self::Dialling { dial };
+                *self = Self::Dialling {
+                    dial,
+                    last: last.clone(),
+                };
                 Some(dial)
             }
             _ => {
-                *self = Self::Dialling { dial: 1 };
+                *self = Self::Dialling {
+                    dial: 1,
+                    last: None,
+                };
                 Some(1)
             }
         }
@@ -573,7 +614,7 @@ impl Recovery {
         // `Connected` is never stored — see the enum's note — so neither counts, and a stop
         // stays a stop.
         let dial = match self {
-            Self::Dialling { dial } => *dial,
+            Self::Dialling { dial, .. } => *dial,
             Self::Waiting { dial, .. } => dial.saturating_add(1),
             Self::Exhausted { dials, .. } => *dials,
             Self::Unwatched | Self::Connected | Self::Stopped { .. } => return,
@@ -587,6 +628,22 @@ impl Recovery {
         } else {
             Self::waiting(now + after(dial, recheck), dial, Some(failure))
         };
+    }
+
+    /// The dial met a status rather than a failure: the beacon already carries this pair, so the
+    /// attempt had nothing to pair with.
+    ///
+    /// The dial is given back — the episode's count and the reason the pair already had return to
+    /// what they were before this dial began — and the status itself is recorded nowhere, because
+    /// nothing failed. Only the wait moves, to one keeper round.
+    ///
+    /// Total over every state: only a dial in flight is given back. A used-up episode's re-check
+    /// is left exactly as it is — its wait is already the slow re-check, and it is not a dial of
+    /// the episode — and a stop is a decision this answer does not touch.
+    pub(crate) fn already_carried(&mut self, now: Instant) {
+        if let Self::Dialling { dial, last } = self {
+            *self = Self::waiting(now + DEFERRED_GAP, dial.saturating_sub(1), last.clone());
+        }
     }
 
     /// A connection that carried nothing is paced here rather than by the episode: the pair waits
@@ -630,7 +687,7 @@ impl Recovery {
                 };
                 return;
             }
-            Self::Dialling { dial } => dial.saturating_sub(1),
+            Self::Dialling { dial, .. } => dial.saturating_sub(1),
             Self::Waiting { dial, .. } => *dial,
             Self::Unwatched | Self::Connected | Self::Stopped { .. } => {
                 return;
@@ -681,9 +738,12 @@ impl Recovery {
     pub(crate) fn adopted(&mut self) {
         match self {
             // A connection nobody dialled for — the peer's own — is the next dial.
-            Self::Waiting { dial, .. } => {
+            Self::Waiting { dial, last, .. } => {
                 let dial = dial.saturating_add(1);
-                *self = Self::Dialling { dial };
+                *self = Self::Dialling {
+                    dial,
+                    last: last.clone(),
+                };
             }
             // The connection this dial made: the same dial, still being judged. An episode that
             // is used up stays used up: a peer dialling in is not a reason to speed the pair up
@@ -815,17 +875,16 @@ impl fmt::Display for Recovery {
         match self {
             Self::Unwatched => f.write_str("no keeper is running for this pair"),
             Self::Connected => f.write_str("connected"),
-            Self::Dialling { dial } => {
+            Self::Dialling { dial, .. } => {
                 write!(f, "dialling, dial {dial} of {RECOVERY_DIALS}")
             }
-            // A wait with no dial behind it is either a local fault's deferral or a connection the
-            // pair held and never used, and the words say which — and say it once: the failure the
-            // wait carries already says the record could not be read, or that the pair is not
-            // refused. What a state is doing, never when its next dial will be or what will
-            // cause it: a reason to dial can move the moment, so a sentence about the moment
-            // cannot stay true. The policy never records a dial without what it met, so a wait
-            // with dials behind it and nothing to name is one a caller built by hand; the words
-            // then say what is known — the count — and claim nothing more.
+            // At `dial` zero the words name the reason the pair has, which is not always the answer
+            // that earned this wait; [`Self::Waiting`]'s `last` says which answers can stand there.
+            // What a state is doing, never when its next dial will be or what will cause it: a
+            // reason to dial can move the moment, so a sentence about the moment cannot stay true.
+            // The policy never records a dial without what it met, so a wait with dials behind it
+            // and nothing to name is one a caller built by hand; the words then say what is known —
+            // the count — and claim nothing more.
             Self::Waiting { dial, last, .. } => {
                 if *dial == 0 {
                     f.write_str("waiting to dial")?;
@@ -833,7 +892,7 @@ impl fmt::Display for Recovery {
                         Some(last @ ConnectFailure::Deferred { .. }) => {
                             write!(f, ", held up by a local fault: {last}")?;
                         }
-                        Some(last) => write!(f, ", after {last}")?,
+                        Some(last) => write!(f, ", the pair already met {last}")?,
                         None => {}
                     }
                 } else {

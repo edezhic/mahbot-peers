@@ -4,12 +4,13 @@
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::Transport;
-use mahbot_peers::TransportError;
 use mahbot_peers::internals::peer::KEEPER_SETTLE;
-use mahbot_peers::peer::{Limits, LimitsError, Machine as Seam, MachineError};
+use mahbot_peers::peer::Transport;
+use mahbot_peers::peer::TransportError;
+use mahbot_peers::peer::{Executor, Limits, LimitsError, Machine as Seam, MachineError};
 
 use crate::actions::Executions;
 use crate::clock::block_on;
@@ -70,21 +71,16 @@ pub(crate) fn a_refused_machine_leaves_nothing_behind() -> Result<(), String> {
                 &handle,
                 root.clone(),
                 Supplies::default(),
-                executor.clone(),
+                Some(executor.clone() as Arc<dyn Executor>),
                 None,
                 limits,
                 transport,
+                sim.clock().runtime(),
             );
             Seam::open(config)
         };
         // A limit of no tolerated failure closes every pair from its first read.
-        match open(
-            Limits {
-                max_failures: 0,
-                ..Limits::default()
-            },
-            Transport::default(),
-        ) {
+        match open(Limits::default().with_max_failures(0), Transport::default()) {
             Err(MachineError::Limits(LimitsError::NoFailures)) => {}
             Ok(_) => {
                 return Err("a machine whose failure limit is zero opened".to_owned());
@@ -98,10 +94,7 @@ pub(crate) fn a_refused_machine_leaves_nothing_behind() -> Result<(), String> {
         holds_nothing(&root, "a machine refused for its failure limit")?;
         // An attempt lifetime under one second expires before a person can compare.
         match open(
-            Limits {
-                attempt_lifetime: Duration::from_millis(999),
-                ..Limits::default()
-            },
+            Limits::default().with_attempt_lifetime(Duration::from_millis(999)),
             Transport::default(),
         ) {
             Err(MachineError::Limits(LimitsError::AttemptLifetime { attempt_lifetime }))
@@ -120,10 +113,9 @@ pub(crate) fn a_refused_machine_leaves_nothing_behind() -> Result<(), String> {
         // build.
         match open(
             Limits::default(),
-            Transport {
-                idle_timeout: Duration::MAX,
-                keep_alive: None,
-            },
+            Transport::default()
+                .with_idle_timeout(Duration::MAX)
+                .with_keep_alive(None),
         ) {
             Err(MachineError::Transport(TransportError::IdleTimeout)) => {}
             Ok(_) => {
@@ -140,10 +132,9 @@ pub(crate) fn a_refused_machine_leaves_nothing_behind() -> Result<(), String> {
         // same check the manager makes, before the key exists.
         match open(
             Limits::default(),
-            Transport {
-                idle_timeout: KEEPER_SETTLE,
-                keep_alive: None,
-            },
+            Transport::default()
+                .with_idle_timeout(KEEPER_SETTLE)
+                .with_keep_alive(None),
         ) {
             Err(MachineError::Transport(TransportError::IdleTimeoutTooShort { idle_timeout }))
                 if idle_timeout == KEEPER_SETTLE => {}
@@ -161,10 +152,9 @@ pub(crate) fn a_refused_machine_leaves_nothing_behind() -> Result<(), String> {
         let idle = KEEPER_SETTLE + Duration::from_secs(1);
         match open(
             Limits::default(),
-            Transport {
-                idle_timeout: idle,
-                keep_alive: Some(idle),
-            },
+            Transport::default()
+                .with_idle_timeout(idle)
+                .with_keep_alive(Some(idle)),
         ) {
             Err(MachineError::Transport(TransportError::KeepAliveNotBelowIdle {
                 keep_alive,
@@ -187,10 +177,11 @@ pub(crate) fn a_refused_machine_leaves_nothing_behind() -> Result<(), String> {
             &handle,
             root.clone(),
             Supplies::default(),
-            executor,
+            Some(executor as Arc<dyn Executor>),
             None,
             Limits::default(),
             Transport::default(),
+            sim.clock().runtime(),
         );
         Seam::open(config)
             .map_err(|error| format!("the root was not intact after the refusals: {error}"))?;

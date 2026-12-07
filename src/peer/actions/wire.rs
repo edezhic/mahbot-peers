@@ -17,7 +17,7 @@
 //! An answer is `mahbot-peer-action-answer`: `0x01` the status (one byte), `0x02` the step that
 //! refused (one byte, only with a refusal), `0x03` the result (0 to [`MAX_RESULT_BYTES`], only
 //! with a run) and `0x04` the delay in whole seconds (4, big-endian, only with a slow-down). A
-//! reader clamps it between [`MIN_THROTTLE_WAIT`] and [`ACTION_WINDOW`], the window the receiver
+//! reader clamps it between [`MIN_THROTTLE_WAIT`] and `ACTION_WINDOW`, the window the receiver
 //! counts the sender's actions in; a delay this machine writes is already inside both. A
 //! refusal carries no text: the step is the answer, and the receiver's words stay on the
 //! receiver. The set grows by appending, and a value's meaning never changes: a peer's answer

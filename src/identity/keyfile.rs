@@ -49,9 +49,10 @@
 //!   words, and gives the dependency of each repair it does not append.
 //!   [`KeyFileError::RootNotPrivate`] is the
 //!   refusal when the storage root itself hands a new file an access its mode cannot
-//!   override: it happens before a key is minted, names the root and what has to
-//!   change, and appends a command only for two access-list causes — a macOS entry or
-//!   an inherited Windows list.
+//!   override: it happens before a key is minted, names the root and — when the cause
+//!   has a finding — what has to change, and appends a command only for two access-list
+//!   causes: a macOS entry or an inherited Windows list. A rule the platform would not
+//!   let look has no finding, so its message names no repair.
 //! - The storage root is judged before anything is created in it. No account but the
 //!   owner may create, remove or rename what is inside the root, or inside the directory
 //!   that holds it: a root another account can write is one where that account can delete
@@ -150,6 +151,7 @@ pub(crate) fn load_or_create(root: &Path) -> Result<Identity, KeyFileError> {
 
 /// Why the identity under a storage root could not be loaded or created.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum KeyFileError {
     /// The storage root does not exist, or is not a directory. It is never created
     /// here: a mistyped or deleted root must fail loudly instead of minting a new
@@ -169,9 +171,10 @@ pub enum KeyFileError {
     /// A new key file could not be made private inside the storage root, so no key
     /// was minted and nothing was written. The file does not exist: what has to change
     /// is the root — the access it gives the files created under it, or the account a
-    /// new file ends up belonging to. The message names the root and what has to
-    /// change, and appends a command only for two access-list causes — a macOS entry
-    /// or an inherited Windows list. `crate::identity::access`'s documentation states
+    /// new file ends up belonging to. The message names the root and, when the cause has
+    /// a finding, what has to change; a cause the platform would not let the rule read
+    /// names no repair, and it appends a command only for two access-list causes — a macOS
+    /// entry or an inherited Windows list. `crate::identity::access`'s documentation states
     /// the rule that decides which causes get one and gives the repairs for the rest.
     RootNotPrivate { root: PathBuf, reason: Insecurity },
     /// The file exists and holds something that is not a key this crate can read.
@@ -192,6 +195,7 @@ pub enum KeyFileError {
 
 /// What is wrong with a file that is not a key.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Malformed {
     /// The file is empty: a write that never landed, not a key.
     Empty,
@@ -233,7 +237,7 @@ impl fmt::Display for KeyFileError {
             ),
             Self::Root(refusal) => refusal.fmt(f),
             Self::Insecure { path, reason } => {
-                write!(f, "{} is not private: {reason}", path.display())?;
+                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
                 // The message is the one an operator acts on, so the command names
                 // this file: a command with "it" in place of a path is not a command.
                 match reason.remedy(path) {
@@ -242,34 +246,40 @@ impl fmt::Display for KeyFileError {
                 }
             }
             Self::RootNotPrivate { root, reason } => {
+                // The sentence is the cause's: the fault it states, and the repair it has — a rule
+                // that could not look has none, and its message names none.
                 write!(
                     f,
-                    "the storage root {} gives a new key file an access that is not private: ",
-                    root.display()
+                    "the storage root {} gives a new key file an access that {}: {reason}",
+                    root.display(),
+                    reason.fault()
                 )?;
-                reason.write_fact(f)?;
-                f.write_str(match reason {
-                    Insecurity::Owner { .. } | Insecurity::ForeignOwner { .. } => {
-                        "; no key was written, and the account the new file belongs to is \
-                         what has to change"
-                    }
-                    Insecurity::Unowned => {
-                        "; no key was written, and the ownership of the new file is what \
-                         has to change"
-                    }
-                    _ => "; no key was written, and the directory is what has to change",
-                })?;
-                // Only an access-list cause carries a remedy built from the root: a
-                // mode on a directory is not `chmod 600`'s business (it would strip
-                // the traverse bit), and an owner is stated by the clause above. The
-                // other access-list shapes carry no remedy, so `remedy` is `None`.
-                match reason {
-                    Insecurity::AccessList { .. } => match reason.remedy(root) {
-                        Some(command) => write!(f, "; {command}"),
-                        None => Ok(()),
-                    },
-                    _ => Ok(()),
+                f.write_str("; no key was written")?;
+                if let Some(change) = reason.change() {
+                    write!(f, ", and {change}")?;
                 }
+                // Only an access-list cause carries a command built from the root: a mode on a
+                // directory is not `chmod 600`'s business, and an owner's repair is a hand-back
+                // rather than a command this message can name. Each platform's cause is named
+                // under that platform's own gate, so a build compiles only the causes its reader
+                // can produce.
+                #[cfg(any(target_os = "macos", feature = "internals"))]
+                if matches!(
+                    reason.repair(),
+                    Some(crate::identity::access::Repair::ClearExtendedEntries)
+                ) && let Some(command) = reason.remedy(root)
+                {
+                    write!(f, "; {command}")?;
+                }
+                #[cfg(any(windows, feature = "internals"))]
+                if matches!(
+                    reason.repair(),
+                    Some(crate::identity::access::Repair::ProtectWindowsList)
+                ) && let Some(command) = reason.remedy(root)
+                {
+                    write!(f, "; {command}")?;
+                }
+                Ok(())
             }
             Self::Malformed { path, reason } => match reason {
                 Malformed::Empty => write!(
@@ -502,4 +512,33 @@ fn mint(path: &Path) -> Result<Identity, KeyFileError> {
         path: path.to_owned(),
         source: io::Error::other("the system randomness source is unavailable"),
     })
+}
+
+impl KeyFileError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// One answer differs: an [`Self::Io`] failure is the moment's — a file that could not be
+    /// read, an entropy source that was not there — and the machine's to retry, so a person has
+    /// nothing to repair. An access list the platform could not read is the same fault, and the
+    /// [`Insecurity`] it is reported as says so. A root the host mistyped is the host's to
+    /// correct.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Io { .. } | Self::RootMissing { .. } => false,
+            Self::Insecure { reason, .. } | Self::RootNotPrivate { reason, .. } => {
+                reason.person_can_help()
+            }
+            Self::Root(refusal) => refusal.person_can_help(),
+            Self::Malformed { .. } => true,
+        }
+    }
+}
+
+impl Malformed {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        true
+    }
 }

@@ -18,13 +18,15 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::TRUST_POLL;
 use mahbot_peers::internals::peer::audit::MAX_FILE_BYTES;
+use mahbot_peers::internals::peer::{
+    MAX_SCREEN_STARTS, SCREEN_SILENCE, SCREEN_STALL, SCREEN_START_BUDGET, SCREEN_START_WINDOW,
+};
 use mahbot_peers::peer::{
-    Account, Act, ActionAnswer, ActionId, ActionKind, Authority, Available, Binding, Capability,
-    Capture, Captured, Deliveries, Direction, Frames, Instance, Label, MAX_FRAME_BYTES,
-    MAX_INTERVAL, MAX_SCREEN_STARTS, MIN_INTERVAL, MIN_THROTTLE_WAIT, NoFloor, Pair, Refusal,
-    SCREEN_SILENCE, SCREEN_STALL, SCREEN_START_BUDGET, SCREEN_START_WINDOW, Sink, Source, Standing,
-    Step, Taken, TransferName, TransferState, View, ViewOutcome, ViewRefusal, ViewState, Views,
-    Want, Watcher,
+    Account, Act, ActionAnswer, ActionId, Authority, Available, Binding, Capability, Capture,
+    Captured, Deliveries, Direction, Frames, Instance, Label, MAX_FRAME_BYTES, MAX_INTERVAL,
+    MIN_INTERVAL, MIN_THROTTLE_WAIT, NoFloor, Pair, Refusal, Sink, Source, Standing, Step, Taken,
+    TransferName, TransferState, View, ViewOutcome, ViewRefusal, ViewStart, ViewState, Views, Want,
+    Watcher,
 };
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 
@@ -54,10 +56,7 @@ const BUDGET: Duration = Duration::from_secs(60);
 const STARTS: usize = MAX_SCREEN_STARTS as usize;
 
 /// The ask most cases make: a small frame at the fastest pace a view may run at.
-const ASK: Want = Want {
-    bytes: 1024,
-    every: MIN_INTERVAL,
-};
+const ASK: Want = Want::new(1024, MIN_INTERVAL);
 
 /// Wait until `done` holds, driving the clock, and fail naming the fact that never happened.
 async fn until(sim: &Sim, what: &str, mut done: impl FnMut() -> bool) -> Result<(), String> {
@@ -78,7 +77,7 @@ async fn until(sim: &Sim, what: &str, mut done: impl FnMut() -> bool) -> Result<
 ///
 /// Every start is driven: a view that waits for its answer parks on the simulated clock's timers,
 /// and a case that awaited it bare would park with it.
-async fn start_view(duo: &Duo, want: Want) -> Result<Result<View, ViewRefusal>, String> {
+async fn start_view(duo: &Duo, want: Want) -> Result<Result<ViewStart, ViewRefusal>, String> {
     within(
         duo.sim(),
         BUDGET,
@@ -88,6 +87,16 @@ async fn start_view(duo: &Duo, want: Want) -> Result<Result<View, ViewRefusal>, 
     )
     .await
     .map_err(|spent| format!("the start was not answered: {spent}"))
+}
+
+/// The view a start that must have begun answers, or a failure naming what it answered instead.
+fn started(what: &str, start: Result<ViewStart, ViewRefusal>) -> Result<View, String> {
+    match start {
+        Ok(ViewStart::Started(view)) => Ok(view),
+        Ok(ViewStart::AlreadyRunning) => Err(format!("{what} found a view already running")),
+        Ok(other) => Err(format!("{what} answered {other:?}")),
+        Err(refusal) => Err(format!("{what} was refused: {refusal}")),
+    }
 }
 
 /// Every act the screen layer wrote, which is what a refusal must leave none of.
@@ -124,7 +133,7 @@ fn after_one_frame(answer: Captured) -> Arc<Reel> {
 /// The one machine a case watches with: the sink its frames land in.
 fn watching(viewer: &Arc<Viewer>) -> Supplies {
     Supplies {
-        frames: Some(Arc::clone(viewer) as Arc<dyn Frames + Send + Sync>),
+        frames: Some(Arc::clone(viewer) as Arc<dyn Frames>),
         ..Supplies::default()
     }
 }
@@ -132,8 +141,8 @@ fn watching(viewer: &Arc<Viewer>) -> Supplies {
 /// The one machine a case watches: its capture supply, and who it tells.
 fn serving(reel: &Arc<Reel>, notices: Option<&Arc<Notices>>) -> Supplies {
     Supplies {
-        capture: Some(Arc::clone(reel) as Arc<dyn Capture + Send + Sync>),
-        watcher: notices.map(|notices| Arc::clone(notices) as Arc<dyn Watcher + Send + Sync>),
+        capture: Some(Arc::clone(reel) as Arc<dyn Capture>),
+        watcher: notices.map(|notices| Arc::clone(notices) as Arc<dyn Watcher>),
         ..Supplies::default()
     }
 }
@@ -160,9 +169,7 @@ pub(crate) fn a_view_shows_whole_frames() -> Result<(), String> {
         let notices = Notices::new();
         let duo = Duo::start(watching(&viewer), serving(&reel, Some(&notices))).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         if view.applied() != ASK {
             return Err(format!(
                 "the watched machine applied {:?}, not the ask",
@@ -236,7 +243,7 @@ pub(crate) fn a_view_shows_whole_frames() -> Result<(), String> {
 /// exact fit is not a frame over the clamp, and an empty body is not a frame that never arrived.
 pub(crate) fn frames_at_the_edges_of_the_clamp_are_taken() -> Result<(), String> {
     block_on(async {
-        let exact = vec![3u8; ASK.bytes];
+        let exact = vec![3u8; ASK.bytes()];
         let reel = Reel::scripted(vec![
             Captured::Frame(exact),
             Captured::Frame(Vec::new()),
@@ -245,9 +252,7 @@ pub(crate) fn frames_at_the_edges_of_the_clamp_are_taken() -> Result<(), String>
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the two edge frames never reached the sink",
@@ -255,7 +260,7 @@ pub(crate) fn frames_at_the_edges_of_the_clamp_are_taken() -> Result<(), String>
         )
         .await?;
         let frames = viewer.frames();
-        if frames.first().map(Vec::len) != Some(ASK.bytes) {
+        if frames.first().map(Vec::len) != Some(ASK.bytes()) {
             return Err(format!(
                 "a frame of exactly the size the view applied arrived as {} bytes",
                 frames.first().map_or(0, Vec::len)
@@ -287,17 +292,9 @@ pub(crate) fn the_watched_machine_clamps_the_ask() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let huge = Want {
-            bytes: MAX_FRAME_BYTES * 4,
-            every: Duration::from_millis(1),
-        };
-        let clamped = Want {
-            bytes: MAX_FRAME_BYTES,
-            every: MIN_INTERVAL,
-        };
-        let view = start_view(&duo, huge)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let huge = Want::new(MAX_FRAME_BYTES * 4, Duration::from_millis(1));
+        let clamped = Want::new(MAX_FRAME_BYTES, MIN_INTERVAL);
+        let view = started("the view", start_view(&duo, huge).await?)?;
         if view.applied() != clamped {
             return Err(format!(
                 "a huge ask was applied as {:?}, not the machine's ceiling",
@@ -324,17 +321,9 @@ pub(crate) fn the_watched_machine_clamps_the_ask() -> Result<(), String> {
         })
         .await?;
         let before = reel.captures();
-        let slow = Want {
-            bytes: 1,
-            every: Duration::from_secs(3600),
-        };
-        let clamped = Want {
-            bytes: 1,
-            every: MAX_INTERVAL,
-        };
-        let view = start_view(&duo, slow)
-            .await?
-            .map_err(|refusal| format!("the slow view was refused: {refusal}"))?;
+        let slow = Want::new(1, Duration::from_secs(3600));
+        let clamped = Want::new(1, MAX_INTERVAL);
+        let view = started("the slow view", start_view(&duo, slow).await?)?;
         if view.applied() != clamped {
             return Err(format!(
                 "an hourly ask was applied as {:?}, not the slowest pace",
@@ -369,9 +358,7 @@ pub(crate) fn a_frame_is_in_flight_until_the_sink_takes_it() -> Result<(), Strin
         let viewer = Viewer::scripted(script);
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never captured a frame",
@@ -439,9 +426,7 @@ pub(crate) fn a_view_writes_nothing_under_the_root() -> Result<(), String> {
         duo.advance(Duration::from_secs(10)).await;
         let before_left = files(duo.left())?;
         let before_right = files(duo.right())?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "three frames never reached the sink", || {
             viewer.count() >= 3
         })
@@ -525,9 +510,7 @@ pub(crate) fn an_allowed_view_is_recorded_before_the_first_capture() -> Result<(
                     .any(|entry| matches!(entry.act, Act::ScreenAllowed { .. }))
             })
         }));
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never captured a frame",
@@ -576,8 +559,8 @@ pub(crate) fn an_allowed_view_is_recorded_before_the_first_capture() -> Result<(
         if *pair != duo.pair(duo.right(), duo.left())? {
             return Err(format!("the allowed view names the pair {pair:?}"));
         }
-        if *bytes != u32::try_from(view.applied().bytes).expect("a frame's cap is bounded")
-            || *every != view.applied().every
+        if *bytes != u32::try_from(view.applied().bytes()).expect("a frame's cap is bounded")
+            || *every != view.applied().every()
         {
             return Err(format!(
                 "the allowed view records {bytes} bytes every {every:?}, not the applied {:?}",
@@ -693,6 +676,11 @@ pub(crate) fn a_machine_with_no_capture_is_refused_at_the_floor() -> Result<(), 
                  floor"
             ));
         }
+        if refusal.is_some_and(|refusal| refusal.person_can_help()) {
+            return Err(
+                "a machine with no capture supply was reported as one a person can mend".to_owned(),
+            );
+        }
         let acts = duo.entries(duo.right())?;
         if !screen_acts(&acts).is_empty() {
             return Err(format!(
@@ -807,6 +795,13 @@ pub(crate) fn an_untrusted_pair_is_refused_at_the_authenticate_step() -> Result<
                 "a pair the watched machine no longer holds was answered {refusal:?}"
             ));
         }
+        if !refusal.is_some_and(|refusal| refusal.person_can_help()) {
+            return Err(
+                "a pair the watched machine no longer holds was reported as one no person can \
+                 mend"
+                    .to_owned(),
+            );
+        }
         let acts = duo.entries(duo.right())?;
         if !screen_acts(&acts).is_empty() {
             return Err(format!(
@@ -868,6 +863,9 @@ pub(crate) fn the_hosts_floor_refuses_a_view_after_the_right() -> Result<(), Str
                 "a host that refuses the screen answered {refusal:?}, not the floor step"
             ));
         }
+        if refusal.is_some_and(|refusal| refusal.person_can_help()) {
+            return Err("the host's own floor was reported as a person's to mend".to_owned());
+        }
         if reel.captures() != 0 {
             return Err(format!(
                 "a host that refuses the screen captured {} frames",
@@ -889,7 +887,8 @@ pub(crate) fn the_hosts_floor_refuses_a_view_after_the_right() -> Result<(), Str
             .into_iter()
             .any(|right| {
                 right.capability() == Capability::SEE_SCREEN
-                    && right.standing(NOW) == Standing::Live
+                    && mahbot_peers::internals::peer::rights::right_standing(&right, NOW)
+                        == Standing::Live
             });
         if !live {
             return Err("the floor's refusal took the person's grant with it".to_owned());
@@ -903,22 +902,20 @@ pub(crate) fn the_hosts_floor_refuses_a_view_after_the_right() -> Result<(), Str
 // ---------------------------------------------------------------------------
 
 /// One view per pair in this direction: while a view runs, a second start is answered
-/// [`ViewRefusal::AlreadyRunning`] and the first view is left running.
+/// [`ViewStart::AlreadyRunning`] and the first view is left running.
 pub(crate) fn a_second_start_is_answered_already_running() -> Result<(), String> {
     block_on(async {
         let reel = showing();
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let first = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the first view was refused: {refusal}"))?;
+        let first = started("the first view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the first view never registered", || {
             duo.left_runner().machine.views().running().len() == 1
         })
         .await?;
-        let second = start_view(&duo, ASK).await?.err();
-        if second != Some(ViewRefusal::AlreadyRunning) {
+        let second = start_view(&duo, ASK).await?;
+        if !matches!(second, Ok(ViewStart::AlreadyRunning)) {
             return Err(format!(
                 "a second start while one ran was answered {second:?}"
             ));
@@ -940,9 +937,10 @@ pub(crate) fn view_starts_are_bounded_per_peer() -> Result<(), String> {
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
         for start in 1..=STARTS {
-            let view = start_view(&duo, ASK)
-                .await?
-                .map_err(|refusal| format!("start {start} of {STARTS} was refused: {refusal}"))?;
+            let view = started(
+                &format!("start {start} of {STARTS}"),
+                start_view(&duo, ASK).await?,
+            )?;
             view.stop();
             until(duo.sim(), "a stopped view never left the map", || {
                 duo.left_runner().machine.views().running().is_empty()
@@ -1013,9 +1011,7 @@ pub(crate) fn a_failing_capture_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the view never ended", || view.state().is_over()).await?;
         let ended = ViewState::Ended {
             outcome: ViewOutcome::CaptureFailed,
@@ -1046,9 +1042,7 @@ pub(crate) fn a_quiet_capture_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the supply was never asked for a frame", || {
             reel.captures() >= 1
         })
@@ -1085,9 +1079,7 @@ pub(crate) fn a_capture_waiting_for_a_person_keeps_the_view() -> Result<(), Stri
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the supply was never asked for a frame", || {
             reel.captures() >= 1
         })
@@ -1128,17 +1120,12 @@ pub(crate) fn an_oversized_capture_is_neither_shown_nor_counted() -> Result<(), 
     block_on(async {
         // Eight bytes is the size the watched machine applies, and every capture is eight times
         // that: nothing this supply produces can be written at all.
-        let ask = Want {
-            bytes: 8,
-            every: MIN_INTERVAL,
-        };
+        let ask = Want::new(8, MIN_INTERVAL);
         let reel = Reel::scripted(vec![Captured::Frame(vec![0u8; 64])]);
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ask)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ask).await?)?;
         if view.applied() != ask {
             return Err(format!(
                 "the watched machine applied {:?}, not the ask, so the frame is not oversized",
@@ -1196,9 +1183,7 @@ pub(crate) fn a_locked_screen_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the screen locking never ended the view", || {
             view.state().is_over()
         })
@@ -1234,9 +1219,7 @@ pub(crate) fn a_screen_that_goes_away_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "a screen that went away never ended the view",
@@ -1268,9 +1251,7 @@ pub(crate) fn a_permission_withdrawn_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "a withdrawn permission never ended the view",
@@ -1307,9 +1288,7 @@ pub(crate) fn a_removed_record_ends_the_view() -> Result<(), String> {
         // and the view's re-reads are not in step.
         duo.advance(Duration::from_secs(3)).await;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never showed the view",
@@ -1357,9 +1336,7 @@ pub(crate) fn an_unreadable_record_ends_the_view() -> Result<(), String> {
         // and the view's re-reads are not in step.
         duo.advance(Duration::from_secs(3)).await;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never showed the view",
@@ -1404,9 +1381,7 @@ pub(crate) fn a_sink_that_refuses_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::scripted(vec![Taken::Refused]);
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "a refused frame never ended the view", || {
             view.state().is_over()
         })
@@ -1440,9 +1415,7 @@ pub(crate) fn a_sink_that_takes_nothing_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::scripted(vec![Taken::NotNow]);
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never captured a frame",
@@ -1505,10 +1478,7 @@ pub(crate) fn a_frame_that_does_not_finish_ends_the_view() -> Result<(), String>
             })
         })
         .await?;
-        let view = bare
-            .view(ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", bare.view(ASK).await?)?;
         bare.sim
             .clock()
             .advance(SCREEN_STALL + Duration::from_secs(1))
@@ -1542,23 +1512,14 @@ pub(crate) fn a_claimed_clamp_is_held_to_the_ask() -> Result<(), String> {
                     return;
                 };
                 read_request(&mut recv).await;
-                let claimed = Want {
-                    bytes: MAX_FRAME_BYTES,
-                    every: MIN_INTERVAL,
-                };
+                let claimed = Want::new(MAX_FRAME_BYTES, MIN_INTERVAL);
                 let _ = send.write_all(&allowed(claimed)).await;
                 std::future::pending::<()>().await;
             })
         })
         .await?;
-        let asked = Want {
-            bytes: 1024,
-            every: Duration::from_millis(400),
-        };
-        let view = bare
-            .view(asked)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let asked = Want::new(1024, Duration::from_millis(400));
+        let view = started("the view", bare.view(asked).await?)?;
         if view.applied() != asked {
             return Err(format!(
                 "a peer that claimed the largest frame at the fastest pace was taken at {:?}, not \
@@ -1585,10 +1546,7 @@ pub(crate) fn a_frame_over_the_applied_size_ends_the_view() -> Result<(), String
                 read_request(&mut recv).await;
                 // A clamp smaller than the ask, and then a frame larger than the clamp: a peer can
                 // write both, and only the second is the viewer's to refuse.
-                let applied = Want {
-                    bytes: 64,
-                    every: ASK.every,
-                };
+                let applied = Want::new(64, ASK.every());
                 if send.write_all(&allowed(applied)).await.is_err() {
                     return;
                 }
@@ -1600,11 +1558,8 @@ pub(crate) fn a_frame_over_the_applied_size_ends_the_view() -> Result<(), String
             })
         })
         .await?;
-        let view = bare
-            .view(ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
-        if view.applied().bytes != 64 {
+        let view = started("the view", bare.view(ASK).await?)?;
+        if view.applied().bytes() != 64 {
             return Err(format!(
                 "the viewer took the far side's clamp as {:?}, not the 64 bytes it named",
                 view.applied()
@@ -1655,10 +1610,7 @@ pub(crate) fn a_watched_machine_that_stops_answering_is_unanswered() -> Result<(
             })
         })
         .await?;
-        let view = bare
-            .view(ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", bare.view(ASK).await?)?;
         bare.sim
             .clock()
             .advance(SCREEN_SILENCE + Duration::from_secs(1))
@@ -1702,10 +1654,7 @@ pub(crate) fn a_half_that_ends_without_a_word_is_peer_gone() -> Result<(), Strin
             })
         })
         .await?;
-        let view = bare
-            .view(ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", bare.view(ASK).await?)?;
         until(
             &bare.sim,
             "a half that ended without a word never ended the view",
@@ -1733,9 +1682,7 @@ pub(crate) fn a_dropped_connection_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the view never ran on both machines", || {
             duo.left_runner().machine.views().running().len() == 1
                 && duo.right_runner().machine.views().running().len() == 1
@@ -1784,9 +1731,7 @@ pub(crate) fn an_expiring_term_ends_the_view_within_the_round() -> Result<(), St
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), Some(term))?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         duo.advance(term + TRUST_POLL + Duration::from_secs(1))
             .await;
         until(duo.sim(), "an expiring term never ended the view", || {
@@ -1814,18 +1759,15 @@ pub(crate) fn a_rebound_pair_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         let elsewhere = Binding::new(
             Account::new("another-account").map_err(|error| error.to_string())?,
             Instance::new("another-instance").map_err(|error| error.to_string())?,
             Label::new("another-assistant").map_err(|error| error.to_string())?,
-            NOW,
         );
         duo.right()
             .rights()?
-            .bind(&duo.left().fingerprint(), elsewhere, NOW)
+            .bind(&duo.left().fingerprint(), elsewhere)
             .map_err(|error| error.to_string())?;
         duo.advance(TRUST_POLL + Duration::from_secs(1)).await;
         until(duo.sim(), "a rebound pair never ended the view", || {
@@ -1862,26 +1804,28 @@ pub(crate) fn a_pair_watching_and_watched_names_both() -> Result<(), String> {
         let left_notices = Notices::new();
         let right_notices = Notices::new();
         let left = Supplies {
-            capture: Some(Arc::clone(&left_reel) as Arc<dyn Capture + Send + Sync>),
-            frames: Some(Arc::clone(&left_sink) as Arc<dyn Frames + Send + Sync>),
-            watcher: Some(Arc::clone(&left_notices) as Arc<dyn Watcher + Send + Sync>),
+            capture: Some(Arc::clone(&left_reel) as Arc<dyn Capture>),
+            frames: Some(Arc::clone(&left_sink) as Arc<dyn Frames>),
+            watcher: Some(Arc::clone(&left_notices) as Arc<dyn Watcher>),
             ..Supplies::default()
         };
         let right = Supplies {
-            capture: Some(Arc::clone(&right_reel) as Arc<dyn Capture + Send + Sync>),
-            frames: Some(Arc::clone(&right_sink) as Arc<dyn Frames + Send + Sync>),
-            watcher: Some(Arc::clone(&right_notices) as Arc<dyn Watcher + Send + Sync>),
+            capture: Some(Arc::clone(&right_reel) as Arc<dyn Capture>),
+            frames: Some(Arc::clone(&right_sink) as Arc<dyn Frames>),
+            watcher: Some(Arc::clone(&right_notices) as Arc<dyn Watcher>),
             ..Supplies::default()
         };
         let duo = Duo::start(left, right).await?;
         duo.grant_screen(duo.left(), duo.right(), None)?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let left_view = start_between(&duo, true, ASK)
-            .await?
-            .map_err(|refusal| format!("the left machine's view was refused: {refusal}"))?;
-        let right_view = start_between(&duo, false, OTHER_ASK)
-            .await?
-            .map_err(|refusal| format!("the right machine's view was refused: {refusal}"))?;
+        let left_view = started(
+            "the left machine's view",
+            start_between(&duo, true, ASK).await?,
+        )?;
+        let right_view = started(
+            "the right machine's view",
+            start_between(&duo, false, OTHER_ASK).await?,
+        )?;
         until(
             duo.sim(),
             "the pair never ran two views on each machine",
@@ -2013,8 +1957,8 @@ pub(crate) fn two_peers_watch_one_screen() -> Result<(), String> {
                 .view(&duo.left().fingerprint(), ASK),
         )
         .await
-        .map_err(|spent| format!("the right machine's start was not answered: {spent}"))?
-        .map_err(|refusal| format!("the right machine's view was refused: {refusal}"))?;
+        .map_err(|spent| format!("the right machine's start was not answered: {spent}"))?;
+        let right_view = started("the right machine's view", right_view)?;
         let third_view = within(
             duo.sim(),
             BUDGET,
@@ -2024,8 +1968,8 @@ pub(crate) fn two_peers_watch_one_screen() -> Result<(), String> {
                 .view(&duo.left().fingerprint(), OTHER_ASK),
         )
         .await
-        .map_err(|spent| format!("the third machine's start was not answered: {spent}"))?
-        .map_err(|refusal| format!("the third machine's view was refused: {refusal}"))?;
+        .map_err(|spent| format!("the third machine's start was not answered: {spent}"))?;
+        let third_view = started("the third machine's view", third_view)?;
         until(
             duo.sim(),
             "the watched machine never ran both views",
@@ -2089,12 +2033,12 @@ pub(crate) fn a_slow_viewer_never_starves_the_pair() -> Result<(), String> {
         let source = Generated::new("screen-file", 4096);
         let stored = Store::holding();
         let watched = Supplies {
-            deliveries: Some(Arc::clone(&mail) as Arc<dyn Deliveries + Send + Sync>),
-            sink: Some(Arc::clone(&stored) as Arc<dyn Sink + Send + Sync>),
+            deliveries: Some(Arc::clone(&mail) as Arc<dyn Deliveries>),
+            sink: Some(Arc::clone(&stored) as Arc<dyn Sink>),
             ..serving(&reel, None)
         };
         let watching_machine = Supplies {
-            source: Some(Arc::clone(&source) as Arc<dyn Source + Send + Sync>),
+            source: Some(Arc::clone(&source) as Arc<dyn Source>),
             ..watching(&viewer)
         };
         let duo = Duo::start(watching_machine, watched).await?;
@@ -2107,13 +2051,10 @@ pub(crate) fn a_slow_viewer_never_starves_the_pair() -> Result<(), String> {
                     capability,
                     Authority::Person(person("egor")?),
                     None,
-                    NOW,
                 )
                 .map_err(|error| error.to_string())?;
         }
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the sink was never offered a frame", || {
             viewer.offered() >= 1
         })
@@ -2127,7 +2068,7 @@ pub(crate) fn a_slow_viewer_never_starves_the_pair() -> Result<(), String> {
         let body = b"a message while the picture waits".to_vec();
         duo.left_runner()
             .machine
-            .send(&duo.right().fingerprint(), NOW, &body)
+            .send(&duo.right().fingerprint(), &body)
             .map_err(|error| error.to_string())?;
         until(
             duo.sim(),
@@ -2147,7 +2088,6 @@ pub(crate) fn a_slow_viewer_never_starves_the_pair() -> Result<(), String> {
             duo.left_runner().machine.request(
                 &duo.right().fingerprint(),
                 ActionId::from_bytes([0x11; 16]),
-                ActionKind::COMMAND,
                 b"do the thing",
             ),
         )
@@ -2228,18 +2168,16 @@ pub(crate) fn a_view_that_ends_leaves_the_runner_and_the_pair() -> Result<(), St
             let viewer_mail = Collected::new();
             let watched_mail = Collected::new();
             let watching = Supplies {
-                deliveries: Some(Arc::clone(&viewer_mail) as Arc<dyn Deliveries + Send + Sync>),
+                deliveries: Some(Arc::clone(&viewer_mail) as Arc<dyn Deliveries>),
                 ..watching(&sink)
             };
             let watched = Supplies {
-                deliveries: Some(Arc::clone(&watched_mail) as Arc<dyn Deliveries + Send + Sync>),
+                deliveries: Some(Arc::clone(&watched_mail) as Arc<dyn Deliveries>),
                 ..serving(&reel, None)
             };
             let duo = Duo::start(watching, watched).await?;
             duo.grant_screen(duo.right(), duo.left(), None)?;
-            let view = start_view(&duo, ASK)
-                .await?
-                .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+            let view = started("the view", start_view(&duo, ASK).await?)?;
             until(duo.sim(), "the view never ended", || view.state().is_over()).await?;
             if view.state() != (ViewState::Ended { outcome: expected }) {
                 return Err(format!(
@@ -2255,11 +2193,11 @@ pub(crate) fn a_view_that_ends_leaves_the_runner_and_the_pair() -> Result<(), St
             let from_watched = b"the watched machine still speaks".to_vec();
             duo.left_runner()
                 .machine
-                .send(&duo.right().fingerprint(), NOW, &from_viewer)
+                .send(&duo.right().fingerprint(), &from_viewer)
                 .map_err(|error| error.to_string())?;
             duo.right_runner()
                 .machine
-                .send(&duo.left().fingerprint(), NOW, &from_watched)
+                .send(&duo.left().fingerprint(), &from_watched)
                 .map_err(|error| error.to_string())?;
             until(
                 duo.sim(),
@@ -2293,9 +2231,7 @@ pub(crate) fn a_restart_leaves_no_view_running() -> Result<(), String> {
         let viewer = Viewer::taking();
         let mut duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the view never ran on both machines", || {
             duo.left_runner().machine.views().running().len() == 1
                 && duo.right_runner().machine.views().running().len() == 1
@@ -2362,9 +2298,7 @@ pub(crate) fn a_view_whose_entry_cannot_be_written_is_refused() -> Result<(), St
             .storage()
             .restore_audit(&empty_log())
             .map_err(io_error)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the start with the log back was refused: {refusal}"))?;
+        let view = started("the start with the log back", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never showed the view the log was restored for",
@@ -2518,17 +2452,14 @@ pub(crate) fn an_answer_this_build_cannot_read_is_unreadable() -> Result<(), Str
 
 /// The ask a second machine makes when both directions of one pair are being watched at once, so
 /// each machine's two views carry different sizes and paces.
-const OTHER_ASK: Want = Want {
-    bytes: 2048,
-    every: Duration::from_millis(400),
-};
+const OTHER_ASK: Want = Want::new(2048, Duration::from_millis(400));
 
 /// Start a view from either machine of `duo` of the other's screen, driving the clock.
 async fn start_between(
     duo: &Duo,
     from_left: bool,
     want: Want,
-) -> Result<Result<View, ViewRefusal>, String> {
+) -> Result<Result<ViewStart, ViewRefusal>, String> {
     let (machine, peer) = if from_left {
         (&duo.left_runner().machine, duo.right().fingerprint())
     } else {
@@ -2669,7 +2600,7 @@ impl Bare {
             Arc::new(NoFloor),
             Arc::new(SimMoment::new(sim.clock().clone(), NOW)),
             None,
-            Some(Arc::clone(&sink) as Arc<dyn Frames + Send + Sync>),
+            Some(Arc::clone(&sink) as Arc<dyn Frames>),
             None,
             runtime,
         ));
@@ -2694,7 +2625,7 @@ impl Bare {
     }
 
     /// Start one view of the hand-built peer's screen, driving the clock.
-    async fn view(&self, want: Want) -> Result<Result<View, ViewRefusal>, String> {
+    async fn view(&self, want: Want) -> Result<Result<ViewStart, ViewRefusal>, String> {
         within(
             &self.sim,
             BUDGET,
@@ -2745,13 +2676,13 @@ fn allowed(want: Want) -> Vec<u8> {
             field(0x01, &[1]),
             field(
                 0x02,
-                &u32::try_from(want.bytes)
+                &u32::try_from(want.bytes())
                     .expect("a view's frame cap is bounded")
                     .to_be_bytes(),
             ),
             field(
                 0x03,
-                &u32::try_from(want.every.as_millis())
+                &u32::try_from(want.every().as_millis())
                     .expect("a view's interval is bounded")
                     .to_be_bytes(),
             ),
@@ -2785,9 +2716,7 @@ pub(crate) fn the_viewers_stop_ends_the_view() -> Result<(), String> {
         let notices = Notices::new();
         let duo = Duo::start(watching(&viewer), serving(&reel, Some(&notices))).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never showed the view",
@@ -2836,9 +2765,7 @@ pub(crate) fn a_viewers_stop_reaches_a_waiting_capture() -> Result<(), String> {
         let notices = Notices::new();
         let duo = Duo::start(watching(&viewer), serving(&reel, Some(&notices))).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never showed the view",
@@ -2891,9 +2818,7 @@ pub(crate) fn a_viewers_stop_ends_a_held_frame() -> Result<(), String> {
         let notices = Notices::new();
         let duo = Duo::start(watching(&viewer), serving(&reel, Some(&notices))).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the sink was never offered a frame", || {
             viewer.offered() >= 1
         })
@@ -2934,9 +2859,7 @@ pub(crate) fn the_watched_persons_stop_ends_the_view() -> Result<(), String> {
         let notices = Notices::new();
         let duo = Duo::start(watching(&viewer), serving(&reel, Some(&notices))).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never showed the view",
@@ -2989,9 +2912,7 @@ pub(crate) fn the_watched_persons_stop_ends_the_view() -> Result<(), String> {
         }
         // The stop ended the view and nothing else: the pair keeps the right, so a fresh start is
         // answered with a running view rather than a refusal.
-        let again = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the start after a stop was refused: {refusal}"))?;
+        let again = started("the start after a stop", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "a fresh view never ran after a stop", || {
             duo.right_runner().machine.views().running().len() == 1 && notices.started().len() == 2
         })
@@ -3019,9 +2940,7 @@ pub(crate) fn a_stop_is_recorded_when_the_log_is_full() -> Result<(), String> {
         duo.grant_screen(duo.right(), duo.left(), None)?;
         // A log whose parts are small enough to fill here rather than with sixteen mebibytes.
         small_log(duo.right())?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never showed the view",
@@ -3108,9 +3027,7 @@ pub(crate) fn a_held_frame_ends_on_the_watched_persons_stop() -> Result<(), Stri
         let notices = Notices::new();
         let duo = Duo::start(watching(&viewer), serving(&reel, Some(&notices))).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         // A frame is in flight when the watched machine has captured one and the sink has been
         // offered it and held it.
         until(
@@ -3193,9 +3110,7 @@ pub(crate) fn a_withdrawn_right_ends_the_view() -> Result<(), String> {
         let viewer = Viewer::taking();
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never showed the view",
@@ -3232,9 +3147,7 @@ pub(crate) fn a_held_frame_ends_on_a_withdrawal() -> Result<(), String> {
         let viewer = Viewer::scripted(vec![Taken::NotNow]);
         let duo = Duo::start(watching(&viewer), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "the watched machine never captured a frame",
@@ -3245,6 +3158,7 @@ pub(crate) fn a_held_frame_ends_on_a_withdrawal() -> Result<(), String> {
             viewer.offered() >= 1
         })
         .await?;
+        let withdrew_at = duo.sim().clock().elapsed();
         duo.withdraw_screen(duo.right(), duo.left())?;
         duo.advance(TRUST_POLL + Duration::from_secs(1)).await;
         until(
@@ -3254,7 +3168,9 @@ pub(crate) fn a_held_frame_ends_on_a_withdrawal() -> Result<(), String> {
         )
         .await?;
         let ended = ViewState::Ended {
-            outcome: ViewOutcome::RightWithdrawn { at: NOW },
+            outcome: ViewOutcome::RightWithdrawn {
+                at: NOW.plus(withdrew_at),
+            },
         };
         if view.state() != ended {
             return Err(format!(
@@ -3280,9 +3196,7 @@ pub(crate) fn a_slow_sink_cannot_stretch_the_round() -> Result<(), String> {
         let notices = Notices::new();
         let duo = Duo::start(watching(&viewer), serving(&reel, Some(&notices))).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "the sink was never offered a frame", || {
             viewer.offered() >= 1
         })
@@ -3297,7 +3211,9 @@ pub(crate) fn a_slow_sink_cannot_stretch_the_round() -> Result<(), String> {
         .await?;
         let spent = duo.sim().clock().elapsed().saturating_sub(withdrew_at);
         let ended = ViewState::Ended {
-            outcome: ViewOutcome::RightWithdrawn { at: NOW },
+            outcome: ViewOutcome::RightWithdrawn {
+                at: NOW.plus(withdrew_at),
+            },
         };
         if view.state() != ended {
             return Err(format!(
@@ -3337,9 +3253,7 @@ pub(crate) fn a_panicking_callback_leaves_no_phantom_view() -> Result<(), String
         let reel = showing();
         let duo = Duo::start(watching(&Viewer::panicking()), serving(&reel, None)).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "a panicking sink never ended the view", || {
             view.state().is_over()
         })
@@ -3358,10 +3272,7 @@ pub(crate) fn a_panicking_callback_leaves_no_phantom_view() -> Result<(), String
                 && duo.right_runner().machine.views().running().is_empty()
         })
         .await?;
-        if matches!(
-            start_view(&duo, ASK).await?,
-            Err(ViewRefusal::AlreadyRunning)
-        ) {
+        if matches!(start_view(&duo, ASK).await?, Ok(ViewStart::AlreadyRunning)) {
             return Err(
                 "a panicked view left a phantom entry: the next start was refused".to_owned(),
             );
@@ -3375,9 +3286,7 @@ pub(crate) fn a_panicking_callback_leaves_no_phantom_view() -> Result<(), String
         )
         .await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(
             duo.sim(),
             "a panicking capture never ended the view",
@@ -3414,15 +3323,13 @@ pub(crate) fn a_panicking_watcher_leaves_the_view_running() -> Result<(), String
         let reel = showing();
         let viewer = Viewer::taking();
         let watched = Supplies {
-            capture: Some(Arc::clone(&reel) as Arc<dyn Capture + Send + Sync>),
-            watcher: Some(Arc::new(Shouting) as Arc<dyn Watcher + Send + Sync>),
+            capture: Some(Arc::clone(&reel) as Arc<dyn Capture>),
+            watcher: Some(Arc::new(Shouting) as Arc<dyn Watcher>),
             ..Supplies::default()
         };
         let duo = Duo::start(watching(&viewer), watched).await?;
         duo.grant_screen(duo.right(), duo.left(), None)?;
-        let view = start_view(&duo, ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", start_view(&duo, ASK).await?)?;
         until(duo.sim(), "a panicking watcher stopped the frames", || {
             viewer.count() >= 3
         })
@@ -3546,7 +3453,7 @@ impl BareViewer {
         let assistant = Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?;
         let rights = self.watched.rights()?;
         rights
-            .bind(&viewer, binding("egor", "laptop", &assistant)?, NOW)
+            .bind(&viewer, binding("egor", "laptop", &assistant)?)
             .map_err(|error| error.to_string())?;
         rights
             .grant(
@@ -3554,7 +3461,6 @@ impl BareViewer {
                 Capability::SEE_SCREEN,
                 Authority::Person(person("egor")?),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         Ok(())
@@ -3574,13 +3480,13 @@ fn request(want: Want) -> Vec<u8> {
     let body = [
         field(
             0x01,
-            &u32::try_from(want.bytes)
+            &u32::try_from(want.bytes())
                 .expect("a view's frame cap is bounded")
                 .to_be_bytes(),
         ),
         field(
             0x02,
-            &u32::try_from(want.every.as_millis())
+            &u32::try_from(want.every().as_millis())
                 .expect("a view's interval is bounded")
                 .to_be_bytes(),
         ),
@@ -3745,10 +3651,7 @@ pub(crate) fn a_task_that_ends_without_a_cause_is_unknown() -> Result<(), String
             })
         })
         .await?;
-        let view = bare
-            .view(ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", bare.view(ASK).await?)?;
         let ended = ViewState::Ended {
             outcome: ViewOutcome::Unknown,
         };
@@ -3804,10 +3707,7 @@ pub(crate) fn a_viewer_that_cannot_acknowledge_says_so() -> Result<(), String> {
             })
         })
         .await?;
-        let view = bare
-            .view(ASK)
-            .await?
-            .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+        let view = started("the view", bare.view(ASK).await?)?;
         until(
             &bare.sim,
             "a viewer that could not acknowledge never ended the view",
@@ -3899,10 +3799,7 @@ fn unreadable_word() -> Vec<u8> {
 /// Start one view of `bare`'s hand-built peer and check that the word it sends ends it as
 /// `Unreadable`.
 async fn ends_unreadable(bare: &Bare) -> Result<(), String> {
-    let view = bare
-        .view(ASK)
-        .await?
-        .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+    let view = started("the view", bare.view(ASK).await?)?;
     until(
         &bare.sim,
         "a word this build cannot read never ended the view",
@@ -4082,10 +3979,7 @@ fn incomplete_word() -> Vec<u8> {
 /// Start one view of `bare`'s hand-built peer and check that its half stopping in the middle of a
 /// word ends the view as `FrameIncomplete`.
 async fn ends_incomplete(bare: &Bare) -> Result<(), String> {
-    let view = bare
-        .view(ASK)
-        .await?
-        .map_err(|refusal| format!("the view was refused: {refusal}"))?;
+    let view = started("the view", bare.view(ASK).await?)?;
     until(
         &bare.sim,
         "a word that stopped half way never ended the view",

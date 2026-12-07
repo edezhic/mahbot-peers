@@ -7,12 +7,13 @@ use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use mahbot_peers::identity::access::{
-    Account, Dacl, DaclEntry, Entry, Insecurity, Object, RootRefusal, acl_refusal, dacl_refusal,
-    unix_refusal,
-};
 use mahbot_peers::identity::{FINGERPRINT_LEN, Fingerprint};
 use mahbot_peers::internals::identity::SIGNATURE_LEN;
+use mahbot_peers::internals::identity::access::{
+    Account, Dacl, DaclEntry, Entry, Insecurity, Object, acl_refusal, dacl_refusal,
+    not_a_directory, not_a_regular_file, root_refusal, symbolic_link, unix_refusal,
+    unreadable_access,
+};
 use mahbot_peers::internals::identity::{Identity, PUBLIC_KEY_LEN, PublicKey};
 use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::peer::paths;
@@ -37,21 +38,43 @@ fn refusal(reason: Insecurity) -> String {
     .to_string()
 }
 
-/// A refusal about a storage root rather than the key file: the prefix, the clause
-/// saying which fact has to change, and no command for the causes these cases use — a
-/// directory's mode is not `chmod 600`'s business, and handing an owner back is a
-/// command for the account the product runs as rather than for the process that found
-/// the root. The macOS entry that does append one, where this host can produce it, is
-/// pinned by `key_file_refuses_a_sharing_root`.
-fn root_clause(reason: Insecurity, clause: &str) -> Result<(), String> {
+/// Whether a refusal's fact is about ownership rather than about the access list: the two shapes
+/// an owner can be wrong in.
+fn is_ownership_fact(fact: &str) -> bool {
+    fact.starts_with("it belongs to `")
+        || fact == "it has no owner at all, so no account can be named as owning it"
+}
+
+/// The fault a root's rule finds, and the clause that repairs it, in the words a refusal uses.
+const NOT_PRIVATE: &str = "is not private";
+const ROOT_CHANGE: &str = "the directory or its owner is what has to change";
+
+/// A refusal about a storage root rather than the key file: the root named, the fault the cause
+/// gives it, the fact it states, and its ending — that no key was written, and then the clause
+/// saying what has to change where the rule has a finding — with no command for the causes these
+/// cases use: a directory's mode is not `chmod 600`'s business, and handing an owner back is a
+/// command for the account the product runs as rather than for the process that found the root. The
+/// macOS entry that does append one, where this host can produce it, is pinned by
+/// `key_file_refuses_a_sharing_root`.
+///
+/// `change` is the clause the cause has, and `None` is the cause that could not look: the message
+/// then ends at the statement that no key was written, so a sentence appended after it would be
+/// exactly the repair this refuses.
+fn root_clause(reason: Insecurity, fault: &str, change: Option<&str>) -> Result<(), String> {
+    let fact = reason.fact().to_owned();
     let root = KeyFileError::RootNotPrivate {
         root: Path::new("/root").to_owned(),
         reason,
     }
     .to_string();
-    if !root
-        .starts_with("the storage root /root gives a new key file an access that is not private: ")
-        || !root.contains(clause)
+    let prefix = format!("the storage root /root gives a new key file an access that {fault}: ");
+    let ending = match change {
+        Some(change) => format!("; no key was written, and {change}"),
+        None => "; no key was written".to_owned(),
+    };
+    if !root.starts_with(&prefix)
+        || !root.contains(&fact)
+        || !root.ends_with(&ending)
         || root.contains("chmod")
         || root.contains("icacls")
     {
@@ -381,10 +404,8 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
     fs::remove_file(&path).map_err(|error| error.to_string())?;
     symlink(&target, &path)?;
     match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Insecure {
-            reason: Insecurity::Symlink,
-            ..
-        }) => {}
+        Err(KeyFileError::Insecure { reason, .. })
+            if reason.fact() == "it is a symbolic link, which is never followed" => {}
         other => return Err(format!("a symbolic link was not refused as one: {other:?}")),
     }
     fs::remove_file(&path).map_err(|error| error.to_string())?;
@@ -395,10 +416,9 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
     let target = elsewhere.path().join("never-written");
     symlink(&target, &path)?;
     match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Insecure {
-            reason: Insecurity::Symlink,
-            ..
-        }) if !target.exists() => {}
+        Err(KeyFileError::Insecure { reason, .. })
+            if reason.fact() == "it is a symbolic link, which is never followed"
+                && !target.exists() => {}
         other => {
             return Err(format!(
                 "a key was written through a link, or the link was read as a key: {other:?}"
@@ -410,10 +430,11 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
     // A directory where the key belongs is not a key either.
     fs::create_dir(&path).map_err(|error| error.to_string())?;
     match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Insecure {
-            reason: Insecurity::NotRegular,
-            ..
-        }) => Ok(()),
+        Err(KeyFileError::Insecure { reason, .. })
+            if reason.fact() == "it is not a regular file" =>
+        {
+            Ok(())
+        }
         other => Err(format!("a directory was not refused as no key: {other:?}")),
     }
 }
@@ -444,15 +465,11 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
         }
     };
     match &refusal {
-        KeyFileError::Root(RootRefusal {
-            path,
-            object: Object::Directory,
-            reason:
-                Insecurity::Mode {
-                    mode: 0o775,
-                    object: Object::Directory,
-                },
-        }) if *path == root => {}
+        KeyFileError::Root(refusal)
+            if refusal.path() == root
+                && refusal.reason().fact()
+                    == "group or other permission bits let another account write in it (mode 0775)" =>
+            {}
         other => {
             return Err(format!(
                 "a root group or other accounts can write in was refused as {other:?}"
@@ -507,15 +524,11 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
         }
     };
     match &refusal {
-        KeyFileError::Root(RootRefusal {
-            path,
-            object: Object::Holder,
-            reason:
-                Insecurity::Mode {
-                    mode: 0o777,
-                    object: Object::Holder,
-                },
-        }) if *path == holder_path => {}
+        KeyFileError::Root(refusal)
+            if refusal.path() == holder_path
+                && refusal.reason().fact()
+                    == "an account other than its owner may create, remove or rename what is \
+                        inside it (mode 0777)" => {}
         other => {
             return Err(format!(
                 "a writable holder was refused as {other:?}, not as the directory that holds it"
@@ -554,20 +567,21 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
 /// the state as unproducible with the procedure that produces it.
 pub(crate) fn the_root_of_another_account_is_named_without_a_command() -> Result<(), String> {
     let (me, other) = (501, 502);
-    match unix_refusal(0o700, other, me, Object::Directory) {
-        Some(Insecurity::Owner { owner, me: found }) if owner == other && found == me => {}
+    let reason = match unix_refusal(0o700, other, me, Object::Directory) {
+        Some(reason)
+            if reason.fact().contains(&other.to_string())
+                && reason.fact().contains(&me.to_string()) =>
+        {
+            reason
+        }
         found => {
             return Err(format!(
                 "a root owned by another account was answered {found:?}"
             ));
         }
-    }
-    let message = KeyFileError::Root(RootRefusal {
-        path: Path::new("/root").to_owned(),
-        object: Object::Directory,
-        reason: Insecurity::Owner { owner: other, me },
-    })
-    .to_string();
+    };
+    let message =
+        KeyFileError::Root(root_refusal(Path::new("/root").to_owned(), false, reason)).to_string();
     if !message.starts_with("the storage root /root is not private: it belongs to account ")
         || !message.contains("not to account ")
         || message.contains("chmod")
@@ -598,11 +612,14 @@ pub(crate) fn unix_rule_is_exact() -> Result<(), String> {
         return Err("an owner-only mode was refused".to_owned());
     }
     match unix_refusal(0o644, me, me, Object::File) {
-        Some(Insecurity::Mode { mode: 0o644, .. }) => {}
+        Some(reason) if reason.fact() == "group or other permission bits are set (mode 0644)" => {}
         other => return Err(format!("mode 0644 was not refused as a mode: {other:?}")),
     }
     match unix_refusal(0o600, me + 1, me, Object::File) {
-        Some(Insecurity::Owner { owner, me: found }) if owner == me + 1 && found == me => {}
+        Some(reason)
+            if reason.fact().starts_with("it belongs to account ")
+                && reason.fact().contains(&(me + 1).to_string())
+                && reason.fact().contains(&me.to_string()) => {}
         other => return Err(format!("another owner was not refused as one: {other:?}")),
     }
     // A directory is judged by what another account could do to it: a group or other
@@ -612,17 +629,14 @@ pub(crate) fn unix_rule_is_exact() -> Result<(), String> {
         return Err("a directory another account may read was refused".to_owned());
     }
     match unix_refusal(0o775, me, me, Object::Directory) {
-        Some(Insecurity::Mode {
-            mode: 0o775,
-            object: Object::Directory,
-        }) => {}
+        Some(reason)
+            if reason.fact()
+                == "group or other permission bits let another account write in it (mode 0775)" => {
+        }
         other => return Err(format!("a writable directory was answered {other:?}")),
     }
     match unix_refusal(0o400, me, me, Object::Directory) {
-        Some(Insecurity::Mode {
-            mode: 0o400,
-            object: Object::Directory,
-        }) => {}
+        Some(reason) if reason.fact() == "its owner cannot read and search it (mode 0400)" => {}
         other => return Err(format!("an unsearchable directory was answered {other:?}")),
     }
     if unix_refusal(0o700, me, me, Object::Directory).is_some() {
@@ -639,52 +653,52 @@ pub(crate) fn unix_rule_is_exact() -> Result<(), String> {
         return Err("a sticky holder owned by another account was refused".to_owned());
     }
     match unix_refusal(0o777, me, me, Object::Holder) {
-        Some(Insecurity::Mode {
-            mode: 0o777,
-            object: Object::Holder,
-        }) => {}
+        Some(reason)
+            if reason.fact()
+                == "an account other than its owner may create, remove or rename what is \
+                    inside it (mode 0777)" => {}
         other => return Err(format!("a writable holder was answered {other:?}")),
     }
     // The messages are the ones the docs quote. The quoting follows the cause, not the
     // host: a unix mode is repaired by `chmod`, so it is a POSIX argument wherever the
     // rule is decided.
+    let mode_refusal = |mode: u32, object: Object| -> Result<Insecurity, String> {
+        unix_refusal(mode, me, me, object)
+            .ok_or_else(|| format!("mode {mode:04o} about {object:?} was accepted"))
+    };
     for (what, reason, expected) in [
         (
             "the mode refusal",
-            Insecurity::Mode {
-                mode: 0o644,
-                object: Object::File,
-            },
+            mode_refusal(0o644, Object::File)?,
             "/key is not private: group or other permission bits are set (mode 0644); \
              chmod 600 '/key'",
         ),
         (
             "the directory-mode refusal",
-            Insecurity::Mode {
-                mode: 0o775,
-                object: Object::Directory,
-            },
+            mode_refusal(0o775, Object::Directory)?,
             "/key is not private: group or other permission bits let another account write in \
              it (mode 0775); chmod 700 '/key'",
         ),
         (
             "the holder's refusal",
-            Insecurity::Mode {
-                mode: 0o777,
-                object: Object::Holder,
-            },
+            mode_refusal(0o777, Object::Holder)?,
             "/key is not private: an account other than its owner may create, remove or rename \
              what is inside it (mode 0777); chmod go-w '/key'",
         ),
         (
             "the symbolic-link refusal",
-            Insecurity::Symlink,
+            symbolic_link(),
             "/key is not private: it is a symbolic link, which is never followed",
         ),
         (
             "the non-regular-file refusal",
-            Insecurity::NotRegular,
+            not_a_regular_file(),
             "/key is not private: it is not a regular file",
+        ),
+        (
+            "the non-directory refusal",
+            not_a_directory(),
+            "/key is not private: it is not a directory",
         ),
     ] {
         let printed = refusal(reason);
@@ -695,19 +709,54 @@ pub(crate) fn unix_rule_is_exact() -> Result<(), String> {
     // The two clauses a storage root can carry on unix. The two Windows owns are
     // pinned beside the Windows rule.
     root_clause(
-        Insecurity::Owner { owner: 0, me: 0 },
-        "the account the new file belongs to is what has to change",
+        unix_refusal(0o600, 0, 1, Object::File)
+            .ok_or("a file owned by another account was accepted")?,
+        NOT_PRIVATE,
+        Some(ROOT_CHANGE),
     )?;
     root_clause(
-        Insecurity::Mode {
-            mode: 0o775,
-            object: Object::Directory,
-        },
-        "the directory is what has to change",
+        mode_refusal(0o775, Object::Directory)?,
+        NOT_PRIVATE,
+        Some(ROOT_CHANGE),
     )?;
+    // A root the platform refused to read is not called reachable: the message says what is true
+    // and the answer says no person's act changes it.
+    let unreadable = || unreadable_access(io::Error::other("the access list could not be read"));
+    let unjudged = root_refusal(Path::new("/root").to_owned(), false, unreadable());
+    let printed = unjudged.to_string();
+    if !printed.starts_with("the storage root /root could not be judged: ")
+        || !printed.contains("its access could not be read")
+        || printed.contains("chmod")
+        || printed.contains("icacls")
+        || unjudged.person_can_help()
+    {
+        return Err(format!(
+            "a root whose access could not be read reads `{printed}`"
+        ));
+    }
+    // The same cause in the message a create gives: the whole sentence is the cause's, so a rule
+    // that could not look is not described as a privacy fault and is given no repair to make.
+    root_clause(unreadable(), "could not be judged", None)?;
+    // And in the key file's own message, which reads the cause's fault rather than assuming one.
+    let insecure = refusal(unreadable());
+    if !insecure.starts_with("/key could not be judged: ")
+        || !insecure.contains("its access could not be read")
+        || insecure.contains("chmod")
+        || insecure.contains("icacls")
+    {
+        return Err(format!(
+            "a key file whose access could not be read reads `{insecure}`"
+        ));
+    }
     // A mode that reaches past the owner is the more useful refusal of the two.
     match unix_refusal(0o640, me + 1, me, Object::File) {
-        Some(Insecurity::Mode { .. }) => Ok(()),
+        Some(reason)
+            if reason
+                .fact()
+                .starts_with("group or other permission bits are set (mode 0640)") =>
+        {
+            Ok(())
+        }
         other => Err(format!(
             "a file that is both foreign and group-readable was reported as {other:?}"
         )),
@@ -724,11 +773,6 @@ pub(crate) fn unix_account_names_are_exact() -> Result<(), String> {
     for (owner, me, expected) in [
         (
             0,
-            0,
-            "it belongs to account `root` (0), not to account `root` (0)",
-        ),
-        (
-            0,
             4_000_000_000,
             "it belongs to account `root` (0), not to account `4000000000`",
         ),
@@ -738,7 +782,9 @@ pub(crate) fn unix_account_names_are_exact() -> Result<(), String> {
             "it belongs to account `4000000000`, not to account `root` (0)",
         ),
     ] {
-        let printed = Insecurity::Owner { owner, me }.to_string();
+        let printed = unix_refusal(0o600, owner, me, Object::File)
+            .ok_or_else(|| format!("a file owned by account {owner} was accepted"))?
+            .to_string();
         if printed != expected {
             return Err(format!(
                 "the ownership refusal reads `{printed}`, not `{expected}`"
@@ -906,7 +952,7 @@ pub(crate) fn windows_dacl_rule_is_exact() -> Result<(), String> {
         let Some(reason) = dacl_refusal(&dacl) else {
             return Err(format!("{what} was accepted"));
         };
-        if !matches!(reason, Insecurity::AccessList { .. }) {
+        if is_ownership_fact(reason.fact()) {
             return Err(format!(
                 "{what} was not refused as an access-list problem: {reason:?}"
             ));
@@ -954,10 +1000,7 @@ pub(crate) fn windows_dacl_rule_is_exact() -> Result<(), String> {
         let Some(reason) = dacl_refusal(&owned(owner)) else {
             return Err(format!("{what} was accepted"));
         };
-        if !matches!(
-            reason,
-            Insecurity::ForeignOwner { .. } | Insecurity::Unowned
-        ) {
+        if !is_ownership_fact(reason.fact()) {
             return Err(format!(
                 "{what} was not refused as an ownership problem: {reason:?}"
             ));
@@ -970,14 +1013,15 @@ pub(crate) fn windows_dacl_rule_is_exact() -> Result<(), String> {
     // The two ownership clauses a storage root can carry: the account a new file
     // belongs to, and no owner at all.
     root_clause(
-        Insecurity::ForeignOwner {
-            owner: "Administrators".to_owned(),
-        },
-        "the account the new file belongs to is what has to change",
+        dacl_refusal(&owned(Some(Account::Administrators)))
+            .ok_or("a file owned by an administrator was accepted")?,
+        NOT_PRIVATE,
+        Some(ROOT_CHANGE),
     )?;
     root_clause(
-        Insecurity::Unowned,
-        "the ownership of the new file is what has to change",
+        dacl_refusal(&owned(None)).ok_or("a file nobody owns was accepted")?,
+        NOT_PRIVATE,
+        Some(ROOT_CHANGE),
     )?;
     Ok(())
 }
@@ -1166,10 +1210,10 @@ pub(crate) fn key_file_refuses_an_extended_entry() -> Result<(), String> {
         },
     )?;
     match keyfile::load_or_create(root.path()) {
-        Err(KeyFileError::Insecure {
-            reason: Insecurity::AccessList { .. },
-            ..
-        }) => {}
+        Err(KeyFileError::Insecure { reason, .. })
+            if reason
+                .fact()
+                .starts_with("extended access entries allow an account other than the owner") => {}
         other => {
             return Err(format!(
                 "a 0600 key file with an extended allow entry was not refused: {other:?}"
@@ -1210,8 +1254,11 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
     match &refusal {
         KeyFileError::RootNotPrivate {
             root: named,
-            reason: Insecurity::AccessList { .. },
-        } if *named == root => {}
+            reason,
+        } if *named == root
+            && reason
+                .fact()
+                .starts_with("extended access entries allow an account other than the owner") => {}
         other => {
             return Err(format!(
                 "a root that hands its list was refused as {other:?}"
@@ -1287,14 +1334,11 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
         }
     };
     match &refusal {
-        KeyFileError::Root(RootRefusal {
-            path,
-            object: Object::Directory,
-            reason: Insecurity::AccessList { detail, .. },
-        }) if *path == root
-            && detail
-                == "extended access entries let an account other than the owner write in the \
-                    directory" => {}
+        KeyFileError::Root(refusal)
+            if refusal.path() == root
+                && refusal.reason().fact()
+                    == "extended access entries let an account other than the owner write in the \
+                        directory" => {}
         other => {
             return Err(format!(
                 "the root's write entry was refused as {other:?}, not as the directory's own fact"
@@ -1406,10 +1450,7 @@ pub(crate) fn no_key_rotation_is_proven() -> Result<(), String> {
         .ok_or_else(|| "identity.key_is_never_replaced is not in the table".to_owned())?;
     let naming = table::find("identity.key_file_name_is_one_place")
         .ok_or_else(|| "identity.key_file_name_is_one_place is not in the table".to_owned())?;
-    let at = |path: &str, text: &str| table::Source {
-        path: path.to_owned(),
-        text: text.to_owned(),
-    };
+    let at = |path: &str, text: &str| table::Source::new(path, text);
     for form in [
         "std::fs::remove_dir_all(&root)?",
         "std::fs::copy(&a, &b)?",

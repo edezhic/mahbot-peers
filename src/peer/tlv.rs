@@ -104,6 +104,7 @@ impl<'a> Iterator for Fields<'a> {
 /// A file's own refusal adds the faults only a file can have, so a fault a frame cannot
 /// produce is not expressible where a frame's reason is expected.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FramingFault {
     /// The bytes do not open with the magic they should.
     Magic,
@@ -113,6 +114,17 @@ pub enum FramingFault {
     Version { found: u8 },
     /// A known field has the wrong shape or length.
     Field { tag: u8, detail: String },
+}
+
+impl FramingFault {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// These are bytes this build does not read — another machine's frame, or a file written to a
+    /// shape it does not know — and no person's act changes them.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
 }
 
 impl fmt::Display for FramingFault {

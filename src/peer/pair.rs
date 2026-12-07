@@ -66,6 +66,7 @@ use crate::identity::{Fingerprint, Identity, PublicKey};
 use crate::peer::address;
 use crate::peer::presence::{Flights, Presence};
 use crate::peer::record::{RecordError, Timestamp};
+use crate::peer::refusal::Refusal;
 use crate::peer::rights::RightsError;
 
 /// How many symbols two people compare.
@@ -167,6 +168,7 @@ impl fmt::Debug for Comparison {
 
 /// Which side of one ceremony a machine plays.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Role {
     /// This machine supplied the peer's fingerprint and sent the first flight.
     Initiator,
@@ -382,6 +384,7 @@ pub struct Turn {
 
 /// How a ceremony ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Outcome {
     /// Both people confirmed: write the pair. `address` is the peer's own address from its
     /// flight — a hint the caller may dial. `role` is the side this machine played, which tells
@@ -802,6 +805,7 @@ impl Ceremony {
 
 /// How a machine enters a ceremony.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Opening {
     /// This machine starts, supplying the peer's fingerprint as a person did.
     Initiate(Fingerprint),
@@ -973,11 +977,11 @@ async fn send(presence: &Presence, peer: Fingerprint, bytes: &[u8]) -> Result<()
     presence
         .introduce(peer, bytes)
         .await
-        .map_err(PairError::Beacon)
+        .map_err(|error| PairError::Beacon(error.into()))
 }
 
 /// What the driver and the turn applier share: the machine's presence, the flights it is waiting
-/// on, the record, the caller's moment and the instant the attempt stops being one.
+/// on, the record, the machine's clock and the instant the attempt stops being one.
 struct Flight<'a, N> {
     presence: &'a Presence,
     store: &'a crate::peer::record::RecordStore,
@@ -1146,8 +1150,8 @@ async fn finish<N: Fn() -> Timestamp>(
 ///
 /// The ceremony's last write and the machine runner's bind are the same shape: a write that
 /// another process holds for an instant is retried, and a refusal that outlasts the attempts is
-/// the layer's own answer. `deferrable` is the layer's rule — [`crate::peer::record::RecordError::deferrable`]
-/// or [`crate::peer::rights::RightsError::deferrable`] — so the two callers share one policy.
+/// the layer's own answer. `deferrable` is the layer's rule — [`crate::peer::RecordError::deferrable`]
+/// or [`crate::peer::RightsError::deferrable`] — so the two callers share one policy.
 pub(crate) async fn retry_record<T, E>(
     runtime: &dyn quinn::Runtime,
     mut write: impl FnMut() -> Result<T, E>,
@@ -1211,6 +1215,7 @@ fn digest_of(parts: &[&[u8]]) -> [u8; COMMITMENT_LEN] {
 
 /// Why a ceremony could not run or did not finish.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum PairError {
     /// The peer's fingerprint is this machine's own: a copy of the storage root,
     /// which no ceremony can make into a second machine.
@@ -1256,8 +1261,8 @@ pub enum PairError {
     /// The system's randomness source is unavailable, so no fresh value could be
     /// made and no ceremony could start.
     Entropy,
-    /// The beacon refused, was unreachable, or the payload was too large.
-    Beacon(BeaconError),
+    /// The beacon refused, was unreachable, or the payload was too large, in the one vocabulary.
+    Beacon(Refusal),
     /// This machine has no beacon, so a ceremony cannot carry a flight.
     NoBeacon,
     /// The record could not be written.
@@ -1324,6 +1329,30 @@ impl std::error::Error for PairError {
 
 impl From<BeaconError> for PairError {
     fn from(error: BeaconError) -> Self {
-        Self::Beacon(error)
+        Self::Beacon(error.into())
+    }
+}
+
+impl PairError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Beacon(refusal) => refusal.person_can_help(),
+            Self::Record(error) => error.person_can_help(),
+            Self::Rights(error) => error.person_can_help(),
+            Self::NotPaired | Self::Closed { .. } => true,
+            Self::OwnIdentity
+            | Self::Malformed(..)
+            | Self::CommitmentMismatch
+            | Self::BindingMismatch
+            | Self::OutOfOrder
+            | Self::FlightTimeout { .. }
+            | Self::AttemptExpired { .. }
+            | Self::WrongAddressee { .. }
+            | Self::WrongSender { .. }
+            | Self::Entropy
+            | Self::NoBeacon => false,
+        }
     }
 }

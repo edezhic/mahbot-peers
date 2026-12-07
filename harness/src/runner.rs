@@ -11,11 +11,11 @@ use std::future::Future as _;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mahbot_peers::Transport;
+use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
     BeaconConfig, Binding, Capture, Catalogue, Deliveries, Executor, Floor, Frames, Limits,
-    Machine as Seam, MachineConfig, MachineState, Moment, Peer, PeerState, Refusal, Sink, Source,
-    Watcher,
+    Machine as Seam, MachineConfig, MachineState, Moment, Peer, PeerState, Refusal, Runtime, Sink,
+    Source, Watcher,
 };
 use quinn::AsyncUdpSocket;
 
@@ -42,8 +42,8 @@ impl Runner {
         sim: &Sim,
         beacon: Option<&TestBeacon>,
         machine: &Machine,
-        floor: Arc<dyn Floor + Send + Sync>,
-        executor: Arc<dyn Executor + Send + Sync>,
+        floor: Arc<dyn Floor>,
+        executor: Arc<dyn Executor>,
         binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
         Self::start_with(
@@ -69,13 +69,39 @@ impl Runner {
         beacon: Option<&TestBeacon>,
         machine: &Machine,
         supplies: Supplies,
-        executor: Arc<dyn Executor + Send + Sync>,
+        executor: Arc<dyn Executor>,
         binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
-        let transport = Transport {
-            idle_timeout: machine.transport.idle_timeout,
-            keep_alive: machine.transport.keep_alive,
-        };
+        Self::start_with_executor(sim, beacon, machine, supplies, Some(executor), binding)
+    }
+
+    /// The same, with no action executor: a machine that carries out no work, so "work on me" is
+    /// refused at grant and at use.
+    ///
+    /// # Errors
+    ///
+    /// The seam's refusal, as text.
+    pub fn start_without_executor(
+        sim: &Sim,
+        beacon: Option<&TestBeacon>,
+        machine: &Machine,
+        supplies: Supplies,
+        binding: Option<Binding>,
+    ) -> Result<Arc<Self>, String> {
+        Self::start_with_executor(sim, beacon, machine, supplies, None, binding)
+    }
+
+    fn start_with_executor(
+        sim: &Sim,
+        beacon: Option<&TestBeacon>,
+        machine: &Machine,
+        supplies: Supplies,
+        executor: Option<Arc<dyn Executor>>,
+        binding: Option<Binding>,
+    ) -> Result<Arc<Self>, String> {
+        let transport = Transport::default()
+            .with_idle_timeout(machine.transport.idle_timeout())
+            .with_keep_alive(machine.transport.keep_alive());
         let (config, moment) = Self::config(
             sim,
             beacon,
@@ -86,6 +112,7 @@ impl Runner {
             binding,
             Limits::default(),
             transport,
+            sim.clock().runtime(),
         );
         let machine = Seam::open(config).map_err(|error| error.to_string())?;
         Ok(Arc::new(Self {
@@ -113,10 +140,11 @@ impl Runner {
         machine: &Machine,
         root: std::path::PathBuf,
         supplies: Supplies,
-        executor: Arc<dyn Executor + Send + Sync>,
+        executor: Option<Arc<dyn Executor>>,
         binding: Option<Binding>,
         limits: Limits,
         transport: Transport,
+        runtime: Arc<dyn Runtime>,
     ) -> (MachineConfig, Arc<SimMoment>) {
         let Supplies {
             floor,
@@ -129,29 +157,44 @@ impl Runner {
             tools,
         } = supplies;
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
-        let config = MachineConfig {
+        let mut config = MachineConfig::new(
             root,
-            socket: Arc::clone(&machine.socket) as Arc<dyn AsyncUdpSocket>,
-            runtime: sim.clock().runtime(),
-            beacon: beacon.map(|beacon| BeaconConfig {
-                address: beacon.address(),
-                pinned: beacon.key(),
-            }),
-            moment: Arc::clone(&moment) as Arc<dyn Moment + Send + Sync>,
-            deliveries,
-            executor,
-            source,
-            sink,
-            capture,
-            frames,
-            watcher,
+            Arc::clone(&machine.socket) as Arc<dyn AsyncUdpSocket>,
+            runtime,
+            Arc::clone(&moment) as Arc<dyn Moment>,
             floor,
-            declared: vec![machine.addr()],
-            limits,
-            binding,
-            transport,
-            tools,
-        };
+        )
+        .tools(tools)
+        .declared(vec![machine.addr()])
+        .limits(limits)
+        .transport(transport);
+        if let Some(executor) = executor {
+            config = config.executor(executor);
+        }
+        if let Some(beacon) = beacon {
+            config = config.beacon(BeaconConfig::new(beacon.address(), beacon.key()));
+        }
+        if let Some(deliveries) = deliveries {
+            config = config.deliveries(deliveries);
+        }
+        if let Some(source) = source {
+            config = config.source(source);
+        }
+        if let Some(sink) = sink {
+            config = config.sink(sink);
+        }
+        if let Some(capture) = capture {
+            config = config.capture(capture);
+        }
+        if let Some(frames) = frames {
+            config = config.frames(frames);
+        }
+        if let Some(watcher) = watcher {
+            config = config.watcher(watcher);
+        }
+        if let Some(binding) = binding {
+            config = config.binding(binding);
+        }
         (config, moment)
     }
 
@@ -286,13 +329,13 @@ impl Drop for Runner {
 /// costs a peer. The executor and the binding are not here: they are machine facts the rig fills in
 /// when it builds a runner, so a `Supplies` can never name a machine that runs nothing.
 pub struct Supplies {
-    pub floor: Arc<dyn Floor + Send + Sync>,
-    pub deliveries: Option<Arc<dyn Deliveries + Send + Sync>>,
-    pub source: Option<Arc<dyn Source + Send + Sync>>,
-    pub sink: Option<Arc<dyn Sink + Send + Sync>>,
-    pub capture: Option<Arc<dyn Capture + Send + Sync>>,
-    pub frames: Option<Arc<dyn Frames + Send + Sync>>,
-    pub watcher: Option<Arc<dyn Watcher + Send + Sync>>,
+    pub floor: Arc<dyn Floor>,
+    pub deliveries: Option<Arc<dyn Deliveries>>,
+    pub source: Option<Arc<dyn Source>>,
+    pub sink: Option<Arc<dyn Sink>>,
+    pub capture: Option<Arc<dyn Capture>>,
+    pub frames: Option<Arc<dyn Frames>>,
+    pub watcher: Option<Arc<dyn Watcher>>,
     pub tools: Catalogue,
 }
 

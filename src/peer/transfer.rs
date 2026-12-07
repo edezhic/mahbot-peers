@@ -15,9 +15,9 @@
 //! A transfer whose connection goes away is [`TransferState::Waiting`], not failed: it resumes when
 //! the pair reconnects, and the product is not asked to start it again. On resume the receiver
 //! states how much it already holds, and the sender continues from there. A transfer with a live
-//! connection that stops moving bytes is abandoned after [`TRANSFER_STALL`], on either side — the
-//! receiver records the same cause rather than showing it as a wait — and [`TRANSFER_STALL`]
-//! states what each kind of answered round spends. One that waits longer than [`TRANSFER_WAIT`]
+//! connection that stops moving bytes is abandoned after `TRANSFER_STALL`, on either side — the
+//! receiver records the same cause rather than showing it as a wait — and `TRANSFER_STALL`
+//! states what each kind of answered round spends. One that waits longer than `TRANSFER_WAIT`
 //! for the pair ends as [`TransferFailure::NoPair`], and the receiving side reports the same for a
 //! transfer whose sender never came back, so a dead transfer is never shown as a quiet one. A
 //! transfer that is already complete on the receiver is answered complete instead of being sent
@@ -45,7 +45,7 @@
 //! make is a failed transfer, so the far side is told `store failed` and never `complete`. An
 //! offer answered at the offer — malformed, a conflict, already complete, too large, refused —
 //! wrote nothing, so its sink is told nothing. The machine's own cadence ends a transfer that has
-//! waited out [`TRANSFER_WAIT`], so a product that never looks still has its sink told and its
+//! waited out `TRANSFER_WAIT`, so a product that never looks still has its sink told and its
 //! name released.
 //!
 //! # The size bound
@@ -62,12 +62,12 @@
 //! `.` or `..`, on top of the rule that it is a name a person can be shown — so a product cannot
 //! offer a file whose name breaks the rule, whatever sink it uses, and a product's own [`Sink`]
 //! is never handed one. Both ends are checked by that one rule: a [`TransferName`] is the only
-//! thing an [`Offering`] carries, and an offer that arrives with a name the rule refuses is a
+//! thing an `Offering` carries, and an offer that arrives with a name the rule refuses is a
 //! frame this build cannot read, answered [`TransferFailure::Malformed`] before the name is used.
 //!
 //! # The shipped sink
 //!
-//! [`Directory`] writes received files into one directory the product names, under a name proved
+//! [`crate::peer::Directory`] writes received files into one directory the product names, under a name proved
 //! to be one path component and never over an existing file. A reconnect always continues from
 //! where the transfer stopped, because the sink still holds the bytes; a *restart* continues only
 //! when the sink was built with [`Unfinished::Keep`], and with [`Unfinished::Remove`] — the
@@ -111,7 +111,7 @@
 //! not an attempt that timed out, not a re-send from the receiver's own offset — and nothing
 //! takes progress back, because that offset only grows. Which is what lets a slow sink take as
 //! long as it takes while a transfer that has genuinely stopped is still abandoned after
-//! [`TRANSFER_STALL`], and a peer that repeats one offset for ever is abandoned on the same
+//! `TRANSFER_STALL`, and a peer that repeats one offset for ever is abandoned on the same
 //! bound instead of parking the transfer.
 //!
 //! The progress word exists because the transport returns flow-control credit in large steps: a
@@ -130,10 +130,10 @@
 //! peer-driven acts, so a person is never blocked by a peer — and if the log cannot take the
 //! entry the transfer is not run and the sender is told `not recorded`. A name that turns out
 //! complete or in conflict was not a transfer and leaves no entry. How often a peer may start
-//! a transfer is bounded per peer by [`MAX_TRANSFER_STARTS`] per [`TRANSFER_START_WINDOW`],
+//! a transfer is bounded per peer by `MAX_TRANSFER_STARTS` per `TRANSFER_START_WINDOW`,
 //! checked before the rights decision so a peer cannot force a record reread or fill the log
 //! at will; a transfer resuming after a reconnect is the same transfer and does not count
-//! again — it is bounded by its own rate, [`MAX_TRANSFER_RESUMES`] per the same window, because a
+//! again — it is bounded by its own rate, `MAX_TRANSFER_RESUMES` per the same window, because a
 //! resume is what makes this machine reread the record, re-check the binding and walk the sink's
 //! unfinished place.
 //!
@@ -143,15 +143,15 @@
 //! its digest and how far it has got in memory while it runs, and nothing of that after a restart.
 //! What it does keep is the authorisation, an audit entry like every other allowed act, naming the
 //! same name, length and digest. A file on disk is the sink's: the crate's transfer logic reads and
-//! writes no file of a transfer's itself, and only the sink it ships, [`Directory`], writes one —
+//! writes no file of a transfer's itself, and only the sink it ships, [`crate::peer::Directory`], writes one —
 //! in the directory the product named.
 
 mod sink;
 mod wire;
 
-pub use sink::{
-    Directory, MAX_PUBLISHED_NAMES, MAX_UNFINISHED_BYTES, SinkError, UNFINISHED_DIR, Unfinished,
-};
+pub use sink::{Directory, MAX_UNFINISHED_BYTES, SinkError, Unfinished};
+#[cfg_attr(not(feature = "internals"), allow(unused_imports))]
+pub use sink::{MAX_PUBLISHED_NAMES, UNFINISHED_DIR};
 pub(crate) use wire::OFFER_MAGIC;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -176,16 +176,6 @@ use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Admission, Floor, Rights, RightsError, Step, Supplies};
 use crate::peer::stream;
 use crate::peer::window::Windows;
-
-/// The most bytes a transfer's name may have: the same bound a [`Label`] has.
-///
-/// The name is the product's and travels as given: the crate reads no meaning into it, and only
-/// [`Directory`] turns it into a path — never a path in the crate's own hands, since
-/// [`TransferName::new`] refuses the characters a path is built from. It is bounded so a peer
-/// cannot grow this machine's memory with one field, and because the name rides in the audit entry
-/// and in an offer frame that a machine with no transfer layer must be able to read whole as a
-/// message body — the offer is far below the message layer's [`crate::peer::MAX_BODY_BYTES`].
-pub const MAX_TRANSFER_NAME_BYTES: usize = crate::peer::access::MAX_LABEL_BYTES;
 
 /// The most bytes one transfer may carry, inclusive: one gibibyte.
 ///
@@ -222,10 +212,10 @@ pub const TRANSFER_STALL: Duration = Duration::from_secs(60);
 /// The margin the sending machine's bound keeps past the receiving machine's worst honest
 /// silence: its bound, its one look at the stream and an answer written within it.
 ///
-/// A receiving machine whose sink has answered "not now" for [`TRANSFER_STALL`] looks at the
+/// A receiving machine whose sink has answered "not now" for `TRANSFER_STALL` looks at the
 /// stream once more and then writes its answer — a store failure — and that answer has to reach
 /// a sender parked on that side: on a write the receiver has not read, or on the read that waits
-/// for the verdict after every byte. [`TRANSFER_STALL`] plus this carries the bound, the look and
+/// for the verdict after every byte. `TRANSFER_STALL` plus this carries the bound, the look and
 /// an answer written within it, so a receiver that spends its whole bound is heard as its own
 /// answer rather than timed out as `no progress`: two causes for one event. A peer that blocks the
 /// answer's own write outright — past that write's own budget, `TRANSFER_ANSWER_BUDGET` — is
@@ -233,7 +223,7 @@ pub const TRANSFER_STALL: Duration = Duration::from_secs(60);
 pub const TRANSFER_GRACE: Duration = Duration::from_secs(5);
 
 /// The sending machine's own bound: the receiving machine's worst honest silence plus
-/// [`TRANSFER_GRACE`], measured from the last time that side's stated offset grew.
+/// `TRANSFER_GRACE`, measured from the last time that side's stated offset grew.
 ///
 /// The one spelling of the number the verdict and the write loop both read, so a change to one
 /// cannot leave the other behind.
@@ -260,7 +250,7 @@ pub(crate) const TRANSFER_POLL: Duration = Duration::from_secs(1);
 /// A stated choice: an offer the receiving machine does not answer — nothing has named the pair
 /// yet, a connection that went away before the answer — must not be retried once a second for the
 /// whole wait bound, because each attempt costs a start of the receiving machine's
-/// [`MAX_TRANSFER_STARTS`] window before the decision is even asked. The wait starts at
+/// `MAX_TRANSFER_STARTS` window before the decision is even asked. The wait starts at
 /// [`TRANSFER_POLL`], doubles after each offer the pair left unanswered, and is capped here; an
 /// offer the pair answered without pacing the transfer puts it back to [`TRANSFER_POLL`], so a
 /// transfer that is moving is never slowed by it.
@@ -274,7 +264,7 @@ pub(crate) const TRANSFER_RETRY_CAP: Duration = Duration::from_secs(8);
 /// waits longer than a start window, which is the point at which the receiving machine's own
 /// window has room again, and no throttle waits for nothing at all — the floor is
 /// [`MIN_THROTTLE_WAIT`], and a start limit that names no delay at all is that floor rather than
-/// a spin. The streak of them is bounded too, at [`TRANSFER_WAIT`] rather than here: a peer that
+/// a spin. The streak of them is bounded too, at `TRANSFER_WAIT` rather than here: a peer that
 /// keeps throttling that long ends the transfer rather than parking it — with the limit it kept
 /// meeting if the pair was answering, and as [`TransferFailure::NoPair`] if this machine's own
 /// unanswered offers were what filled the window — so neither the transfer nor one of this
@@ -290,7 +280,7 @@ pub const TRANSFER_THROTTLE_CAP: Duration = TRANSFER_START_WINDOW;
 /// refusal; one that does not finish inside it is a lost attempt, and the sender asks again.
 ///
 /// The verdict that follows the bytes is read on a different bound: the receiver's own stall
-/// bound plus [`TRANSFER_GRACE`], from the last time its stated offset *grew* — so a sink that is
+/// bound plus `TRANSFER_GRACE`, from the last time its stated offset *grew* — so a sink that is
 /// still writing the tail is never timed out, and one that repeats an offset it has already
 /// stated is.
 pub(crate) const TRANSFER_ANSWER_BUDGET: Duration = Duration::from_secs(30);
@@ -306,24 +296,24 @@ pub(crate) const TRANSFER_ANSWER_BUDGET: Duration = Duration::from_secs(30);
 /// `crate::net::MAX_STREAM_BYTES` twice over a real bound on the connection's credit.
 pub const MAX_RUNNING_TRANSFERS: usize = 2;
 
-/// How many transfers one peer may start per [`TRANSFER_START_WINDOW`].
+/// How many transfers one peer may start per `TRANSFER_START_WINDOW`.
 pub const MAX_TRANSFER_STARTS: u32 = 6;
 
 /// How many offers in a row this machine may write and get nothing back before a throttle it
 /// then meets is read as the window it filled itself.
 ///
 /// A pair nothing has named answers every offer with nothing, and every one of
-/// those offers spends a start of the receiving machine's [`MAX_TRANSFER_STARTS`] window — so a
+/// those offers spends a start of the receiving machine's `MAX_TRANSFER_STARTS` window — so a
 /// window this machine filled by itself is exactly that many offers. A throttle met after one is
 /// the pair's own limit; a throttle met after a whole window of silence is this machine's own
 /// offers coming back as a limit, and ends as [`TransferFailure::NoPair`] instead. It is the same
-/// number as [`MAX_TRANSFER_STARTS`] because it is the same window, read from the other end.
+/// number as `MAX_TRANSFER_STARTS` because it is the same window, read from the other end.
 pub(crate) const SILENT_OFFERS: u32 = MAX_TRANSFER_STARTS;
 
-/// The window [`MAX_TRANSFER_STARTS`] is counted over.
+/// The window `MAX_TRANSFER_STARTS` is counted over.
 pub const TRANSFER_START_WINDOW: Duration = Duration::from_secs(60);
 
-/// How many resumes one peer may make per [`TRANSFER_START_WINDOW`].
+/// How many resumes one peer may make per `TRANSFER_START_WINDOW`.
 ///
 /// A resume is the same transfer and does not spend a start, so without a rate of its own a peer
 /// could loop resumes — a reconnect, then an offer under a name this machine already runs — and
@@ -395,9 +385,9 @@ impl fmt::Debug for Digest {
 /// otherwise the crate compares two names for equality.
 ///
 /// Both ends of a transfer are checked by that one rule. A sending product cannot build a name
-/// that breaks it, because a [`TransferName`] is the only thing an [`Offering`] carries, and an
+/// that breaks it, because a [`TransferName`] is the only thing an `Offering` carries, and an
 /// offer that arrives carrying one is a frame this build cannot read — the receiving machine
-/// answers [`TransferFailure::Malformed`] before the name is used. The shipped [`Directory`] adds
+/// answers [`TransferFailure::Malformed`] before the name is used. The shipped [`crate::peer::Directory`] adds
 /// the rules a filesystem has on top of this one, before a name becomes a path.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct TransferName(Label);
@@ -436,6 +426,7 @@ impl TransferName {
 
 /// Why a transfer's name was refused.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransferNameError {
     /// The name is not one a person can be shown: see [`LabelError`].
     Label(LabelError),
@@ -446,11 +437,14 @@ pub enum TransferNameError {
 
 impl fmt::Display for TransferNameError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // One sentence for both, because the two are one fact: the host passed a name this
+        // machine cannot use. The rule the name broke follows the colon.
+        f.write_str("a transfer's name cannot be used")?;
         match self {
-            Self::Label(error) => error.fmt(f),
+            Self::Label(error) => write!(f, ": {error}"),
             Self::NotOneComponent => f.write_str(
-                "a transfer's name is one path component: no separator, no drive designator, \
-                 and not `.` or `..`",
+                ": it is not one path component — it holds a separator or a drive designator, or \
+                 it is `.` or `..`",
             ),
         }
     }
@@ -490,6 +484,7 @@ impl fmt::Display for TransferName {
 
 /// What one read from a [`Source`] produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Read {
     /// This many bytes were written into the caller's buffer, at least one.
     Bytes(usize),
@@ -504,7 +499,7 @@ pub enum Read {
 
 /// Where a transfer's bytes come from.
 ///
-/// The crate reads one [`TRANSFER_CHUNK`] at a time and never asks for more than the caller's
+/// The crate reads one `TRANSFER_CHUNK` at a time and never asks for more than the caller's
 /// buffer holds. A read may answer [`Read::NotNow`] instead of blocking, because a source that
 /// blocks the runtime would stall the pair's other services as well.
 pub trait Source: Send + Sync {
@@ -584,6 +579,7 @@ impl Held {
 
 /// What one write to a [`Sink`] produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Stored {
     /// Every byte was taken, at the offset it was given.
     Accepted,
@@ -601,6 +597,7 @@ pub enum Stored {
 /// The three things a sink must be able to tell apart, and nothing about the cause: a stop, a
 /// failure and a pair that went away are all [`Self::Unfinished`] to it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransferOutcome {
     /// Every byte arrived and the digest matched. Publish it.
     Matched,
@@ -613,6 +610,7 @@ pub enum TransferOutcome {
 
 /// What a [`Sink`] did about a [`TransferOutcome`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Settled {
     /// The sink did what the outcome required: the file is in place, or the bytes are discarded
     /// or kept as the sink's policy chose.
@@ -638,7 +636,7 @@ pub enum Settled {
 /// or any other control character, and the names `.` and `..`, so a sink that stores files by name
 /// is handed one path component and nothing else — a product can no longer offer a file whose name
 /// holds one, and a peer cannot send one. A sink that stores by name still treats the name as
-/// untrusted input for the reasons a filesystem adds, which is what [`Directory`] does: device
+/// untrusted input for the reasons a filesystem adds, which is what [`crate::peer::Directory`] does: device
 /// names, a trailing dot or space, and the unfinished place's own name are refused there.
 ///
 /// [`Self::held`] and [`Self::assembled`] are asked while the sending machine is waiting on its
@@ -685,7 +683,7 @@ pub trait Sink: Send + Sync {
     /// A sink that keeps a file across a restart answers this for a name it already holds every
     /// byte of, and the crate answers such an offer already complete without asking the sink to
     /// end anything — so a sink that publishes must put the file in place here when the digest it
-    /// answers matches the one it was assembling toward. [`Directory`] does.
+    /// answers matches the one it was assembling toward. [`crate::peer::Directory`] does.
     fn assembled(&self, peer: &Fingerprint, name: &TransferName) -> Option<Digest>;
 
     /// Tell this sink how the transfer it wrote into ended, exactly once.
@@ -745,6 +743,7 @@ impl fmt::Debug for Offering {
 
 /// Where one of this machine's transfers stands.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransferState {
     /// Waiting to go on: the pair's connection, or this machine's own record, is not usable
     /// yet. It resumes by itself, and nothing was lost.
@@ -774,6 +773,11 @@ pub enum TransferState {
         /// How long this machine waits before asking again.
         retry_after: Duration,
     },
+    /// A transfer under that name is already running on the receiving machine — a second
+    /// transfer this machine started under one name, or a first offer meeting a name another of
+    /// this machine's transfers already holds there. Nothing is wrong, and this offer has nothing
+    /// to do: how far that transfer has got is the other side's offset and is not carried here.
+    AlreadyRunning,
     /// A product stopped it: this machine's own on the sending side, the peer's on the
     /// receiving one, where the sending side's reset of the stream is the word.
     Stopped,
@@ -785,7 +789,7 @@ impl TransferState {
     pub const fn is_over(&self) -> bool {
         matches!(
             self,
-            Self::Finished { .. } | Self::Failed { .. } | Self::Stopped
+            Self::Finished { .. } | Self::Failed { .. } | Self::AlreadyRunning | Self::Stopped
         )
     }
 
@@ -803,12 +807,13 @@ impl TransferState {
 
 /// Which limit was reached.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransferLimit {
     /// This machine already has [`MAX_RUNNING_TRANSFERS`] transfers with the peer.
     Transfers,
-    /// The peer started too many transfers in one [`TRANSFER_START_WINDOW`].
+    /// The peer started too many transfers in one `TRANSFER_START_WINDOW`.
     Starts,
-    /// The peer resumed one transfer too many times in one [`TRANSFER_START_WINDOW`]: a resume is
+    /// The peer resumed one transfer too many times in one `TRANSFER_START_WINDOW`: a resume is
     /// the same transfer and does not spend a start, so it has a rate of its own.
     Resumes,
     /// The receiving machine's unfinished place cannot take the file: it holds what
@@ -845,6 +850,7 @@ impl fmt::Display for TransferLimit {
 /// link, a link failure is never reported as a refusal, and an offer the receiver could not
 /// understand is never reported as a peer that does not know transfers.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum TransferFailure {
     /// The peer answered with something this build cannot read, or nothing at all: a peer
     /// that does not know transfers, or a frame this build cannot parse.
@@ -872,14 +878,6 @@ pub enum TransferFailure {
         /// because nothing acts on one.
         retry_after: Option<Duration>,
     },
-    /// A transfer under that name is already running on the receiving machine — a second
-    /// transfer this machine started under one name, or a first offer meeting a name another of
-    /// this machine's transfers already holds there. The answer names the class only: how far
-    /// that transfer has got is the other side's offset and is not carried here. A retry of the
-    /// machine's own transfer, which the receiving side is still holding, waits for it to let go
-    /// instead, and the offset that side states is what keeps a slow sink from looking like a
-    /// stopped one; the stall bound ends that wait if the offset stops growing.
-    AlreadyRunning,
     /// The receiving machine holds that name with different content.
     Conflict,
     /// The file is larger than [`MAX_TRANSFER_BYTES`], so the receiving machine refused the offer
@@ -891,8 +889,8 @@ pub enum TransferFailure {
     StoreFailed,
     /// The receiving machine's person stopped it.
     StoppedByReceiver,
-    /// The connection is live and the transfer made no progress for [`TRANSFER_STALL`], or
-    /// this machine could not read its own record for [`TRANSFER_WAIT`]: the transfer was
+    /// The connection is live and the transfer made no progress for `TRANSFER_STALL`, or
+    /// this machine could not read its own record for `TRANSFER_WAIT`: the transfer was
     /// not moving and nothing this machine could do would move it.
     NoProgress,
     /// The pair never answered: its connection did not come back, its binding exchange never
@@ -924,9 +922,6 @@ impl fmt::Display for TransferFailure {
                     write!(f, "; ask again in {} s", after.as_secs())?;
                 }
                 Ok(())
-            }
-            Self::AlreadyRunning => {
-                f.write_str("a transfer under that name is already running there")
             }
             Self::Conflict => f.write_str("that name is already held with different content"),
             Self::TooLarge => f.write_str("the file is larger than a transfer may carry"),
@@ -1079,6 +1074,7 @@ enum Look {
 
 /// Why a transfer could not be started, read or believed.
 #[derive(Debug)]
+#[non_exhaustive]
 pub enum TransferError {
     /// The pair is not working, in the one vocabulary.
     Refused(Refusal),
@@ -1353,7 +1349,7 @@ enum Sent {
     },
     /// The transfer is over: this machine's source failed, its own person stopped it, the
     /// receiving side answered with something that ends it, or the stream took nothing for
-    /// [`TRANSFER_STALL`] and nothing was said on the other half either.
+    /// `TRANSFER_STALL` and nothing was said on the other half either.
     Over(TransferState),
     /// The receiving machine paced this machine mid-transfer: the attempt is over, and the
     /// transfer waits the delay it named before asking again — the same reading a rate limit
@@ -1375,7 +1371,7 @@ enum Sent {
 /// offset has not grown: the stall bound. `waited` is the time it has had no pair to move bytes
 /// with — no connection, a binding exchange that never finished, offers nothing answers: the
 /// wait bound. **The receiving machine's stated offset growing is the only thing that clears
-/// either** — [`TRANSFER_STALL`] states what each kind of answered round spends — and this type is
+/// either** — `TRANSFER_STALL` states what each kind of answered round spends — and this type is
 /// the only place either is charged or cleared, so the rule cannot be got round in one arm and
 /// kept in another: a connection that comes back and moves nothing buys the transfer no fresh
 /// budget, and a peer that cycles one cannot park it — or one of this machine's places for the
@@ -1451,9 +1447,9 @@ impl Bounds {
 /// through the inbox, which is the one reader of a pair's connection.
 pub struct Transfers {
     rights: Rights,
-    floor: Arc<dyn Floor + Send + Sync>,
-    moment: Arc<dyn Moment + Send + Sync>,
-    sink: Option<Arc<dyn Sink + Send + Sync>>,
+    floor: Arc<dyn Floor>,
+    moment: Arc<dyn Moment>,
+    sink: Option<Arc<dyn Sink>>,
     runtime: Arc<dyn Runtime>,
     /// How many of this machine's own transfers each peer has, waiting or running.
     outgoing: Mutex<BTreeMap<Fingerprint, usize>>,
@@ -1609,9 +1605,9 @@ impl Transfers {
     pub(crate) fn open(
         records: RecordStore,
         audit: AuditLog,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
-        sink: Option<Arc<dyn Sink + Send + Sync>>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        sink: Option<Arc<dyn Sink>>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         Self {
@@ -1625,6 +1621,7 @@ impl Transfers {
                     put_files: sink.is_some(),
                     ..Supplies::NONE
                 },
+                Arc::clone(&moment),
             ),
             floor,
             moment,
@@ -1643,7 +1640,7 @@ impl Transfers {
     /// This is the machine runner's path — it takes the manager and the endpoint no product can
     /// name — and the product's verb is [`Machine::offer`](crate::peer::Machine::offer).
     ///
-    /// The file is not read here: the transfer's task reads it, one [`TRANSFER_CHUNK`] at a
+    /// The file is not read here: the transfer's task reads it, one `TRANSFER_CHUNK` at a
     /// time, once the pair's connection is up and the receiver has answered. A pair that is
     /// down is a reason to dial, through the same recovery machinery the message queue uses,
     /// and not a failure. The record is re-read first, so a peer this machine no longer
@@ -1719,7 +1716,7 @@ impl Transfers {
     /// waiting for the pair — so each side learns an answer and not an error, and a stopped
     /// name is not authorised afresh while the sender keeps asking. Answers whether there was a
     /// transfer to stop: one that is over, was never authorised, or has been silent for
-    /// [`TRANSFER_WAIT`] and is therefore already dead is left as it is.
+    /// `TRANSFER_WAIT` and is therefore already dead is left as it is.
     pub fn stop_incoming(&self, peer: &Fingerprint, name: &TransferName) -> bool {
         // The same expiry the product's own view runs, so a transfer that is dead is answered
         // as dead whether or not the product has looked at it.
@@ -1746,7 +1743,7 @@ impl Transfers {
         true
     }
 
-    /// End every transfer that has waited out [`TRANSFER_WAIT`], as the machine's own cadence
+    /// End every transfer that has waited out `TRANSFER_WAIT`, as the machine's own cadence
     /// does.
     ///
     /// The product's view runs the same expiry, but a product that never looks would leave a
@@ -1760,16 +1757,16 @@ impl Transfers {
     /// The transfers this machine is receiving from `peer`, as its product can see them.
     ///
     /// A transfer that is quietly waiting for the pair is here, so it is never mistaken for
-    /// one that is done — and one that has waited longer than [`TRANSFER_WAIT`] is reported as
+    /// one that is done — and one that has waited longer than `TRANSFER_WAIT` is reported as
     /// [`TransferFailure::NoPair`], because asking for this view runs the expiry that decides a
     /// transfer is dead. The machine's own cadence runs the same expiry, so a product that never
     /// looks still has its sink told and its name released. An ended transfer stays visible for
-    /// [`TRANSFER_WAIT`] after it ended and is forgotten once that has passed — at this view, at
+    /// `TRANSFER_WAIT` after it ended and is forgotten once that has passed — at this view, at
     /// the peer's next offer, or at any other peer's, since the expiry sweeps every entry.
     ///
     /// What is here is a transfer that was authorised, and nothing else: an offer this machine
     /// refused at a step, or answered as the start or running limit, was not a transfer and is
-    /// not remembered as one. The refusal is in [`crate::peer::audit`], with the permission and
+    /// not remembered as one. The refusal is in `audit`, with the permission and
     /// the step, written before the sender was answered.
     #[must_use]
     pub fn incoming(&self, peer: &Fingerprint) -> Vec<Incoming> {
@@ -1823,11 +1820,11 @@ impl Transfers {
     /// Decide which transfers are dead, and forget the ones that ended long ago.
     ///
     /// This is the one place a transfer is called dead: a live entry that has not been seen for
-    /// [`TRANSFER_WAIT`] becomes [`TransferFailure::NoPair`] here — and its `seen` is set to now,
-    /// so an ended transfer stays visible to the product for another [`TRANSFER_WAIT`] before it
-    /// is forgotten. A live transfer refreshes `seen` at least every [`TRANSFER_STALL`], well
+    /// `TRANSFER_WAIT` becomes [`TransferFailure::NoPair`] here — and its `seen` is set to now,
+    /// so an ended transfer stays visible to the product for another `TRANSFER_WAIT` before it
+    /// is forgotten. A live transfer refreshes `seen` at least every `TRANSFER_STALL`, well
     /// inside the wait bound, so the only transfer ended here while it still runs is one blocked
-    /// in a single call longer than [`TRANSFER_WAIT`] — a sink that hangs. It is told
+    /// in a single call longer than `TRANSFER_WAIT` — a sink that hangs. It is told
     /// [`TransferOutcome::Unfinished`] once and never its later verdict, and the failure it goes
     /// on to record is what the product sees. Every peer's entries are swept, not only the one
     /// being asked about, so the wait bound really is what bounds the map: at most
@@ -2761,7 +2758,7 @@ impl Transfers {
                     return Ok(Decided::Answered {
                         under: None,
                         answer: TransferAnswer::Refused {
-                            step: refusal.step(),
+                            step: refusal.wire_step(),
                         },
                     });
                 }
@@ -2979,7 +2976,7 @@ impl Transfers {
     async fn read_bytes(
         &self,
         offer: &wire::Offer,
-        sink: &(dyn Sink + Send + Sync),
+        sink: &dyn Sink,
         send: &mut SendStream,
         recv: &mut RecvStream,
         have: u64,
@@ -3216,27 +3213,18 @@ fn elapsed(now: Timestamp, earlier: Timestamp) -> Duration {
 /// `None` is the sink having no answer, which is what the layer answers
 /// [`TransferFailure::StoreFailed`] for: a sink that panicked has not stored the file, and the
 /// crate must not guess what it holds.
-fn held_of(
-    sink: &(dyn Sink + Send + Sync),
-    peer: &Fingerprint,
-    name: &TransferName,
-    length: u64,
-) -> Option<Held> {
+fn held_of(sink: &dyn Sink, peer: &Fingerprint, name: &TransferName, length: u64) -> Option<Held> {
     panic::catch_unwind(AssertUnwindSafe(|| sink.held(peer, name, length))).ok()
 }
 
 /// Ask a product's sink what it assembled, with a panic in it answered as "it cannot say".
-fn assembled_of(
-    sink: &(dyn Sink + Send + Sync),
-    peer: &Fingerprint,
-    name: &TransferName,
-) -> Option<Digest> {
+fn assembled_of(sink: &dyn Sink, peer: &Fingerprint, name: &TransferName) -> Option<Digest> {
     panic::catch_unwind(AssertUnwindSafe(|| sink.assembled(peer, name))).ok()?
 }
 
 /// Hand one chunk to a product's sink, with a panic in it answered as a refusal.
 fn stored_of(
-    sink: &(dyn Sink + Send + Sync),
+    sink: &dyn Sink,
     peer: &Fingerprint,
     name: &TransferName,
     toward: &Digest,
@@ -3250,12 +3238,7 @@ fn stored_of(
 }
 
 /// Read one chunk from a product's source, with a panic in it answered as a failed read.
-fn read_of(
-    source: &(dyn Source + Send + Sync),
-    name: &TransferName,
-    offset: u64,
-    into: &mut [u8],
-) -> Read {
+fn read_of(source: &dyn Source, name: &TransferName, offset: u64, into: &mut [u8]) -> Read {
     panic::catch_unwind(AssertUnwindSafe(|| source.read(name, offset, into)))
         .unwrap_or(Read::Failed)
 }
@@ -3282,37 +3265,48 @@ fn state_of(answer: &TransferAnswer, length: u64) -> TransferState {
         TransferAnswer::Complete | TransferAnswer::AlreadyComplete => {
             TransferState::Finished { bytes: length }
         }
-        other => TransferState::Failed {
-            failure: failure_of(other),
+        // A transfer under that name is already running on the receiving machine: nothing is
+        // wrong, and this offer has nothing to do.
+        TransferAnswer::Running { .. } => TransferState::AlreadyRunning,
+        TransferAnswer::Refused { step } => TransferState::Failed {
+            failure: TransferFailure::Refused { step: *step },
         },
-    }
-}
-
-/// The failure an answer means.
-fn failure_of(answer: &TransferAnswer) -> TransferFailure {
-    match answer {
-        TransferAnswer::Refused { step } => TransferFailure::Refused { step: *step },
-        TransferAnswer::NotRecorded => TransferFailure::NotRecorded,
+        TransferAnswer::NotRecorded => TransferState::Failed {
+            failure: TransferFailure::NotRecorded,
+        },
         // The limits that end a transfer — this machine's own count of running transfers and a
         // full unfinished place — and a rate limit that reached here without being taken as the
         // throttle it means. The wire drops a delay beside the ones that carry none.
-        TransferAnswer::Limit { which, retry_after } => TransferFailure::Limit {
-            which: *which,
-            retry_after: *retry_after,
+        TransferAnswer::Limit { which, retry_after } => TransferState::Failed {
+            failure: TransferFailure::Limit {
+                which: *which,
+                retry_after: *retry_after,
+            },
         },
-        TransferAnswer::Running { .. } => TransferFailure::AlreadyRunning,
-        TransferAnswer::Conflict => TransferFailure::Conflict,
-        TransferAnswer::TooLarge => TransferFailure::TooLarge,
-        TransferAnswer::DigestMismatch => TransferFailure::DigestMismatch,
-        TransferAnswer::StoreFailed => TransferFailure::StoreFailed,
-        TransferAnswer::Stopped => TransferFailure::StoppedByReceiver,
+        TransferAnswer::Conflict => TransferState::Failed {
+            failure: TransferFailure::Conflict,
+        },
+        TransferAnswer::TooLarge => TransferState::Failed {
+            failure: TransferFailure::TooLarge,
+        },
+        TransferAnswer::DigestMismatch => TransferState::Failed {
+            failure: TransferFailure::DigestMismatch,
+        },
+        TransferAnswer::StoreFailed => TransferState::Failed {
+            failure: TransferFailure::StoreFailed,
+        },
+        TransferAnswer::Stopped => TransferState::Failed {
+            failure: TransferFailure::StoppedByReceiver,
+        },
         // The offer arrived and could not be read: its own answer, not a peer that does not
         // know transfers.
-        TransferAnswer::Malformed => TransferFailure::Malformed,
+        TransferAnswer::Malformed => TransferState::Failed {
+            failure: TransferFailure::Malformed,
+        },
         // The receiver's `complete` is the only success, and a `resume` is not an end.
-        TransferAnswer::Complete
-        | TransferAnswer::AlreadyComplete
-        | TransferAnswer::Resume { .. } => TransferFailure::NotUnderstood,
+        TransferAnswer::Resume { .. } => TransferState::Failed {
+            failure: TransferFailure::NotUnderstood,
+        },
     }
 }
 
@@ -3411,4 +3405,74 @@ async fn read_frame(
         return if ended { Frame::Gone } else { Frame::Quiet };
     }
     Frame::Whole(std::mem::take(partial))
+}
+
+impl TransferError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry; a machine built
+    /// with no source is one of its supplies, which no person's act gives it, and a count of
+    /// transfers already running is a state that passes when they finish. Everything else is a
+    /// person's to repair.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Refused(refusal) => refusal.person_can_help(),
+            Self::Record(error) => error.person_can_help(),
+            Self::Audit(error) => error.person_can_help(),
+            Self::Rights(error) => error.person_can_help(),
+            Self::NoSource | Self::Limit { .. } => false,
+            _ => !self.deferrable(),
+        }
+    }
+}
+
+impl TransferFailure {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A pairing, a trust, a destination a person chose, a file a person chose to send and a
+    /// receiver's person stopping it are a person's; a moment, another machine's bytes and the
+    /// receiving machine's own log are not.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Refused { step } => step.person_can_help(),
+            Self::Limit { which, .. } => which.person_can_help(),
+            Self::Conflict
+            | Self::TooLarge
+            | Self::SourceUnreadable
+            | Self::TrustWithdrawn
+            | Self::StoppedByReceiver => true,
+            Self::NotUnderstood
+            | Self::Malformed
+            | Self::NotRecorded
+            | Self::DigestMismatch
+            | Self::StoreFailed
+            | Self::NoProgress
+            | Self::NoPair => false,
+        }
+    }
+}
+
+impl TransferNameError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A name this machine was handed and could not use is the caller's argument, not an act the
+    /// product offers a person: a name that reads as a path and a name no person can be shown are
+    /// both the host's to correct, so no person's act changes it.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}
+
+impl TransferLimit {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// Only a full unfinished place is a person's to clear; the running count and the two rates
+    /// are a moment's.
+    #[must_use]
+    pub const fn person_can_help(self) -> bool {
+        matches!(self, Self::Unfinished)
+    }
 }

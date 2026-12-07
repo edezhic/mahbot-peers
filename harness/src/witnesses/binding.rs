@@ -15,6 +15,7 @@
 //! and `tls::server_config` say why): the handshake after a withdrawal is a full one,
 //! the pin runs, and the key the far side presents is refused as untrusted.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
@@ -22,7 +23,7 @@ use mahbot_peers::internals::peer::MAX_LABEL_BYTES;
 use mahbot_peers::internals::peer::{
     Account, Binding, Capability, ConnectFailure, Connections, Fact, FactError, Instance, Label,
     LabelError, NoFloor, NotTrustedCause, Pair, Question, RECOVERY_DIALS, RecordError, Recovery,
-    Refusal, Speaker, StopCause, Timestamp,
+    Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
@@ -44,19 +45,18 @@ const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
 /// closed before it landed is judged as one that carried nothing.
 const EXCHANGE_TURNS: usize = 32;
 
-/// The connection level a machine that binds records, decided at `at`.
-fn binding_at(assistant: &Label, at: Timestamp) -> Result<Binding, String> {
+/// The connection level a machine that binds records.
+fn binding_at(assistant: &Label) -> Result<Binding, String> {
     Ok(Binding::new(
         Account::new("main-account").map_err(|error| error.to_string())?,
         Instance::new("main-instance").map_err(|error| error.to_string())?,
         assistant.clone(),
-        at,
     ))
 }
 
-/// The bytes of the fact a binding at `at` travels as.
-fn fact_at(assistant: &Label, at: Timestamp) -> Result<Vec<u8>, String> {
-    binding_at(assistant, at)?
+/// The bytes of the fact a binding travels as.
+fn fact_at(assistant: &Label) -> Result<Vec<u8>, String> {
+    binding_at(assistant)?
         .fact()
         .encode()
         .map_err(|error| error.to_string())
@@ -144,7 +144,7 @@ fn same_fields(found: &Fact, expected: &Fact) -> Result<(), String> {
         found.account().label(),
         found.instance().label(),
         found.assistant(),
-        found.decided_at()
+        fact_decided_at(found)
     ))
 }
 
@@ -161,47 +161,72 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         let older = Timestamp::from_unix_seconds(NOW.unix_seconds() - 1);
         let newer = NOW.plus(Duration::from_secs(1));
 
+        // The facts are the main's own decisions, recorded through its own layer at the moments
+        // this case means: the machine stamps each from the clock it was built with.
+        let moment = Arc::new(crate::messages::SimMoment::new(main.clock.clone(), older));
+        let rights = mahbot_peers::internals::peer::rights::new(
+            main.records(),
+            main.audit()?,
+            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
+        );
+        let decided = |assistant: &Label| -> Result<Vec<u8>, String> {
+            rights
+                .bind(&laptop.fingerprint(), binding_at(assistant)?)
+                .map_err(|error| error.to_string())?;
+            let binding = main
+                .records()
+                .get(&laptop.fingerprint())
+                .and_then(|record| record.binding().cloned())
+                .ok_or("the main's record holds no binding")?;
+            binding.fact().encode().map_err(|error| error.to_string())
+        };
+        let second_at_older = decided(&second)?;
+        moment.shift(Duration::from_secs(1));
+        let first_at_now = decided(&first)?;
+        moment.shift(Duration::from_secs(1));
+        let second_at_newer = decided(&second)?;
+
         store
-            .record_claim(&peer, &fact_at(&first, NOW)?)
+            .record_claim(&peer, &first_at_now)
             .map_err(|error| error.to_string())?;
         let record = store.get(&peer).ok_or("the first fact left no record")?;
         let claim = record.claim().ok_or("the first fact left no claim")?;
-        if claim.fact().assistant() != &first || claim.fact().decided_at() != NOW {
+        if claim.fact().assistant() != &first || claim.decided_at() != NOW {
             return Err(format!(
                 "the first fact left `{}` at {}, not `{}` at {NOW}",
                 claim.fact().assistant(),
-                claim.fact().decided_at(),
+                claim.decided_at(),
                 first
             ));
         }
 
         // A re-delivered stale fact is not the latest decision.
         store
-            .record_claim(&peer, &fact_at(&second, older)?)
+            .record_claim(&peer, &second_at_older)
             .map_err(|error| error.to_string())?;
         let record = store
             .get(&peer)
             .ok_or("the stale fact removed the record")?;
         let claim = record.claim().ok_or("the stale fact removed the claim")?;
-        if claim.fact().assistant() != &first || claim.fact().decided_at() != NOW {
+        if claim.fact().assistant() != &first || claim.decided_at() != NOW {
             return Err(format!(
                 "an older fact decided at {older} replaced the claim with `{}` at {}",
                 claim.fact().assistant(),
-                claim.fact().decided_at()
+                claim.decided_at()
             ));
         }
 
         // A newer fact is the other machine's latest decision, and it is durable.
         store
-            .record_claim(&peer, &fact_at(&second, newer)?)
+            .record_claim(&peer, &second_at_newer)
             .map_err(|error| error.to_string())?;
         let record = store.get(&peer).ok_or("the claim's record vanished")?;
         let claim = record.claim().ok_or("the newer fact left no claim")?;
-        if claim.fact().assistant() != &second || claim.fact().decided_at() != newer {
+        if claim.fact().assistant() != &second || claim.decided_at() != newer {
             return Err(format!(
                 "the newer fact left `{}` at {}, not `{}` at {newer}",
                 claim.fact().assistant(),
-                claim.fact().decided_at(),
+                claim.decided_at(),
                 second
             ));
         }
@@ -214,7 +239,7 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
 pub(crate) fn a_fact_of_a_newer_version_is_read_as_this_versions_prefix() -> Result<(), String> {
     block_on(async {
         let admin = label("admin")?;
-        let fact = binding_at(&admin, NOW)?.fact().clone();
+        let fact = binding_at(&admin)?.fact().clone();
         let bytes = fact.encode().map_err(|error| error.to_string())?;
 
         let decoded = Fact::decode(&bytes).map_err(|error| error.to_string())?;
@@ -270,7 +295,7 @@ pub(crate) fn a_fact_of_a_newer_version_is_read_as_this_versions_prefix() -> Res
 /// as that field rather than read as the value's prefix.
 pub(crate) fn a_label_is_a_name_a_person_can_be_shown() -> Result<(), String> {
     let admin = label("admin")?;
-    let fact = binding_at(&admin, NOW)?.fact().clone();
+    let fact = binding_at(&admin)?.fact().clone();
     let bytes = fact.encode().map_err(|error| error.to_string())?;
 
     // A name that is only whitespace names nothing a person can see.
@@ -321,7 +346,7 @@ pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
         let peer = main.fingerprint();
         let admin = label("admin")?;
         store
-            .record_claim(&peer, &fact_at(&admin, NOW)?)
+            .record_claim(&peer, &fact_at(&admin)?)
             .map_err(|error| error.to_string())?;
         let before = store
             .get(&peer)
@@ -354,9 +379,9 @@ pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
             return Err(format!(
                 "the refused fact changed the claim from `{}` at {} to `{}` at {}",
                 before.fact().assistant(),
-                before.fact().decided_at(),
+                before.decided_at(),
                 after.fact().assistant(),
-                after.fact().decided_at()
+                after.decided_at()
             ));
         }
         Ok(())
@@ -375,7 +400,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
         // The main binds the laptop, so every connection the laptop makes
         // is answered with a fact and the exchange runs to its end.
         main.rights()?
-            .bind(&laptop.fingerprint(), binding_at(&admin, NOW)?, NOW)
+            .bind(&laptop.fingerprint(), binding_at(&admin)?)
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -473,7 +498,7 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         main.rights()?
-            .bind(&laptop.fingerprint(), binding_at(&admin, NOW)?, NOW)
+            .bind(&laptop.fingerprint(), binding_at(&admin)?)
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -511,7 +536,7 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         // The person on the laptop withdraws the machine the laptop is connected to.
         laptop
             .rights()?
-            .withdraw_trust(&main.fingerprint(), person("egor")?, NOW)
+            .withdraw_trust(&main.fingerprint(), person("egor")?)
             .map_err(|error| error.to_string())?;
         if !laptop
             .records()
@@ -575,7 +600,7 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         main.rights()?
-            .bind(&laptop.fingerprint(), binding_at(&admin, NOW)?, NOW)
+            .bind(&laptop.fingerprint(), binding_at(&admin)?)
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         // The manager holds a store of its own, opened separately from the one the
@@ -610,7 +635,7 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         // The person withdraws through the machine's own store, not the manager's.
         laptop
             .rights()?
-            .withdraw_trust(&main.fingerprint(), person("egor")?, NOW)
+            .withdraw_trust(&main.fingerprint(), person("egor")?)
             .map_err(|error| error.to_string())?;
         if manager_store
             .get(&main.fingerprint())
@@ -675,9 +700,16 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         let (main, laptop) = paired_machines(&sim)?;
         let first = label("first")?;
         let second = label("second")?;
-        let at = NOW.plus(Duration::from_secs(1));
-        main.rights()?
-            .bind(&laptop.fingerprint(), binding_at(&first, NOW)?, NOW)
+        // The layer stamps a decision with its own clock, so the case reads that clock at the
+        // rebind instead of naming the moment.
+        let moment = crate::messages::layer_moment(main.clock.clone());
+        let rights = mahbot_peers::internals::peer::rights::new(
+            main.records(),
+            main.audit()?,
+            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
+        );
+        rights
+            .bind(&laptop.fingerprint(), binding_at(&first)?)
             .map_err(|error| error.to_string())?;
         let managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -701,8 +733,9 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
 
         // The main changes its mind while the connection is up. The
         // connection carries the old binding until it is closed and made again.
-        main.rights()?
-            .bind(&laptop.fingerprint(), binding_at(&second, at)?, at)
+        let at = mahbot_peers::peer::Moment::now(&*moment);
+        rights
+            .bind(&laptop.fingerprint(), binding_at(&second)?)
             .map_err(|error| error.to_string())?;
         if !managed_main.connections.disconnect(&laptop.fingerprint()) {
             return Err("the rebind held no live connection to close".to_owned());
@@ -749,11 +782,11 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
             .and_then(|record| record.binding().cloned())
             .ok_or("the main's record holds no binding")?;
         let fact = binding.fact();
-        if fact.assistant() != &second || fact.decided_at() != at {
+        if fact.assistant() != &second || fact_decided_at(fact) != at {
             return Err(format!(
                 "the main's record names `{}` at {}, not `{}` at {at}",
                 fact.assistant(),
-                fact.decided_at(),
+                fact_decided_at(fact),
                 second
             ));
         }
@@ -780,7 +813,6 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
                 Capability::WORK,
                 mahbot_peers::internals::peer::Authority::Person(egor.clone()),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         rights
@@ -789,7 +821,6 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
                 Capability::SEE_SCREEN,
                 mahbot_peers::internals::peer::Authority::Person(egor.clone()),
                 Some(Duration::from_secs(60)),
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
@@ -830,8 +861,12 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
             }
         }
         let withdrawn_at = NOW.plus(Duration::from_secs(1));
+        // The layer stamps the withdrawal from the clock it was given, so the case moves that
+        // clock to the instant it means.
+        sim.clock()
+            .advance_to(sim.clock().now() + Duration::from_secs(1));
         rights
-            .withdraw(&pair, Capability::WORK, egor, withdrawn_at)
+            .withdraw(&pair, Capability::WORK, egor)
             .map_err(|error| error.to_string())?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
@@ -890,8 +925,11 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         // The second store is loaded now, before the grant, so its map is the stale
         // view the decision must not answer from.
         let first = main.rights()?;
-        let second =
-            mahbot_peers::internals::peer::rights::new(main.reopen_records()?, main.audit()?);
+        let second = mahbot_peers::internals::peer::rights::new(
+            main.reopen_records()?,
+            main.audit()?,
+            crate::messages::layer_moment(main.clock.clone()),
+        );
         let egor = person("egor")?;
         first
             .grant(
@@ -899,7 +937,6 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
                 Capability::WORK,
                 mahbot_peers::internals::peer::Authority::Person(egor.clone()),
                 None,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let allowed = mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, NOW)
@@ -910,9 +947,17 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
             ));
         }
         let at = NOW.plus(Duration::from_secs(1));
-        first
-            .withdraw(&pair, Capability::WORK, egor, at)
-            .map_err(|error| error.to_string())?;
+        // The layer stamps the act with its own clock, so the withdrawal goes through a handle
+        // whose clock reads the moment the case means.
+        let later = crate::messages::layer_moment(main.clock.clone());
+        later.shift(Duration::from_secs(1));
+        mahbot_peers::internals::peer::rights::new(
+            main.records(),
+            main.audit()?,
+            Arc::clone(&later) as Arc<dyn mahbot_peers::peer::Moment>,
+        )
+        .withdraw(&pair, Capability::WORK, egor)
+        .map_err(|error| error.to_string())?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, at)
                 .map_err(|error| error.to_string())?,

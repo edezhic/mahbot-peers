@@ -15,7 +15,7 @@
 //! 3 throttled, 4 unreadable, 5 already taken) and `0x02` the delay in whole seconds (4,
 //! big-endian, only with a throttle, read as clamped between
 //! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and
-//! [`MESSAGE_WINDOW`](crate::peer::MESSAGE_WINDOW)). A refusal carries no text: the class is
+//! `MESSAGE_WINDOW`). A refusal carries no text: the class is
 //! the answer, and the receiver's words stay on the receiver. The set grows by appending, and a
 //! value's meaning never changes: a peer's answer must read as this build wrote it.
 //! A reader takes an answer whole or not at all, and reads up to a cap well above this

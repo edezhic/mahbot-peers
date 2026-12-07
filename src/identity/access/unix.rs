@@ -15,7 +15,7 @@ use std::io;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 
-use super::{Insecurity, Object, Opening, unix_refusal};
+use super::{Cause, Insecurity, Object, Opening, unix_refusal};
 
 pub(super) fn open(path: &Path, options: &mut OpenOptions) -> io::Result<Opening> {
     // `O_NOFOLLOW` refuses a link outright, `O_NONBLOCK` keeps a FIFO from
@@ -25,7 +25,7 @@ pub(super) fn open(path: &Path, options: &mut OpenOptions) -> io::Result<Opening
         Ok(file) => Ok(Opening::File(file)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Opening::Absent),
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            Ok(Opening::Refused(Insecurity::Symlink))
+            Ok(Opening::Refused(Insecurity::of(&Cause::Link)))
         }
         Err(error) => Err(error),
     }
@@ -90,7 +90,7 @@ pub(super) fn create_directory(path: &Path) -> io::Result<()> {
 pub(super) fn check(file: &File) -> io::Result<Option<Insecurity>> {
     let metadata = file.metadata()?;
     if !metadata.is_file() {
-        return Ok(Some(Insecurity::NotRegular));
+        return Ok(Some(Insecurity::of(&Cause::NotRegularFile)));
     }
     let me = me();
     if let Some(reason) = unix_refusal(metadata.mode() & 0o1777, metadata.uid(), me, Object::File) {
@@ -121,7 +121,7 @@ pub(super) fn check_dir(dir: &Path) -> io::Result<Option<Insecurity>> {
     // errno a link answers with on macOS, so the link is also refused by its own
     // metadata first: a `peers/` that is a link must not pass for a directory.
     if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
-        return Ok(Some(Insecurity::Symlink));
+        return Ok(Some(Insecurity::of(&Cause::Link)));
     }
     let mut options = OpenOptions::new();
     options
@@ -130,13 +130,13 @@ pub(super) fn check_dir(dir: &Path) -> io::Result<Option<Insecurity>> {
     let file = match options.open(dir) {
         Ok(file) => file,
         Err(error) if error.raw_os_error() == Some(libc::ELOOP) => {
-            return Ok(Some(Insecurity::Symlink));
+            return Ok(Some(Insecurity::of(&Cause::Link)));
         }
         Err(error) => return Err(error),
     };
     let metadata = file.metadata()?;
     if !metadata.is_dir() {
-        return Ok(Some(Insecurity::NotRegular));
+        return Ok(Some(Insecurity::of(&Cause::NotDirectory)));
     }
     let me = me();
     if let Some(reason) = unix_refusal(
@@ -166,7 +166,7 @@ pub(super) fn check_dir(dir: &Path) -> io::Result<Option<Insecurity>> {
 pub(super) fn check_following(path: &Path, object: Object) -> io::Result<Option<Insecurity>> {
     let metadata = std::fs::metadata(path)?;
     if !metadata.is_dir() {
-        return Ok(Some(Insecurity::NotRegular));
+        return Ok(Some(Insecurity::of(&Cause::NotDirectory)));
     }
     let me = me();
     if let Some(reason) = unix_refusal(metadata.mode() & 0o1777, metadata.uid(), me, object) {

@@ -109,11 +109,15 @@ const MAX_DATAGRAM_BYTES: usize = 4 * 1024;
 
 /// Why a tunnel could not be established.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Unavailable {
     /// The beacon could not be asked, or stopped answering.
     Beacon(String),
     /// The beacon would not carry the pair.
     Refused(TunnelReason),
+    /// The beacon already carries a tunnel for this pair, so a second request had nothing to pair
+    /// with. A status and not a refusal: see `ConnectFailure::Carried`.
+    Carried,
 }
 
 /// What a tunnel stage produced: the endpoint the connection runs on, the connection,
@@ -138,9 +142,9 @@ pub struct Tunnelled {
 ///
 /// # Errors
 ///
-/// [`Unavailable::Beacon`] when the beacon could not be reached or answered, and
-/// [`Unavailable::Refused`] when it declined to carry the pair — the two facts a
-/// product shows differently.
+/// [`Unavailable::Beacon`] when the beacon could not be reached or answered,
+/// [`Unavailable::Refused`] when it declined to carry the pair, and [`Unavailable::Carried`] when
+/// it already carries it — the three facts a product shows differently.
 pub async fn open(
     beacon: &Beacon,
     peer: &Fingerprint,
@@ -199,7 +203,7 @@ async fn tunnelled(
                     // signature every time — so it is answered at once.
                     BeaconRefusal::TunnelNotAsked => TunnelReason::NotAsked,
                     BeaconRefusal::TunnelFull => TunnelReason::AtCapacity,
-                    BeaconRefusal::TunnelCarried => TunnelReason::Carried,
+                    BeaconRefusal::TunnelCarried => return Err(Unavailable::Carried),
                     BeaconRefusal::TunnelSignature => {
                         return Err(Unavailable::Refused(TunnelReason::Refused));
                     }

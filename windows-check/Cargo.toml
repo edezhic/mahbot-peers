@@ -14,6 +14,12 @@ description = "Type-check of the Windows key-file reader and writer, for both Wi
 # they use — `windows-sys` on Windows, `libc` on unix — and nothing else.
 [dependencies]
 
+# The included module gates each platform's rules with `any(<platform>, feature = "internals")`.
+# This crate compiles it with the feature off — a consumer build of the Windows half — so the
+# expected value is declared to `--check-cfg` without giving this crate a feature that does nothing.
+[lints.rust]
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("internals"))'] }
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

@@ -10,52 +10,87 @@ action or a tool runs, which directory receives a file and what happens to one l
 to capture a screen and how to show one.
 
 The seam is `mahbot_peers::peer`: one `Machine` built from the product's supplies and run, and
-one `Peer` runner per peer a person paired. The public modules are `identity` and `peer`;
-`Transport` and `TransportError` are re-exported at the root for `MachineConfig`.
+one `Peer` runner per peer a person paired. The public modules are `mahbot_peers::identity` and
+`mahbot_peers::peer`, and `mahbot_peers::peer::paths` is the one public submodule; every other
+module is private. The beacon is one of them: a host configures it through
+`peer::BeaconConfig` and learns its state from `peer::Registration`, and the beacon's wire
+protocol and client are not a surface a product programs against. Every public name has exactly
+one public path — there are no root re-exports — so `Transport`, `TransportError`,
+`AsyncUdpSocket`, `Runtime` and `TlsError` are `mahbot_peers::peer`'s.
 
 ## What you supply, and what the crate does not do
 
 The library reads no ambient state, with two exceptions: the shipped file sink resolves the
 directory it was given once, when it is opened, and the storage root is resolved once when the
-machine judges it. `Machine::open` takes a `MachineConfig`: the
-storage root, the `quinn::AsyncUdpSocket` and `quinn::Runtime` the endpoint runs over, an optional
-`BeaconConfig { address, pinned }`, the `Moment` every layer records from, the optional
-`Deliveries` inbound messages go to and the `Executor` inbound actions go to, the `Catalogue` of
-tools this machine offers, an optional `Source` and `Sink` for files, an optional `Capture` for
-this machine's screen and `Frames` for a watched peer's, an optional `Watcher` told when a view of
-this machine's screen starts and ends, the host's `Floor`, the addresses the product knows this
-machine has, the record's `Limits`, the `Transport`, and an optional `MachineConfig::binding` —
-the account, the instance and the assistant this machine's pairs are bound to. It opens no socket,
-builds no runtime and resolves no other path or configuration.
+machine judges it. It writes no process-wide value. `Machine::open` takes a `MachineConfig`, built in one way:
+`MachineConfig::new(root, socket, runtime, moment, floor)` — the five supplies a machine cannot
+run without: the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
+over, the `Moment` every layer records from and the host's `Floor` — then a named method for each
+capability the product may add: `.beacon(BeaconConfig::new(address, pinned))`, `.deliveries`,
+`.executor`, `.tools(Catalogue)`, `.source`, `.sink`, `.capture`, `.frames`, `.watcher`,
+`.declared(addresses)`, `.limits(Limits)`, `.transport(Transport)` and `.binding(binding)` — the
+account, the instance and the assistant this machine's pairs are bound to. The fields are private,
+so a field added later breaks nobody and no host can forget a mandatory supply; there is no struct
+literal. An absent method means the default: no beacon, no delivery sink, no executor, an empty
+catalogue, no source, sink, capture, frames or watcher, no declared address, `Limits::default()`,
+`Transport::default()` and no binding. It opens no socket, builds no runtime and resolves no other
+path or configuration.
 
-A machine may host no assistant of its own. `MachineConfig::binding` is then `None`: a finished
-ceremony leaves the pair unbound and invents no assistant, and the far side's claim is what names
-the pair, read with `machine.claim(&peer)` until the product binds this machine to that assistant
-with `machine.rights().bind`. On a machine with no binding the default is remembered per peer, so
-renaming the far side's assistant earns no fresh default. A machine may also take no message:
-`MachineConfig::deliveries` is then `None`, and the messages section says what a peer sees and what
-the product must not claim about such a machine. The root, the socket, the runtime, the `Moment`,
-the `Executor`, the `Floor`, the `Catalogue`, the `Limits`, the `Transport` and the declared
-addresses are required whatever the product hosts; the beacon, the binding, the delivery sink, the
-file `Source` and `Sink`, the screen's `Capture`, `Frames` and `Watcher` may each be absent.
+The three configuration values are built and read the same way, and none has a public field:
+`BeaconConfig::new(address, pinned)`, read with `address()` and `pinned()`;
+`Limits::default().with_max_failures(n).with_attempt_lifetime(d)`, read with `max_failures()` and
+`attempt_lifetime()`; and
+`Transport::default().with_idle_timeout(d).with_keep_alive(Option<Duration>)`, read with
+`idle_timeout()` and `keep_alive()`.
+
+A machine may host no assistant of its own: it calls no `.binding(...)`. A finished ceremony then
+leaves the pair unbound and invents no assistant, and the far side's claim is what names the pair,
+read with `machine.claim(&peer)` until the product binds this machine to that assistant with
+`machine.rights().bind`. On a machine with no binding the default is remembered per peer, so
+renaming the far side's assistant earns no fresh default. A machine may also take no message — no
+`.deliveries(...)` — and run no action — no `.executor(...)` — and the messages section says
+what a peer sees and what the product must not claim about such a machine.
+
+An absent capability is refused, not silently ignored: no delivery sink means no message is taken,
+no executor means "work on me" is refused at grant and at use — and no tool can be listed or
+invoked — with the answer that a person cannot help, no capture means this machine's screen cannot
+be shown, and no sink means files cannot be taken. The executor is a supply like the others, not a
+special case. The root, the socket, the runtime, the `Moment` and the `Floor` are the five supplies
+`MachineConfig::new` takes; the beacon, the binding, the delivery sink, the executor, the
+catalogue, the file `Source` and `Sink`, the screen's `Capture`, `Frames` and `Watcher` may each be
+absent, and `Limits`, `Transport` and the declared addresses each start at their default.
 
 It mints the machine's key only when the root has none, and never a second one. It never invents an
 account name or label, and never executes a message, an action body or a file: an action goes to
 the product's `Executor`, a file's bytes to its `Sink`, and a message body is opaque. It turns a
 transfer's name into a path in exactly one place — the sink it ships,
-`peer::transfer::Directory` — and that place accepts nothing but a bare file name; apart from that
+`peer::Directory` — and that place accepts nothing but a bare file name; apart from that
 sink the crate reads and writes no file of a transfer's. It never hashes a transferred file, except
 that shipped sink, which hashes what it receives because the receiving machine is what verifies the
 digest. The product runs the runners:
 `Machine::run` once, and one `Peer::run` for each peer where `machine.peer` answers `Ok`; the
 crate spawns only on the runtime it was handed, and a future the product stops stays stopped.
+`Machine::open` is called inside that runtime too: the endpoint it builds spawns its driver there,
+and a runtime that is not in context raises the way the transport library's own spawn does.
 
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
 vocabulary for a pair that is not working, and `Refusal::person_can_help` says whether a person's
-act can change it. `Refusal::Floor` prints "the floor refused: …", `Step::Floor` prints "the floor",
-and `RefusedReason::Rights` prints "the receiver refused the message". A key file's or a storage
-root's refusal names the path, the fact and, where the rule appends one, a runnable command;
-`identity::access` is the exact wording table.
+act can change it: a pairing, a trust, a right, a record this machine will not use and a layer
+decision are a person's to repair; the network, the beacon, a moment, another machine's bytes, a
+configuration the host passed, this machine's own supplies and the host's floor are not. Every
+public failure type answers that same question with the same
+sentence, and the answer a layer gives is the answer the `Refusal` it converts to gives — a fault of
+the moment is the machine's to retry, not a person's to mend. A step-only answer — a view or a
+transfer refused on the wire, a listing, an action — answers it from its step: the coarsest answer
+that holds for every refusal the step carries, so a host is never told a person cannot help when a
+person can. Every public enum is
+`#[non_exhaustive]`, so a host's match always needs a wildcard and the compiler never silently
+misses a future variant. A status is not a refusal: a view already running and a transfer already
+under the same name are answers, not failures. `Refusal::Floor` prints "the floor refused: …" and
+`RefusedReason::Rights` prints "the receiver refused the message". A key file's or a storage
+root's refusal names the path, the fact and, where the rule appends one, a runnable command:
+`identity::Insecurity` is the fact (with `fact()`, `remedy(path)` and `person_can_help()`),
+`identity::Remedy` the command where one exists, and `identity::RootRefusal` the three together.
 
 ## The storage root
 
@@ -64,12 +99,12 @@ One root is one machine. Everything this crate keeps durably of its own is under
 - `identity.key` — the machine's post-quantum identity (`peer::paths::identity`).
 - `peers/<64 hex>.record` — the durable peer records, and the one lock file
   `peers/lock` every record write holds across its read and publish.
-- `audit.log` — the record of what happened, in two parts (`peer::audit`), and
+- `audit.log` — the record of what happened, in two parts (`machine.audit()`), and
   `audit.lock`, the one lock file every write to it holds and every read that can: the log is
   replaced by a compaction, so a descriptor of it is not a lock a second writer can wait on.
 - `messages/` — the queues one machine keeps for a peer, and the receipts of what that peer
-  took (`peer::messages`).
-- `actions/` — the executed identifiers and unknown marks (`peer::actions`).
+  took (`machine.messages()`).
+- `actions/` — the executed identifiers and unknown marks (`machine.actions()`).
 
 All of them are private to the account the product runs as, and the five formats are permanent. A
 root another account can write, or one that belongs to another account, is refused before anything
@@ -114,15 +149,21 @@ The key file's name, format, guarantees, typed refusals, one create and one rend
 permanent, because a key is never rotated and never replaced. The format is this
 crate's own container — a magic, a version, the 32-byte seed and the 1334-byte public key it must
 expand to — so a damaged or altered file is refused rather than becoming a different machine: a
-seed that no longer expands to the public key beside it is `Malformed::Mismatched`; an empty file
-is `Malformed::Empty`, a container cut short `Malformed::Truncated`, one whose public key does not
-parse `Malformed::DamagedKey`, one under another version `Malformed::Unsupported`, and bytes that
-are not this container — or this container with bytes after it — `Malformed::NotAKey`.
-`identity::{KeyFileError, Malformed}` are the typed refusals, and `peer::paths::identity(root)` is
-the one public spelling for the key file's path; the module that reads and mints it is
-crate-internal. A copy of a root is the same machine, so a peer that presents this machine's own
-key is refused as a clone — compared by the key's own bytes, never by the digest; deleting the
-root is the only deliberate way to become a new machine.
+seed that no longer expands to the public key beside it is `KeyFileMalformed::Mismatched`; an empty
+file is `KeyFileMalformed::Empty`, a container cut short `KeyFileMalformed::Truncated`, one whose
+public key does not parse `KeyFileMalformed::DamagedKey`, one under another version
+`KeyFileMalformed::Unsupported`, and bytes that are not this container — or this container with
+bytes after it — `KeyFileMalformed::NotAKey`.
+`identity::{KeyFileError, KeyFileMalformed}` are the typed refusals, and
+`peer::paths::identity(root)` is the one public spelling for the key file's path; the module that
+reads and mints it is crate-internal. The module publishes `Fingerprint`, `FINGERPRINT_LEN` and the
+access refusal and its repair: `Insecurity` (a fact, with `fact()`, `Display` and
+`person_can_help()`), `Remedy` (a displayable command, where one exists) and `RootRefusal` (with
+`path()`, `reason()`, `remedy()` and `person_can_help()`). The machinery behind them — objects,
+accounts, entries, access lists and the rule functions — is crate-internal. A copy of a root is
+the same machine, so a peer that presents this machine's own key is refused as a clone — compared
+by the key's own bytes, never by the digest; deleting the root is the only deliberate way to become
+a new machine.
 
 The crate wipes its own copies of key material when it is done with them: the identity's seed when
 it goes away, the buffers a key file is read into and written out of, and the PKCS-8 copy handed to
@@ -132,19 +173,20 @@ reference to it drops, and is not this crate's to wipe.
 ## The machine runner
 
 The endpoint is TLS 1.3 with raw public keys, the peer's public key in place of a certificate
-chain and its digest as the name; `Transport` builds it over the socket and runtime in
-`MachineConfig`. The key exchange is the hybrid X25519MLKEM768 and it is the only one offered, so
-there is no classical path to fall back to, and ML-DSA-44 is the only signature scheme verified.
+chain and its digest as the name; the machine builds it over the socket and runtime
+`MachineConfig::new` was handed, with the idle timeout and keep-alive `Transport` carries. The key
+exchange is the hybrid X25519MLKEM768 and it is the only one offered, so there is no classical path
+to fall back to, and ML-DSA-44 is the only signature scheme verified.
 
 `Machine::open` checks everything that reads nothing but the configuration first, before anything is
 written: the declared catalogue of tools — a catalogue that breaks a rule fails the start — the
 `Limits`, which allow at least one failed comparison and an attempt lifetime of at least one
 second, the `Transport`, and the storage root with the directory that holds it, judged at the
 start of the key step. A machine refused for one of them leaves no key, no log and no directory
-behind. Then it mints or loads the identity,
-opens the record store, the log, the rights, the message, action, tools, transfer and screen layers
-and the inbox over them, builds the endpoint and the connection manager, and prunes expired pairing
-attempts and ends lapsed rights at start-up. A missing root is refused, not created. It builds the
+behind. Then it mints or loads the identity, opens the record store, the log, the rights, the
+message, action, tools, transfer and screen layers and the inbox over them, builds the endpoint and
+the connection manager, and prunes expired pairing attempts and ends lapsed rights at start-up. A
+missing root is refused, not created. It builds the
 beacon registration stopped: the registration belongs to `Machine::run`, so a machine that is not
 running is not findable. `Machine::peer` is what hands out one runner per paired peer. The machine
 runner's own cadence prunes expired attempts, expires lapsed rights, sweeps every peer's message
@@ -162,13 +204,13 @@ while the runner runs and stopped when the runner ends, however it ends — a cl
 product that drops the future — so a machine nothing is accepting for is never left looking
 findable at the beacon. A later run registers again.
 
-The addresses the product knows this machine has arrive in `MachineConfig.declared`; nothing here
-reads an interface. `machine.network_changed()` tells the machine runner the network changed; the
-runner re-registers at the beacon and starts a fresh recovery episode for the affected pairs,
-without counting a strike.
+The addresses the product knows this machine has arrive in the list it passes to `.declared(...)`;
+nothing here reads an interface. `machine.network_changed()` tells the machine runner the network
+changed; the runner re-registers at the beacon and starts a fresh recovery episode for the
+affected pairs, without counting a strike.
 
 Each paired peer gets its runner from `machine.peer(&fingerprint)`: the same peer answers the same
-`Arc<Peer>` until it is dropped, and `Refusal::NotPaired`, `TrustWithdrawn`, `Closed`, `Unreadable`
+`Arc<Peer>` until it is dropped, and `Refusal::NotPaired`, `TrustWithdrawn`, `Closed`, `RecordUnusable`
 or `Momentary` when the record says the peer has none. `Arc<Peer>::run` runs the keeper and the
 reading service in a `Send` future, ends with `Some(reason)` on the decision that ended it or `None`
 when there is nothing to report about the peer — the machine was dropped, or this runner was
@@ -183,13 +225,21 @@ fact the peer's machine last sent when one has. It names the pair for this machi
 grants nothing; what it allows is this machine's decision, never the far side's word. A claim on
 file always reads — it is decoded before it is stored — so the only other answer is the record's
 own read fault. A claim that could not be written when it arrived is carried again by the peer's
-next connection; `peer::connect` states the mechanism.
+next connection.
 
 ## What the product calls, runs and shows
 
+Time is the machine's: it is given one clock, the `Moment` in `MachineConfig::new`, and stamps
+everything from it. No public call takes a moment — `machine.send(peer, body)`,
+`machine.rights().grant(pair, capability, by, term)` and every other act read the machine's clock
+— and no public shape carries an instant from the runtime: `Recovery::Waiting { after, .. }` and
+`Recovery::Exhausted { after, .. }` carry a `Duration` to wait, and so does
+`Registration::Unreachable { after, .. }`. `Binding::new(account, instance, assistant)` takes no
+moment either: the machine stamps the decision when it records the binding.
+
 A person's acts are on `machine.rights()`: `grant`, `withdraw`, `withdraw_trust`, `restore_trust`,
-`clear_attempt_lock` and `bind`. The ceremony (`machine.pair`) binds the peer to
-`MachineConfig.binding` when the machine has one, and issues the default; `machine.rights().bind`
+`clear_attempt_lock` and `bind`. The ceremony (`machine.pair`) binds the peer to the machine's
+binding when it has one, and issues the default; `machine.rights().bind`
 is the act that moves a peer to another assistant, which is a new pair — a person's on a machine
 that hosts one, and the product's on a machine binding itself to the assistant a claim names.
 Rights whose term passed are marked ended by the machine runner's own cadence, and a product has no
@@ -197,19 +247,23 @@ call for it. `withdraw_trust` is the person's act that stops contact with a peer
 keeper sees the withdrawal, closes the live connection and ends, with no second call from the
 product. Withdrawing a *right* is narrower — it stops what the peer may do here, and never what this
 machine may send, because a row is an inbound grant. `machine.rights().rights(&pair)` is every row
-on file for the pair and `machine.rights().live(&pair, now)` is what is live here.
+on file for the pair, `machine.rights().live(&pair)` is what is live here, and
+`machine.rights().standing(&right)` answers where one row stands now.
 
 - `machine.pair(opening, person)` runs a ceremony and, on success, binds the peer and issues the
   default, so the pair can speak with no second call — on a machine that has a binding. One that
   has none pairs the peer unbound, and `machine.claim` is how its product learns which assistant
   to bind to. The machine runner must be running: a ceremony rides the machine's beacon
   registration, and the registration belongs to the run.
-- `machine.send(peer, composed_at, body)`, `machine.request(peer, id, kind, body)`,
+- `machine.send(peer, body)`, `machine.request(peer, id, body)`,
   `machine.invoke(peer, id, name, body)`, `machine.list_tools(peer)`,
   `machine.offer(peer, name, length, digest)` and `machine.view(peer, want)` are the message,
-  action, tool, tool-listing, file and screen entries.
+  command, tool, tool-listing, file and screen entries. There is no action kind on the surface:
+  `request` is a command, `invoke` names a tool.
 - `machine.audit().entries()` reads the log, `machine.audit().removed()` says how many entries each
   of its parts has given way, and `machine.claim(peer)` is the far side's claim.
+- `machine.identity()` is this machine's own `Fingerprint`, a cheap read; `MachineState` is about
+  peers and trouble and does not repeat it.
 - `peer::paths::{records, record, record_lock, audit, audit_lock, messages, message_queue,
   message_lock, actions, action_memory, action_lock, identity}` names what the crate owns on a root
   without opening it, for a backup or a repair.
@@ -223,9 +277,9 @@ machine was dropped, or this runner was already running — and `Some(reason)` i
 ended it. No task dials a peer outside the runner the product started, and a pair whose runner has
 ended is dialled again only when the product runs it again; restarting is the product's decision.
 
-`machine.state()` gives the identity, an optional `Registration` (`Idle` — not registered, whether
-because the runner is not running or because no dial has answered yet — `Registered`, `Renewing`,
-`Unreachable { retry_at, dials, last }`), `Vec<PairedPeer>` and two faults of its own, `trouble`
+`machine.state()` gives an optional `Registration` (`Idle` — not registered, whether because the
+runner is not running or because no dial has answered yet — `Registered`, `Renewing`,
+`Unreachable { after, dials, last }`), `Vec<PairedPeer>` and two faults of its own, `trouble`
 and `unread`. Each `PairedPeer` carries the peer, the assistant it is bound to when this machine
 has bound one, and its own `trouble` — why this machine could not read that peer's record — so one
 unreadable record is shown beside the peer it belongs to instead of hiding the rest. The machine's
@@ -234,7 +288,7 @@ round's attempt prune, rights expiry, message sweep or action-memory sweep — a
 what the read itself could not do: a records directory that could not be listed, which is why
 `peers` is then empty. Both are in the same `Refusal` vocabulary and may be `Refusal::Momentary` (a
 fault the runner retries); each is `None` when its own work succeeded. `peer.state()` gives
-`Some(PeerState)` — `link`, `route`, `recovery`, `last`, `rights`, `live_rights`, `queued`,
+`Some(PeerState)` — `peer`, `route`, `recovery`, `last`, `rights`, `live_rights`, `queued`,
 `waiting` and `trouble` — read now, or `None` once the machine is dropped. Its `rights` is every
 row on file for the peer, the record's own answer; `live_rights` is the subset that is live here —
 a standing of live and a capability this machine can serve — so a row granted on a machine that
@@ -250,9 +304,25 @@ The layer handles (`Messages`, `Actions`, `Transfers`, `Views`, `Rights` and `Au
 are public and obtained from the machine. Their constructors are crate-internal, so the seam is
 the only way in.
 
+## The example
+
+The workspace carries one executable minimal example, the member `example`
+(`mahbot-peers-example`), and it is the shortest host path this crate has:
+
+```sh
+cargo run -p mahbot-peers-example -- <storage-root> [PEER-FINGERPRINT]
+```
+
+It takes a root that already exists and is private to the account, wraps the runtime's UDP socket,
+opens a machine with its own clock and `NoFloor`, and runs it. With a peer fingerprint it also runs
+that peer's loop; without one it says that no peer is paired yet rather than pretending to run a
+loop for one. It is compiled by the gates, not run by them, and it is not in the published package:
+a full runtime in the root build would take away the rig's guarantee that a timer in tested code
+does not compile.
+
 ## The peer record and the pair
 
-A peer record has two levels, the machine's and the connection's (`peer::access`), in one file
+A peer record has two levels, the machine's and the connection's, in one file
 per peer under `peers/`. Its format is additive and versioned, and the record's own module states
 it and the rules every write keeps.
 
@@ -267,8 +337,8 @@ cannot lose a record. A person's act and the ceremony try it for a bounded time;
 — a claim, the runner's prune, an ending, a proof, a disproof — answers `RecordError::Busy` at
 once. `RecordError::deferrable` is the one rule for what a retry may outlast.
 
-A finished ceremony binds the peer to the assistant in `MachineConfig.binding` when the machine has
-one and issues the pair's default; a machine that hosts no assistant binds nothing, and its pair is
+A finished ceremony binds the peer to the assistant in the machine's binding when it has one and
+issues the pair's default; a machine that hosts no assistant binds nothing, and its pair is
 named by the far side's claim until a product binds it to that assistant with `Rights::bind`.
 `Rights::bind` is the act that moves the machine to another assistant, which is a new pair,
 and the other side keeps a `Claim` that grants nothing.
@@ -278,17 +348,18 @@ and the other side keeps a `Claim` that grants nothing.
 Two people make two machines acquainted by comparing six symbols. `machine.pair(opening, person)`
 runs it: `Opening` is `Initiate(fingerprint)` or `Respond`, `Person` answers the comparison, and
 `Outcome` says how it ended — a pairing names the peer whose key the symbols attested, and that
-key is what the record keeps. `Comparison`, `Role`, `PairError` and `COMPARISON_SYMBOLS` are
-the rest; the ceremony is commit-then-reveal over the beacon flights, bounded by `Limits`, and the
+key is what the record keeps, with `Role` saying which side of it this machine was.
+`Comparison`, `PairError` and `COMPARISON_SYMBOLS` are the rest; the
+ceremony is commit-then-reveal over the beacon flights, bounded by `Limits`, and the
 six symbols derive from both machines' full public keys and both fresh values, so the comparison a
 person makes is over the keys the connections will verify.
 
 ## Rights
 
 A right is `(peer, assistant, capability, term, issuer, withdrawn)`. The five capabilities and
-the closed list are `peer::access`'s, including what "see the screen" covers; four are served
-today, each by one supply the product wired: write to me by the delivery sink, put files on me by
-the file sink, see the screen by the capture, and work on me by the executor every machine has.
+the closed list are `Capability`'s, including what "see the screen" covers; four are served
+today, each by one supply the product may wire: write to me by the delivery sink, put files on me
+by the file sink, see the screen by the capture, and work on me by the executor.
 "Take files from me" is served by nothing and stays inert. A machine cannot serve what it was not
 given somewhere to carry out: a grant is refused (`RightsError::NotSupplied`), and a row granted
 earlier — on a machine that had the supply then — is refused at use with `Refusal::NotSupplied`,
@@ -296,25 +367,25 @@ recorded, so a machine with no delivery sink never reports a live "write to me" 
 default for it. This is the crate reading its own configuration; a peer's claim still grants
 nothing.
 
-`machine.rights()` is the handle and `peer::rights` the contract: the order of its questions, who
+`machine.rights()` is the handle and `Rights` the contract: the order of its questions, who
 may write a right, the default a pair comes into being with, what withdrawal and return do, and
-what the audit records. The floor is yours: `Floor` is in `MachineConfig`, is asked once the
-right the question names is on file and live, and can only refuse. It is asked without the
-machine's act lock, so a floor that blocks
+what the audit records. The floor is yours: `Floor` is one of the five supplies `MachineConfig::new`
+takes, is asked once the right the question names is on file and live, and can only refuse. It is
+asked without the machine's act lock, so a floor that blocks
 delays only its own caller and not every peer's decision; one that panics is answered as
 `Refusal::FloorBroken` — a refusal no person can help — and the pair's service survives it; and
 a withdrawal, a vanished record or a rebind that lands while the floor is asked wins over the
 floor's answer, because the record is read again before the answer is used.
 
 `machine.audit()` is the private log, `machine.audit().entries()` reads it, and
-`machine.audit().removed()` says how many entries each part has given way. `peer::audit` states
+`machine.audit().removed()` says how many entries each part has given way. `AuditLog` states
 what is recorded, the ordering, the torn tail and the bytes. Its act codes and refusal codes are
 closed sets — one per act and one per refusal fact — and the log keeps them as bytes.
 
 The log is one file in two parts, each with its own byte budget inside the file's cap: the person's
-part is `PERSON_BUDGET`, one mebibyte, and holds only the acts a person took, and only another of
-the person's own acts can push one out; the peer-driven part is `PEER_BUDGET`, the rest, and holds
-everything else — what a peer's behaviour caused and what the machine did on its own. A part with
+part is one mebibyte and holds only the acts a person took, and only another of the person's own
+acts can push one out; the peer-driven part is the rest and holds everything else — what a peer's
+behaviour caused and what the machine did on its own. A part with
 no room for the entry being written makes room, and the one rewrite a compaction makes is what pays
 for it, holding the log's lock against every other decision while the whole file is read, written
 and flushed: the peer-driven part charges the peer whose behaviour caused the overflow first, out
@@ -339,21 +410,24 @@ an account that can open it can hold the lock and stall every decision.
 
 ## What closes
 
-The seam is the only documented way in. Not on the public surface: `Connections` and
-`ManagerError`, `Traffic`, `Started`, `Vanish`, `Inbox`, `Presence`, `Flights`, `ConnectFailure`,
+The seam is the only documented way in. Not on the public surface: `Connections`,
+`Traffic`, `Started`, `Vanish`, `Inbox`, `Presence`, `Flights`, `ConnectFailure`,
 `StopCause`, `NotTrustedCause`, the recovery constants (`RECOVERY_FIRST_GAP`, `RECOVERY_DIALS`,
 `RECOVERY_RECHECK`, `RECOVERY_FORGET`), the dial and accept bounds (`DIAL_BUDGET`, `VANISH_BOUND`,
 `ACCEPT_IN_FLIGHT`, `ADDRESS_FRESH`), `Beacon`, `Session`, `Tunnel`, the `tls` and `net` internals,
-the whole of `identity::keyfile` (including `load_or_create` and `file_in`), `PeerId`, and the
-`tunnel` module with its bounds and its socket (`Tunnelled`, `Socket`, `Unavailable`,
-`STAGE_BUDGET`, `PAIR_BUDGET`, `RETRY`, `TUNNEL_PEER`). The
-ceremony's `pair::Ceremony`, `pair::Turn` and `pair::run` are not re-exported or named by the
-seam.
+the whole of `identity::keyfile` (including `load_or_create` and `file_in`),
+`identity::access`'s rule machinery (objects, accounts, entries, access lists and the rule
+functions; what a host is shown is `identity::{Insecurity, Remedy, RootRefusal}`), `PeerId`, and the
+`tunnel` module with its bounds and its socket (`Tunnelled`,
+`Socket`, `Unavailable`, `STAGE_BUDGET`, `PAIR_BUDGET`, `RETRY`, `TUNNEL_PEER`). The record's
+`Attempt`, a transfer's `Offering` and an action's `ActionKind` are the
+layers' own and are not named by the seam either. The ceremony's `pair::Ceremony`, `pair::Turn` and
+`pair::run` are not re-exported or named by the seam.
 
 The layer handles carry no product's verbs: `Actions::request`, `Messages::send`,
 `Transfers::send`, `Views::start` and `Rights::audit` are not public, and the verbs are
-`Machine::{send, request, invoke, list_tools, offer, view, audit, claim}`. Declared addresses
-arrive in `MachineConfig.declared`, and a peer's state is `Peer::state() -> Option<PeerState>`.
+`Machine::{send, request, invoke, list_tools, offer, view, audit, claim, identity}`. Declared
+addresses arrive in `.declared(...)`, and a peer's state is `Peer::state() -> Option<PeerState>`.
 
 `PeerId` is the fingerprint under its internal spelling: internal, left only in durable file
 names and on the wire, while the product names a peer with `Fingerprint` and only with it, 64
@@ -361,62 +435,84 @@ lowercase hex characters.
 
 ### What stays public, and why
 
-`Transport` is public because it is in `MachineConfig`, and a product may tune the idle timeout
-and the keep-alive; `Transport::endpoint` is not, because the endpoint is the machine's. `Identity`
-and the record store are not reachable from the published crate.
-`Rights::rights` is a fresh read of one pair's rows, and `Rights::bound_pair`
-is the pair a person's act names, so both are the seam's own vocabulary; `Machine::claim` is the
+`Transport` is public because the builder's `.transport(…)` takes one, and a product may tune the idle
+timeout and the keep-alive with `Transport::default().with_idle_timeout(…)` and
+`.with_keep_alive(…)`; the endpoint is not, because the endpoint is the machine's.
+`AsyncUdpSocket` and `Runtime` are public because `MachineConfig::new` takes them: a product names
+its machine's socket and runtime through this crate. `Identity` and the record store are not
+reachable from the published crate.
+`Rights::rights` is a fresh read of one pair's rows, `Rights::live` the rows live here now and
+`Rights::standing` where one row stands, and `Rights::bound_pair`
+is the pair a person's act names, so all are the seam's own vocabulary; `Machine::claim` is the
 far side's fact, read so a product on a machine that hosts no assistant can bind on it. `Recovery`
 is the seam's projection of the internal pacing, and it carries the dial's own failure — a
 `Refusal` — for the layers that show it. `Route` and `PeerState.route` are the seam's projection
 of how the pair's live connection is carried, and `TunnelReason` names why the beacon would not
-carry it or stopped; the tunnel module itself, its budgets and its socket stay internal, and the rig
+carry it; the tunnel module itself, its budgets and its socket stay internal, and the rig
 reaches them through `internals`. `Rights::decide`, `Question`, `Decision`, `Speaker`,
 `on_acquaintance` and `end_expired` are closed: the seam's layers and the machine runner own them,
 and a product that asked would be deciding for the pair. The layer handles (`Messages`, `Actions`,
 `Transfers`, `Views`, `Rights`, `AuditLog`) are public but their constructors are crate-internal, so
 the machine runner is the only way in. `Messages::sweep` and `Actions::sweep` stay public as a repair
 tool's manual sweep — the machine runner's cadence already performs both, so a product that never
-calls them loses nothing. `Step` and `Refusal::step` are the audit log's step numbering, one per
-step, not a product decision: a refusal read back from the log carries it. The one two-phase
+calls them loses nothing. `Step` is the audit log's step numbering, one per step; a step-only
+answer (a view or transfer refusal, a listing, an action) asks it whether a person can help, and
+`Refusal::person_can_help` is the precise answer for a refusal the layer holds. A product never
+reads a step from a refusal: the wire carries the step, and the refusal answers the question
+itself.
+The one two-phase
 attach is `Connections::attach_rights`, used by both the machine runner and the rig, and it is not
 on the published surface either. `internals` is the rig's one mechanism, behind a non-default feature,
 enabled by the harness, the beacon library and the beacon server, and not a product surface. The
-consumer build keeps dead-code detection everywhere except the eight modules whose items the rig
-alone calls (`beacon`, `beacon/wire`, `net`, `peer/connect`, `peer/pair`, `peer/record`,
-`peer/rights`, `tls`): their
+consumer build keeps dead-code detection everywhere except the modules whose items the rig alone
+calls (`beacon`, `beacon/wire`, `net`, `peer/audit`, `peer/connect`,
+`peer/pair`, `peer/record`, `peer/rights`, `tls`): their
 `cfg_attr(not(feature = "internals"), allow(dead_code))` is what lets one source compile as the
 published crate and as the rig's view, and it is the one place the shipped build does not flag an
-item nobody calls.
+item nobody calls. The identity access rule is the exception: it carries no blanket allow, and
+each platform's rules are compiled only with that platform
+(`#[cfg(any(<platform>, feature = "internals"))]`), so the consumer build compiles the rules its
+own reader calls and the rig compiles every platform's.
+
+A constant is public only when a host acts on it: a bound it must plan around, a size it may fill,
+a window it may spend. In `peer` those are `MAX_BODY_BYTES`, `MAX_QUEUE`,
+`MAX_ACTION_BODY_BYTES`, `MAX_RESULT_BYTES`, `ACTION_ID_BYTES`, `MAX_TOOL_NAME_BYTES`,
+`MAX_CATALOGUE_BYTES`, `MAX_LABEL_BYTES`, `MAX_TRANSFER_BYTES`, `MAX_RUNNING_TRANSFERS`,
+`MAX_UNFINISHED_BYTES`, `MAX_FRAME_BYTES`, `MIN_INTERVAL`, `MAX_INTERVAL`, `MIN_THROTTLE_WAIT`,
+`COMPARISON_SYMBOLS` and `MIN_ATTEMPT_LIFETIME`; in `identity` it is `FINGERPRINT_LEN`. A
+constant a layer paces itself with — a per-window rate, a retention window, a chunk size — or one
+that spells a storage format's internal layout stays internal: a caller never sizes a record, a
+log, a queue's fields, an action memory's or a transfer's frame by hand.
 
 ## Recovery
 
 Recovery is the peer runner's, not a schedule the product keeps. `PeerState.recovery` is a
 `Recovery`: `Idle` when nothing is dialling — the runner has not been started, a runner the
 product started was cancelled, or a stop's cause a person has since removed; `Connected`;
-`Dialling { dial }`; `Waiting { until, dial, last }`;
-`Exhausted { until, dials, last }` once an episode is used up and the pair is dialled once a
+`Dialling { dial }`; `Waiting { after, dial, last }`;
+`Exhausted { after, dials, last }` once an episode is used up and the pair is dialled once a
 re-check; or `Stopped { cause }`, a stop that still holds and that nothing dials past by itself.
+Both waits are a `Duration` to the next dial, never an instant.
 
 The dial order is: the caller's hint, then every address the record proved recently, then the
 beacon — and, at the beacon, the punch that lets two machines behind network address translation
 meet. When every direct address has failed, the last stage of the same dial asks the beacon to carry
-the pair's own connection: the tunnel. `DIAL_BUDGET` bounds one dial including that stage.
-`MAX_CANDIDATES` bounds one punch, `PUNCH_REARM` is the least time between two re-arms, and a
-coordination payload from the peer brings the next dial forward.
+the pair's own connection: the tunnel. One dial, that stage included, has a fixed budget. One punch
+is bounded by the number of candidates a peer may offer, a re-arm has a least time between two of
+them, and a coordination payload from the peer brings the next dial forward.
 
-`Refusal::Momentary` is the one answer the runner retries inside itself. A dial outcome —
-`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `TunnelLost`, `Tunnel` — is
-retried by the recovery policy and does not end the runner either; the product shows it as the last
-refusal. The runner
-ends on a decision: a pair a person stopped, a record that has gone or cannot be read, a peer with
-nowhere to dial at all (`Nowhere`: no beacon configured and no address remembered), or a frame the
-reading service must refuse. A pair with a usable beacon is never out of ways to reach the peer by
-itself: its addresses may all be disproved and the beacon may know nothing today, and the tunnel is
-still there to ask for tomorrow. The product shows
-that reason and, where `person_can_help` is true, waits for the person. A refusal's text may have
-been written by the far side, so nothing decides trust
-or a retry from it.
+`Refusal::Momentary` is the one answer the runner retries inside itself. A beacon that already
+carries the pair answers it too, but that answer is a status: the recovery policy paces it and
+counts nothing against the pair, as it does for a fault on this machine. Every other dial outcome —
+`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `TunnelLost`, `Tunnel` — is retried by the
+recovery policy and does not end the runner either; the product shows it as the last refusal. The
+runner ends on a decision: a pair a person stopped, a record that has gone or cannot be read, a peer
+with nowhere to dial at all (`Nowhere`: no beacon configured and no address remembered), or a frame
+the reading service must refuse. A pair with a usable beacon is never out of ways to reach the peer
+by itself: its addresses may all be disproved and the beacon may know nothing today, and the tunnel
+is still there to ask for tomorrow. The product shows that reason and, where `person_can_help` is
+true, waits for the person. A refusal's text may have been written by the far side, so nothing
+decides trust or a retry from it.
 
 ## Presence at the beacon
 
@@ -425,7 +521,8 @@ starts, stays registered while the run lasts, takes the beacon up again after an
 one reader of what the beacon pushes. When the run ends the registration is stopped, and the state
 reads `Idle` — not registered — so a machine nothing is accepting for is not shown as findable.
 The product does not build or hold one. `MachineState.registration` is what a person is
-shown: `Idle`, `Registered`, `Renewing`, or `Unreachable { retry_at, dials, last }`.
+shown: `Idle`, `Registered`, `Renewing`, or `Unreachable { after, dials, last }`, where `after` is
+a `Duration` to the next try.
 `machine.network_changed()` tells the machine runner the network changed; the runner re-registers
 and reports `Renewing` until the beacon answers.
 
@@ -434,7 +531,8 @@ the pair's own encrypted connection; the client half is crate-internal and its w
 It sees the candidate list a punch relays, private local addresses included, and the sender's public
 key, because an introduction is signed and not encrypted. What it cannot do is forge or alter one:
 the signature covers the key, the addressee's name and the payload, and the receiving machine checks
-all of them from what the beacon relays. The product pins its address and key in `BeaconConfig`;
+all of them from what the beacon relays. The product pins its address and key in a
+`BeaconConfig` — `BeaconConfig::new(address, pinned)`, with no field to set;
 without one `machine.pair` answers `PairError::NoBeacon` and no tunnel is possible. The library in
 `beacon/` is the server half.
 
@@ -476,10 +574,12 @@ all.
 `Refusal::Tunnel { reason }` is the beacon's answer when it will not carry the pair, and
 `TunnelReason` says why: `NotAsked` (the peer was not asking at the same moment), `AtCapacity` (the
 beacon was carrying or holding as many as it allows — in all, or, for its waiting requests and its
-carried places, from this machine alone), `Carried` (it already carries this pair's tunnel, so a
-second request had nothing to pair with), `Refused` (it would not accept this machine's consent) or
+carried places, from this machine alone), `Refused` (it would not accept this machine's consent) or
 `WrongPeer` (the beacon paired this machine with another machine, and the tunnel's own handshake
 proved a key that is not the peer's — the same check a direct address gets).
+A beacon that already carries this pair's tunnel is not one of these: nothing was refused and no
+place was missing, so the attempt had nothing to pair with and the answer is `Refusal::Momentary`,
+whose words name the fact.
 `Refusal::person_can_help` is false for every tunnel refusal: a person's act does not make the
 beacon reachable, make the peer ask, or enlarge the beacon's capacity.
 
@@ -488,9 +588,9 @@ is several maximal transfers — four times the largest file the transfer layer 
 file goes through slowly rather than being refused for being large; a pair that wants more opens a
 fresh tunnel on its next attempt, with a fresh quota. A carried place is freed in exactly three
 ways: either machine's connection to the beacon ends, a direction passes the quota, or the tunnel
-carries nothing for `TUNNEL_HOLD`, 300 seconds. The last is what makes a place cost something,
+carries nothing for five minutes. The last is what makes a place cost something,
 because the pair's keep-alives are a few hundred bytes every ten seconds and never pay for it; every
-transfer chunk a tunnel carries — `TUNNEL_CREDIT_BYTES`, 64 KiB — buys another hold, so a pair that
+64 KiB chunk a tunnel carries buys another hold, so a pair that
 is moving bytes keeps its place and one that is not spends it. The hold outlasts the peer layer's
 own stall bound, so a transfer that is stalled — a sink answering "not now", a source that has
 produced nothing for the whole of its bound — is never charged away underneath itself. The stall
@@ -500,7 +600,7 @@ that loses its place sees the tunnel lost and is dialled again by the recovery i
 transfer resumes from the offset the receiving machine states, so what it loses is time rather than
 bytes.
 Waiting requests are bounded in all and per asking machine, and carried places at
-`MAX_CARRIED_PER_CALLER`, 16 for each identity a place joins — the side that asked first as much as
+sixteen for each identity a place joins — the side that asked first as much as
 the one that asked second — so one machine cannot take the fallback from everyone; a
 request whose machine has gone is dropped rather than paired, so a peer is never handed streams
 nobody will answer. The share is per identity, not per machine: a party that mints enough identities
@@ -517,26 +617,28 @@ with it. Nothing about the tunnel is remembered on disk either side.
 
 The internal dial outcome `NoDirectPath` — shown as `Refusal::NoPath` — means exactly what its
 name says: there was neither a direct path nor a usable beacon. A beacon that refused answers
-`Refusal::Tunnel { reason }`, and one that could not be asked answers
-`Refusal::BeaconUnreachable`. There is no separate opt-out switch: the beacon is either configured
-in `MachineConfig` or it is not.
+`Refusal::Tunnel { reason }`, one that could not be asked answers
+`Refusal::BeaconUnreachable`, and one that already carries the pair answers
+`Refusal::Momentary`. There is no separate opt-out switch: the beacon is either configured
+with `.beacon(...)` or it is not.
 
 ## Messages
 
 A body is opaque: escape it, and take the author from `Delivery::sender`, the connection's
 attested peer — never from anything in the body. Store durably inside `Deliveries::deliver` and
 deduplicate on the identifier. Do not re-send after a restart: the queue is durable.
-`machine.send` is the enqueue, `machine.messages()` the handle, and `peer::messages` the contract.
+`machine.send` is the enqueue, `machine.messages()` the handle, and `Messages` the contract.
 
 `machine.send` answers the message's `Envelope`: keep its identifier, because it is the only key a
 receipt can be joined to the body the product keeps, and keep your own copy of anything you must
-show for longer than `MAX_RECEIPTS` and `TAKEN_RETENTION` allow. `machine.messages().receipts(&peer)`
-answers what this machine sent that the far side took, newest last; `peer::messages` states what a
-receipt is, when one is written and what its moment means.
+show for longer than the queue keeps its receipts and the seven days it remembers a taken
+identifier. `machine.messages().receipts(&peer)` answers what this machine sent that the far side
+took, newest last; `Messages` states what a receipt is, when one is written and what its moment
+means.
 
 `Deliveries` is optional and the two answers are different. A `deliver` that answers `false` is
 "not now": the crate keeps the message and offers it again. A machine built with no `Deliveries` at
-all cannot take one ever: `peer::messages` states what it answers instead and what a peer then does.
+all cannot take one ever: `Deliveries` states what it answers instead and what a peer then does.
 Sending needs no such supply, so a machine that can take no message still composes and offers them.
 
 A pair is named by this machine's binding or by the far side's claim, and
@@ -549,16 +651,21 @@ moment is retried inside the runner; a decision — bad bytes, a pair not paired
 closed — ends it with a `Refusal`.
 
 At most once is the caller's: remember an operation's identifier before asking, and never reuse it
-for a different operation. `machine.request` is the ask, `machine.actions()` the handle, and
-`peer::actions` the contract; `ACTION_BUDGET` is the record read plus one dial.
+for a different operation. `machine.request(peer, id, body)` is the ask for a command,
+`machine.invoke(peer, id, name, body)` the ask for a tool, `machine.actions()` the handle, and
+`Actions` the contract; the ask is bounded at the record read plus one dial. The executor is told
+once what to run: the `Execution` it is handed carries the `peer`, the `pair`, the `id`, the `body`
+and `tool: Option<String>` — the name to run when the call names a tool, `None` when it is a
+command.
 
 ## Tools
 
-A machine declares the tools it offers in `MachineConfig.tools`, a `Catalogue` in declaration
-order; a catalogue that breaks a rule fails `Machine::open` before anything is written.
+A machine declares the tools it offers with `.tools(Catalogue)`, in declaration order; a catalogue
+that breaks a rule fails `Machine::open` before anything is written.
 `machine.list_tools` is the read that asks a peer for its catalogue and `machine.invoke` the action
-that asks it to run one by name, and `peer::tools` states the declaration rules, the closed
-answers, the bounds and the right.
+that asks it to run one by name; `Catalogue` is the declaration, `Listing` the closed answer set,
+`ToolError` the declaration rules a broken catalogue breaks, and `Machine::invoke` the action's
+guarantees and the bounds a product plans around.
 
 Both verbs are covered by `Capability::WORK`: pairing alone is not enough, and the host's floor is
 asked with the pair and the capability only. A listing is a read — no action, journal entry or
@@ -566,7 +673,7 @@ audit row of its own, though a refused listing is recorded as a refusal (except 
 record is gone, so there is no pair to record against) — and it dials like an action, spends a
 recovery dial when the pair is down, and a catalogue answer counts as the pair
 using its connection where a refusal, a not-ready, a slow-down or an answer that never came does
-not. `peer::tools` states that rule for a listing, and how a connection is measured is the
+not. `Machine::list_tools` states that rule for a listing, and how a connection is measured is the
 connection manager's own. A tool call keeps every action guarantee; an undeclared name is answered
 `ActionAnswer::NoSuchTool` before anything runs, and an authorised call leaves `Act::ToolExecuted`
 naming the tool, the pair and the right, never the body. What a tool does is the product's
@@ -577,18 +684,20 @@ responsibility: the library authorises acting, hands the body over and never loo
 A whole file moves over the pair's own connection, and the direction is one: a machine offers a
 file and it lands on the peer. Nothing fetches. The product supplies a `Source` and, at offer time,
 the length and the SHA-256 the file must have; `machine.offer` is the offer, `machine.transfers()`
-the handle, and `peer::transfer` states what each must answer. A file is at most
+the handle, and `Transfers` states what each must answer. A file is at most
 `MAX_TRANSFER_BYTES`, one gibibyte, enforced on both sides before a byte moves.
 
 A transfer's name is never a path. A separator, a bare `.` or `..`, a NUL or another control
 character, or a drive designator is refused when the offer is made, so a product cannot offer a
 file whose name holds one whatever sink it uses, and an offer that arrives with such a name is
-refused when it is received, before the name is used. A peer may start at most
-`MAX_TRANSFER_STARTS` transfers per `TRANSFER_START_WINDOW`, and a resume has its own rate in the
-same window — it is what makes this machine reread the record, re-check the binding and walk the
-sink's unfinished place — and still does not spend a start.
+refused when it is received, before the name is used. A peer may start at most six transfers a
+minute, and a resume has its own rate in the same window — it is what makes this machine reread the
+record, re-check the binding and walk the sink's unfinished place — and still does not spend a
+start. A transfer under a name that is already running on the receiving machine is answered
+`TransferState::AlreadyRunning`, a terminal state rather than a `TransferFailure`: nothing is wrong,
+and the offer has nothing to do.
 
-Receiving needs a `Sink`. `peer::transfer::Directory` is the one this crate ships: a product names
+Receiving needs a `Sink`. `peer::Directory` is the one this crate ships: a product names
 one directory and received files land there, private to the account, under a name that is one bare
 file name and never over a file that is already there. The product chooses once what becomes of a
 file left unfinished — keep it, so a later offer resumes from where it stopped, or remove it,
@@ -596,7 +705,7 @@ which is the default — and a keeping sink's unfinished place is bounded at `MA
 four gibibytes: an offer whose file would take it past that is refused as
 `TransferLimit::Unfinished`, a typed refusal a person acts on by clearing the place, and nothing
 already kept is evicted to make room. A product with its own storage writes its own `Sink`, and
-`peer::transfer` states what it must answer: its `held`, `write` and `assembled`, and `ended`,
+`Sink` states what it must answer: its `held`, `write` and `assembled`, and `ended`,
 which says how every transfer it wrote into ended. `Held::taken` is what the sink already holds
 under an offered name.
 
@@ -611,12 +720,14 @@ a layer that could not store it.
 A view is a live picture of one machine's screen, shown on another, and nothing of it is stored.
 The crate cannot capture, so the watched machine's product supplies a `Capture` and the viewer's a
 `Frames` sink, and a frame is opaque bytes in the product's own format: decode them as untrusted
-input, exactly as a message body. `machine.view(peer, Want { bytes, every })` is the viewer's ask,
-`View::applied()` the size and pace the watched machine applied, and `View::stop()` its end;
+input, exactly as a message body. `machine.view(peer, Want { bytes, every })` is the viewer's ask
+and answers `Result<ViewStart, ViewRefusal>`: `ViewStart` is `Started(View)` or `AlreadyRunning`, so
+a view already running for this pair in this direction is a status, not a refusal.
+`View::applied()` is the size and pace the watched machine applied, and `View::stop()` its end;
 `machine.views()` is the screen layer as the product holds it. `running()` lists every view this
 machine runs, in either direction — one it started, and one a peer runs on its screen.
 `stop(peer, person)` ends the view of this machine's screen that a peer runs, and the `Watcher`
-supplied in `MachineConfig` is told when a view of this machine's screen starts and ends.
+supplied with `.watcher(...)` is told when a view of this machine's screen starts and ends.
 
 The two notices are not a matched pair, and a product must not treat them as one. Three things can
 make the two notices hard to line up:
@@ -629,7 +740,7 @@ make the two notices hard to line up:
 - `ended` names the peer rather than the view, so nothing in it says which view ended.
 
 Treat an `ended` you are given for a view you have not been told started as the end of that view,
-and when the notices disagree, believe `machine.views().running()`. `peer::screen` is the contract:
+and when the notices disagree, believe `machine.views().running()`. `Views` is the contract:
 the clamp, the one-frame gate that keeps a view from starving the pair, every refusal and outcome
 class, the audit entry, and the five-second round within which a withdrawal, an expiry or a rebind
 ends a view — a frame already in flight may still arrive after it, and the product discards it.
@@ -690,8 +801,8 @@ sender's 1334-byte public key beside a 2420-byte signature.
 
 The crate declares 1.99.1 as its minimum Rust version (`rust-version` in its manifest). This
 repository pins the same compiler in `rust-toolchain.toml` for every build in this checkout.
-The workspace is the published library, the harness, the beacon library, the beacon server's binary
-and a Windows type-check crate. The workspace gates are:
+The workspace is the published library, the harness, the beacon library, the beacon server's binary,
+the executable example and a Windows type-check crate. The workspace gates are:
 
 ```sh
 cargo test
@@ -700,6 +811,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 cargo package --offline -p mahbot-peers   # needs a committed tree
 cargo build -p mahbot-beacon-server
+cargo build -p mahbot-peers-example
 ```
 
 `cargo test` is the standard run: at the workspace root, on a warm build, with nothing else
@@ -754,8 +866,18 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mahbot-peers
 These see the default feature set only; a consumer build must not enable `internals`.
 
 `windows-check` type-checks and lints the Windows reader for both Windows targets on a host that
-is not Windows. The standard run needs no external host and no service. A case never waits for wall
-time to pass: the rig's time is a value a case moves, and the only real time the harness spends is
+is not Windows:
+
+```sh
+rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
+cargo check  -p mahbot-peers-windows-check --target x86_64-pc-windows-msvc
+cargo clippy -p mahbot-peers-windows-check --target x86_64-pc-windows-msvc -- -D warnings
+cargo check  -p mahbot-peers-windows-check --target x86_64-pc-windows-gnu
+cargo clippy -p mahbot-peers-windows-check --target x86_64-pc-windows-gnu -- -D warnings
+```
+
+The standard run needs no external host and no service. A case never waits for wall time to pass:
+the rig's time is a value a case moves, and the only real time the harness spends is
 the runner's bound on a case that does not answer. The run keeps no process-global state, so it
 runs in parallel.
 
@@ -765,19 +887,22 @@ runs in parallel.
 the hybrid X25519MLKEM768 exchange and the ML-DSA signature scheme. It compiles C for its target;
 the documented Windows gate is a crate with no dependency on the library, so a cross-target check
 of the crypto is not one of the gates. `quinn`'s `AsyncUdpSocket` and
-`Runtime` appear in `MachineConfig`, so a consumer must depend on the same `quinn` 0.11 line
-rather than its own copy. No runtime feature is enabled on `quinn` in the library, the harness or
-the beacon library: the library is handed a runtime and a socket by its caller, so it adds no
-executor, socket or timer driver to a consumer's graph. Only the beacon server's binary enables
-`quinn/runtime-tokio`. (`quinn` still depends on `tokio` for synchronization; what is absent is
-the runtime.) Four dependencies are the private files': `tempfile`, `zeroize`, `libc` on unix and
-`windows-sys` on Windows. `zeroize` wipes this crate's own copies of key material — the
-identity's seed, the key file's read and encode buffers and the PKCS-8 copy handed to the TLS
-provider — and is already in the graph through `rustls-pki-types`, so it names a version that is
-there rather than adding a crate. The identity's scheme, the digests that name a machine and the
-randomness a key, a nonce and a message id come from are all `aws-lc-rs`, so one C crypto library
-is in a consumer's graph. The tunnel adds no dependency: it is the same `quinn` endpoint running
-over a stream the beacon paired, on the same `quinn`/`rustls` line.
+`Runtime` are re-exported as `peer::AsyncUdpSocket` and `peer::Runtime`, so a product names its
+machine's socket and runtime through this crate rather than adding `quinn` to name them; it still
+needs a runtime implementation — `quinn`'s tokio runtime, for one — and therefore still depends
+on that crate for the implementation, not to name the types. No runtime feature is enabled on `quinn`
+in the library, the harness or the beacon library: the library is handed a runtime and a socket by
+its caller, so it adds no executor, socket or timer driver to a consumer's graph. Only the beacon
+server's binary and the executable example enable `quinn/runtime-tokio`. (`quinn` still depends on
+`tokio` for synchronization; what is absent is the runtime.) Four dependencies are the private
+files': `tempfile`, `zeroize`, `libc` on unix and `windows-sys` on Windows. `zeroize` wipes this
+crate's own copies of key material — the identity's seed, the key file's read and encode buffers
+and the PKCS-8 copy handed to the TLS provider — and is already in the graph through
+`rustls-pki-types`, so it names a version that is there rather than adding a crate. The identity's
+scheme, the digests that name a machine and the randomness a key, a nonce and a message id come
+from are all `aws-lc-rs`, so one C crypto library is in a consumer's graph. The tunnel adds no
+dependency: it is the same `quinn` endpoint running over a stream the beacon paired, on the same
+`quinn`/`rustls` line.
 
 ## How this repository proves itself
 

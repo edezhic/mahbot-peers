@@ -69,7 +69,7 @@
 //! dialled and *when*.
 //!
 //! The set a punch dials is the beacon's observed address first, then the candidate list the peer
-//! sent — filtered, deduplicated, and capped at [`crate::peer::MAX_CANDIDATES`] — and then the
+//! sent — filtered, deduplicated, and capped at `MAX_CANDIDATES` — and then the
 //! addresses the record remembers but last proved longer ago than [`ADDRESS_FRESH`]. Which
 //! sources are filtered is [`traverse::acceptable`]'s rule, and the stale set is last because a
 //! dead address of this machine's own must not take a slot from one the peer just named. The
@@ -86,7 +86,7 @@
 //! a stale list is worth nothing, and waiting one window for a fresh one is the same punch a
 //! moment later. A list that arrives *after* the wait is not lost: the presence stores it, and the
 //! payload re-arms the next dial, so the two sides still meet — one dial later, and paced by
-//! [`PUNCH_REARM`].
+//! `PUNCH_REARM`.
 //!
 //! One rule governs sending a candidate list: it is never sent to a peer while a ceremony with
 //! that peer is running — the presence's `busy_with` — because a ceremony is the peer's whole
@@ -341,7 +341,7 @@ pub(crate) const DEFAULT_CONNECT_BUDGET: Duration = Duration::from_secs(10);
 /// peer to ask, and the pair's own handshake through the beacon — so a failed direct attempt
 /// cannot eat the fallback's budget and the fallback cannot extend the direct attempt.
 ///
-/// [`crate::peer::actions::ACTION_BUDGET`] and [`crate::peer::tools::LISTING_BUDGET`] each hold
+/// `ACTION_BUDGET` and `LISTING_BUDGET` each hold
 /// this much back for the dial their record read waits for, so a dial a slow read delayed can
 /// still run to its own end. It is also the product-facing bound on one dial: this is how long a
 /// caller waits before an honest failure, and every stage fits inside it rather than extending
@@ -419,7 +419,7 @@ pub const VANISH_BOUND: Duration = Duration::from_secs(20);
 /// at most this many, and the accept loop stops pulling from the endpoint until one
 /// finishes.
 ///
-/// It is not what throttles a punch: a punch dials at most [`crate::peer::MAX_CANDIDATES`]
+/// It is not what throttles a punch: a punch dials at most `MAX_CANDIDATES`
 /// connections at once, well under this cap, and the cap's argument is about strangers flooding
 /// a public address rather than about a pair reaching itself.
 pub const ACCEPT_IN_FLIGHT: usize = 64;
@@ -476,6 +476,7 @@ const TIE_BREAK_LABEL: &[u8] = b"mahbot-peers connection tie-break v1";
 
 /// Which machine started a connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Started {
     /// This machine dialed.
     Here,
@@ -1122,9 +1123,9 @@ impl Connections {
             presence: None,
             declared: Arc::new(Mutex::new(Vec::new())),
             runtime,
-            transport: transport.clone(),
-            idle_timeout: transport.idle_timeout,
-            keep_alive: transport.keep_alive,
+            transport: *transport,
+            idle_timeout: transport.idle_timeout(),
+            keep_alive: transport.keep_alive(),
             recheck: recheck(&me.fingerprint()),
             pairs: Arc::new(Mutex::new(BTreeMap::new())),
             retry: Mutex::new(BTreeMap::new()),
@@ -1176,7 +1177,7 @@ impl Connections {
     ///
     /// Each call states the whole set: a later call replaces what an earlier one declared,
     /// repeats are dropped, an unspecified address is dropped, and the list is cut at
-    /// [`crate::peer::MAX_CANDIDATES`]. Call it before the first dial, and again whenever the set
+    /// `MAX_CANDIDATES`. Call it before the first dial, and again whenever the set
     /// changes. Nothing here reads the machine's interfaces: which addresses it has is the
     /// product's fact.
     pub fn declares(&self, addresses: impl IntoIterator<Item = SocketAddr>) {
@@ -1404,7 +1405,7 @@ impl Connections {
     /// a connection and dropping it is still bounded by the episode. The crate's own queue and
     /// the crate's own transfer layer are its only callers; a coordination payload's re-arm is
     /// the same transition, reached through [`Self::rearm`], which bounds it to one per
-    /// [`PUNCH_REARM`] — that guard lives there and not here, and the interval is its only bound,
+    /// `PUNCH_REARM` — that guard lives there and not here, and the interval is its only bound,
     /// because this method moves a used-up episode's next check as it moves any other wait. A
     /// caller with a genuinely new reason to start over — a fresh address — calls [`Self::wake`],
     /// and one that only wants to dial calls [`Self::ensure`], which is paced the same way.
@@ -1535,12 +1536,13 @@ impl Connections {
     /// won, and which a concurrent accept may replace a moment later. When this call's own dial
     /// loses the tie-break, the answer is the connection the pair kept: the caller asked to reach
     /// the peer, and the peer is reached. The same holds for a network failure — a beacon that
-    /// could not be reached, no direct path, a beacon that would not carry the pair: a punch runs
-    /// both directions at once, so the peer's own dial may have connected the pair while this one
-    /// was still trying, and a caller that asked to reach the peer is answered with the peer
-    /// reached. That is true for every caller of [`Self::connect`], not only for a dial the
-    /// tie-break dropped, and for every answer that names a network state: a beacon that could not
-    /// be reached, no direct path, and the beacon's own refusal of the tunnel.
+    /// could not be reached, no direct path, a beacon that would not carry the pair — and for the
+    /// beacon's status that it already carries it: a punch runs both directions at once, so the
+    /// peer's own dial may have connected the pair while this one was still trying, and a caller
+    /// that asked to reach the peer is answered with the peer reached. That is true for every
+    /// caller of [`Self::connect`], not only for a dial the tie-break dropped, and for every
+    /// answer that names a network state: a beacon that could not be reached, no direct path, the
+    /// beacon's own refusal of the tunnel, and its answer that it already carries the pair.
     /// [`ConnectFailure::WrongPeer`] is the exception: an address that proved a key
     /// which is not the peer's is a security fact, and the pair's own connection does not disprove
     /// it, so it is answered as itself even when the pair came up while this dial was still
@@ -1596,6 +1598,7 @@ impl Connections {
                     | ConnectFailure::BeaconUnreachable { .. }
                     | ConnectFailure::NoDirectPath { .. }
                     | ConnectFailure::TunnelRefused { .. }
+                    | ConnectFailure::Carried
                     | ConnectFailure::Nowhere { .. } => self.live(peer),
                     // `Ended` is the keeper's report about a connection that died, and no dial
                     // answers with it; it folds nothing, like the two a dial does answer with.
@@ -1617,7 +1620,8 @@ impl Connections {
                     // peer's own dial may have reached this machine while this one was asking.
                     ConnectFailure::BeaconUnreachable { .. }
                     | ConnectFailure::NoDirectPath { .. }
-                    | ConnectFailure::TunnelRefused { .. } => reached.ok_or(failure),
+                    | ConnectFailure::TunnelRefused { .. }
+                    | ConnectFailure::Carried => reached.ok_or(failure),
                     // A deferral is not this dial's answer: the answer is the state a product
                     // reads, which keeps whatever reason it had — the fault itself when the state
                     // names none. Every other answer is answered as itself.
@@ -1995,8 +1999,9 @@ impl Connections {
     /// no beacon to ask — the tunnel is not a second attempt at the same thing but the one
     /// remaining way to reach the peer. So [`ConnectFailure::NoDirectPath`] survives only
     /// where there is no usable beacon either: a beacon that refused answers
-    /// [`ConnectFailure::TunnelRefused`], and one that could not be asked answers
-    /// [`ConnectFailure::BeaconUnreachable`].
+    /// [`ConnectFailure::TunnelRefused`], one that could not be asked answers
+    /// [`ConnectFailure::BeaconUnreachable`], and one that already carries the pair answers
+    /// [`ConnectFailure::Carried`].
     ///
     /// The stage answers the pair's live connection when one appeared while it was running: an
     /// accept can complete at any moment, and [`Self::adopt`] drops a tunnel that a direct
@@ -2044,6 +2049,7 @@ impl Connections {
                 peer: *peer,
                 reason,
             }),
+            Err(tunnel::Unavailable::Carried) => Err(ConnectFailure::Carried),
         }
     }
 
@@ -2652,6 +2658,11 @@ impl Connections {
                 if !matches!(watched.state, Recovery::Stopped { .. }) {
                     watched.state.stop(StopCause::Nowhere);
                 }
+            } else if matches!(failure, ConnectFailure::Carried) {
+                // The beacon already carries this pair: a status, not a failed dial. The dial is
+                // given back and nothing is recorded as the pair's last failure — see
+                // [`Recovery::already_carried`].
+                watched.already_carried(now);
             } else {
                 watched.failed(now, failure.clone(), self.recheck);
             }
@@ -3175,13 +3186,13 @@ impl Connections {
     }
 
     /// A coordination payload from `peer` asks for a punch: make the pair's next dial due,
-    /// keeping the episode. At most once per [`PUNCH_REARM`]; never starts a dial of its own.
+    /// keeping the episode. At most once per `PUNCH_REARM`; never starts a dial of its own.
     ///
     /// Both waits are moved, the one mid-episode and the one of an episode that is used up. Two
     /// machines behind NAT that have both spent their episodes are exactly the pair a punch is
     /// for, and refusing the used-up one would leave them falling back to two independent
     /// once-a-minute dials that never coincide. The episode's count is not reset, so the payload
-    /// cannot buy a fresh run of dials; [`PUNCH_REARM`] is the only bound, and it is what stops a
+    /// cannot buy a fresh run of dials; `PUNCH_REARM` is the only bound, and it is what stops a
     /// peer making this machine dial whenever it likes.
     ///
     /// A connected or stopped pair and one with no episode behind it are left alone: the first
@@ -3811,6 +3822,14 @@ impl Watched {
         self.state.failed(now, failure, recheck);
     }
 
+    /// A dial that met a status rather than a failure: the beacon already carries this pair. The
+    /// dial is given back and the pair's last failure is left as it was, because nothing failed;
+    /// see [`Recovery::already_carried`].
+    fn already_carried(&mut self, now: Instant) {
+        self.touched = now;
+        self.state.already_carried(now);
+    }
+
     /// A connection the pair did not get to use, ended by a timeout or after the settle window.
     ///
     /// It is not a dial of the episode, so it is not counted as one; the number of stalls in a row
@@ -3864,13 +3883,24 @@ impl Watched {
         // dial that reached nothing can leave a wait behind while another dial for the pair is
         // already running. A used-up episode's re-check keeps `Exhausted` for the whole of its dial
         // either way.
-        if self.dialing.is_some()
-            && matches!(
-                self.state,
-                Recovery::Waiting { .. } | Recovery::Exhausted { .. }
-            )
-        {
-            return Recovery::Dialling { dial: self.dial };
+        if self.dialing.is_some() {
+            // A dial in flight is what the pair is doing, and the projection mirrors the reason the
+            // stored state holds.
+            match &self.state {
+                Recovery::Waiting { last, .. } => {
+                    return Recovery::Dialling {
+                        dial: self.dial,
+                        last: last.clone(),
+                    };
+                }
+                Recovery::Exhausted { last, .. } => {
+                    return Recovery::Dialling {
+                        dial: self.dial,
+                        last: Some(last.clone()),
+                    };
+                }
+                _ => {}
+            }
         }
         self.state.clone()
     }
@@ -4269,7 +4299,7 @@ fn nothing_to_dial(peer: &Fingerprint, tried: &[(SocketAddr, AddressError)]) -> 
 /// The set a punch dials: the beacon's observed address first and unfiltered, then the peer's
 /// candidates, filtered by [`traverse::acceptable`] and deduplicated, then the addresses the
 /// record remembers but last proved longer ago than [`ADDRESS_FRESH`]; the whole set is cut at
-/// [`crate::peer::MAX_CANDIDATES`]. `declared` and `local` are this machine's own addresses and
+/// `MAX_CANDIDATES`. `declared` and `local` are this machine's own addresses and
 /// are read only to decide which private candidate is admissible.
 ///
 /// The stale remembered addresses are dialled beside the beacon's answer and never before it: a

@@ -66,7 +66,7 @@ use windows_sys::Win32::System::SystemServices::{
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::core::PWSTR;
 
-use super::{Account, Dacl, DaclEntry, Insecurity, Opening};
+use super::{Account, Cause, Dacl, DaclEntry, Insecurity, Opening};
 
 /// The most bytes a SID can take, and therefore the size of every buffer here
 /// that holds one.
@@ -87,10 +87,10 @@ pub(super) fn open(path: &Path, options: &mut OpenOptions) -> io::Result<Opening
     };
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
-        return Ok(Opening::Refused(Insecurity::Symlink));
+        return Ok(Opening::Refused(Insecurity::of(&Cause::Link)));
     }
     if !file_type.is_file() {
-        return Ok(Opening::Refused(Insecurity::NotRegular));
+        return Ok(Opening::Refused(Insecurity::of(&Cause::NotRegularFile)));
     }
     Ok(Opening::File(options.open(path)?))
 }
@@ -106,10 +106,10 @@ pub(super) fn check_dir(dir: &Path) -> io::Result<Option<Insecurity>> {
     let metadata = std::fs::symlink_metadata(dir)?;
     let file_type = metadata.file_type();
     if file_type.is_symlink() {
-        return Ok(Some(Insecurity::Symlink));
+        return Ok(Some(Insecurity::of(&Cause::Link)));
     }
     if !file_type.is_dir() {
-        return Ok(Some(Insecurity::NotRegular));
+        return Ok(Some(Insecurity::of(&Cause::NotDirectory)));
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
@@ -130,13 +130,14 @@ pub(super) fn check_following(
 ) -> io::Result<Option<Insecurity>> {
     let metadata = std::fs::metadata(path)?;
     if !metadata.is_dir() {
-        return Ok(Some(Insecurity::NotRegular));
+        return Ok(Some(Insecurity::of(&Cause::NotDirectory)));
     }
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
     read_dacl(&file).map(|dacl| match object {
+        #[cfg(any(unix, feature = "internals"))]
         super::Object::File => super::dacl_refusal(&dacl),
         super::Object::Directory | super::Object::Holder => {
             super::dacl_writes_refusal(object, &dacl)

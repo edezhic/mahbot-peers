@@ -9,7 +9,7 @@
 //! [`Catalogue::encode`](crate::peer::tools::Catalogue) writes them), `0x03` the delay in whole
 //! seconds (4, big-endian, only with a slow-down, read as clamped between
 //! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and
-//! [`LISTING_WINDOW`](crate::peer::LISTING_WINDOW)) and `0x04` the step that refused (one byte,
+//! `LISTING_WINDOW`) and `0x04` the step that refused (one byte,
 //! only with a refusal). A refusal carries no text: the step is the answer, and the receiver's
 //! words stay on the receiver. The catalogue is the one text that crosses, and it crosses because
 //! it is the answer.

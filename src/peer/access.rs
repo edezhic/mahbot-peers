@@ -8,8 +8,8 @@
 //! machine is connected to, which assistant it is bound to, the claim the other
 //! side's decision left here, the five capabilities, the rights this machine holds
 //! for the pair, and the moments that decide them. The record stores them in the
-//! same per-peer file; [`crate::peer::rights`] is the decision and
-//! [`crate::peer::audit`] is the record of it.
+//! same per-peer file; `rights` is the decision and
+//! `audit` is the record of it.
 //!
 //! # The pair
 //!
@@ -98,6 +98,7 @@ mod fact_tag {
 
 /// Why a label is not one.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum LabelError {
     /// The label is empty or holds only whitespace. A name that names nothing a
     /// person can see cannot be shown as one.
@@ -353,15 +354,15 @@ impl Capability {
     /// say "may run tools but may not see the catalogue".
     pub const WORK: Self = Self(3);
     /// See the screen: one capability covering watching this machine and input to it, served by
-    /// [`crate::peer::screen`]. Never granted by the default.
+    /// `screen`. Never granted by the default.
     ///
     /// This build serves watching only. The floor refuses the whole of the capability either
     /// way — it cannot say "watch yes, act no" — and a machine with no capture supply must not
     /// grant it, in the same way a machine with no file sink must not grant "put files on me";
-    /// [`crate::peer::screen`] states what such a machine answers a viewer.
+    /// `screen` states what such a machine answers a viewer.
     pub const SEE_SCREEN: Self = Self(4);
     /// Put files on me: a peer lands a file on this machine, through
-    /// [`crate::peer::transfer`]. Never granted by the default; [`Self::TAKE_FILES`] is a
+    /// `transfer`. Never granted by the default; [`Self::TAKE_FILES`] is a
     /// different right.
     pub const PUT_FILES: Self = Self(5);
 
@@ -414,6 +415,7 @@ impl fmt::Display for Capability {
 /// Nothing else can. A row attributed to a peer is refused when it is written; see
 /// [`Authority`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Issuer {
     /// The default: one act at a pair's coming-into-being, and the return from a
     /// withdrawn trust.
@@ -438,8 +440,9 @@ impl fmt::Display for Issuer {
 /// peer trying to grant itself a right is a fact worth keeping. The default is not
 /// here: its one act per pair is the pair's coming-into-being and the return from a
 /// withdrawn trust, and neither is a write a caller asks for — see
-/// `Rights::on_acquaintance` and [`crate::peer::rights::Rights::restore_trust`].
+/// `Rights::on_acquaintance` and [`crate::peer::Rights::restore_trust`].
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Authority {
     /// A person on this machine.
     Person(PersonName),
@@ -449,6 +452,7 @@ pub enum Authority {
 
 /// How a right stands at a moment, with the moment that decided it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Standing {
     /// The right holds: it was issued, not withdrawn, and its term has not passed.
     Live,
@@ -549,8 +553,11 @@ impl Right {
     /// reported before a term that passed while it was already withdrawn: both stop it,
     /// and the person's act is the one that explains why. An ending reports the term's
     /// end, never when this machine noticed it.
+    ///
+    /// Crate-internal: a product asks [`Rights::standing`](crate::peer::Rights::standing), which
+    /// reads this machine's own clock.
     #[must_use]
-    pub fn standing(&self, now: Timestamp) -> Standing {
+    pub(crate) fn standing(&self, now: Timestamp) -> Standing {
         if let Some(at) = self.withdrawn_at {
             return Standing::Withdrawn(at);
         }
@@ -705,23 +712,28 @@ pub struct Binding {
 }
 
 impl Binding {
-    /// The binding this machine records: the account and instance it calls itself, the
-    /// assistant it holds the pair under, and when it decided.
+    /// The binding this machine records: the account and instance it calls itself, and the
+    /// assistant it holds the pair under.
+    ///
+    /// The decision moment is not the caller's: the machine stamps it from the clock it was given
+    /// when it records the binding, so a product supplies no time.
     #[must_use]
-    pub const fn new(
-        account: Account,
-        instance: Instance,
-        assistant: Label,
-        decided_at: Timestamp,
-    ) -> Self {
+    pub const fn new(account: Account, instance: Instance, assistant: Label) -> Self {
         Self {
             fact: Fact {
                 account,
                 instance,
                 assistant,
-                decided_at,
+                decided_at: Timestamp::from_unix_seconds(0),
             },
         }
+    }
+
+    /// The same binding, decided at `at`: what the machine records when it writes it.
+    #[must_use]
+    pub(crate) const fn stamped(mut self, at: Timestamp) -> Self {
+        self.fact.decided_at = at;
+        self
     }
 
     /// The fact the other side is shown: the binding as it travels.
@@ -761,6 +773,12 @@ impl Claim {
     pub const fn fact(&self) -> &Fact {
         &self.fact
     }
+
+    /// When the other machine decided this fact.
+    #[must_use]
+    pub const fn decided_at(&self) -> Timestamp {
+        self.fact.decided_at
+    }
 }
 
 /// The binding as it travels: the connection level's small, versioned fact.
@@ -789,12 +807,30 @@ impl Claim {
 /// to me", for every assistant, which is the plan's guest floor, and a person may widen
 /// it explicitly. Storing a declaration nothing reads would freeze it in a permanent
 /// body; the formats are additive, so it arrives when a decision depends on it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Fact {
     account: Account,
     instance: Instance,
     assistant: Label,
     decided_at: Timestamp,
+}
+
+impl fmt::Debug for Fact {
+    /// The decision moment is printed only once the machine stamped it: a binding built by
+    /// [`Binding::new`] carries none, and a rendering must not state a moment nobody decided.
+    ///
+    /// Unix second zero is the sentinel, so a machine whose clock reads the epoch itself renders
+    /// as unstamped — a second no pairing this crate writes can precede.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut held = f.debug_struct("Fact");
+        held.field("account", &self.account)
+            .field("instance", &self.instance)
+            .field("assistant", &self.assistant);
+        if self.decided_at != Timestamp::from_unix_seconds(0) {
+            held.field("decided_at", &self.decided_at);
+        }
+        held.finish()
+    }
 }
 
 impl Fact {
@@ -884,9 +920,10 @@ impl Fact {
         &self.assistant
     }
 
-    /// When the machine that wrote this fact decided.
+    /// When the machine that wrote this fact decided. A binding this machine has not stamped yet
+    /// has no decision moment a host reads; [`Claim::decided_at`] is the one public read of it.
     #[must_use]
-    pub const fn decided_at(&self) -> Timestamp {
+    pub(crate) const fn decided_at(&self) -> Timestamp {
         self.decided_at
     }
 
@@ -912,6 +949,7 @@ fn read_label(tag: u8, body: &[u8]) -> Result<Label, FactError> {
 
 /// Why a fact could not be read.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum FactError {
     /// The bytes do not open with the fact magic.
     Magic,
@@ -937,3 +975,22 @@ impl fmt::Display for FactError {
 }
 
 impl std::error::Error for FactError {}
+
+impl FactError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}
+
+impl LabelError {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A label is a name the host passed — an account, an instance, an assistant or a person — so
+    /// no person's act gives this machine a different one: the host corrects it.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}

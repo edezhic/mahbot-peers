@@ -21,6 +21,7 @@ use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::peer::MAX_MESSAGES_BYTES;
 use mahbot_peers::internals::peer::audit::MAX_FILE_BYTES;
 use mahbot_peers::internals::peer::messages;
+use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
     Act, Answer, Authority, Capability, Decision, DropReason, Dropped, EXCHANGE_BUDGET, Envelope,
     Floor, Gap, InboxError, KEEPER_SETTLE, MAX_BODY_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE,
@@ -167,9 +168,9 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         // A body a rendering would change: a newline, a tab and a non-ASCII byte.
         let body = "first line\ncaf\u{e9}\tand a tab\n".as_bytes().to_vec();
-        let first = messages::send(&messaging.messages, &main.fingerprint(), NOW, &body)
+        let first = messages::send(&messaging.messages, &main.fingerprint(), &body)
             .map_err(|error| error.to_string())?;
-        let second = messages::send(&messaging.messages, &main.fingerprint(), NOW, &body)
+        let second = messages::send(&messaging.messages, &main.fingerprint(), &body)
             .map_err(|error| error.to_string())?;
         if first.count() != 1 || second.count() != 2 {
             return Err(format!(
@@ -226,8 +227,8 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let at_cap = vec![b'a'; MAX_BODY_BYTES];
-        let envelope = messages::send(&messaging.messages, &main.fingerprint(), NOW, &at_cap)
-            .map_err(|error| {
+        let envelope =
+            messages::send(&messaging.messages, &main.fingerprint(), &at_cap).map_err(|error| {
                 format!("a body of exactly {MAX_BODY_BYTES} bytes was refused: {error}")
             })?;
         let before = laptop
@@ -235,7 +236,7 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
             .read_message(&main.fingerprint())
             .map_err(io_error)?;
         let over = vec![b'b'; MAX_BODY_BYTES + 1];
-        match messages::send(&messaging.messages, &main.fingerprint(), NOW, &over) {
+        match messages::send(&messaging.messages, &main.fingerprint(), &over) {
             Err(MessageError::Body { bytes, limit })
                 if bytes == MAX_BODY_BYTES + 1 && limit == MAX_BODY_BYTES => {}
             Err(error) => {
@@ -273,32 +274,24 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
     })
 }
 
-/// The moment a message says it was composed is a remark: the queue orders by count and
-/// measures retention from the moment it stored the message, not from the caller's.
-pub(crate) fn the_composed_moment_is_only_a_remark() -> Result<(), String> {
+/// The moment a message says it was composed is the machine's own: the layer stamps it from the
+/// clock it was given, the queue orders by count, and retention runs from that same moment.
+pub(crate) fn the_composed_moment_is_stamped_by_the_machine() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        // A moment long before the queue's own, and one a year after it.
-        let epoch = Timestamp::from_unix_seconds(0);
-        let ahead = NOW.plus(Duration::from_hours(365 * 24));
-        let first = messages::send(
-            &messaging.messages,
-            &main.fingerprint(),
-            epoch,
-            b"composed long before the queue",
-        )
-        .map_err(|error| error.to_string())?;
+        // The machine stamps the moment from the clock it was given: no caller supplies one.
+        let first = messages::send(&messaging.messages, &main.fingerprint(), b"composed now")
+            .map_err(|error| error.to_string())?;
         let second = messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            ahead,
-            b"composed a year from now",
+            b"composed at the same moment",
         )
         .map_err(|error| error.to_string())?;
-        if first.composed_at() != epoch || second.composed_at() != ahead {
-            return Err("a message was not recorded at the moment it was composed".to_owned());
+        if first.composed_at() != NOW || second.composed_at() != NOW {
+            return Err("a message was not stamped with the machine's own clock".to_owned());
         }
         let pending = messaging
             .messages
@@ -309,8 +302,7 @@ pub(crate) fn the_composed_moment_is_only_a_remark() -> Result<(), String> {
                 "the queue holds {pending:?}, not the two messages in count order"
             ));
         }
-        // Retention runs from the queue's own moment: 71 hours on, both are still here,
-        // although one says it is a year old and the other a year from now.
+        // Retention runs from that same moment: 71 hours on, both are still here.
         sim.clock().advance(Duration::from_hours(71)).await;
         let sweep = messaging
             .messages
@@ -394,17 +386,11 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
             messages::send(
                 &messaging.messages,
                 &main.fingerprint(),
-                NOW,
                 format!("message {index}").as_bytes(),
             )
             .map_err(|error| error.to_string())?;
         }
-        match messages::send(
-            &messaging.messages,
-            &main.fingerprint(),
-            NOW,
-            b"one too many",
-        ) {
+        match messages::send(&messaging.messages, &main.fingerprint(), b"one too many") {
             Err(MessageError::Full { limit, .. }) if limit == MAX_QUEUE => {}
             Err(error) => {
                 return Err(format!(
@@ -448,7 +434,7 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
         {
             let before = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
             for body in bodies {
-                messages::send(&before.messages, &main.fingerprint(), NOW, body)
+                messages::send(&before.messages, &main.fingerprint(), body)
                     .map_err(|error| error.to_string())?;
             }
         }
@@ -519,7 +505,7 @@ pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
             .storage()
             .write_message(&main.fingerprint(), &planted)
             .map_err(io_error)?;
-        match messages::send(&messaging.messages, &main.fingerprint(), NOW, b"one more") {
+        match messages::send(&messaging.messages, &main.fingerprint(), b"one more") {
             Err(MessageError::TooLarge { .. }) => {}
             Err(error) => {
                 return Err(format!(
@@ -562,7 +548,6 @@ pub(crate) fn a_queue_another_writer_holds_is_busy() -> Result<(), String> {
         messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            NOW,
             b"queued before the other writer",
         )
         .map_err(|error| error.to_string())?;
@@ -574,7 +559,6 @@ pub(crate) fn a_queue_another_writer_holds_is_busy() -> Result<(), String> {
         match messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            NOW,
             b"while the other writer holds it",
         ) {
             Err(MessageError::Busy { peer }) if peer == main.fingerprint() => {}
@@ -600,7 +584,6 @@ pub(crate) fn a_queue_another_writer_holds_is_busy() -> Result<(), String> {
         let envelope = messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            NOW,
             b"after the other writer let go",
         )
         .map_err(|error| error.to_string())?;
@@ -628,7 +611,6 @@ pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Re
         let envelope = messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            NOW,
             b"nobody was there to take this",
         )
         .map_err(|error| error.to_string())?;
@@ -741,13 +723,12 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
         let envelope = messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            NOW,
             b"said to a machine no longer trusted",
         )
         .map_err(|error| error.to_string())?;
         laptop
             .rights()?
-            .withdraw_trust(&main.fingerprint(), person("owner")?, NOW)
+            .withdraw_trust(&main.fingerprint(), person("owner")?)
             .map_err(|error| error.to_string())?;
         let sweep = messaging
             .messages
@@ -788,12 +769,7 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
         if !named {
             return Err("the withdrawal of trust recorded no dropped queue".to_owned());
         }
-        match messages::send(
-            &messaging.messages,
-            &main.fingerprint(),
-            NOW,
-            b"still there?",
-        ) {
+        match messages::send(&messaging.messages, &main.fingerprint(), b"still there?") {
             Err(MessageError::Refused(Refusal::TrustWithdrawn)) => Ok(()),
             Err(error) => Err(format!(
                 "a message to a withdrawn machine was refused with `{error}`, not as withdrawn"
@@ -825,13 +801,12 @@ pub(crate) fn a_withdrawn_pair_refuses_a_message_rather_than_deferring_it() -> R
         connected
             .main
             .rights()?
-            .withdraw_trust(&connected.laptop.fingerprint(), person("owner")?, NOW)
+            .withdraw_trust(&connected.laptop.fingerprint(), person("owner")?)
             .map_err(|error| error.to_string())?;
         let body = b"offered to a machine that no longer trusts";
         let envelope = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             body,
         )
         .map_err(|error| error.to_string())?;
@@ -860,10 +835,10 @@ pub(crate) fn a_withdrawn_pair_refuses_a_message_rather_than_deferring_it() -> R
                 _ => None,
             })
             .ok_or("a withdrawn pair refused a message without recording it")?;
-        if refusal.step() != Step::Authenticate {
+        if refusal_step(&refusal) != Step::Authenticate {
             return Err(format!(
                 "a withdrawn pair recorded the refusal at the `{}` step, not the authenticate step",
-                refusal.step()
+                refusal_step(&refusal)
             ));
         }
         Ok(())
@@ -883,7 +858,6 @@ pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
         let envelope = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"for a machine this one stops trusting",
         )
         .map_err(|error| error.to_string())?;
@@ -893,7 +867,7 @@ pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
         connected
             .laptop
             .rights()?
-            .withdraw_trust(&connected.main.fingerprint(), person("owner")?, NOW)
+            .withdraw_trust(&connected.main.fingerprint(), person("owner")?)
             .map_err(|error| error.to_string())?;
         // One `SWEEP_EVERY` and a second: the service's own round sweeps its peer, and the
         // case never calls `sweep`.
@@ -955,7 +929,6 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
         match messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            NOW,
             b"to a pair nobody can reopen",
         ) {
             Err(MessageError::Refused(Refusal::Closed)) => {}
@@ -983,12 +956,11 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
         // checked first, so the answer names the act that removed the rights.
         laptop
             .rights()?
-            .withdraw_trust(&main.fingerprint(), person("owner")?, NOW)
+            .withdraw_trust(&main.fingerprint(), person("owner")?)
             .map_err(|error| error.to_string())?;
         match messages::send(
             &messaging.messages,
             &main.fingerprint(),
-            NOW,
             b"to a machine no longer trusted",
         ) {
             Err(MessageError::Refused(Refusal::TrustWithdrawn)) => Ok(()),
@@ -1013,7 +985,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -1029,13 +1001,8 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         // Only the receiving machine's service runs: the sender's queue would offer the
         // same envelope itself, and the case could no longer count the answers.
         main_messages.serve(&main_managed.connections, &laptop);
-        let envelope = messages::send(
-            &laptop_messages.messages,
-            &main.fingerprint(),
-            NOW,
-            b"hello",
-        )
-        .map_err(|error| error.to_string())?;
+        let envelope = messages::send(&laptop_messages.messages, &main.fingerprint(), b"hello")
+            .map_err(|error| error.to_string())?;
         let message =
             Message::new(envelope, b"hello".to_vec()).map_err(|error| error.to_string())?;
         let answers = within(&sim, Duration::from_secs(60), async {
@@ -1131,7 +1098,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (mut main, laptop) = paired_machines(&sim)?;
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         let mut main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -1146,7 +1113,6 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
         let envelope = messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            NOW,
             b"taken once",
         )
         .map_err(|error| error.to_string())?;
@@ -1267,7 +1233,7 @@ pub(crate) fn a_taken_identifier_is_forgotten_after_a_week() -> Result<(), Strin
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -1285,7 +1251,6 @@ pub(crate) fn a_taken_identifier_is_forgotten_after_a_week() -> Result<(), Strin
         let envelope = messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            NOW,
             b"taken once a week",
         )
         .map_err(|error| error.to_string())?;
@@ -1423,7 +1388,6 @@ pub(crate) fn a_declined_delivery_is_offered_again() -> Result<(), String> {
         let envelope = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"offered until taken",
         )
         .map_err(|error| error.to_string())?;
@@ -1512,7 +1476,6 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"taken once",
         )
         .map_err(|error| error.to_string())?;
@@ -1598,7 +1561,6 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
         let first = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"the first",
         )
         .map_err(|error| error.to_string())?;
@@ -1619,7 +1581,6 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
         let second = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"the second",
         )
         .map_err(|error| error.to_string())?;
@@ -1691,7 +1652,7 @@ pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arr
         let (main, laptop) = paired_machines(&sim)?;
         // The main decides; the laptop has neither a binding nor a claim yet.
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -1699,7 +1660,7 @@ pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arr
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let bodies: [&[u8]; 2] = [b"composed while away", b"and a second one"];
         for body in bodies {
-            messages::send(&laptop_messages.messages, &main.fingerprint(), NOW, body)
+            messages::send(&laptop_messages.messages, &main.fingerprint(), body)
                 .map_err(|error| error.to_string())?;
         }
         // Nothing has connected, so there is no pair to name: the queue says so.
@@ -1758,7 +1719,7 @@ pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Res
         for sender in [&first, &second] {
             receiver
                 .rights()?
-                .bind(&sender.fingerprint(), main_binding(&label("admin")?)?, NOW)
+                .bind(&sender.fingerprint(), main_binding(&label("admin")?)?)
                 .map_err(|error| error.to_string())?;
         }
         let receiver_managed = Managed::start(&sim, &beacon, &receiver, &receiver.records())?;
@@ -1772,14 +1733,12 @@ pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Res
             messages::send(
                 &first_messages.messages,
                 &receiver.fingerprint(),
-                NOW,
                 format!("first {round}").as_bytes(),
             )
             .map_err(|error| error.to_string())?;
             messages::send(
                 &second_messages.messages,
                 &receiver.fingerprint(),
-                NOW,
                 format!("second {round}").as_bytes(),
             )
             .map_err(|error| error.to_string())?;
@@ -1828,7 +1787,7 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
@@ -1836,27 +1795,16 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         // The sender's service never runs: the envelopes are minted, and the case offers
         // the first and the third by hand.
-        let first = messages::send(
-            &laptop_messages.messages,
-            &main.fingerprint(),
-            NOW,
-            b"first",
-        )
-        .map_err(|error| error.to_string())?;
+        let first = messages::send(&laptop_messages.messages, &main.fingerprint(), b"first")
+            .map_err(|error| error.to_string())?;
         let lost = messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            NOW,
             b"lost on the way",
         )
         .map_err(|error| error.to_string())?;
-        let third = messages::send(
-            &laptop_messages.messages,
-            &main.fingerprint(),
-            NOW,
-            b"third",
-        )
-        .map_err(|error| error.to_string())?;
+        let third = messages::send(&laptop_messages.messages, &main.fingerprint(), b"third")
+            .map_err(|error| error.to_string())?;
         if lost.count() != 2 || third.count() != 3 {
             return Err("the sender did not count the three messages one, two, three".to_owned());
         }
@@ -1920,7 +1868,6 @@ pub(crate) fn a_body_claiming_another_author_is_handed_over_with_the_transport_s
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             &body,
         )
         .map_err(|error| error.to_string())?;
@@ -1971,7 +1918,6 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"a message the queue can no longer hold",
         )
         .map_err(|error| error.to_string())?;
@@ -2103,7 +2049,6 @@ pub(crate) fn a_receivers_fault_ends_the_service() -> Result<(), String> {
         let first = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"the queue is still whole",
         )
         .map_err(|error| error.to_string())?;
@@ -2134,7 +2079,6 @@ pub(crate) fn a_receivers_fault_ends_the_service() -> Result<(), String> {
         let second = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"the queue is no longer whole",
         )
         .map_err(|error| error.to_string())?;
@@ -2195,7 +2139,6 @@ pub(crate) fn a_panicking_delivery_ends_the_service() -> Result<(), String> {
         let envelope = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"a caller with a bug of its own",
         )
         .map_err(|error| error.to_string())?;
@@ -2351,7 +2294,7 @@ pub(crate) fn a_peer_that_will_not_take_the_answer_does_not_park_the_pair() -> R
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
@@ -2370,7 +2313,6 @@ pub(crate) fn a_peer_that_will_not_take_the_answer_does_not_park_the_pair() -> R
         let first = messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            NOW,
             b"an answer nobody takes",
         )
         .map_err(|error| error.to_string())?;
@@ -2409,7 +2351,6 @@ pub(crate) fn a_peer_that_will_not_take_the_answer_does_not_park_the_pair() -> R
         let second = messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
-            NOW,
             b"the next one",
         )
         .map_err(|error| error.to_string())?;
@@ -2556,7 +2497,6 @@ async fn hand_driven_sender(
         .bind(
             &main.fingerprint(),
             binding("laptop-account", "laptop-instance", &label("admin")?)?,
-            NOW,
         )
         .map_err(|error| error.to_string())?;
     let managed = Managed::start(sim, beacon, &laptop, &laptop.records())?;
@@ -2564,7 +2504,7 @@ async fn hand_driven_sender(
     messages.serve(&managed.connections, &main);
     let peer = main.fingerprint();
     let envelope =
-        messages::send(&messages.messages, &peer, NOW, body).map_err(|error| error.to_string())?;
+        messages::send(&messages.messages, &peer, body).map_err(|error| error.to_string())?;
     let (endpoint, connection) =
         raw_peer(sim, &main, laptop.fingerprint(), laptop.addr(), None).await?;
     let offer = within(sim, Duration::from_secs(120), next_offer(&connection)).await??;
@@ -2603,7 +2543,6 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"held by another writer",
         )
         .map_err(|error| error.to_string())?;
@@ -2689,14 +2628,13 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
         connected
             .main
             .rights()?
-            .withdraw(&bound, Capability::WRITE, owner.clone(), NOW)
+            .withdraw(&bound, Capability::WRITE, owner.clone())
             .map_err(|error| error.to_string())?;
         // Queued before the lock is taken: the service cannot run between these two calls,
         // because neither awaits.
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"refused while the queue is held",
         )
         .map_err(|error| error.to_string())?;
@@ -2772,7 +2710,6 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"taken into a queue that cannot shrink",
         )
         .map_err(|error| error.to_string())?;
@@ -2896,7 +2833,6 @@ pub(crate) fn a_fault_of_the_moment_is_retried_inside_the_service() -> Result<()
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"waiting behind a directory that is not there",
         )
         .map_err(|error| error.to_string())?;
@@ -3042,7 +2978,6 @@ pub(crate) fn a_replaced_connection_still_carries_messages() -> Result<(), Strin
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             first,
         )
         .map_err(|error| error.to_string())?;
@@ -3078,7 +3013,6 @@ pub(crate) fn a_replaced_connection_still_carries_messages() -> Result<(), Strin
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             second,
         )
         .map_err(|error| error.to_string())?;
@@ -3112,15 +3046,13 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         // The host's own say, in its own words: it takes no message from anyone.
         let words = "the host does not take messages";
-        let floor: Arc<dyn Floor + Send + Sync> =
-            Arc::new(|_pair: &Pair, capability: Capability| {
-                (capability == Capability::WRITE).then(|| words.to_owned())
-            });
+        let floor: Arc<dyn Floor> = Arc::new(|_pair: &Pair, capability: Capability| {
+            (capability == Capability::WRITE).then(|| words.to_owned())
+        });
         let connected = ready(&sim, &beacon, false, floor).await?;
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"will you take this?",
         )
         .map_err(|error| error.to_string())?;
@@ -3174,7 +3106,7 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
             Decision::Allowed { .. } => Ok(()),
             Decision::Refused { refusal } => Err(format!(
                 "a host's floor refusal left the pair's write right refused at the `{}` step",
-                refusal.step()
+                refusal_step(&refusal)
             )),
         }
     })
@@ -3195,7 +3127,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
         connected
             .main
             .rights()?
-            .withdraw(&pair, Capability::WRITE, owner.clone(), NOW)
+            .withdraw(&pair, Capability::WRITE, owner.clone())
             .map_err(|error| error.to_string())?;
         let bodies: [&[u8]; 2] = [b"refused one", b"refused two"];
         let mut envelopes = Vec::new();
@@ -3204,7 +3136,6 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
                 messages::send(
                     &connected.laptop_messages.messages,
                     &connected.main.fingerprint(),
-                    NOW,
                     body,
                 )
                 .map_err(|error| error.to_string())?,
@@ -3285,18 +3216,11 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
         connected
             .main
             .rights()?
-            .grant(
-                &pair,
-                Capability::WRITE,
-                Authority::Person(owner),
-                None,
-                NOW,
-            )
+            .grant(&pair, Capability::WRITE, Authority::Person(owner), None)
             .map_err(|error| error.to_string())?;
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"and this one",
         )
         .map_err(|error| error.to_string())?;
@@ -3340,7 +3264,7 @@ pub(crate) fn a_peer_refusal_is_written_beside_a_persons_act() -> Result<(), Str
         connected
             .main
             .rights()?
-            .withdraw(&pair, Capability::WRITE, person("owner")?, NOW)
+            .withdraw(&pair, Capability::WRITE, person("owner")?)
             .map_err(|error| error.to_string())?;
         connected
             .laptop_messages
@@ -3351,7 +3275,6 @@ pub(crate) fn a_peer_refusal_is_written_beside_a_persons_act() -> Result<(), Str
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"refused, and answered anyway",
         )
         .map_err(|error| error.to_string())?;
@@ -3446,7 +3369,6 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
             messages::send(
                 &connected.laptop_messages.messages,
                 &connected.main.fingerprint(),
-                NOW,
                 format!("flood {index}").as_bytes(),
             )
             .map_err(|error| error.to_string())?;
@@ -3588,7 +3510,6 @@ pub(crate) fn an_unanswered_offer_costs_one_round() -> Result<(), String> {
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             b"nobody answers this",
         )
         .map_err(|error| error.to_string())?;
@@ -3644,7 +3565,6 @@ pub(crate) fn the_beacon_never_carries_a_message() -> Result<(), String> {
         let envelope = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             &body,
         )
         .map_err(|error| error.to_string())?;
@@ -3683,7 +3603,6 @@ pub(crate) fn the_beacon_never_carries_a_message() -> Result<(), String> {
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             &second,
         )
         .map_err(|error| error.to_string())?;
@@ -3714,7 +3633,7 @@ pub(crate) fn offering_a_message_is_not_the_pairs_traffic() -> Result<(), String
         let (main, laptop) = paired_machines(&sim)?;
         // Both bound, so the sender's own gate is open and the offer really is made.
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         laptop
             .rights()?
@@ -3725,7 +3644,6 @@ pub(crate) fn offering_a_message_is_not_the_pairs_traffic() -> Result<(), String
                     "laptop-instance",
                     &label("laptop-assistant")?,
                 )?,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
@@ -3734,7 +3652,6 @@ pub(crate) fn offering_a_message_is_not_the_pairs_traffic() -> Result<(), String
         messages::send(
             &main_messages.messages,
             &laptop.fingerprint(),
-            NOW,
             b"nobody is there to take this",
         )
         .map_err(|error| error.to_string())?;
@@ -3791,7 +3708,6 @@ pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
             messages::send(
                 &connected.laptop_messages.messages,
                 &connected.main.fingerprint(),
-                NOW,
                 format!("round {round}").as_bytes(),
             )
             .map_err(|error| error.to_string())?;
@@ -3864,7 +3780,7 @@ pub(crate) fn a_queued_message_causes_a_dial() -> Result<(), String> {
         // Both bound, so the sender's own gate is open and the receiver has a pair to take
         // under.
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         laptop
             .rights()?
@@ -3875,7 +3791,6 @@ pub(crate) fn a_queued_message_causes_a_dial() -> Result<(), String> {
                     "laptop-instance",
                     &label("laptop-assistant")?,
                 )?,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
@@ -3893,7 +3808,7 @@ pub(crate) fn a_queued_message_causes_a_dial() -> Result<(), String> {
             return Err("the pair had a connection before anything asked for one".to_owned());
         }
         let body = b"the queue asks for a connection".to_vec();
-        messages::send(&main_messages.messages, &laptop.fingerprint(), NOW, &body)
+        messages::send(&main_messages.messages, &laptop.fingerprint(), &body)
             .map_err(|error| error.to_string())?;
         main_messages.serve(&main_managed.connections, &laptop);
         // The queue dialled: the sender holds a live connection it started, and the receiver
@@ -3925,7 +3840,6 @@ pub(crate) fn a_queued_message_causes_a_dial() -> Result<(), String> {
         messages::send(
             &main_messages.messages,
             &laptop.fingerprint(),
-            NOW,
             b"nothing will take this",
         )
         .map_err(|error| error.to_string())?;
@@ -4045,7 +3959,7 @@ pub(crate) fn a_standing_message_does_not_let_a_closing_peer_escape_the_bound() 
         // The sender's own gate is open; the receiver runs no layer at all, because it is
         // going to drop every connection it is given.
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         let (closer, accepted) = closing_peer(&sim, &laptop, |_, _| Duration::ZERO)?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
@@ -4053,7 +3967,6 @@ pub(crate) fn a_standing_message_does_not_let_a_closing_peer_escape_the_bound() 
         messages::send(
             &main_messages.messages,
             &laptop.fingerprint(),
-            NOW,
             b"a peer that keeps closing",
         )
         .map_err(|error| error.to_string())?;
@@ -4108,7 +4021,7 @@ pub(crate) fn an_already_taken_answer_is_traffic() -> Result<(), String> {
         let (main, laptop) = paired_machines(&sim)?;
         // Both bound: the sender's gate is open and the receiver has the pair to take under.
         main.rights()?
-            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?, NOW)
+            .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
             .map_err(|error| error.to_string())?;
         laptop
             .rights()?
@@ -4119,7 +4032,6 @@ pub(crate) fn an_already_taken_answer_is_traffic() -> Result<(), String> {
                     "laptop-instance",
                     &label("laptop-assistant")?,
                 )?,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
@@ -4141,7 +4053,7 @@ pub(crate) fn an_already_taken_answer_is_traffic() -> Result<(), String> {
         // before the case has offered it by hand.
         laptop_messages.serve(&laptop_managed.connections, &main);
         let body = b"taken once by hand".to_vec();
-        let envelope = messages::send(&main_messages.messages, &laptop.fingerprint(), NOW, &body)
+        let envelope = messages::send(&main_messages.messages, &laptop.fingerprint(), &body)
             .map_err(|error| error.to_string())?;
         let message = Message::new(envelope, body).map_err(|error| error.to_string())?;
         let first = offer_raw(&connection, &message).await?;
@@ -4285,7 +4197,6 @@ pub(crate) fn a_body_cannot_reach_a_capability() -> Result<(), String> {
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            NOW,
             &body,
         )
         .map_err(|error| error.to_string())?;
@@ -4356,7 +4267,7 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
                 "the messages directory the layer creates is {mode:o}, not 0700"
             ));
         }
-        messages::send(&opened.messages, &main.fingerprint(), NOW, b"private")
+        messages::send(&opened.messages, &main.fingerprint(), b"private")
             .map_err(|error| error.to_string())?;
         drop(opened);
         laptop
@@ -4448,7 +4359,7 @@ pub(crate) fn a_message_file_is_additive_and_refuses_garbage() -> Result<(), Str
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let peer = main.fingerprint();
-        messages::send(&messaging.messages, &peer, NOW, b"the first")
+        messages::send(&messaging.messages, &peer, b"the first")
             .map_err(|error| error.to_string())?;
         let mut bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
         // One field of a newer build: tag, length, body, after everything this build knows.
@@ -4526,7 +4437,7 @@ fn rewrite_keeps(
         .storage()
         .write_message(peer, grown)
         .map_err(io_error)?;
-    messages::send(&messaging.messages, peer, NOW, body).map_err(|error| error.to_string())?;
+    messages::send(&messaging.messages, peer, body).map_err(|error| error.to_string())?;
     let rewritten = laptop.storage().read_message(peer).map_err(io_error)?;
     if !holds_bytes(&rewritten, kept) {
         return Err(format!(
@@ -4573,7 +4484,7 @@ async fn send_and_settle(
     body: &[u8],
     delivered: usize,
 ) -> Result<Envelope, String> {
-    let envelope = messages::send(&connected.laptop_messages.messages, peer, NOW, body)
+    let envelope = messages::send(&connected.laptop_messages.messages, peer, body)
         .map_err(|error| error.to_string())?;
     wait_for(
         sim,
@@ -4628,7 +4539,7 @@ pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
         let (connected, peer) = serving(&sim, &beacon).await?;
         let log = connected.laptop.audit()?;
         let before = log.entries().map_err(|error| error.to_string())?.len();
-        let envelope = messages::send(&connected.laptop_messages.messages, &peer, NOW, b"taken")
+        let envelope = messages::send(&connected.laptop_messages.messages, &peer, b"taken")
             .map_err(|error| error.to_string())?;
         // A message nobody has answered is the queue's, and no receipt names it.
         if !connected
@@ -4711,13 +4622,11 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
                 &pair(&connected.laptop, &label("admin")?),
                 Capability::WRITE,
                 person("owner")?,
-                NOW,
             )
             .map_err(|error| error.to_string())?;
         messages::send(
             &connected.laptop_messages.messages,
             &peer,
-            NOW,
             b"refused, not taken",
         )
         .map_err(|error| error.to_string())?;
@@ -4748,7 +4657,7 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
         // a take either.
         let (main, laptop) = paired_machines(&sim)?;
         let idle = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        messages::send(&idle.messages, &main.fingerprint(), NOW, b"never answered")
+        messages::send(&idle.messages, &main.fingerprint(), b"never answered")
             .map_err(|error| error.to_string())?;
         idle.moment
             .shift(MESSAGE_RETENTION + Duration::from_secs(1));
@@ -4952,7 +4861,7 @@ pub(crate) fn a_receipt_ages_out_after_the_taken_week_even_when_withdrawn() -> R
         connected
             .laptop
             .rights()?
-            .withdraw_trust(&peer, person("owner")?, NOW)
+            .withdraw_trust(&peer, person("owner")?)
             .map_err(|error| error.to_string())?;
         connected.laptop_messages.moment.shift(
             TAKEN_RETENTION
@@ -5031,8 +4940,7 @@ pub(crate) fn a_queue_at_its_worst_case_fits_its_cap() -> Result<(), String> {
             .storage()
             .write_message(&peer, &bytes)
             .map_err(io_error)?;
-        messages::send(&messaging.messages, &peer, NOW, &body)
-            .map_err(|error| error.to_string())?;
+        messages::send(&messaging.messages, &peer, &body).map_err(|error| error.to_string())?;
         let written = laptop.storage().read_message(&peer).map_err(io_error)?;
         if written.len() as u64 > MAX_MESSAGES_BYTES {
             return Err(format!(
@@ -5132,8 +5040,7 @@ pub(crate) fn a_full_receipt_list_sheds_the_oldest_rather_than_passing_the_cap()
             .storage()
             .write_message(&peer, &bytes)
             .map_err(io_error)?;
-        messages::send(&messaging.messages, &peer, NOW, b"shed")
-            .map_err(|error| error.to_string())?;
+        messages::send(&messaging.messages, &peer, b"shed").map_err(|error| error.to_string())?;
         let pending = messaging
             .messages
             .pending(&peer)
@@ -5235,7 +5142,7 @@ pub(crate) fn receipts_are_read_by_peer_newest_last() -> Result<(), String> {
         connected
             .laptop
             .rights()?
-            .withdraw_trust(&peer, person("owner")?, NOW)
+            .withdraw_trust(&peer, person("owner")?)
             .map_err(|error| error.to_string())?;
         connected.laptop_messages.stop();
         let after = connected

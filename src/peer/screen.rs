@@ -173,7 +173,7 @@ pub const SCREEN_STALL: Duration = Duration::from_secs(60);
 ///
 /// The viewer's own backstop, and only that: a watched machine that has frozen must not hold a
 /// picture open for ever. It is not the bound that protects a person's consent prompt — that is
-/// [`SCREEN_STALL`], which a supply answering [`Captured::Waiting`] suspends — so a prompt longer
+/// `SCREEN_STALL`, which a supply answering [`Captured::Waiting`] suspends — so a prompt longer
 /// than this one is cut off, and the documentation says so rather than promising otherwise. A view
 /// the watched machine ends by a word never reaches it; a live connection that carried nothing for
 /// it ends the view as [`ViewOutcome::Unanswered`], which is the fact the viewer observed and not a
@@ -188,7 +188,7 @@ pub const SCREEN_SILENCE: Duration = Duration::from_secs(600);
 /// the connection went first, and an answer cut short is [`ViewRefusal::Unreadable`] either way.
 pub const SCREEN_START_BUDGET: Duration = Duration::from_secs(15);
 
-/// How many views one peer may start on one machine in one [`SCREEN_START_WINDOW`].
+/// How many views one peer may start on one machine in one `SCREEN_START_WINDOW`.
 pub const MAX_SCREEN_STARTS: u32 = 6;
 
 /// The window view starts are counted in, and the longest delay a throttle names.
@@ -266,20 +266,41 @@ const _: () =
 /// [`MAX_INTERVAL`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Want {
-    /// The most bytes one frame may have.
-    pub bytes: usize,
-    /// How often the viewer wants a frame.
-    pub every: Duration,
+    bytes: usize,
+    every: Duration,
 }
 
 impl Want {
+    /// The ask: the most bytes one frame may have, and how often the viewer wants one.
+    ///
+    /// Both are held to what any machine can keep when the ask is applied:
+    /// [`Self::clamped`] lowers a size past [`MAX_FRAME_BYTES`] and a pace past
+    /// [`MIN_INTERVAL`] or [`MAX_INTERVAL`].
+    #[must_use]
+    pub const fn new(bytes: usize, every: Duration) -> Self {
+        Self { bytes, every }
+    }
+
+    /// The most bytes one frame may have.
+    #[must_use]
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+
+    /// How often the viewer wants a frame.
+    #[must_use]
+    pub const fn every(&self) -> Duration {
+        self.every
+    }
+
     /// The same ask, held to what any machine can keep: at least one byte and no more than the
     /// frame cap, and a pace between the fastest and the slowest one.
     #[must_use]
     pub fn clamped(self) -> Self {
-        let bytes = self.bytes.clamp(1, MAX_FRAME_BYTES);
-        let every = self.every.clamp(MIN_INTERVAL, MAX_INTERVAL);
-        Self { bytes, every }
+        Self::new(
+            self.bytes.clamp(1, MAX_FRAME_BYTES),
+            self.every.clamp(MIN_INTERVAL, MAX_INTERVAL),
+        )
     }
 }
 
@@ -290,6 +311,7 @@ impl Want {
 /// authorised. It never prompts — a prompt is [`Capture::capture`]'s business, and it answers
 /// [`Captured::Waiting`] while one is up.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Available {
     /// A frame can be produced now, or after a person answers a prompt.
     Ready,
@@ -303,16 +325,17 @@ pub enum Available {
 
 /// What one capture produced.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Captured {
     /// One whole frame, in the product's own format.
     Frame(Vec<u8>),
-    /// Not ready this instant: ask again rather than block. It spends [`SCREEN_STALL`], because a
+    /// Not ready this instant: ask again rather than block. It spends `SCREEN_STALL`, because a
     /// supply that never produces is a view that never shows anything.
     NotNow,
     /// A person is being asked — a consent prompt, a system permission — and the honest state is
-    /// that the watched person is being asked. [`SCREEN_STALL`] does not run while this is the
+    /// that the watched person is being asked. `SCREEN_STALL` does not run while this is the
     /// answer, because a prompt can take a person minutes and this design must not cut off the
-    /// platforms that prompt; the viewer's own [`SCREEN_SILENCE`] still bounds the whole view.
+    /// platforms that prompt; the viewer's own `SCREEN_SILENCE` still bounds the whole view.
     Waiting,
     /// This machine has no screen to capture.
     NoScreen,
@@ -349,12 +372,13 @@ pub trait Capture: Send + Sync {
 
 /// What the viewer's sink did with one frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Taken {
     /// The frame was taken and is the product's now.
     Accepted,
     /// Not now: the sink is not ready and the frame should be offered again rather than block. A
     /// sink that answers this stops the watched machine capturing, which is what keeps a slow
-    /// viewer from costing a backlog. It spends [`SCREEN_STALL`].
+    /// viewer from costing a backlog. It spends `SCREEN_STALL`.
     NotNow,
     /// The sink will not take this frame, or panicked instead of answering. The watched machine
     /// learns only that the stream went — the viewer has no reason channel of its own — and the
@@ -380,6 +404,7 @@ pub trait Frames: Send + Sync {
 /// A pair can be both watching and being watched at once, so a view is named by the pair and this,
 /// and never by the pair alone.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+#[non_exhaustive]
 pub enum Direction {
     /// This machine watches the peer's screen.
     Watching,
@@ -426,6 +451,7 @@ pub trait Watcher: Send + Sync {
 
 /// Where one of this machine's views stands.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ViewState {
     /// The view runs: how many frames it has carried so far.
     Running {
@@ -454,6 +480,7 @@ impl ViewState {
 /// task that ended without a cause of its own is [`Self::Unknown`] rather than a cause this machine
 /// does not know.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ViewOutcome {
     /// The viewer's own product stopped it, through [`View::stop`].
     Stopped,
@@ -476,7 +503,7 @@ pub enum ViewOutcome {
     /// magic or a version it does not read, a frame larger than the size this view applied, or a
     /// word it cannot decode.
     Unreadable,
-    /// The watched machine's half of the stream carried nothing for [`SCREEN_SILENCE`], on a
+    /// The watched machine's half of the stream carried nothing for `SCREEN_SILENCE`, on a
     /// connection that stayed live. What the watched machine was doing in that time — frozen, or
     /// waiting on a person's consent prompt — is not something this machine knows.
     Unanswered,
@@ -506,7 +533,7 @@ pub enum ViewOutcome {
     /// The watched machine's capture failed: its supply answered that it could not produce a frame,
     /// or panicked instead of answering.
     CaptureFailed,
-    /// The watched machine carried no picture this view would take for [`SCREEN_STALL`]. Why is not
+    /// The watched machine carried no picture this view would take for `SCREEN_STALL`. Why is not
     /// something the viewer observes.
     NoPicture,
     /// The screen locked while the view ran.
@@ -519,23 +546,59 @@ pub enum ViewOutcome {
     /// longer decide and ended the view.
     Unauthorised,
     /// A frame of picture or a word began arriving and did not finish: the stream ended or was
-    /// reset in the middle of one, or the rest of it did not arrive within [`SCREEN_STALL`].
+    /// reset in the middle of one, or the rest of it did not arrive within `SCREEN_STALL`.
     FrameIncomplete,
     /// The viewer's own sink refused a frame: it answered [`Taken::Refused`], or panicked instead of
     /// answering.
     SinkRefused,
-    /// The viewer's own sink took nothing for [`SCREEN_STALL`].
+    /// The viewer's own sink took nothing for `SCREEN_STALL`.
     SinkQuiet,
+}
+
+impl ViewOutcome {
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// The viewer's or the watched machine's person stopping the view, a right, a rebinding, a
+    /// record this machine will not decide from, and a person at the watched machine unlocking its
+    /// screen or granting capture are a person's; a connection, a moment, another machine's bytes
+    /// and either machine's supply are not.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Stopped
+            | Self::RightWithdrawn { .. }
+            | Self::RightEnded { .. }
+            | Self::Rebound
+            | Self::PairGone
+            | Self::StoppedByWatch
+            | Self::ScreenLocked
+            | Self::NotPermitted
+            | Self::Unauthorised => true,
+            Self::Dropped
+            | Self::PeerGone
+            | Self::Unsent
+            | Self::Unreadable
+            | Self::Unanswered
+            | Self::Unknown
+            | Self::CaptureFailed
+            | Self::NoPicture
+            | Self::ScreenGone
+            | Self::FrameIncomplete
+            | Self::SinkRefused
+            | Self::SinkQuiet => false,
+        }
+    }
 }
 
 /// Why a view did not start.
 ///
 /// A closed set, and the viewer words every one of them itself: a refusal's words may have been
 /// written by the far side, so no sentence crosses the wire. [`Self::NotConnected`], [`Self::NoSink`]
-/// and [`Self::Silent`] are this machine's own observations, [`Self::AlreadyRunning`] is either
-/// side's, [`Self::Unreadable`] is the exchange carrying something this build does not read or the
-/// watched machine answering that it could not read the request, and the rest are the watched
-/// machine's answer.
+/// and [`Self::Silent`] are this machine's own observations, [`Self::Unreadable`] is the exchange
+/// carrying something this build does not read or the watched machine answering that it could not
+/// read the request, and the rest are the watched machine's answer. A view that is already running
+/// is not a refusal: [`ViewStart`] answers it as what happened.
+#[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ViewRefusal {
     /// The pair had no live connection when the start was made, or the connection went before any
@@ -555,14 +618,11 @@ pub enum ViewRefusal {
     Locked,
     /// The platform on the watched machine has refused capture.
     NotPermitted,
-    /// A view is already running for this pair in this direction, or one is being decided right
-    /// now: either way there is nothing for a second start to do.
-    AlreadyRunning,
     /// The pair asked to start too many views in one window.
     TooManyStarts {
         /// How long to wait before asking again: at least
-        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most
-        /// [`SCREEN_START_WINDOW`].
+        /// [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most the service's own
+        /// window.
         retry_after: Duration,
     },
     /// The watched machine could not authorise the view: the entry it must write first could not be
@@ -573,7 +633,7 @@ pub enum ViewRefusal {
     Failed,
     /// Nothing came back from the watched machine on a connection that stayed live: the pair's
     /// binding exchange did not finish, no stream could be opened, the request could not be
-    /// written, or the answer's stream ended with nothing on it — whether [`SCREEN_START_BUDGET`]
+    /// written, or the answer's stream ended with nothing on it — whether the start's budget
     /// passed first or the stream ended first. A machine that answered anything at all is never
     /// this class, and a connection that closed is [`Self::NotConnected`].
     Silent,
@@ -581,6 +641,20 @@ pub enum ViewRefusal {
     /// answer that stopped part-way — its half ended, or a budget passed, before the frame was
     /// whole — or a request the watched machine could not decode and answered as much.
     Unreadable,
+}
+
+/// What asking for a view did.
+///
+/// A view already running for this pair in this direction is a status, not a refusal: nothing is
+/// wrong, and a person has nothing to answer.
+#[non_exhaustive]
+#[derive(Debug)]
+pub enum ViewStart {
+    /// The view started; this handle reads its frames.
+    Started(View),
+    /// A view is already running for this pair in this direction, or one is being decided right
+    /// now: either way there is nothing for a second start to do.
+    AlreadyRunning,
 }
 
 impl fmt::Display for ViewRefusal {
@@ -592,7 +666,6 @@ impl fmt::Display for ViewRefusal {
             Self::NoScreen => f.write_str("the watched machine has no screen"),
             Self::Locked => f.write_str("the watched machine's screen is locked"),
             Self::NotPermitted => f.write_str("the watched machine may not capture"),
-            Self::AlreadyRunning => f.write_str("a view is already running for this pair"),
             Self::TooManyStarts { retry_after } => {
                 write!(f, "too many views started; try again in {retry_after:?}")
             }
@@ -657,7 +730,7 @@ impl View {
     /// cannot interrupt is a product call that has not returned — a sink inside its own
     /// [`Frames::take`], a capture supply being asked — and, on the watched machine, a frame
     /// already begun, which is finished rather than abandoned. A start that reaches the watched
-    /// machine before it has noticed the stop is answered [`ViewRefusal::AlreadyRunning`], so a
+    /// machine before it has noticed the stop is answered [`ViewStart::AlreadyRunning`], so a
     /// product that stops a view and starts another at once asks again rather than assuming the new
     /// one runs. Nothing of the right changes either way: the pair keeps whatever grant it holds,
     /// and a fresh start is a new view.
@@ -775,7 +848,7 @@ enum Ending {
 struct Claimed {
     answer: Answer,
     /// The registered view and the supply that serves it.
-    view: Option<(Arc<Shared>, Arc<dyn Capture + Send + Sync>)>,
+    view: Option<(Arc<Shared>, Arc<dyn Capture>)>,
 }
 
 impl Claimed {
@@ -919,11 +992,11 @@ impl Drop for Place {
 /// The screen layer: the viewer's starts and the watched machine's service, over one root.
 pub struct Views {
     rights: Rights,
-    floor: Arc<dyn Floor + Send + Sync>,
-    moment: Arc<dyn Moment + Send + Sync>,
-    capture: Option<Arc<dyn Capture + Send + Sync>>,
-    frames: Option<Arc<dyn Frames + Send + Sync>>,
-    watcher: Option<Arc<dyn Watcher + Send + Sync>>,
+    floor: Arc<dyn Floor>,
+    moment: Arc<dyn Moment>,
+    capture: Option<Arc<dyn Capture>>,
+    frames: Option<Arc<dyn Frames>>,
+    watcher: Option<Arc<dyn Watcher>>,
     runtime: Arc<dyn Runtime>,
     /// The views this machine runs now, one per peer per direction.
     running: Mutex<BTreeMap<(PeerId, Direction), Arc<Shared>>>,
@@ -983,11 +1056,11 @@ impl Views {
     pub(crate) fn open(
         records: RecordStore,
         audit: AuditLog,
-        floor: Arc<dyn Floor + Send + Sync>,
-        moment: Arc<dyn Moment + Send + Sync>,
-        capture: Option<Arc<dyn Capture + Send + Sync>>,
-        frames: Option<Arc<dyn Frames + Send + Sync>>,
-        watcher: Option<Arc<dyn Watcher + Send + Sync>>,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        capture: Option<Arc<dyn Capture>>,
+        frames: Option<Arc<dyn Frames>>,
+        watcher: Option<Arc<dyn Watcher>>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         Self {
@@ -1001,6 +1074,7 @@ impl Views {
                     see_screen: capture.is_some(),
                     ..Supplies::NONE
                 },
+                Arc::clone(&moment),
             ),
             floor,
             moment,
@@ -1085,7 +1159,7 @@ impl Views {
         connections: &Arc<Connections>,
         peer: &Fingerprint,
         want: Want,
-    ) -> Result<View, ViewRefusal> {
+    ) -> Result<ViewStart, ViewRefusal> {
         let Some(frames) = self.frames.clone() else {
             return Err(ViewRefusal::NoSink);
         };
@@ -1094,12 +1168,14 @@ impl Views {
         };
         let key = (*peer, Direction::Watching);
         let Some(_claim) = Claim::take(&self.claiming, key) else {
-            return Err(ViewRefusal::AlreadyRunning);
+            return Ok(ViewStart::AlreadyRunning);
         };
         if self.live(&key) {
-            return Err(ViewRefusal::AlreadyRunning);
+            return Ok(ViewStart::AlreadyRunning);
         }
-        let (applied, send, recv) = self.ask(&traffic, want.clamped()).await?;
+        let Some((applied, send, recv)) = self.ask(&traffic, want.clamped()).await? else {
+            return Ok(ViewStart::AlreadyRunning);
+        };
         let shared = Arc::new(Shared {
             peer: *peer,
             side: Side::Viewer,
@@ -1124,14 +1200,14 @@ impl Views {
                     .await,
             );
         }));
-        Ok(view)
+        Ok(ViewStart::Started(view))
     }
 
     /// Ask the watched machine for a view on the pair's connection, and answer the clamp it
     /// applied with the stream the frames will arrive on.
     ///
     /// One budget for the whole ask: the wait for the binding exchange, the stream, the request
-    /// and the answer all draw on [`SCREEN_START_BUDGET`], so a slow exchange cannot hand the
+    /// and the answer all draw on `SCREEN_START_BUDGET`, so a slow exchange cannot hand the
     /// request a second allowance. A start whose connection is gone before any of the answer
     /// arrived is [`ViewRefusal::NotConnected`]; one whose budget passes on a live connection with
     /// nothing arrived is [`ViewRefusal::Silent`]; one answered with bytes this build does not
@@ -1140,7 +1216,7 @@ impl Views {
         &self,
         traffic: &Traffic,
         asked: Want,
-    ) -> Result<(Want, SendStream, RecvStream), ViewRefusal> {
+    ) -> Result<Option<(Want, SendStream, RecvStream)>, ViewRefusal> {
         let connection = traffic.connection().clone();
         let runtime = Arc::clone(&self.runtime);
         let deadline = self.runtime.now() + SCREEN_START_BUDGET;
@@ -1206,20 +1282,21 @@ impl Views {
             // The watched machine may claim any clamp it likes; this machine holds it to what it
             // asked for and to its own bounds, so a peer can neither report a size or a pace this
             // build would not have taken nor raise either past the ask.
-            Answer::Allowed { want } => (
-                Want {
-                    bytes: want.bytes.min(asked.bytes),
-                    every: want.every.max(asked.every),
-                }
+            Answer::Allowed { want } => Some((
+                Want::new(
+                    want.bytes().min(asked.bytes()),
+                    want.every().max(asked.every()),
+                )
                 .clamped(),
                 send,
                 recv,
-            ),
+            )),
+            // A view already running on the watched machine is what happened, not a refusal.
+            Answer::AlreadyRunning => None,
             Answer::Refused { step } => return Err(ViewRefusal::Refused { step }),
             Answer::NoScreen => return Err(ViewRefusal::NoScreen),
             Answer::Locked => return Err(ViewRefusal::Locked),
             Answer::NotPermitted => return Err(ViewRefusal::NotPermitted),
-            Answer::AlreadyRunning => return Err(ViewRefusal::AlreadyRunning),
             Answer::TooManyStarts { retry_after } => {
                 return Err(ViewRefusal::TooManyStarts { retry_after });
             }
@@ -1396,7 +1473,7 @@ impl Views {
             Admission::Allowed { pair, right, .. } => (pair, right),
             Admission::Refused(refusal) => {
                 return Ok(Claimed::refused(Answer::Refused {
-                    step: refusal.step(),
+                    step: refusal.wire_step(),
                 }));
             }
             // Nobody proved which pair this is, so the authenticate step is the answer.
@@ -1431,8 +1508,8 @@ impl Views {
             act: Act::ScreenAllowed {
                 pair: pair.clone(),
                 capability: right.capability(),
-                bytes: u32::try_from(applied.bytes).expect("a frame's cap is bounded"),
-                every: applied.every,
+                bytes: u32::try_from(applied.bytes()).expect("a frame's cap is bounded"),
+                every: applied.every(),
                 issuer: right.issuer().clone(),
                 expires_at: right.expires_at(),
             },
@@ -1451,7 +1528,7 @@ impl Views {
                 checked: Mutex::new(
                     self.runtime
                         .now()
-                        .checked_sub(applied.every)
+                        .checked_sub(applied.every())
                         .unwrap_or_else(|| self.runtime.now()),
                 ),
             },
@@ -1477,7 +1554,7 @@ impl Views {
         peer: &PeerId,
         traffic: &Traffic,
         shared: &Shared,
-        capture: &(dyn Capture + Send + Sync),
+        capture: &dyn Capture,
         send: &mut SendStream,
         recv: &mut RecvStream,
     ) -> Ending {
@@ -1489,7 +1566,7 @@ impl Views {
         let mut last = self
             .runtime
             .now()
-            .checked_sub(shared.want.every)
+            .checked_sub(shared.want.every())
             .unwrap_or_else(|| self.runtime.now());
         let mut quiet = last;
         loop {
@@ -1503,7 +1580,7 @@ impl Views {
             if now.saturating_duration_since(quiet) >= SCREEN_STALL {
                 return Ending::Word(End::NoPicture);
             }
-            if let Some(wait) = (last + shared.want.every).checked_duration_since(now)
+            if let Some(wait) = (last + shared.want.every()).checked_duration_since(now)
                 && !wait.is_zero()
             {
                 // The pause is also where a viewer that left is noticed: a prompt belongs to the
@@ -1524,7 +1601,7 @@ impl Views {
                     // A frame over the size the viewer will take is dropped before a byte of it
                     // is written, and counts for nothing: the stall clock is not moved, so a
                     // supply that only ever produces one ends as a capture that showed nothing.
-                    if bytes.len() > shared.want.bytes {
+                    if bytes.len() > shared.want.bytes() {
                         continue;
                     }
                     match self.send_frame(traffic, send, &bytes).await {
@@ -1630,7 +1707,7 @@ impl Views {
     /// viewer's departure are noticed, rather than only at the top of the loop. It is also the
     /// pause that keeps the pace, and the wait on a consent prompt — the three are one loop, so
     /// there is one place a view decides whether it may go on. A viewer that never acknowledges is
-    /// not waited on past [`SCREEN_STALL`] plus [`SCREEN_GRACE`]: a bound that runs out while
+    /// not waited on past `SCREEN_STALL` plus [`SCREEN_GRACE`]: a bound that runs out while
     /// waiting for the acknowledgement is a stream that said nothing, and ends the view rather than
     /// counting a frame nobody took. The loop is sliced at [`SCREEN_POLL`] so a stop and the round
     /// are seen inside it rather than after it.
@@ -1702,7 +1779,7 @@ impl Views {
         mut send: SendStream,
         mut recv: RecvStream,
         shared: &Shared,
-        frames: &(dyn Frames + Send + Sync),
+        frames: &dyn Frames,
     ) -> ViewOutcome {
         // The same hold as the served side's, for the same reason: a frame the sink takes counts as
         // the pair's use.
@@ -1725,7 +1802,7 @@ impl Views {
         send: &mut SendStream,
         recv: &mut RecvStream,
         shared: &Shared,
-        frames: &(dyn Frames + Send + Sync),
+        frames: &dyn Frames,
     ) -> ViewOutcome {
         loop {
             let body = match self.next_frame(recv, shared).await {
@@ -1763,8 +1840,8 @@ impl Views {
     ///
     /// The viewer reads a magic before it knows which frame it has, and a frame of picture states
     /// its size inside it. The first byte may take as long as a person takes to answer a prompt, up
-    /// to [`SCREEN_SILENCE`]; everything after it is a frame in flight and is held to
-    /// [`SCREEN_STALL`].
+    /// to `SCREEN_SILENCE`; everything after it is a frame in flight and is held to
+    /// `SCREEN_STALL`.
     async fn next_frame(&self, recv: &mut RecvStream, shared: &Shared) -> Result<Carried, Unread> {
         let mut magic = Vec::with_capacity(wire::MAGIC_BYTES);
         self.fill(recv, &mut magic, 1, SCREEN_SILENCE, Some(shared))
@@ -1786,7 +1863,7 @@ impl Views {
                     recv,
                     wire::FRAME_MAGIC,
                     magic,
-                    shared.want.bytes,
+                    shared.want.bytes(),
                     SCREEN_STALL,
                     Some(shared),
                 )
@@ -1860,7 +1937,7 @@ impl Views {
     ///
     /// The slices are what let a stop reach the watched machine while it waits on a capture or a
     /// consent prompt: without them this task would be parked on the stream for as long as
-    /// [`SCREEN_SILENCE`], and the far side's prompt would outlive the view that asked for it. The
+    /// `SCREEN_SILENCE`, and the far side's prompt would outlive the view that asked for it. The
     /// budget is measured on the clock, and `begun` answers whether any byte of the frame is there
     /// — a caller's prefix is part of the frame it reads.
     async fn fill(
@@ -1899,7 +1976,7 @@ impl Views {
         &self,
         traffic: &Traffic,
         recv: &mut RecvStream,
-        frames: &(dyn Frames + Send + Sync),
+        frames: &dyn Frames,
         shared: &Shared,
         body: &[u8],
     ) -> Result<(), ViewOutcome> {
@@ -2049,6 +2126,27 @@ impl From<End> for ViewOutcome {
             End::NoScreen => Self::ScreenGone,
             End::NotPermitted => Self::NotPermitted,
             End::Unauthorised => Self::Unauthorised,
+        }
+    }
+}
+
+impl ViewRefusal {
+    /// Whether a person's act can change this: a pairing, a right, a layer decision, and a person
+    /// at the watched machine unlocking its screen or granting capture are a person's; a
+    /// connection, a supply this machine or the watched machine lacks, a throttle and a fault of
+    /// the moment are not.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Refused { step } => step.person_can_help(),
+            Self::Unauthorised | Self::Locked | Self::NotPermitted => true,
+            Self::NotConnected
+            | Self::NoSink
+            | Self::NoScreen
+            | Self::TooManyStarts { .. }
+            | Self::Failed
+            | Self::Silent
+            | Self::Unreadable => false,
         }
     }
 }
