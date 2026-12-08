@@ -13,7 +13,7 @@ use mahbot_peers::peer::{
     ActionError, ActionMalformed, AuditError, Capability, FactError, FramingFault, Label,
     LabelError, MessageError, MessageMalformed, Pair, RecordError, RecordMalformed, Refusal,
     RefusedReason, RightsError, SinkError, Timestamp, ToolNameError, TransferError,
-    TransferNameError, ViewOutcome, WriteRefusal,
+    TransferNameError, ViewOutcome,
 };
 
 /// The moment the errors this case builds are dated at.
@@ -94,6 +94,11 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             },
             RecordError::Binding {
                 detail: "not a binding".to_owned(),
+            },
+            RecordError::TrustWithdrawn { peer: id },
+            RecordError::Unpaired {
+                peer: id,
+                fact: "right",
             },
         ],
         RecordError::person_can_help,
@@ -216,7 +221,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             RightsError::Audit(audit()),
             RightsError::Refused(refused()),
             RightsError::NotWithdrawn { peer },
-            RightsError::Write(WriteRefusal::RemoteAuthority { peer }),
             RightsError::NoSuchRight {
                 pair,
                 capability: Capability::WRITE,

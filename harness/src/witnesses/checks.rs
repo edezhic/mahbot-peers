@@ -677,7 +677,7 @@ pub(crate) fn an_action_body_cannot_reach_a_capability_by_source() -> Result<(),
     let at = |text: &str| source("src/peer/actions.rs", text);
     for form in [
         "let question = Question { .. };",
-        "rights.grant(&pair, capability, &authority, None)?;",
+        "rights.grant(&pair, capability, person, None)?;",
         "rights.decide(&question, &*floor, now)?;",
     ] {
         if (invariant.check)(&at(form)).is_empty() {

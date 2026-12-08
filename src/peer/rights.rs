@@ -73,11 +73,10 @@
 //! # The record of what happened
 //!
 //! Every grant, refusal, ending, withdrawal, return and attempt-lock clearing is
-//! appended to `audit` before the record changes, so a crash may leave an
-//! entry for an act that did not land and never an act nobody recorded. The records' lock is
-//! taken before the entry, so an act that cannot have it is refused before anything is
-//! written: `Busy` is answered only by a writer that holds the records longer than a publish
-//! takes, and a records directory that has gone away is a fault of the moment, retried rather
+//! appended to `audit` before the record changes, under the records' lock taken before the entry,
+//! so an act that cannot have the lock is refused before anything is written: what the entry then
+//! stands for is the audit log's *Why written before*, and what a writer does with a held lock is
+//! [`Locking`]'s. A records directory that has gone away is a fault of the moment, retried rather
 //! than recorded. A log that cannot take a person's act refuses the act before it lands.
 //! The entries a peer causes by asking can be caused again and again, so the log keeps them in a
 //! part of its own, with a budget the person's part cannot take: a peer that floods the log
@@ -91,10 +90,8 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use crate::identity::Fingerprint;
-use crate::peer::access::{
-    Authority, Binding, Capability, Issuer, Pair, PersonName, Right, Standing,
-};
-use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind, WriteRefusal};
+use crate::peer::access::{Binding, Capability, Issuer, Pair, PersonName, Right, Standing};
+use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind};
 use crate::peer::moment::Moment;
 use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::store::Locking;
@@ -182,7 +179,7 @@ pub(crate) enum Writing {
     /// nor a claim has arrived. [`crate::peer::QueueState::WaitingForPair`] states which
     /// pairs those are.
     Unbound,
-    /// The machine is not trusted: no pairing, a closed pair, or a withdrawn trust.
+    /// The machine is not trusted: no pairing moment, a closed pair, or a withdrawn trust.
     Untrusted,
 }
 
@@ -300,8 +297,7 @@ impl Floor for NoFloor {
 /// Four capabilities are served by a product's supply and one is not. "Write to me" needs a
 /// delivery sink, "put files on me" a file sink, "see the screen" a capture and "work on me" an
 /// executor; "take files from me" is always served because nothing serves it and the rule
-/// deliberately does not apply to it. A capability byte this build does not know is served too: a
-/// right for one grants nothing, so it needs no supply.
+/// deliberately does not apply to it.
 ///
 /// The crate reads its own configuration for this — the supplies the product handed
 /// [`Machine::open`](crate::peer::Machine::open) — and nothing else. It is this machine's fact
@@ -351,8 +347,8 @@ impl Supplies {
             Capability::SEE_SCREEN => self.see_screen,
             Capability::WORK => self.work,
             // `TAKE_FILES` is always served because nothing serves it and the rule deliberately
-            // does not apply to it, and a capability this build does not know grants nothing, so
-            // it needs no supply either.
+            // does not apply to it. The arm is a wildcard because rustc cannot tell that the
+            // constant patterns above cover a struct; no other value can be held.
             _ => true,
         }
     }
@@ -869,7 +865,7 @@ impl Rights {
         Ok(Decision::Refused { refusal })
     }
 
-    /// Create, widen or restore a right, on the authority the product names.
+    /// Create, widen or restore a right, as the person the product names.
     ///
     /// A person's grant sets the term it names and becomes the row's issuer, so a
     /// guest assistant a person widens past "write to me" records that person's act.
@@ -885,31 +881,21 @@ impl Rights {
     ///
     /// # Errors
     ///
-    /// [`RightsError::Write`] for a write attributed to a peer — the one refusal a
-    /// peer's word always gets — [`RightsError::NotSupplied`] for a capability this machine
-    /// cannot serve, and the record's and the log's own errors.
+    /// [`RightsError::NotSupplied`] for a capability this machine cannot serve, and the record's
+    /// and the log's own errors.
     pub fn grant(
         &self,
         pair: &Pair,
         capability: Capability,
-        by: Authority,
+        by: PersonName,
         term: Option<Duration>,
     ) -> Result<Right, RightsError> {
         let now = self.moment.now();
         let _acts = self.acts();
-        match by {
-            Authority::Peer(peer) => {
-                let refusal = WriteRefusal::RemoteAuthority { peer };
-                self.refuse_write(pair, capability, refusal.clone(), now)?;
-                Err(refusal.into())
-            }
-            Authority::Person(person) => {
-                if !self.supplies.serves(capability) {
-                    return Err(RightsError::NotSupplied { capability });
-                }
-                self.write(pair, capability, Issuer::Person(person), term, now)
-            }
+        if !self.supplies.serves(capability) {
+            return Err(RightsError::NotSupplied { capability });
         }
+        self.write(pair, capability, Issuer::Person(by), term, now)
     }
 
     /// A person's grant: create, widen or restore the pair's row.
@@ -937,9 +923,8 @@ impl Rights {
             }
         };
         // The records' lock, then the entry, then the act. The lock is taken first so an act
-        // that cannot have it is refused before anything is written; the entry comes before the
-        // record so a crash may leave a recorded grant that did not land, never a grant nobody
-        // recorded.
+        // that cannot have it is refused before anything is written; what the entry then stands
+        // for is the audit log's *Why written before*.
         let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
         self.audit.append(&Entry {
             at: now,
@@ -1118,16 +1103,12 @@ impl Rights {
             return Err(RightsError::Refused(Refusal::NotPaired));
         }
         if record.is_withdrawn() {
-            // The act is over and its entry says how many rows it removed. A record that
-            // still holds rights under the flag — a hand edit that left them — is finished
-            // here, and this call removed none.
-            if !self
-                .records
+            // The act is over and its entry says how many rows it removed, so a repeated one
+            // answers zero; the publish still records the later moment. A record left holding rows
+            // under the flag cannot be read at all, so there is nothing here to finish.
+            self.records
                 .locked(peer, Locking::Bounded)?
-                .withdraw_trust(now)?
-            {
-                return Err(RightsError::Refused(Refusal::NotPaired));
-            }
+                .withdraw_trust(now)?;
             return Ok(0);
         }
         let rights = record.rights().len();
@@ -1143,9 +1124,7 @@ impl Rights {
                 rights,
             },
         })?;
-        if !locked.withdraw_trust(now)? {
-            return Err(RightsError::Refused(Refusal::NotPaired));
-        }
+        locked.withdraw_trust(now)?;
         drop(locked);
         Ok(rights)
     }
@@ -1188,10 +1167,9 @@ impl Rights {
     /// # What still stands
     ///
     /// The pairing attempt lock is a separate person act, so the return does not
-    /// clear it. When it still closes the pair — the machine failed its comparisons
-    /// three times — every question about it is refused as untrusted however the
-    /// return went, and [`Restored::closed`] says so plainly instead of answering a
-    /// right that cannot be used.
+    /// clear it. When it still closes the pair — the rule is `PeerRecord::is_closed`'s —
+    /// every question about it is refused as untrusted however the return went, and
+    /// [`Restored::closed`] says so plainly instead of answering a right that cannot be used.
     ///
     /// # Errors
     ///
@@ -1222,7 +1200,7 @@ impl Rights {
         let default = self.issue_default(&pair, now)?;
         let record = self.existing(pair.peer())?;
         let limits = self.records.limits();
-        let closed = (record.failures() >= limits.max_failures()).then_some(Closed {
+        let closed = record.is_closed(&limits).then_some(Closed {
             failures: record.failures(),
             max_failures: limits.max_failures(),
         });
@@ -1367,26 +1345,6 @@ impl Rights {
             .map(|binding| Pair::of_binding(*peer, binding)))
     }
 
-    /// Write a refused write down; a log that cannot take the entry changes nothing, because
-    /// the refusal is the answer either way.
-    fn refuse_write(
-        &self,
-        pair: &Pair,
-        capability: Capability,
-        reason: WriteRefusal,
-        now: Timestamp,
-    ) -> Result<(), RightsError> {
-        self.record_softly(&Entry {
-            at: now,
-            act: Act::WriteRefused {
-                pair: pair.clone(),
-                capability,
-                reason,
-            },
-        })
-        .map(drop)
-    }
-
     /// Append a peer-driven entry, answering whether the log took it.
     ///
     /// An entry the log refuses for its size is nothing to record rather than a failure: a refusal
@@ -1401,11 +1359,11 @@ impl Rights {
 
     /// Write down an ending a question or a sweep noticed: the lock, the entry, the row.
     ///
-    /// The entry comes before the row, like every other act: a crash may leave an ending the row
-    /// does not show, never a row whose ending nobody recorded. An entry the log cannot take leaves
-    /// the row unmarked — the right refuses either way, because its term passed — and a
-    /// lock another writer holds this instant defers both to the next question, because a fact
-    /// and its report are written together or not at all.
+    /// The entry comes before the row, like every other act; what it then stands for is the audit
+    /// log's *Why written before*. An entry the log cannot take leaves the row unmarked — the right
+    /// refuses either way, because its term passed — and a lock another writer holds this instant
+    /// defers both to the next question, because a fact and its report are written together or not
+    /// at all.
     ///
     /// Answers whether the row was stamped ended: `false` is one it did not mark — the log did not
     /// take the entry, so neither the entry nor the row is written; another writer held the
@@ -1512,16 +1470,13 @@ pub enum RightsError {
     /// The peer's trust is not withdrawn and the return's default has already acted
     /// for the pair, so the return is over.
     NotWithdrawn { peer: Fingerprint },
-    /// The write was refused before it changed anything; the log has the reason.
-    Write(WriteRefusal),
     /// There is no such right on file to withdraw.
     NoSuchRight { pair: Pair, capability: Capability },
     /// The machine has no supply for it: a person's act cannot change it.
     ///
     /// Nothing was written and nothing recorded, deliberately: the log records what happened between
     /// a pair, and this is a fact about this machine's own configuration — a grant the product
-    /// wired nothing for, not an authorisation event about the peer. A write a peer attempted is
-    /// recorded, because that one is about the pair; this one is not.
+    /// wired nothing for, not an authorisation event about the peer.
     NotSupplied { capability: Capability },
 }
 
@@ -1532,9 +1487,8 @@ impl RightsError {
     /// The name and the rule are [`RecordError::deferrable`]'s, so one word means one thing
     /// across the crate: the two refusals this layer carries ([`Self::Record`], [`Self::Audit`])
     /// defer exactly when the refusal inside them does, and every decision it makes itself — a
-    /// pair that is not paired, a trust that is withdrawn or was never withdrawn, a write it
-    /// refused, a right it holds no row for, a capability this machine cannot serve — is not
-    /// deferrable.
+    /// pair that is not paired, a trust that is withdrawn or was never withdrawn, a right it
+    /// holds no row for, a capability this machine cannot serve — is not deferrable.
     #[must_use]
     pub fn deferrable(&self) -> bool {
         match self {
@@ -1542,7 +1496,6 @@ impl RightsError {
             Self::Audit(error) => error.deferrable(),
             Self::Refused(_)
             | Self::NotWithdrawn { .. }
-            | Self::Write(_)
             | Self::NoSuchRight { .. }
             | Self::NotSupplied { .. } => false,
         }
@@ -1559,7 +1512,6 @@ impl fmt::Display for RightsError {
                 f,
                 "this machine's trust in {peer:?} is not withdrawn, and the return's default already acted for the pair"
             ),
-            Self::Write(refusal) => write!(f, "{refusal}"),
             Self::NoSuchRight { pair, capability } => write!(
                 f,
                 "{:?} holds no `{capability}` right for `{}`",
@@ -1581,7 +1533,6 @@ impl std::error::Error for RightsError {
             Self::Audit(error) => Some(error),
             Self::Refused(_)
             | Self::NotWithdrawn { .. }
-            | Self::Write(_)
             | Self::NoSuchRight { .. }
             | Self::NotSupplied { .. } => None,
         }
@@ -1597,12 +1548,6 @@ impl From<RecordError> for RightsError {
 impl From<AuditError> for RightsError {
     fn from(error: AuditError) -> Self {
         Self::Audit(error)
-    }
-}
-
-impl From<WriteRefusal> for RightsError {
-    fn from(refusal: WriteRefusal) -> Self {
-        Self::Write(refusal)
     }
 }
 
@@ -1628,7 +1573,6 @@ impl RightsError {
             Self::Refused(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Audit(error) => error.person_can_help(),
-            Self::Write(refusal) => refusal.person_can_help(),
             Self::NotWithdrawn { .. } | Self::NotSupplied { .. } => false,
             _ => !self.deferrable(),
         }

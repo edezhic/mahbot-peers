@@ -39,7 +39,7 @@ use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executo
 use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE};
 use crate::peer::inbox::Inbox;
-use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages, QueueState};
+use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages};
 use crate::peer::moment::Moment;
 use crate::peer::pair::{Opening, Outcome, PairError, Person};
 use crate::peer::presence::{Presence, Registration};
@@ -503,12 +503,14 @@ pub struct PeerState {
     /// Every row on file for this peer, per assistant, as the record carries them — a row a person
     /// withdrew, one a term ended and one whose capability this machine cannot serve are all here.
     /// [`PeerState::live_rights`] is the view of what is live here now.
+    ///
+    /// It is wider than [`crate::peer::Rights::rights`], which answers one pair: a machine that
+    /// rebound the peer keeps the rows of the pair it left, and this is the only read that reaches
+    /// them.
     pub rights: Vec<Right>,
     /// The rows that are live here: the same view as [`crate::peer::Rights::live`], over a whole
     /// peer. [`PeerState::rights`] is every row on file.
     pub live_rights: Vec<Right>,
-    /// What is queued for the peer.
-    pub queued: QueueState,
     /// How many messages are waiting to be sent.
     pub waiting: usize,
     /// What this machine could not read or find for the peer at this instant: no record
@@ -1092,7 +1094,7 @@ impl Machine {
             &self.inner.identity,
             opening,
             &self.inner.store,
-            || self.inner.moment.now(),
+            &*self.inner.moment,
             person,
         )
         .await?;
@@ -1359,11 +1361,11 @@ impl Peer {
             ),
             Looked::Missing | Looked::Unreadable => (Vec::new(), Vec::new()),
         };
-        let (queued, waiting) = match inner.messages.queue(peer) {
-            Ok((state, waiting)) => (state, waiting),
+        let waiting = match inner.messages.pending_count(peer) {
+            Ok(waiting) => waiting,
             Err(error) => {
                 trouble.get_or_insert_with(|| Refusal::from(error));
-                (QueueState::Empty, 0)
+                0
             }
         };
         let mut public = progress(
@@ -1386,7 +1388,6 @@ impl Peer {
             last,
             rights,
             live_rights,
-            queued,
             waiting,
             trouble,
         }

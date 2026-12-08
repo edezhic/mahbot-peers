@@ -510,7 +510,7 @@ pub enum Listing {
     /// withdrawn or ended — or at [`Step::Floor`], when the floor or the machine's own supply
     /// refuses. [`Step::Authenticate`]
     /// is reached when the record stopped vouching for the pair under the live connection: it went
-    /// away, a person withdrew trust, or three failed comparisons closed the pair.
+    /// away, a person withdrew trust, or failed comparisons closed the pair.
     Refused {
         /// The step that refused.
         step: Step,
@@ -611,7 +611,7 @@ impl Tools {
     /// Ask `peer` for its catalogue, and answer what became of it.
     ///
     /// The record is read first: a peer this machine no longer remembers, one whose trust it
-    /// withdrew, or a pair closed by three failed comparisons is refused before anything is
+    /// withdrew, or a pair closed by failed comparisons is refused before anything is
     /// sent. A pair that is not up is dialled, exactly as an action's request dials: a dial that
     /// names its own failure is that refusal, and one that names nothing is
     /// [`Listing::NotReached`]. A catalogue answer is the pair's traffic; every other answer takes

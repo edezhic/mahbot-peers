@@ -381,7 +381,7 @@ impl std::error::Error for ConnectFailure {}
 pub enum NotTrustedCause {
     /// No record says a person paired this machine with the peer.
     NoRecord,
-    /// The pair is closed on this machine until a person clears it.
+    /// The pair is closed: the rule is `PeerRecord::is_closed`'s.
     Closed,
     /// A person withdrew this machine's trust in the peer; a person must restore it.
     Withdrawn,

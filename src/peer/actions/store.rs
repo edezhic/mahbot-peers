@@ -6,7 +6,9 @@
 //! `0x01` one executed identifier, repeated oldest first, and `0x02` one unknown mark, repeated
 //! oldest first. Both are themselves a field list: `0x01` the identifier (16 bytes) and `0x02`
 //! the moment (8, seconds) — for an executed identifier the moment it ran, for a mark the
-//! moment the result stopped coming back.
+//! moment the result stopped coming back. Both outer tags are lists, so each may repeat; inside
+//! an entry a field this build writes at most once is refused when it appears twice, because a
+//! reader that took the last of a repeated scalar would accept a shape this build never writes.
 //!
 //! The version this build writes is the only one it reads; any other is refused, naming the file
 //! and both versions, and the file is never rewritten. A field tag this build does not know is
@@ -350,7 +352,7 @@ fn trim(entries: &mut Vec<Entry>, now: Timestamp) {
 
 /// The directory under `root` that holds the memories.
 pub(super) fn dir_in(root: &Path) -> PathBuf {
-    store::dir_in(root, DIR)
+    root.join(DIR)
 }
 
 /// The memory file's path for `peer` inside `dir`.
@@ -390,7 +392,8 @@ fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, ActionMalformed> {
 }
 
 /// Read a memory from its bytes. The version must be exactly [`VERSION`]; any other is refused,
-/// as is a field tag this build does not know.
+/// as is a field tag this build does not know and a scalar field inside an entry that appears
+/// twice.
 fn decode(bytes: &[u8]) -> Result<MemoryFile, ActionMalformed> {
     let rest = bytes
         .strip_prefix(MAGIC)
@@ -416,10 +419,14 @@ fn decode(bytes: &[u8]) -> Result<MemoryFile, ActionMalformed> {
 
 /// One entry, from its bytes.
 fn read_entry(bytes: &[u8]) -> Result<Entry, ActionMalformed> {
+    let mut seen = tlv::Seen::default();
     let mut id = None;
     let mut at = None;
     for field in tlv::Fields::new(bytes) {
         let (tag, body) = field.map_err(field_fault)?;
+        if !seen.first(tag) {
+            return Err(framing(FramingFault::twice(tag)));
+        }
         match tag {
             entry_tag::ID => {
                 id = Some(ActionId::from_bytes(

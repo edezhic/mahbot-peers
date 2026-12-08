@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::beacon::Introduction;
-use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, Outcome};
+use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, Outcome, PairError};
 use mahbot_peers::internals::peer::{
-    Authority, COMPARISON_SYMBOLS, Capability, Comparison, ConnectFailure, Connections, Limits,
+    COMPARISON_SYMBOLS, Capability, Comparison, ConnectFailure, Connections, Limits,
     MAX_HELD_PEERS, MAX_LABEL_BYTES, MAX_REMEMBERED_ADDRESSES, NotTrustedCause, Pair, Person,
     Presence, RecordError, RecordMalformed, RecordStore, Recovery, Timestamp,
 };
@@ -20,6 +20,7 @@ use mahbot_peers::internals::peer::{
 use crate::beacon::TestBeacon;
 use crate::clock::{MockClock, block_on};
 use crate::machine::Machine;
+use crate::messages::{FixedMoment, layer_moment};
 use crate::pair::Mediator;
 use crate::sim::{Sim, within};
 
@@ -28,10 +29,6 @@ use super::support::{BUDGET, binding, io_error, keep_findable, signed_introducti
 
 /// A moment a case uses; the library never reads one.
 pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
-
-pub(super) fn now() -> Timestamp {
-    NOW
-}
 
 /// Every service's own throttle names at least [`MIN_THROTTLE_WAIT`]: the delay is a whole-second
 /// remainder of the window, so a window one second from turning still names a second rather than
@@ -179,13 +176,14 @@ pub(super) async fn pair_together(
         right_store,
     } = pairing;
     let (left_outcome, right_outcome) = within(sim, PAIRING_BUDGET, async {
+        let moment = FixedMoment(NOW);
         tokio::join!(
             pair::run(
                 left_presence,
                 &left.identity,
                 left_opens,
                 left_store,
-                now,
+                &moment,
                 left_person,
             ),
             pair::run(
@@ -193,7 +191,7 @@ pub(super) async fn pair_together(
                 &right.identity,
                 right_opens,
                 right_store,
-                now,
+                &moment,
                 right_person,
             ),
         )
@@ -538,6 +536,81 @@ pub(crate) fn peer_record_reload_sees_another_process() -> Result<(), String> {
         {
             return Err("a store read a record another process removed".to_owned());
         }
+        // A write that refuses leaves the same answer: the store's copy is what the file holds,
+        // not the record it read before. The first store pairs the peer again and closes the pair;
+        // the second, whose map holds nothing for the peer, tries to pair it once more.
+        first
+            .record_pairing(peer.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        for _ in 0..first.limits().max_failures() {
+            first
+                .record_failure(&peer.fingerprint())
+                .map_err(|error| error.to_string())?;
+        }
+        match second.record_pairing(peer.identity.public_key(), NOW) {
+            Err(RecordError::Closed { .. }) => {}
+            other => return Err(format!("a re-pairing of a closed pair answered {other:?}")),
+        }
+        if !second
+            .get(&peer.fingerprint())
+            .is_some_and(|record| record.is_closed(&second.limits()))
+        {
+            return Err(
+                "a refused write left the store without the record the file holds".to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// A write of a fact only a pair holds is refused on a record with no pairing moment, and the
+/// refusal names the fact it would have written: the file is left as it was.
+pub(crate) fn a_pair_only_fact_on_a_stranger_is_refused_naming_it() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let stranger = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        // What the runner leaves for a stranger: a failure count, and no pairing moment.
+        store
+            .record_failure(&stranger.fingerprint())
+            .map_err(|error| error.to_string())?;
+        let refused =
+            mahbot_peers::internals::peer::withdraw_trust(&store, &stranger.fingerprint(), NOW);
+        let error = match refused {
+            Err(error) => error,
+            Ok(()) => {
+                return Err("a withdrawal landed on a record with no pairing moment".to_owned());
+            }
+        };
+        match &error {
+            RecordError::Unpaired { peer, fact } => {
+                if *peer != stranger.fingerprint() {
+                    return Err(format!("the refusal names {peer}, not the peer it refused"));
+                }
+                if *fact != "withdrawal" {
+                    return Err(format!(
+                        "the refusal names the fact {fact}, not the withdrawal"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a withdrawal on a stranger's record answered {other:?}"
+                ));
+            }
+        }
+        let text = error.to_string();
+        if !text.contains("withdrawal") || !text.contains("was not written") {
+            return Err(format!("the refusal reads `{text}`"));
+        }
+        let record = store
+            .reread(&stranger.fingerprint())
+            .map_err(|error| error.to_string())?
+            .ok_or("the refused write left no record")?;
+        if record.is_withdrawn() || record.failures() == 0 {
+            return Err(format!("the refused write left the record {record:?}"));
+        }
         Ok(())
     })
 }
@@ -551,6 +624,39 @@ fn record_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
             .to_be_bytes(),
     );
     bytes.extend_from_slice(body);
+}
+
+/// A store opened over `machine`'s root must refuse its record as malformed, naming the record's
+/// file, with `tag`'s field the reason a person acts on.
+pub(crate) fn record_refused_at(
+    machine: &Machine,
+    peer: &PeerId,
+    tag: u8,
+    what: &str,
+) -> Result<(), String> {
+    let path = mahbot_peers::peer::paths::record(machine.root.path(), peer);
+    match machine.root.records_typed() {
+        Err(RecordError::Malformed {
+            path: refused,
+            reason,
+        }) => {
+            if refused != path {
+                return Err(format!(
+                    "{what} was refused naming {}, not {}",
+                    refused.display(),
+                    path.display()
+                ));
+            }
+            match reason {
+                RecordMalformed::Field { tag: found, .. } if found == tag => Ok(()),
+                other => Err(format!(
+                    "{what} was refused as {other:?}, not as its field {tag:#04x}"
+                )),
+            }
+        }
+        Err(error) => Err(format!("{what} was refused as `{error}`, not as malformed")),
+        Ok(_) => Err(format!("{what} was read as a record")),
+    }
 }
 
 /// The address codec the record uses: family, octets, big-endian port, and for IPv6 the flow
@@ -1272,8 +1378,8 @@ pub(crate) fn a_fact_beyond_the_held_bound_is_dropped() -> Result<(), String> {
     })
 }
 
-/// An address a record holds in both lists — what a hand edit leaves — is read as disproved
-/// alone, so the list a dial reads never holds it.
+/// An address a record lists in both the address list and the disproved list — what a hand edit
+/// leaves — is not this build's record at all: the file is refused, so no dial ever reads it.
 pub(crate) fn a_disproved_address_a_record_holds_twice_is_not_dialled() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1294,44 +1400,38 @@ pub(crate) fn a_disproved_address_a_record_holds_twice_is_not_dialled() -> Resul
                 NOW.plus(Duration::from_secs(1)),
             )
             .map_err(|error| error.to_string())?;
-        // A hand edit that names the address again in the address list, while the disproved
-        // list still holds it.
-        let storage = machine.storage();
-        let mut bytes = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
-        bytes.extend_from_slice(&[0x0b, 0x00, 0x08, 1, 4]);
-        bytes.extend_from_slice(&[10, 0, 0, 41]);
-        bytes.extend_from_slice(&4_411u16.to_be_bytes());
-        storage
-            .write_record(&peer.fingerprint(), &bytes)
-            .map_err(io_error)?;
-
-        let store = machine.reopen_records()?;
+        // The earlier half: a disproved address is not in the list a dial reads, and the record
+        // still holds it as disproved.
         let record = store
             .get(&peer.fingerprint())
-            .ok_or("a record holding one address twice was not read")?;
+            .ok_or("the record vanished after a disproof")?;
         if record.addresses().contains(&address) {
-            return Err(format!(
-                "{address} is in the list a dial reads and in the list of addresses that proved \
-                 another machine's key"
-            ));
+            return Err(format!("{address} is still in the list a dial reads"));
         }
         if !record.disproved().contains(&address) {
             return Err("the disproved address was lost".to_owned());
         }
-        // A write of this build's keeps them apart, so the re-seat does not survive one.
-        store
-            .record_address(
-                &peer.fingerprint(),
-                SocketAddr::from(([10, 0, 0, 42], 4_412)),
-                NOW,
-            )
-            .map_err(|error| error.to_string())?;
-        let record = store
-            .get(&peer.fingerprint())
-            .ok_or("the record vanished")?;
-        if record.addresses().contains(&address) {
-            return Err("a rewrite put the disproved address back".to_owned());
-        }
+        // A hand edit that names the address again in the address list, with the moment the list
+        // now needs beside it, while the disproved list still holds it.
+        let storage = machine.storage();
+        let mut bytes = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
+        let mut listed = vec![1];
+        listed.extend_from_slice(&address_bytes(address));
+        record_field(&mut bytes, 0x0b, &listed);
+        let mut moments = vec![1];
+        moments.extend_from_slice(&address_bytes(address));
+        moments.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
+        record_field(&mut bytes, 0x0c, &moments);
+        storage
+            .write_record(&peer.fingerprint(), &bytes)
+            .map_err(io_error)?;
+
+        record_refused_at(
+            &machine,
+            &peer.fingerprint(),
+            0x0d,
+            "an address in the address list and the disproved list",
+        )?;
         Ok(())
     })
 }
@@ -1421,9 +1521,9 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
     })
 }
 
-/// A remembered address carries the moment it last answered, a record without that moment reads
-/// as an unknown age rather than a lie, a moment for an address the list no longer holds is
-/// dropped, and a proof strictly older than the address's own moment changes nothing at all.
+/// A remembered address carries the moment it last answered, a record that lists an address with
+/// no moment or names a moment for an address it does not list is refused naming its file, and a
+/// proof strictly older than the address's own moment changes nothing at all.
 pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1454,11 +1554,14 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         {
             return Err("an address the record does not hold has a moment".to_owned());
         }
-        // A hand-edited record: the name and one address, and no moment tag.
+        // A record this build did not write: the name, one address in the list, and no moment
+        // beside it. This build writes a moment for every address it lists, so the record is
+        // refused rather than read with an unknown age.
         let older = SocketAddr::from(([10, 0, 0, 13], 4113));
         let mut bytes = b"mahbot-peer-record".to_vec();
         bytes.push(1);
         record_field(&mut bytes, 0x01, peer.fingerprint().as_bytes());
+        record_field(&mut bytes, 0x03, &[0]);
         let mut list = vec![1];
         list.extend_from_slice(&address_bytes(older));
         record_field(&mut bytes, 0x0b, &list);
@@ -1466,19 +1569,18 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
             .storage()
             .write_record(&peer.fingerprint(), &bytes)
             .map_err(io_error)?;
-        let store = machine.reopen_records()?;
-        let record = store
-            .get(&peer.fingerprint())
-            .ok_or("a record without a moment tag was not read")?;
-        if record.last_address() != Some(older) {
-            return Err("the record's address was not read".to_owned());
-        }
-        if record.learned_at(older).is_some() {
-            return Err("a record without a moment invented one".to_owned());
-        }
-        // A moment whose address the composed list does not hold is dropped on read.
+        record_refused_at(
+            &machine,
+            &peer.fingerprint(),
+            0x0c,
+            "an address with no moment",
+        )?;
+        // And a moment whose address the composed list does not hold: an age belongs to an
+        // address the record lists, so this too is a shape this build never writes.
         let stranger = SocketAddr::from(([10, 0, 0, 14], 4114));
-        let mut moments = vec![1];
+        let mut moments = vec![2];
+        moments.extend_from_slice(&address_bytes(older));
+        moments.extend_from_slice(&learned.unix_seconds().to_be_bytes());
         moments.extend_from_slice(&address_bytes(stranger));
         moments.extend_from_slice(&learned.unix_seconds().to_be_bytes());
         record_field(&mut bytes, 0x0c, &moments);
@@ -1486,13 +1588,22 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
             .storage()
             .write_record(&peer.fingerprint(), &bytes)
             .map_err(io_error)?;
+        record_refused_at(
+            &machine,
+            &peer.fingerprint(),
+            0x0c,
+            "a moment for an address the record does not list",
+        )?;
+        // The half that follows is about a record this build wrote, and the crafted files above
+        // are refused rather than read: the record is rebuilt from the pairing.
+        machine
+            .storage()
+            .remove_record(&peer.fingerprint())
+            .map_err(io_error)?;
         let store = machine.reopen_records()?;
-        let record = store
-            .get(&peer.fingerprint())
-            .ok_or("the crafted record was not read")?;
-        if record.learned_at(stranger).is_some() {
-            return Err("a moment for an address not in the list was kept".to_owned());
-        }
+        store
+            .record_pairing(peer.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
         store
             .record_address(&peer.fingerprint(), address, learned)
             .map_err(|error| error.to_string())?;
@@ -1533,14 +1644,13 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
         let root = super::support::temp_root()?;
         let store =
             RecordStore::open(root.path(), Limits::default()).map_err(|error| error.to_string())?;
-        let peer = Sim::new()
-            .map_err(io_error)?
-            .machine()
-            .map_err(io_error)?
-            .fingerprint();
+        let machine = Sim::new().map_err(io_error)?.machine().map_err(io_error)?;
+        let peer = machine.fingerprint();
         let path = mahbot_peers::peer::paths::record(root.path(), &peer);
         drop(store);
 
+        let address = SocketAddr::from(([10, 0, 0, 1], 4_111));
+        let other = SocketAddr::from(([10, 0, 0, 2], 4_112));
         type Case = (&'static str, Vec<u8>, fn(&RecordMalformed) -> bool);
         let cases: Vec<Case> = vec![
             ("an empty file", Vec::new(), |reason| {
@@ -1598,6 +1708,176 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     bytes
                 },
                 |reason| matches!(reason, RecordMalformed::NoPublicKey),
+            ),
+            (
+                "a field only a pair holds, with no pairing moment",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x02, .. }),
+            ),
+            (
+                "a withdrawal with no last-withdrawal moment",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+                    record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x05, .. }),
+            ),
+            (
+                "a withdrawal beside a default",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+                    record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x0a, &NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x08, &[0; 10]);
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x05, .. }),
+            ),
+            (
+                "a withdrawal beside a right",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+                    record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x0a, &NOW.unix_seconds().to_be_bytes());
+                    // One `write` right for `admin`: capability, label, no term, the default as
+                    // its issuer, and no withdrawal or ending of the right's own.
+                    let mut right = vec![1];
+                    right.extend_from_slice(&5u16.to_be_bytes());
+                    right.extend_from_slice(b"admin");
+                    right.extend_from_slice(&[0, 1, 0, 0]);
+                    record_field(&mut bytes, 0x09, &right);
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x05, .. }),
+            ),
+            (
+                "a last-withdrawal moment earlier than the withdrawal",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
+                    record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
+                    let earlier = NOW.unix_seconds() - 1;
+                    record_field(&mut bytes, 0x0a, &earlier.to_be_bytes());
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x05, .. }),
+            ),
+            (
+                "a record with no failure count",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x03, .. }),
+            ),
+            (
+                "a field this build writes once, twice",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    record_field(&mut bytes, 0x03, &[1]);
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Duplicate { tag: 0x03 }),
+            ),
+            (
+                "a repeated address",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    let mut list = vec![2];
+                    list.extend_from_slice(&address_bytes(address));
+                    list.extend_from_slice(&address_bytes(address));
+                    record_field(&mut bytes, 0x0b, &list);
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x0b, .. }),
+            ),
+            (
+                "an address with no moment",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    let mut list = vec![1];
+                    list.extend_from_slice(&address_bytes(address));
+                    record_field(&mut bytes, 0x0b, &list);
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x0c, .. }),
+            ),
+            (
+                "a moment for an address the record does not list",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    let mut list = vec![1];
+                    list.extend_from_slice(&address_bytes(address));
+                    record_field(&mut bytes, 0x0b, &list);
+                    let mut moments = vec![2];
+                    moments.extend_from_slice(&address_bytes(address));
+                    moments.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
+                    moments.extend_from_slice(&address_bytes(other));
+                    moments.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x0c, &moments);
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x0c, .. }),
+            ),
+            (
+                "a disproved address still in the address list",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x03, &[0]);
+                    let mut list = vec![1];
+                    list.extend_from_slice(&address_bytes(address));
+                    record_field(&mut bytes, 0x0b, &list);
+                    let mut moments = vec![1];
+                    moments.extend_from_slice(&address_bytes(address));
+                    moments.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
+                    record_field(&mut bytes, 0x0c, &moments);
+                    record_field(&mut bytes, 0x0d, &list);
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x0d, .. }),
             ),
         ];
         for (what, bytes, expected) in cases {
@@ -1670,6 +1950,40 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
                 .to_be_bytes(),
         );
         nested.extend_from_slice(&fact);
+        // And a claim holding a fact this build does not write: the account field twice, which a
+        // fact that arrives may carry (the peer's bytes are the peer's) but a stored one may not.
+        let mut repeated = written.clone();
+        let mut fact = b"mahbot-peer-binding".to_vec();
+        fact.push(1);
+        let label_field = |tag: u8, label: &[u8]| {
+            let mut body = u16::try_from(label.len())
+                .expect("a label fits in u16")
+                .to_be_bytes()
+                .to_vec();
+            body.extend_from_slice(label);
+            let mut field = vec![tag];
+            field.extend_from_slice(
+                &u16::try_from(body.len())
+                    .expect("a fact field fits in u16")
+                    .to_be_bytes(),
+            );
+            field.extend_from_slice(&body);
+            field
+        };
+        for _ in 0..2 {
+            fact.extend_from_slice(&label_field(0x01, b"an-account"));
+        }
+        fact.extend_from_slice(&label_field(0x02, b"an-instance"));
+        fact.extend_from_slice(&label_field(0x03, b"an-assistant"));
+        fact.extend_from_slice(&[0x04, 0x00, 0x08]);
+        fact.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
+        repeated.push(0x07);
+        repeated.extend_from_slice(
+            &u16::try_from(fact.len())
+                .expect("a fact fits in u16")
+                .to_be_bytes(),
+        );
+        repeated.extend_from_slice(&fact);
         for (what, planted, named) in [
             (
                 "a record of another version",
@@ -1685,6 +1999,11 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
                 "a record carrying a claim of another version",
                 &nested,
                 "field 0x07 the fact's version byte is 2; this build writes 1",
+            ),
+            (
+                "a record carrying a claim this build does not write",
+                &repeated,
+                "field 0x07 is not a fact this build writes",
             ),
         ] {
             storage
@@ -2054,6 +2373,7 @@ pub(crate) fn pairing_refuses_own_identity() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let store = machine.records();
         let presence = keep_findable(&sim, &beacon, &machine).await?;
+        let moment = FixedMoment(NOW);
         let outcome = within(
             &sim,
             BUDGET,
@@ -2062,7 +2382,7 @@ pub(crate) fn pairing_refuses_own_identity() -> Result<(), String> {
                 &machine.identity,
                 Opening::Initiate(machine.fingerprint()),
                 &store,
-                now,
+                &moment,
                 Shown::accepting(),
             ),
         )
@@ -2121,6 +2441,7 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         if !left_store.is_closed(&right.fingerprint()) {
             return Err("a fresh open of the root cleared the closed pair".to_owned());
         }
+        let moment = FixedMoment(NOW);
         let refused = within(
             &sim,
             BUDGET,
@@ -2129,7 +2450,7 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
                 &left.identity,
                 Opening::Initiate(right.fingerprint()),
                 &left_store,
-                now,
+                &moment,
                 Shown::accepting(),
             ),
         )
@@ -2271,15 +2592,96 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
         if !left_ceremony.finished() || !right_ceremony.finished() {
             return Err("a side did not finish after both confirmations".to_owned());
         }
+        let comparison = mahbot_peers::internals::peer::comparison_bytes(&left_comparison);
         for bytes in &sent {
             // Each flight was parsed by the side that received it — the ceremony calls above
             // fail if one does not parse — so what is left is the bytes.
             if bytes
-                .windows(left_comparison.as_bytes().len())
-                .any(|window| window == left_comparison.as_bytes())
+                .windows(comparison.len())
+                .any(|window| window == comparison)
             {
                 return Err("a ceremony payload carries the comparison".to_owned());
             }
+        }
+        Ok(())
+    })
+}
+
+/// A flight byte outside the two values this build writes is refused rather than read as true, so
+/// only a flight written the way this build writes one is recognised at all.
+pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        // The opening's flags byte is the third byte of the flight: the version, the kind, then
+        // the flags, where this build writes 0 or 1.
+        let (_, opening) = Ceremony::initiate(
+            left.identity.public_key(),
+            right.fingerprint(),
+            Some(left.addr()),
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        let mut tampered = opening;
+        tampered[2] = 2;
+        match Ceremony::respond(
+            right.identity.public_key(),
+            &signed_introduction(&left, &right, tampered)?,
+            Some(right.addr()),
+            false,
+        ) {
+            Err(PairError::Malformed(said))
+                if said.contains("the flags are not one this build writes") => {}
+            Err(error) => {
+                return Err(format!("an opening with flags 2 was refused as `{error}`"));
+            }
+            Ok(_) => return Err("an opening with flags 2 was answered".to_owned()),
+        }
+        // A whole ceremony up to the comparison, then the initiator's confirmation with its
+        // accepted byte set to 2. That byte is the last of the flight before the 32-byte binding
+        // that ends it.
+        let (mut left_ceremony, first) = Ceremony::initiate(
+            left.identity.public_key(),
+            right.fingerprint(),
+            Some(left.addr()),
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        let (mut right_ceremony, step) = Ceremony::respond(
+            right.identity.public_key(),
+            &signed_introduction(&left, &right, first)?,
+            Some(right.addr()),
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        let second = step.send.ok_or("the responder sent nothing")?;
+        let left_step = left_ceremony
+            .receive(&signed_introduction(&right, &left, second)?)
+            .map_err(|error| error.to_string())?;
+        let third = left_step.send.ok_or("the initiator sent no fresh value")?;
+        right_ceremony
+            .receive(&signed_introduction(&left, &right, third)?)
+            .map_err(|error| error.to_string())?;
+        let mut confirmation = left_ceremony
+            .confirm(true)
+            .map_err(|error| error.to_string())?
+            .send
+            .ok_or("the initiator sent no confirmation")?;
+        let accepted = confirmation.len() - 33;
+        confirmation[accepted] = 2;
+        match right_ceremony.receive(&signed_introduction(&left, &right, confirmation)?) {
+            Err(PairError::Malformed(said))
+                if said.contains("the confirmation is not one this build writes") => {}
+            Err(error) => {
+                return Err(format!(
+                    "a confirmation with bit 2 was refused as `{error}`"
+                ));
+            }
+            Ok(_) => return Err("a confirmation with bit 2 was accepted".to_owned()),
+        }
+        if right_ceremony.finished() {
+            return Err("a confirmation with bit 2 finished the ceremony".to_owned());
         }
         Ok(())
     })
@@ -2546,13 +2948,14 @@ pub(crate) fn pairing_mediator_yields_different_strings() -> Result<(), String> 
         let right_shown = Shown::rejecting();
         let (left_outcome, right_outcome, interposed) =
             within(&sim, Duration::from_secs(90), async {
+                let moment = FixedMoment(NOW);
                 tokio::join!(
                     pair::run(
                         &left_presence,
                         &left.identity,
                         Opening::Initiate(mediator.fingerprint()),
                         &left_store,
-                        now,
+                        &moment,
                         left_shown.clone(),
                     ),
                     pair::run(
@@ -2560,7 +2963,7 @@ pub(crate) fn pairing_mediator_yields_different_strings() -> Result<(), String> 
                         &right.identity,
                         Opening::Respond,
                         &right_store,
-                        now,
+                        &moment,
                         right_shown.clone(),
                     ),
                     mediator.interpose(left.fingerprint(), right.fingerprint()),
@@ -2738,13 +3141,14 @@ pub(crate) fn pairing_ignores_a_foreign_opening() -> Result<(), String> {
         .await?
         .map_err(|error| error.to_string())?;
         let (left_outcome, right_outcome) = within(&sim, Duration::from_secs(90), async {
+            let moment = FixedMoment(NOW);
             tokio::join!(
                 pair::run(
                     &left_presence,
                     &left.identity,
                     Opening::Initiate(right.fingerprint()),
                     &left_store,
-                    now,
+                    &moment,
                     left_shown.clone(),
                 ),
                 pair::run(
@@ -2752,7 +3156,7 @@ pub(crate) fn pairing_ignores_a_foreign_opening() -> Result<(), String> {
                     &right.identity,
                     Opening::Initiate(left.fingerprint()),
                     &right_store,
-                    now,
+                    &moment,
                     right_shown.clone(),
                 ),
             )
@@ -2809,13 +3213,14 @@ pub(crate) fn pairing_respond_ignores_a_foreign_payload() -> Result<(), String> 
             .await
             .map_err(|error| error.to_string())?;
         let (left_outcome, right_outcome) = within(&sim, Duration::from_secs(90), async {
+            let moment = FixedMoment(NOW);
             tokio::join!(
                 pair::run(
                     &left_presence,
                     &left.identity,
                     Opening::Respond,
                     &left_store,
-                    now,
+                    &moment,
                     left_shown.clone(),
                 ),
                 pair::run(
@@ -2823,7 +3228,7 @@ pub(crate) fn pairing_respond_ignores_a_foreign_payload() -> Result<(), String> 
                     &right.identity,
                     Opening::Initiate(left.fingerprint()),
                     &right_store,
-                    now,
+                    &moment,
                     right_shown.clone(),
                 ),
             )
@@ -2885,6 +3290,7 @@ pub(crate) fn pairing_answers_a_flight_of_another_build() -> Result<(), String> 
             .introduce(left.fingerprint(), &opening)
             .await
             .map_err(|error| error.to_string())?;
+        let moment = FixedMoment(NOW);
         let outcome = within(
             &sim,
             Duration::from_secs(90),
@@ -2893,7 +3299,7 @@ pub(crate) fn pairing_answers_a_flight_of_another_build() -> Result<(), String> 
                 &left.identity,
                 Opening::Respond,
                 &left_store,
-                now,
+                &moment,
                 shown.clone(),
             ),
         )
@@ -2939,7 +3345,7 @@ pub(crate) fn pairing_answers_a_flight_of_another_build() -> Result<(), String> 
                     &left.identity,
                     Opening::Respond,
                     &left_store,
-                    now,
+                    &moment,
                     shown.clone(),
                 ),
                 pair::run(
@@ -2947,7 +3353,7 @@ pub(crate) fn pairing_answers_a_flight_of_another_build() -> Result<(), String> 
                     &third.identity,
                     Opening::Initiate(left.fingerprint()),
                     &third_store,
-                    now,
+                    &moment,
                     Shown::accepting(),
                 ),
             )
@@ -2978,12 +3384,13 @@ pub(crate) fn pairing_respond_waits_for_its_peer() -> Result<(), String> {
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         let (left_outcome, right_outcome) = within(&sim, Duration::from_secs(120), async {
+            let moment = FixedMoment(NOW);
             let responder = pair::run(
                 &left_presence,
                 &left.identity,
                 Opening::Respond,
                 &left_store,
-                now,
+                &moment,
                 left_shown.clone(),
             );
             let initiator = async {
@@ -2997,7 +3404,7 @@ pub(crate) fn pairing_respond_waits_for_its_peer() -> Result<(), String> {
                     &right.identity,
                     Opening::Initiate(left.fingerprint()),
                     &right_store,
-                    now,
+                    &moment,
                     right_shown.clone(),
                 )
                 .await
@@ -3031,6 +3438,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         // A machine registered with a beacon that then stops answering.
         let dead_presence = keep_findable(&sim, &dead, &left).await?;
         dead.close();
+        let moment = FixedMoment(NOW);
         let failed = within(
             &sim,
             Duration::from_secs(60),
@@ -3039,7 +3447,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
                 &left.identity,
                 Opening::Initiate(right.fingerprint()),
                 &left_store,
-                now,
+                &moment,
                 Shown::accepting(),
             ),
         )
@@ -3184,6 +3592,7 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         // The peer is registered and reachable, and never runs a ceremony.
         let _right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let moment = FixedMoment(NOW);
         let failed = within(
             &sim,
             Duration::from_secs(120),
@@ -3192,7 +3601,7 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
                 &left.identity,
                 Opening::Initiate(right.fingerprint()),
                 &left_store,
-                now,
+                &moment,
                 Shown::accepting(),
             ),
         )
@@ -3274,10 +3683,10 @@ pub(crate) fn pairing_attempt_expiry_is_its_own_failure() -> Result<(), String> 
         };
         let shown = Shown::accepting();
         // The attempt's deadline is the caller's moment, so this case supplies the
-        // virtual clock's reading: a constant `now` would keep "what is left" at the
+        // virtual clock's reading: a constant moment would keep "what is left" at the
         // full lifetime for ever, which is the caller's bug, not the ceremony's.
         let clock = sim.clock().clone();
-        let now = move || NOW.plus(clock.elapsed());
+        let moment = layer_moment(clock);
         let (failed, responder) = within(&sim, Duration::from_secs(120), async {
             tokio::join!(
                 pair::run(
@@ -3285,7 +3694,7 @@ pub(crate) fn pairing_attempt_expiry_is_its_own_failure() -> Result<(), String> 
                     &left.identity,
                     Opening::Initiate(right.fingerprint()),
                     &left_store,
-                    &now,
+                    &*moment,
                     shown.clone(),
                 ),
                 responder,
@@ -3515,7 +3924,7 @@ pub(crate) fn the_record_holds_many_pairs_at_their_largest() -> Result<(), Strin
                     .grant(
                         &Pair::new(peer.fingerprint(), &assistant),
                         capability,
-                        Authority::Person(operator.clone()),
+                        operator.clone(),
                         None,
                     )
                     .map_err(|error| {
@@ -3573,7 +3982,7 @@ pub(crate) fn the_record_holds_many_pairs_at_their_largest() -> Result<(), Strin
             .grant(
                 &Pair::new(peer.fingerprint(), &ninth),
                 Capability::WRITE,
-                Authority::Person(operator),
+                operator,
                 Some(Duration::from_secs(86_400)),
             )
             .map_err(|error| format!("one more right for the ninth pair was refused: {error}"))?;
@@ -3876,7 +4285,7 @@ pub(crate) fn pairing_abandoned_comparison_expires() -> Result<(), String> {
             Ok::<(), String>(())
         };
         let clock = sim.clock().clone();
-        let now = move || NOW.plus(clock.elapsed());
+        let moment = layer_moment(clock);
         let (failed, responder) = within(&sim, Duration::from_secs(120), async {
             tokio::join!(
                 pair::run(
@@ -3884,7 +4293,7 @@ pub(crate) fn pairing_abandoned_comparison_expires() -> Result<(), String> {
                     &left.identity,
                     Opening::Initiate(right.fingerprint()),
                     &left_store,
-                    &now,
+                    &*moment,
                     NeverAnswers,
                 ),
                 responder,

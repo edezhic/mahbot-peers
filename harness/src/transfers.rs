@@ -485,14 +485,22 @@ impl Sink for Store {
         self.lock()
             .get(&(*peer, name.clone()))
             .filter(|held| held.count > 0)
-            .map_or(Held::nothing(), |held| Held {
-                bytes: held.count,
-                toward: (!self.forgotten.load(Ordering::SeqCst)).then_some(held.toward),
-                taken: false,
-                // A sink that keeps what it is handed keeps nothing between transfers, so the
-                // place it writes into always has room for one more.
-                full: false,
-            })
+            .map_or(
+                Held {
+                    bytes: 0,
+                    toward: None,
+                    taken: false,
+                    full: false,
+                },
+                |held| Held {
+                    bytes: held.count,
+                    toward: (!self.forgotten.load(Ordering::SeqCst)).then_some(held.toward),
+                    taken: false,
+                    // A sink that keeps what it is handed keeps nothing between transfers, so the
+                    // place it writes into always has room for one more.
+                    full: false,
+                },
+            )
     }
 
     fn write(

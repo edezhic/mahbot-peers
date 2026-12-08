@@ -70,8 +70,7 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::actions::{self, ANSWER_BYTES};
 use mahbot_peers::internals::peer::{
-    ACTION_ID_BYTES, ActionAnswer, ActionId, Authority, Capability, Execution, Floor, Pair,
-    Timestamp,
+    ACTION_ID_BYTES, ActionAnswer, ActionId, Capability, Execution, Floor, Pair, Timestamp,
 };
 use quinn::Connection;
 
@@ -118,7 +117,7 @@ pub(super) async fn ready(
         .grant(
             &pair(&ready.laptop, &admin),
             Capability::WORK,
-            Authority::Person(person("egor")?),
+            person("egor")?,
             None,
         )
         .map_err(|error| error.to_string())?;
@@ -130,7 +129,7 @@ pub(super) async fn ready(
         .grant(
             &pair(&ready.main, &admin),
             Capability::WORK,
-            Authority::Person(person("egor")?),
+            person("egor")?,
             None,
         )
         .map_err(|error| error.to_string())?;
@@ -149,12 +148,7 @@ pub(super) fn bind_and_grant(ready: &Ready) -> Result<Pair, String> {
     ready
         .main
         .rights()?
-        .grant(
-            &pair,
-            Capability::WORK,
-            Authority::Person(person("egor")?),
-            None,
-        )
+        .grant(&pair, Capability::WORK, person("egor")?, None)
         .map_err(|error| error.to_string())?;
     Ok(pair)
 }
@@ -190,7 +184,7 @@ pub(super) async fn offer_bytes(
     connection: &Connection,
     bytes: &[u8],
 ) -> Result<ActionAnswer, String> {
-    ActionAnswer::decode(&offer_frame(connection, bytes, ANSWER_BYTES).await?)
+    actions::decode_answer(&offer_frame(connection, bytes, ANSWER_BYTES).await?)
         .map_err(|error| error.to_string())
 }
 

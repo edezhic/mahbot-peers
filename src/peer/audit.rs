@@ -58,15 +58,16 @@
 //! # Why written before
 //!
 //! An entry is never rewritten, and each one is written before the act it describes takes
-//! effect: a crash may leave an entry for an act that did not happen, and never an act nobody
-//! recorded. For a person's act that changes a record the records' lock is taken first, so an act
-//! that cannot have the lock is refused before its entry; for the work a peer causes — an
-//! execution, a transfer, a view, a message leaving — the entry is the authorisation, written
-//! before the work it allows. There is one exception, and it is deliberate: a person stopping a
-//! view of their own screen is recorded after the stop, because the person's ability to stop being
-//! watched outranks the log — a stop whose entry cannot be written still ends the view. An
-//! entry, once framed, is never rewritten either: the log's one rewrite is a compaction, and it
-//! publishes the survivors of the frames it read under the lock, in their own order.
+//! effect: a crash between the entry and the act, or a record write the layer then refuses, may
+//! leave an entry for an act that did not happen, and never an act nobody recorded. For a person's
+//! act that changes a record the records' lock is taken first, so an act that cannot have the lock
+//! is refused before its entry; for the work a peer causes — an execution, a transfer, a view, a
+//! message leaving — the entry is the authorisation, written before the work it allows. There is
+//! one exception, and it is deliberate: a person stopping a view of their own screen is recorded
+//! after the stop, because the person's ability to stop being watched outranks the log — a stop
+//! whose entry cannot be written still ends the view. An entry, once framed, is never rewritten
+//! either: the log's one rewrite is a compaction, and it publishes the survivors of the frames it
+//! read under the lock, in their own order.
 //!
 //! # The bytes
 //!
@@ -83,6 +84,15 @@
 //! field tag this build does not read: the log is exact, with no tolerance for another build's
 //! shape. Only the frame decides what is torn: a length that runs past the end of the file is a
 //! half-written entry, and everything framed is complete.
+//!
+//! The act body's tags 0x0d and 0x0e are retired: they were the remote-authority write's machine
+//! and reason, and they went with that act. They are never reused, because a field tag this build
+//! does not read is refused, and a number given a new meaning would silently change what a byte
+//! inside this format says.
+//!
+//! An act's capability byte is one of the five this build writes. An entry naming any other is
+//! refused as a whole, naming the file: a log is either this build's or it is not, and the repair
+//! is deleting it — which discards the history the file holds, and that is the cost of the rule.
 //!
 //! A header that is not this build's is refused: another magic, another version, a budget smaller
 //! than one entry, or budgets and header past [`MAX_FILE_BYTES`]. The fields after the version are
@@ -255,6 +265,9 @@ const MAX_DETAIL_BYTES: usize = 1024;
 const READ_LIMIT: u64 = MAX_FILE_BYTES + MAX_ENTRY_BYTES as u64 + 4;
 
 /// The act codes. The set is closed: a code outside it is refused, never kept.
+///
+/// Code 8 is retired: it was the act that refused a write, and that act is gone. No act may take
+/// it again — reusing a number would silently change what a byte means inside this format.
 mod code {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
@@ -263,7 +276,6 @@ mod code {
     pub const TRUST_WITHDRAWN: u8 = 5;
     pub const TRUST_RESTORED: u8 = 6;
     pub const ATTEMPT_LOCK_CLEARED: u8 = 7;
-    pub const WRITE_REFUSED: u8 = 8;
     pub const MESSAGE_REFUSED: u8 = 9;
     pub const MESSAGES_DROPPED: u8 = 10;
     pub const ACTION_EXECUTED: u8 = 11;
@@ -308,8 +320,6 @@ mod field_tag {
     pub const DETAIL: u8 = 0x0a;
     pub const KIND: u8 = 0x0b;
     pub const REMOVED: u8 = 0x0c;
-    pub const REMOTE: u8 = 0x0d;
-    pub const WRITE_REFUSAL: u8 = 0x0e;
     pub const MESSAGE_ID: u8 = 0x0f;
     pub const COUNT: u8 = 0x10;
     pub const DROPPED: u8 = 0x11;
@@ -394,12 +404,6 @@ pub enum Act {
     TrustRestored { peer: Fingerprint, by: PersonName },
     /// A person cleared the pairing attempt lock.
     AttemptLockCleared { peer: Fingerprint, by: PersonName },
-    /// A write was refused before it changed anything.
-    WriteRefused {
-        pair: Pair,
-        capability: Capability,
-        reason: WriteRefusal,
-    },
     /// A message this machine dropped because a receiver refused it or could not read it.
     MessageRefused {
         peer: Fingerprint,
@@ -425,9 +429,8 @@ pub enum Act {
     /// product's own record, keyed by the identifier.
     ///
     /// The entry is written before the run it describes, as every entry that authorises work is:
-    /// a crash may leave a recorded execution that did not happen and never an execution
-    /// nobody recorded. An execution the machine's own code declines leaves the entry behind,
-    /// which is the same direction.
+    /// what an entry then stands for is *Why written before*'s. An execution the machine's own
+    /// code declines leaves the entry behind, which is the same direction.
     ActionExecuted {
         pair: Pair,
         capability: Capability,
@@ -462,9 +465,8 @@ pub enum Act {
     /// product's, and the crate has none of them.
     ///
     /// The entry is written before the transfer starts, as every entry that authorises work is:
-    /// a crash may leave an authorised transfer that moved nothing and never a transfer
-    /// nobody recorded. Room is always made for it in the log's peer-driven part, so a transfer
-    /// is never refused for want of one.
+    /// what an entry then stands for is *Why written before*'s. Room is always made for it in the
+    /// log's peer-driven part, so a transfer is never refused for want of one.
     TransferAllowed {
         pair: Pair,
         capability: Capability,
@@ -639,7 +641,6 @@ impl Act {
             | Self::ListingRefused { pair, .. }
             | Self::Ended { pair, .. }
             | Self::Withdrawn { pair, .. }
-            | Self::WriteRefused { pair, .. }
             | Self::ActionExecuted { pair, .. }
             | Self::ToolExecuted { pair, .. }
             | Self::TransferAllowed { pair, .. }
@@ -668,30 +669,6 @@ pub enum GrantKind {
     /// The default acted for a pair that already held the capability: nothing was
     /// written, and the marker is what stops it acting again.
     AlreadyHeld,
-}
-
-/// Why a write was refused.
-///
-/// One reason today, and a vocabulary rather than a bare key so a further reason costs
-/// a variant and a byte without reshaping the record: the log keeps the reason, and a
-/// reason this build does not write is refused when the log is read.
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WriteRefusal {
-    /// The write was attributed to a peer. Only this machine's person may write a
-    /// right.
-    RemoteAuthority { peer: Fingerprint },
-}
-
-impl fmt::Display for WriteRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::RemoteAuthority { peer } => write!(
-                f,
-                "a right cannot be attributed to {peer:?}: only this machine's own person may write one"
-            ),
-        }
-    }
 }
 
 /// The byte budgets a log this handle creates is given.
@@ -989,12 +966,6 @@ impl AuditLog {
         let header = log.header_of(&mut file)?;
         log.scan(&mut file, &header)?;
         Ok(log)
-    }
-
-    /// The log's path under the root.
-    #[must_use]
-    pub fn path(&self) -> &Path {
-        &self.path
     }
 
     /// Append one entry, durably, before returning.
@@ -1784,8 +1755,6 @@ struct Fields {
     detail: Option<String>,
     kind: Option<GrantKind>,
     removed: Option<usize>,
-    remote: Option<Fingerprint>,
-    write_refusal: Option<u8>,
     message_id: Option<[u8; 16]>,
     action_id: Option<[u8; 16]>,
     count: Option<u64>,
@@ -1804,13 +1773,25 @@ struct Fields {
 impl Fields {
     fn decode(body: &[u8]) -> Result<Self, String> {
         let mut fields = Self::default();
+        let mut seen = tlv::Seen::default();
         for field in tlv::Fields::new(body) {
             let (tag, body) = field.map_err(|error| field_detail(error.tag, error.detail))?;
+            // Every act field is written at most once, so a repeat is a shape this build never
+            // writes and not a later value that wins.
+            if !seen.first(tag) {
+                return Err(field_detail(tag, "appears twice"));
+            }
             match tag {
                 field_tag::PEER => fields.peer = Some(read_peer(tag, body)?),
                 field_tag::ASSISTANT => fields.assistant = Some(read_label(tag, body)?),
                 field_tag::CAPABILITY => {
-                    fields.capability = Some(Capability::from_raw(one_byte(tag, body)?));
+                    let byte = one_byte(tag, body)?;
+                    fields.capability = Some(Capability::from_byte(byte).ok_or_else(|| {
+                        field_detail(
+                            tag,
+                            &format!("is {byte}, which is not one this build knows"),
+                        )
+                    })?);
                 }
                 field_tag::ISSUER => {
                     let (&kind, rest) = body
@@ -1857,10 +1838,6 @@ impl Fields {
                 }
                 field_tag::REMOVED => {
                     fields.removed = Some(read_u32(tag, body)? as usize);
-                }
-                field_tag::REMOTE => fields.remote = Some(read_peer(tag, body)?),
-                field_tag::WRITE_REFUSAL => {
-                    fields.write_refusal = Some(one_byte(tag, body)?);
                 }
                 field_tag::MESSAGE_ID => {
                     fields.message_id = Some(tlv::id_of(tag, body).map_err(field_error)?);
@@ -2070,21 +2047,6 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             bytes.push(code::ATTEMPT_LOCK_CLEARED);
             put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
             put_person(&mut bytes, by)?;
-        }
-        Act::WriteRefused {
-            pair,
-            capability,
-            reason,
-        } => {
-            bytes.push(code::WRITE_REFUSED);
-            put_capability(&mut bytes, pair, *capability)?;
-            let (refusal, remote) = match reason {
-                WriteRefusal::RemoteAuthority { peer } => (1, Some(peer)),
-            };
-            put_field(&mut bytes, field_tag::WRITE_REFUSAL, &[refusal])?;
-            if let Some(remote) = remote {
-                put_field(&mut bytes, field_tag::REMOTE, remote.as_bytes())?;
-            }
         }
         Act::MessageRefused {
             peer,
@@ -2432,11 +2394,15 @@ const fn refused_reason_byte(reason: RefusedReason) -> u8 {
 
 /// One entry's body, back to an [`Entry`].
 fn decode_entry(body: &[u8]) -> Result<Entry, String> {
+    let mut seen = tlv::Seen::default();
     let mut at = None;
     let mut act = None;
     for field in tlv::Fields::new(body) {
         let (tag, body) =
             field.map_err(|error| format!("entry field {:#04x} {}", error.tag, error.detail))?;
+        if !seen.first(tag) {
+            return Err(format!("entry field {tag:#04x} appears twice"));
+        }
         match tag {
             entry_tag::AT => at = Some(read_moment(tag, body)?),
             entry_tag::ACT => act = Some(decode_act(body)?),
@@ -2455,16 +2421,9 @@ fn decode_entry(body: &[u8]) -> Result<Entry, String> {
 
 fn decode_act(body: &[u8]) -> Result<Act, String> {
     let (&code, fields) = body.split_first().ok_or("the act names no code")?;
-    if code == 0 {
-        return Err("the act code is zero".to_owned());
-    }
-    if !(code::GRANTED..=code::VERSION_REFUSED).contains(&code) {
-        return Err(format!(
-            "the act code is {code}, which this build does not write"
-        ));
-    }
     // A code this build knows but whose fields it cannot read is refused, never guessed and
-    // never dropped: the log is exact.
+    // never dropped: the log is exact. A code it does not know is refused by the table's own last
+    // arm.
     decode_known_act(code, fields)
 }
 
@@ -2515,19 +2474,6 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             peer: fields.peer.ok_or("the act names no machine")?,
             by: fields.person()?,
         }),
-        code::WRITE_REFUSED => {
-            let reason = match fields.write_refusal.ok_or("the refusal names no reason")? {
-                1 => WriteRefusal::RemoteAuthority {
-                    peer: fields.remote.ok_or("the refusal names no machine")?,
-                },
-                other => return Err(format!("the write refusal is {other}")),
-            };
-            Ok(Act::WriteRefused {
-                pair: fields.pair()?,
-                capability: fields.capability()?,
-                reason,
-            })
-        }
         code::MESSAGE_REFUSED => Ok(Act::MessageRefused {
             peer: fields.peer.ok_or("the act names no machine")?,
             id: fields.message_id.ok_or("the act names no message")?,
@@ -2761,14 +2707,6 @@ impl AuditError {
             Self::RootMissing { .. } => false,
             other => !other.deferrable(),
         }
-    }
-}
-
-impl WriteRefusal {
-    /// Whether a person's act can change this: the one question every failure answers the same way.
-    #[must_use]
-    pub const fn person_can_help(&self) -> bool {
-        false
     }
 }
 

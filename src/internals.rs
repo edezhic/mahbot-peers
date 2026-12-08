@@ -137,8 +137,8 @@ pub mod peer {
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
     pub use crate::peer::messages::{
-        MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MAX_RECEIPTS, MESSAGE_BUDGET, MESSAGE_RETENTION,
-        MESSAGE_WINDOW, TAKEN_RETENTION,
+        Answer, MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MAX_RECEIPTS, MESSAGE_BUDGET,
+        MESSAGE_RETENTION, MESSAGE_WINDOW, Message, TAKEN_RETENTION,
     };
     pub use crate::peer::presence::{MAX_HELD, MAX_PENDING, Presence};
     pub use crate::peer::record::{
@@ -201,6 +201,29 @@ pub mod peer {
         fact.decided_at()
     }
 
+    /// A comparison's six symbol bytes, which no product reads: the rig compares them against a
+    /// flight it built itself.
+    #[must_use]
+    pub fn comparison_bytes(
+        comparison: &crate::peer::Comparison,
+    ) -> [u8; crate::peer::COMPARISON_SYMBOLS] {
+        *comparison.bytes()
+    }
+
+    /// A withdrawal written through the record's locked writer, as a person's act writes it.
+    ///
+    /// The rights layer reads the record first and answers its own refusal there, so this is the
+    /// one way a case reaches the store's [`crate::peer::RecordError::Unpaired`].
+    pub fn withdraw_trust(
+        store: &RecordStore,
+        peer: &crate::identity::PeerId,
+        at: crate::peer::Timestamp,
+    ) -> Result<(), crate::peer::RecordError> {
+        store
+            .locked(peer, crate::peer::store::Locking::Bounded)?
+            .withdraw_trust(at)
+    }
+
     /// The tunnel's synthetic far end, which a case asserts is never dialled and never written to a
     /// record, the three causes a tunnel closes the pair's connection with, which a case compares
     /// against to prove the pair blames the beacon only for what the beacon did, and the stage
@@ -223,7 +246,7 @@ pub mod peer {
 
         use quinn::Runtime;
 
-        use crate::peer::actions::{ActionError, Actions, Executor};
+        use crate::peer::actions::{ActionAnswer, ActionError, Actions, Executor};
         use crate::peer::audit::AuditLog;
         use crate::peer::moment::Moment;
         use crate::peer::record::RecordStore;
@@ -233,6 +256,17 @@ pub mod peer {
         /// The most an action's answer may carry, as the crate bounds it: what a case reads at
         /// most.
         pub const ANSWER_BYTES: usize = crate::peer::actions::ACTION_ANSWER_BYTES;
+
+        /// One action answer, from the bytes a reply carried: the rig reads a raw frame where a
+        /// product receives the answer from `Machine::request` and never decodes one.
+        ///
+        /// # Errors
+        ///
+        /// [`ActionError::Frame`]: a frame this build cannot read, a missing status, or one it
+        /// does not know.
+        pub fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
+            ActionAnswer::decode(bytes)
+        }
 
         /// Open the action layer over `root`.
         ///
@@ -460,7 +494,7 @@ pub mod peer {
         use quinn::Runtime;
 
         use crate::peer::audit::AuditLog;
-        use crate::peer::messages::{Deliveries, MessageError, Messages};
+        use crate::peer::messages::{Answer, Deliveries, MessageError, Messages};
         use crate::peer::moment::Moment;
         use crate::peer::record::RecordStore;
         use crate::peer::rights::Floor;
@@ -497,6 +531,17 @@ pub mod peer {
             body: &[u8],
         ) -> Result<crate::peer::messages::Envelope, MessageError> {
             messages.send(peer, body)
+        }
+
+        /// One answer, from the bytes a reply carried: the rig reads a raw frame where this
+        /// crate's own offer loop does.
+        ///
+        /// # Errors
+        ///
+        /// [`MessageError::Frame`]: a frame this build cannot read, a missing status, or one it
+        /// does not know.
+        pub fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
+            Answer::decode(bytes)
         }
     }
 

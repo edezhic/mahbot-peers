@@ -50,21 +50,16 @@
 //! workspace's own rig reaches them through the non-default `internals` feature, which is not a
 //! product surface.
 //!
-//! A constant is public when a caller acts on it — a bound it must plan around, a size it may
-//! fill, a window it may spend — and a constant a layer paces itself with, or one that spells a
-//! storage format's internal layout, stays internal: a caller never sizes a record, a log, a
-//! queue's fields, an action memory's or a transfer's frame by hand. The layers' malformed
-//! reasons are [`MessageMalformed`], [`ActionMalformed`] and [`RecordMalformed`], with
-//! [`FramingFault`] for the bytes a message or action frame and a queue or action memory are
-//! worded in — except the tools, transfer and screen layers, which have none: no public entry
-//! point takes a frame. A frame the crate cannot read earns the answer its layer gives: "not
-//! understood" from the message, action, transfer and screen layers, and nothing at all from the
-//! tools layer.
-//! The message wire types ([`Message`], [`Answer`]) are public because a caller names what
-//! travels and does not extend it. [`ActionAnswer`] is public because
-//! [`Machine::request`] and [`Machine::invoke`] return it, and [`Listing`] because
-//! [`Machine::list_tools`] does; the action itself is crate-private, because no public entry
-//! point takes one. This crate writes the only answers there are.
+//! The layers' malformed reasons are [`MessageMalformed`], [`ActionMalformed`] and
+//! [`RecordMalformed`], with [`FramingFault`] for the bytes a message or action frame and a queue
+//! or action memory are worded in — except the tools, transfer and screen layers, which have
+//! none: no public entry point takes a frame. A frame the crate cannot read earns the answer its
+//! layer gives: "not understood" from the message, action, transfer and screen layers, and nothing
+//! at all from the tools layer.
+//!
+//! [`ActionAnswer`] is public because [`Machine::request`] and [`Machine::invoke`] return it, and
+//! [`Listing`] because [`Machine::list_tools`] does; the action itself is crate-private, because
+//! no public entry point takes one. This crate writes the only answers there are.
 //!
 //! [`paths`] names what this crate owns on a root without opening or creating it — a
 //! record, the file a writer locks, the audit log and its lock, a queue and its lock, an action
@@ -72,8 +67,10 @@
 //! name them on a root where opening would fail or create them, and to tell the file a writer
 //! locks from the file itself. The layers' own builders are crate-internal, so [`paths`] is
 //! the one public spelling. The record's lock is one file for the whole directory rather
-//! than one per peer: a record is removed when a ceremony with a stranger ends, and a lock
-//! file per peer would outlive it.
+//! than one per peer, for `store::LOCK`'s reason.
+//!
+//! The re-exports below are the surface, and the README's *What stays public, and why* states the
+//! rule it holds to, the exceptions it makes and the constants that are public.
 //!
 //! # One version
 //!
@@ -161,8 +158,8 @@ pub(crate) const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 pub use crate::net::{TlsError, Transport, TransportError};
 pub use access::{
-    Account, Authority, Binding, Capability, Claim, Fact, FactError, Instance, Issuer, Label,
-    LabelError, MAX_LABEL_BYTES, Pair, PersonName, Right, Standing,
+    Account, Binding, Capability, Claim, Fact, FactError, Instance, Issuer, Label, LabelError,
+    MAX_LABEL_BYTES, Pair, PersonName, Right, Standing,
 };
 pub use actions::{
     ACTION_ID_BYTES, ActionAnswer, ActionError, ActionId, ActionMalformed, ActionMark, Actions,
@@ -170,11 +167,10 @@ pub use actions::{
 };
 pub use audit::{
     Act, AuditError, AuditLog, DropReason, Dropped, Entry, GrantKind, RefusedReason, Removed,
-    WriteRefusal,
 };
 pub use messages::{
-    Answer, Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
-    MAX_QUEUE, Message, MessageError, MessageMalformed, Messages, QueueState, Receipt, Sweep,
+    Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES, MAX_QUEUE,
+    MessageError, MessageMalformed, Messages, QueueState, Receipt, Sweep,
 };
 pub use moment::Moment;
 pub use pair::{COMPARISON_SYMBOLS, Comparison, Opening, Outcome, PairError, Person, Role};

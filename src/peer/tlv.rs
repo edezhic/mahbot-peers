@@ -98,6 +98,31 @@ impl<'a> Iterator for Fields<'a> {
     }
 }
 
+/// The tags one field list has already carried.
+///
+/// A field this build writes at most once is refused when it appears twice, and a field it writes
+/// as a list may repeat: a reader that took the last of a repeated scalar would accept a shape this
+/// build never writes. This is that rule, stated once for every reader of a stored file.
+#[derive(Default)]
+pub(crate) struct Seen(Vec<u8>);
+
+impl Seen {
+    /// Note `tag`, answering whether this is its first appearance.
+    pub(crate) fn first(&mut self, tag: u8) -> bool {
+        if self.0.contains(&tag) {
+            false
+        } else {
+            self.0.push(tag);
+            true
+        }
+    }
+
+    /// Whether `tag` has appeared at all.
+    pub(crate) fn has(&self, tag: u8) -> bool {
+        self.0.contains(&tag)
+    }
+}
+
 /// What is wrong with the framing of a layer's bytes.
 ///
 /// A frame is magic, form and fields, so the faults a frame produces are [`Self::Magic`],
@@ -121,6 +146,16 @@ pub enum FramingFault {
     Version { found: u8, spoken: u8 },
     /// A known field has the wrong shape or length.
     Field { tag: u8, detail: String },
+}
+
+impl FramingFault {
+    /// The fault of a field this build writes at most once, found twice.
+    pub(crate) fn twice(tag: u8) -> Self {
+        Self::Field {
+            tag,
+            detail: "appears twice".to_owned(),
+        }
+    }
 }
 
 impl fmt::Display for FramingFault {

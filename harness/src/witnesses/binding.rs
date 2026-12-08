@@ -161,7 +161,8 @@ fn same_fields(found: &Fact, expected: &Fact) -> Result<(), String> {
 }
 
 /// The claim is the other machine's latest decision: an older fact does not undo it,
-/// a newer one replaces it.
+/// a newer one replaces it, and a claim is filed only on a record this machine already
+/// holds.
 pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -241,6 +242,31 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
                 claim.decided_at(),
                 second
             ));
+        }
+        // A claim is one side of a pair, so it is filed only on a record this machine already
+        // holds as a pair: a peer it holds none for is left without one rather than given a record
+        // holding a claim and no key, which the record's own read refuses.
+        let stranger = sim.machine().map_err(io_error)?.fingerprint();
+        store
+            .record_claim(&stranger, &first_at_now)
+            .map_err(|error| error.to_string())?;
+        if laptop.reopen_records()?.get(&stranger).is_some() {
+            return Err("a claim for a peer with no record created one".to_owned());
+        }
+        // A record this machine holds as a stranger's — the failures it counted — is no more a
+        // pair, and the claim is not filed there either: the record stays one this build reads.
+        store
+            .record_failure(&stranger)
+            .map_err(|error| error.to_string())?;
+        store
+            .record_claim(&stranger, &first_at_now)
+            .map_err(|error| error.to_string())?;
+        let record = laptop
+            .reopen_records()?
+            .get(&stranger)
+            .ok_or("the failure count left no record")?;
+        if record.claim().is_some() {
+            return Err("a claim was filed on a record with no pairing moment".to_owned());
         }
         Ok(())
     })
@@ -1749,18 +1775,13 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         let egor = person("egor")?;
         let term = NOW.plus(Duration::from_secs(60));
         rights
-            .grant(
-                &pair,
-                Capability::WORK,
-                mahbot_peers::internals::peer::Authority::Person(egor.clone()),
-                None,
-            )
+            .grant(&pair, Capability::WORK, egor.clone(), None)
             .map_err(|error| error.to_string())?;
         rights
             .grant(
                 &pair,
                 Capability::SEE_SCREEN,
-                mahbot_peers::internals::peer::Authority::Person(egor.clone()),
+                egor.clone(),
                 Some(Duration::from_secs(60)),
             )
             .map_err(|error| error.to_string())?;
@@ -1873,12 +1894,7 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         );
         let egor = person("egor")?;
         first
-            .grant(
-                &pair,
-                Capability::WORK,
-                mahbot_peers::internals::peer::Authority::Person(egor.clone()),
-                None,
-            )
+            .grant(&pair, Capability::WORK, egor.clone(), None)
             .map_err(|error| error.to_string())?;
         let allowed = mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, NOW)
             .map_err(|error| error.to_string())?;

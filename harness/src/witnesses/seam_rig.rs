@@ -10,8 +10,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Authority, Capability, Executor, Label, NoFloor, Opening, Outcome, Pair, Recovery, Refusal,
-    Registration, TunnelReason,
+    Capability, Executor, Label, NoFloor, Opening, Outcome, Pair, Recovery, Refusal, Registration,
+    TunnelReason,
 };
 
 use crate::actions::Executions;
@@ -252,7 +252,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
             .grant(
                 &pair,
                 Capability::WORK,
-                Authority::Person(person_name("egor")?),
+                person_name("egor")?,
                 Some(Duration::from_secs(1)),
             )
             .map_err(|error| error.to_string())?;

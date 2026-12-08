@@ -3,8 +3,8 @@
 //! A backup runs against a root it must not open — the machine may be live, the account may
 //! not be the one that can open it, or the file may be the very thing being repaired. These
 //! functions name what the crate owns under a root and create nothing. The record's lock is
-//! one file for the whole directory rather than one per peer: a record is removed when a
-//! ceremony with a stranger ends, and a lock file per peer would outlive it.
+//! one file for the whole directory rather than one per peer, for the reason
+//! `crate::peer::store::LOCK` states.
 
 use std::path::{Path, PathBuf};
 

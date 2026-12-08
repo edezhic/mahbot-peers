@@ -21,9 +21,9 @@ use mahbot_peers::internals::net::{MAX_STREAM_BYTES, MAX_STREAMS};
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
-    ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, Authority, Capability,
-    ConnectFailure, EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW,
-    MIN_THROTTLE_WAIT, NoFloor, Recovery, Refusal, TRANSFER_CHUNK,
+    ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, Capability, ConnectFailure,
+    EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MIN_THROTTLE_WAIT, NoFloor,
+    Recovery, Refusal, TRANSFER_CHUNK,
 };
 #[cfg(unix)]
 use mahbot_peers::internals::peer::{ActionId, DIAL_BUDGET, TRUST_POLL};
@@ -82,7 +82,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             .grant(
                 &pair(&ready.main, &label("admin")?),
                 Capability::WRITE,
-                Authority::Person(person("egor")?),
+                person("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -249,7 +249,7 @@ pub(crate) fn a_retry_after_is_bounded() -> Result<(), String> {
         bytes.push(ACTION_FORM);
         bytes.extend_from_slice(&field(0x01, &[9]));
         bytes.extend_from_slice(&field(0x04, &named.to_be_bytes()));
-        let answer = ActionAnswer::decode(&bytes).map_err(|error| error.to_string())?;
+        let answer = actions::decode_answer(&bytes).map_err(|error| error.to_string())?;
         let ActionAnswer::SlowDown { retry_after } = answer else {
             return Err(format!(
                 "a slow-down frame was decoded as `{answer:?}`, not a slow-down"
@@ -661,7 +661,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
             .grant(
                 &pair(&third, &admin),
                 Capability::WORK,
-                Authority::Person(person("egor")?),
+                person("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;

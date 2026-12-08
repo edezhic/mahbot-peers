@@ -78,6 +78,15 @@ impl Moment for SimMoment {
     }
 }
 
+/// A moment that never moves, for a case whose ceremony must see one instant.
+pub struct FixedMoment(pub Timestamp);
+
+impl Moment for FixedMoment {
+    fn now(&self) -> Timestamp {
+        self.0
+    }
+}
+
 /// The moment a connection manager over `sim` stamps a remembered address with: the same
 /// simulated clock and base the message and action layers use.
 pub fn manager_moment(sim: &Sim) -> Arc<dyn Moment> {

@@ -330,15 +330,27 @@ impl Pair {
 /// A value outside the list is not a capability: a name that is not one of the five is satisfied by
 /// nothing, and a record carrying one is refused when it is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct Capability(u8);
+pub struct Capability(Kind);
+
+/// Each capability's byte, so a value outside the five cannot be held. The discriminants are the
+/// encoding: `as_byte` reads one and `from_byte` looks it up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(u8)]
+enum Kind {
+    Write = 1,
+    TakeFiles = 2,
+    Work = 3,
+    SeeScreen = 4,
+    PutFiles = 5,
+}
 
 impl Capability {
     /// Write to me: a message addressed to this machine's assistant, and the addressed
     /// reply. The one capability the default grants.
-    pub const WRITE: Self = Self(1);
+    pub const WRITE: Self = Self(Kind::Write);
     /// Take files from me. Inert: nothing serves it, and granting it changes nothing
     /// until a peer may ask this machine for a file of its own.
-    pub const TAKE_FILES: Self = Self(2);
+    pub const TAKE_FILES: Self = Self(Kind::TakeFiles);
     /// Work on me: run an action or one of this machine's named tools, act on this machine, and
     /// list the tools it offers.
     ///
@@ -346,7 +358,7 @@ impl Capability {
     /// catalogue, and a peer bound to a restricted assistant sees every tool name the machine
     /// declares. The floor is asked with the pair and this capability only, so it cannot
     /// say "may run tools but may not see the catalogue".
-    pub const WORK: Self = Self(3);
+    pub const WORK: Self = Self(Kind::Work);
     /// See the screen: one capability covering watching this machine and input to it, served by
     /// `screen`. Never granted by the default.
     ///
@@ -354,11 +366,11 @@ impl Capability {
     /// way — it cannot say "watch yes, act no" — and a machine with no capture supply must not
     /// grant it, in the same way a machine with no file sink must not grant "put files on me";
     /// `screen` states what such a machine answers a viewer.
-    pub const SEE_SCREEN: Self = Self(4);
+    pub const SEE_SCREEN: Self = Self(Kind::SeeScreen);
     /// Put files on me: a peer lands a file on this machine, through
     /// `transfer`. Never granted by the default; [`Self::TAKE_FILES`] is a
     /// different right.
-    pub const PUT_FILES: Self = Self(5);
+    pub const PUT_FILES: Self = Self(Kind::PutFiles);
 
     /// Every capability this build knows, in the order the plan lists them.
     pub const ALL: [Self; 5] = [
@@ -372,42 +384,40 @@ impl Capability {
     /// The capability with this byte, when it is one of the five.
     #[must_use]
     pub const fn from_byte(byte: u8) -> Option<Self> {
-        if byte >= Self::WRITE.0 && byte <= Self::PUT_FILES.0 {
-            Some(Self(byte))
-        } else {
-            None
+        let mut index = 0;
+        while index < Self::ALL.len() {
+            let capability = Self::ALL[index];
+            if capability.as_byte() == byte {
+                return Some(capability);
+            }
+            index += 1;
         }
+        None
     }
 
     /// The byte a record carries.
     #[must_use]
     pub const fn as_byte(self) -> u8 {
-        self.0
-    }
-
-    /// The capability a stored byte names, known or not.
-    pub(crate) const fn from_raw(byte: u8) -> Self {
-        Self(byte)
+        self.0 as u8
     }
 }
 
 impl fmt::Display for Capability {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match *self {
-            Self::WRITE => f.write_str("write to me"),
-            Self::TAKE_FILES => f.write_str("take files from me"),
-            Self::WORK => f.write_str("work on me"),
-            Self::SEE_SCREEN => f.write_str("see the screen"),
-            Self::PUT_FILES => f.write_str("put files on me"),
-            Self(byte) => write!(f, "capability {byte}"),
-        }
+        f.write_str(match self.0 {
+            Kind::Write => "write to me",
+            Kind::TakeFiles => "take files from me",
+            Kind::Work => "work on me",
+            Kind::SeeScreen => "see the screen",
+            Kind::PutFiles => "put files on me",
+        })
     }
 }
 
 /// What issued a right: this machine's default policy, or a person on this machine.
 ///
-/// Nothing else can. A row attributed to a peer is refused when it is written; see
-/// [`Authority`].
+/// Nothing else can: a right is written only by the default's own moments or by a person on
+/// this machine, and a product names the person when it grants one.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Issuer {
@@ -425,23 +435,6 @@ impl fmt::Display for Issuer {
             Self::Person(person) => write!(f, "{person}"),
         }
     }
-}
-
-/// Whose authority a write to the rights claims.
-///
-/// The product hands in who asked, so the crate can refuse the one source that is
-/// never a source: a peer, or any other machine. The refusal is recorded, because a
-/// peer trying to grant itself a right is a fact worth keeping. The default is not
-/// here: its one act per pair is the pair's coming-into-being and the return from a
-/// withdrawn trust, and neither is a write a caller asks for — see
-/// `Rights::on_acquaintance` and [`crate::peer::Rights::restore_trust`].
-#[derive(Clone, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Authority {
-    /// A person on this machine.
-    Person(PersonName),
-    /// A peer on the other side of a connection. Never a source of rights.
-    Peer(Fingerprint),
 }
 
 /// How a right stands at a moment, with the moment that decided it.
@@ -613,9 +606,6 @@ impl Right {
         let (capability, rest) = body
             .split_first()
             .ok_or_else(|| "names no capability".to_owned())?;
-        if *capability == 0 {
-            return Err("names no capability".to_owned());
-        }
         let (assistant, rest) = Label::decode_from(rest)?;
         let (expires_at, rest) = take_moment(rest)?;
         let (&kind, rest) = rest
@@ -737,11 +727,9 @@ impl Binding {
         self.fact.encode().map_err(|error| error.to_string())
     }
 
-    /// Read a binding's body.
+    /// Read a binding's body: the fact this build writes.
     pub(crate) fn decode_body(body: &[u8]) -> Result<Self, String> {
-        Fact::decode(body)
-            .map(|fact| Self { fact })
-            .map_err(|error| error.to_string())
+        Fact::decode_stored(body).map(|fact| Self { fact })
     }
 }
 
@@ -786,10 +774,10 @@ impl Claim {
 ///
 /// # What each side keeps
 ///
-/// The two sides keep this differently. The receiver keeps the bytes it was sent verbatim — a
-/// [`Claim`] — so the claim on file is exactly what arrived. The machine that wrote the fact keeps
-/// its own decision as a [`Binding`], and rewrites it from the fields it knows on every record
-/// publish.
+/// The two sides keep this differently. The receiver keeps the fact it was sent as a [`Claim`],
+/// re-encoded into the bytes this build writes, so the claim on file is a fact this build can
+/// read back. The machine that wrote the fact keeps its own decision as a [`Binding`], and
+/// rewrites it from the fields it knows on every record publish.
 ///
 /// The guest declaration the product makes about an assistant is not in it: who is a
 /// guest is a property of the assistant on the machine that decided, and no peer may
@@ -852,7 +840,8 @@ impl Fact {
     }
 
     /// Read a fact. A missing field, a bad label, a field with bytes after its value, a field tag
-    /// this build does not read, or a version other than this build's is a refusal.
+    /// this build does not read, or a version other than this build's is a refusal. A fact that
+    /// arrives on a connection is read here; one kept in a record is held to `Fact::decode_stored`.
     pub fn decode(bytes: &[u8]) -> Result<Self, FactError> {
         let rest = bytes.strip_prefix(FACT_MAGIC).ok_or(FactError::Magic)?;
         let (&version, rest) = rest.split_first().ok_or(FactError::Magic)?;
@@ -895,6 +884,23 @@ impl Fact {
                 field: "decision moment",
             })?,
         })
+    }
+
+    /// Read a fact from a stored field: the fact this build writes.
+    ///
+    /// A fact in a record is a field this build wrote, so it is exactly [`Self::encode`]'s bytes —
+    /// each field once, in that order. [`Self::decode`] is the read of a fact that arrives on a
+    /// connection, and it takes the last of a repeated field because those bytes are the peer's.
+    /// The check re-encodes the fact it just read, which costs an encode per stored fact and buys
+    /// one encoder and one parser rather than a second parser that could drift from the writer.
+    pub(crate) fn decode_stored(bytes: &[u8]) -> Result<Self, String> {
+        let fact = Self::decode(bytes).map_err(|error| error.to_string())?;
+        let canonical = fact.encode().map_err(|error| error.to_string())?;
+        if canonical == bytes {
+            Ok(fact)
+        } else {
+            Err("is not a fact this build writes".to_owned())
+        }
     }
 
     /// The account label.

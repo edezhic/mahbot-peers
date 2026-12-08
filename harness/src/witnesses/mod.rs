@@ -1038,6 +1038,11 @@ const WITNESSES: &[Witness] = &[
         rights::a_person_write_that_cannot_have_the_lock_writes_nothing
     ),
     witness!(
+        "a_pair_only_fact_on_a_stranger_is_refused_naming_it",
+        ["library.peer.record.pair_only_fact_refused"],
+        peer::a_pair_only_fact_on_a_stranger_is_refused_naming_it
+    ),
+    witness!(
         "a_record_keeps_which_address_answered_with_another_key",
         ["library.peer.record.disproved"],
         peer::a_record_keeps_which_address_answered_with_another_key
@@ -1126,6 +1131,11 @@ const WITNESSES: &[Witness] = &[
         "pairing_payload_never_carries_the_string",
         ["library.peer.pairing.string_not_carried"],
         peer::pairing_payload_never_carries_the_string
+    ),
+    witness!(
+        "a_flight_byte_this_build_does_not_write_is_refused",
+        ["library.peer.pairing.flight_bytes"],
+        peer::a_flight_byte_this_build_does_not_write_is_refused
     ),
     witness!(
         "pairing_comparison_covers_the_keys",
@@ -1507,11 +1517,6 @@ const WITNESSES: &[Witness] = &[
         rights::an_unbound_pair_bound_later_gets_its_default_once
     ),
     witness!(
-        "a_peer_attributed_write_is_refused_and_recorded",
-        ["library.peer.rights.remote_write"],
-        rights::a_peer_attributed_write_is_refused_and_recorded
-    ),
-    witness!(
         "an_untrusted_machine_is_refused_before_any_right",
         ["library.peer.rights.untrusted"],
         rights::an_untrusted_machine_is_refused_before_any_right
@@ -1660,9 +1665,9 @@ const WITNESSES: &[Witness] = &[
         rights::the_audit_repairs_a_torn_header
     ),
     witness!(
-        "an_audit_field_with_bytes_after_its_label_is_refused",
-        ["library.peer.audit.label_rule"],
-        rights::an_audit_field_with_bytes_after_its_label_is_refused
+        "an_audit_entry_this_build_does_not_write_is_refused",
+        ["library.peer.audit.entry_shape"],
+        rights::an_audit_entry_this_build_does_not_write_is_refused
     ),
     witness!(
         "every_refusal_names_its_own_step",

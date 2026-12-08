@@ -119,6 +119,10 @@ mod end_tag {
 
 /// The answer's status bytes. The set is closed, and a byte this build does not know is
 /// [`None`] rather than a guess.
+///
+/// 3 is retired: it named a machine that does not serve the screen, and that state no longer
+/// exists — a machine with no capture answers `NO_SCREEN`. No status may take 3 again, because
+/// reusing a number would silently change what a byte means inside this format.
 mod status {
     pub const ALLOWED: u8 = 1;
     pub const REFUSED: u8 = 2;

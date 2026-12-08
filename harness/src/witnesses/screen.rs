@@ -22,11 +22,10 @@ use mahbot_peers::internals::peer::{
     MAX_SCREEN_STARTS, SCREEN_SILENCE, SCREEN_STALL, SCREEN_START_BUDGET, SCREEN_START_WINDOW,
 };
 use mahbot_peers::peer::{
-    Account, Act, ActionAnswer, ActionId, Authority, Available, Binding, Capability, Capture,
-    Captured, Deliveries, Direction, Frames, Instance, Label, MAX_FRAME_BYTES, MAX_INTERVAL,
-    MIN_INTERVAL, MIN_THROTTLE_WAIT, NoFloor, Pair, Refusal, Sink, Source, Standing, Step, Taken,
-    TransferName, TransferState, View, ViewOutcome, ViewRefusal, ViewStart, ViewState, Views, Want,
-    Watcher,
+    Account, Act, ActionAnswer, ActionId, Available, Binding, Capability, Capture, Captured,
+    Deliveries, Direction, Frames, Instance, Label, MAX_FRAME_BYTES, MAX_INTERVAL, MIN_INTERVAL,
+    MIN_THROTTLE_WAIT, NoFloor, Pair, Refusal, Sink, Source, Standing, Step, Taken, TransferName,
+    TransferState, View, ViewOutcome, ViewRefusal, ViewStart, ViewState, Views, Want, Watcher,
 };
 use quinn::{Connection, RecvStream, SendStream, VarInt};
 
@@ -2049,7 +2048,7 @@ pub(crate) fn a_slow_viewer_never_starves_the_pair() -> Result<(), String> {
                 .grant(
                     &duo.pair(duo.right(), duo.left())?,
                     capability,
-                    Authority::Person(person("egor")?),
+                    person("egor")?,
                     None,
                 )
                 .map_err(|error| error.to_string())?;
@@ -3451,7 +3450,7 @@ impl BareViewer {
             .grant(
                 &Pair::new(viewer, &assistant),
                 Capability::SEE_SCREEN,
-                Authority::Person(person("egor")?),
+                person("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;

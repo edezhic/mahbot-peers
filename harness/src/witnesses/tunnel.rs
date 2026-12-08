@@ -21,9 +21,8 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
-    ActionAnswer, ActionId, Authority, Capability, Catalogue, Label, Listing, MIN_INTERVAL, Pair,
-    PersonName, Recovery as StateRecovery, Refusal, Tool, TransferName, TransferState,
-    TunnelReason, Want,
+    ActionAnswer, ActionId, Capability, Catalogue, Label, Listing, MIN_INTERVAL, Pair, PersonName,
+    Recovery as StateRecovery, Refusal, Tool, TransferName, TransferState, TunnelReason, Want,
 };
 use quinn::Connection;
 
@@ -1776,7 +1775,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             right_runner
                 .machine
                 .rights()
-                .grant(&pair, capability, Authority::Person(person.clone()), None)
+                .grant(&pair, capability, person.clone(), None)
                 .map_err(|error| error.to_string())?;
         }
         // A message, delivered with its author named.

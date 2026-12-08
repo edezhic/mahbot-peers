@@ -29,11 +29,10 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::tools::ANSWER_BYTES;
 use mahbot_peers::internals::peer::{
-    Act, ActionAnswer, ActionError, ActionId, Authority, Capability, Catalogue, EXECUTION_BUDGET,
-    Floor, InboxError, LISTING_BUDGET, LISTING_WINDOW, Label, Limits, Listing,
-    MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MAX_CATALOGUE_BYTES, MAX_LISTINGS_PER_WINDOW,
-    MAX_TOOL_NAME_BYTES, MIN_THROTTLE_WAIT, NoFloor, Pair, Recovery, Refusal, RightsError, Step,
-    Tool, ToolNameError,
+    Act, ActionAnswer, ActionError, ActionId, Capability, Catalogue, EXECUTION_BUDGET, Floor,
+    InboxError, LISTING_BUDGET, LISTING_WINDOW, Label, Limits, Listing, MAX_ACTION_BODY_BYTES,
+    MAX_ACTIONS_PER_WINDOW, MAX_CATALOGUE_BYTES, MAX_LISTINGS_PER_WINDOW, MAX_TOOL_NAME_BYTES,
+    MIN_THROTTLE_WAIT, NoFloor, Pair, Recovery, Refusal, RightsError, Step, Tool, ToolNameError,
 };
 use mahbot_peers::internals::peer::{actions, messages};
 
@@ -55,12 +54,7 @@ fn grant_work(machine: &Machine, peer: &Machine, assistant: &Label) -> Result<Pa
     let pair = pair(peer, assistant);
     machine
         .rights()?
-        .grant(
-            &pair,
-            Capability::WORK,
-            Authority::Person(person("egor")?),
-            None,
-        )
+        .grant(&pair, Capability::WORK, person("egor")?, None)
         .map_err(|error| error.to_string())?;
     Ok(pair)
 }
@@ -786,12 +780,7 @@ pub(crate) fn a_peer_without_the_right_is_refused_a_listing() -> Result<(), Stri
         ready
             .main
             .rights()?
-            .grant(
-                &pair,
-                Capability::WORK,
-                Authority::Person(person("egor")?),
-                None,
-            )
+            .grant(&pair, Capability::WORK, person("egor")?, None)
             .map_err(|error| error.to_string())?;
         let again = within(&sim, LONG, list(&ready)).await??;
         if again.catalogue() != Some(&catalogue) {
@@ -1675,12 +1664,7 @@ pub(crate) fn a_tool_call_without_the_right_is_refused_and_does_not_run() -> Res
         ready
             .main
             .rights()?
-            .grant(
-                &pair,
-                Capability::WORK,
-                Authority::Person(person("egor")?),
-                None,
-            )
+            .grant(&pair, Capability::WORK, person("egor")?, None)
             .map_err(|error| error.to_string())?;
         let ran = within(&sim, LONG, invoke(&ready, id(1), "read-file", b"body")).await??;
         if !ran_with(&ran, b"done") {

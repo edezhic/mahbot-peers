@@ -155,7 +155,7 @@ pub fn client_config_with_resolver(
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(PinnedServer {
+        .with_custom_certificate_verifier(Arc::new(Pinned {
             me: me.public_key().clone(),
             policy,
             provider,
@@ -179,7 +179,7 @@ pub fn server_config(
     let provider = Arc::new(provider());
     let mut config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_client_cert_verifier(Arc::new(PinnedClient {
+        .with_client_cert_verifier(Arc::new(Pinned {
             me: me.public_key().clone(),
             policy,
             provider,
@@ -192,14 +192,48 @@ pub fn server_config(
     Ok(config)
 }
 
+/// The pin, for both halves of one handshake.
+///
+/// A client checks the server's raw key and a server checks the client's, and the four rules around
+/// that check are the same on both sides: TLS 1.2 is refused, TLS 1.3 signatures are verified against
+/// the peer's raw key with the provider's one scheme, and only that scheme is offered. So the two
+/// traits are implemented over one value and each rule is written once.
 #[derive(Debug)]
-struct PinnedServer {
+struct Pinned {
     me: PublicKey,
     policy: Arc<dyn PeerPolicy>,
     provider: Arc<CryptoProvider>,
 }
 
-impl ServerCertVerifier for PinnedServer {
+impl Pinned {
+    /// TLS 1.2 is not offered, so a signature under it is refused rather than checked.
+    fn tls12_refused() -> Result<HandshakeSignatureValid, rustls::Error> {
+        Err(rustls::Error::General("TLS 1.2 is not offered".into()))
+    }
+
+    /// The one signature check both halves make: the peer's raw key against the provider's
+    /// schemes.
+    fn tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        rustls::crypto::verify_tls13_signature_with_raw_key(
+            message,
+            &SubjectPublicKeyInfoDer::from(cert.as_ref()),
+            dss,
+            &self.provider.signature_verification_algorithms,
+        )
+    }
+
+    /// The one scheme offered, so a peer with a classical one has no path here.
+    fn schemes() -> Vec<SignatureScheme> {
+        vec![SignatureScheme::ML_DSA_44]
+    }
+}
+
+impl ServerCertVerifier for Pinned {
     fn verify_server_cert(
         &self,
         end_entity: &CertificateDer<'_>,
@@ -218,7 +252,7 @@ impl ServerCertVerifier for PinnedServer {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 is not offered".into()))
+        Self::tls12_refused()
     }
 
     fn verify_tls13_signature(
@@ -227,16 +261,11 @@ impl ServerCertVerifier for PinnedServer {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature_with_raw_key(
-            message,
-            &SubjectPublicKeyInfoDer::from(cert.as_ref()),
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        self.tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ML_DSA_44]
+        Self::schemes()
     }
 
     fn requires_raw_public_keys(&self) -> bool {
@@ -244,14 +273,7 @@ impl ServerCertVerifier for PinnedServer {
     }
 }
 
-#[derive(Debug)]
-struct PinnedClient {
-    me: PublicKey,
-    policy: Arc<dyn PeerPolicy>,
-    provider: Arc<CryptoProvider>,
-}
-
-impl ClientCertVerifier for PinnedClient {
+impl ClientCertVerifier for Pinned {
     fn root_hint_subjects(&self) -> &[DistinguishedName] {
         &[]
     }
@@ -272,7 +294,7 @@ impl ClientCertVerifier for PinnedClient {
         _cert: &CertificateDer<'_>,
         _dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        Err(rustls::Error::General("TLS 1.2 is not offered".into()))
+        Self::tls12_refused()
     }
 
     fn verify_tls13_signature(
@@ -281,16 +303,11 @@ impl ClientCertVerifier for PinnedClient {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
-        rustls::crypto::verify_tls13_signature_with_raw_key(
-            message,
-            &SubjectPublicKeyInfoDer::from(cert.as_ref()),
-            dss,
-            &self.provider.signature_verification_algorithms,
-        )
+        self.tls13_signature(message, cert, dss)
     }
 
     fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
-        vec![SignatureScheme::ML_DSA_44]
+        Self::schemes()
     }
 
     fn requires_raw_public_keys(&self) -> bool {

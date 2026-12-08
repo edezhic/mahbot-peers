@@ -127,11 +127,21 @@ be upgraded under it.
 The durable formats — the key file, the peer record, the audit log, the message queue and the action
 memory — each carry their own version, and the rule is the same one: the version this build writes
 is read, anything else is refused naming the path and both versions, and the file is never
-rewritten. A file of another build is a person's to mend — running the build that wrote it — exactly
-as a version disagreement on the wire is. A field a format does not write is refused like a version
-it does not write, so nothing is tolerated inside a version either. Raising a version is the owner's
+rewritten. A field a format does not write is refused like a version it does not write, so nothing
+is tolerated inside a version either: a field this build always writes and the file lacks, a field
+this build writes at most once and the file repeats — a list field may repeat — and an audit
+capability byte outside the five are each refused, and the peer record's module lists the shapes the
+record refuses beyond those. A file of another version is a person's to mend — running the build
+that wrote it — exactly as a version disagreement on the wire is. A file at this version's number
+but in a shape this build does not write is not another build's: it is damaged or hand-written, and
+the repair is deleting the file the refusal names, not editing it. That repair costs what the file
+held, and a person chooses it knowing the cost: a record so deleted is paired again, a log so
+deleted loses its history, and deleting an action memory forgets which operation identifiers already
+ran, so a caller repeating one from before would run a second time. Raising a version is the owner's
 decision, made together with a migration, and never something a build does quietly; until then every
-format stays where it is.
+format stays where it is, and two numbers inside two formats stay retired: the screen answer's
+status 3 and the audit's act code 8 are states this build no longer has, and neither number is
+reused, because a new meaning for a number would silently change what a byte inside its format says.
 
 A version disagreement on the wire is a person's to mend — run the same version on both machines,
 or update the beacon — so `Refusal::Version`, `Refusal::BeaconVersion` and `PairError::Version`
@@ -275,23 +285,25 @@ outcome the recovery policy retries, not a decision about the pair.
 `machine.claim(&peer)` is the far side's claim, read fresh: `None` when none has arrived, and the
 fact the peer's machine last sent when one has. It names the pair for this machine's own person and
 grants nothing; what it allows is this machine's decision, never the far side's word. A claim on
-file always reads — it is decoded before it is stored — so the only other answer is the record's
-own read fault. A claim that could not be written when it arrived is carried again by the peer's
-next connection.
+file always reads — it is decoded and re-encoded into this build's bytes before it is stored — so
+the only other answer is the record's own read fault. A claim that could not be written when it
+arrived is carried again by the peer's next connection.
 
 ## What the product calls, runs and shows
 
 Time is the machine's: it is given one clock, the `Moment` in `MachineConfig::new`, and stamps
 everything from it. No public call takes a moment — `machine.send(peer, body)`,
-`machine.rights().grant(pair, capability, by, term)` and every other act read the machine's clock
-— and no public shape carries an instant from the runtime: `Recovery::Waiting { after, .. }` and
-`Recovery::Exhausted { after, .. }` carry a `Duration` to wait, and so do
+`machine.rights().grant(pair, capability, person, term)` and every other act read the machine's
+clock — and no public shape carries an instant from the runtime: `Recovery::Waiting { after, .. }`
+and `Recovery::Exhausted { after, .. }` carry a `Duration` to wait, and so do
 `Registration::Unreachable { after, .. }` and `Registration::VersionMismatch { after, .. }`.
 `Binding::new(account, instance, assistant)` takes no
 moment either: the machine stamps the decision when it records the binding.
 
 A person's acts are on `machine.rights()`: `grant`, `withdraw`, `withdraw_trust`, `restore_trust`,
-`clear_attempt_lock` and `bind`. The ceremony (`machine.pair`) binds the peer to the machine's
+`clear_attempt_lock` and `bind`. `grant` names the person it was taken by — a `PersonName` — because
+a right is written only by a person on this machine or by the default's own moment, and there is no
+other authority a caller could name. The ceremony (`machine.pair`) binds the peer to the machine's
 binding when it has one, and issues the default; `machine.rights().bind`
 is the act that moves a peer to another assistant, which is a new pair — a person's on a machine
 that hosts one, and the product's on a machine binding itself to the assistant a claim names.
@@ -342,13 +354,18 @@ round's attempt prune, rights expiry, message sweep or action-memory sweep — a
 what the read itself could not do: a records directory that could not be listed, which is why
 `peers` is then empty. Both are in the same `Refusal` vocabulary and may be `Refusal::Momentary` (a
 fault the runner retries); each is `None` when its own work succeeded. `peer.state()` gives
-`Some(PeerState)` — `peer`, `route`, `recovery`, `last`, `rights`, `live_rights`, `queued`,
-`waiting` and `trouble` — read now, or `None` once the machine is dropped. Its `rights` is every
-row on file for the peer, the record's own answer; `live_rights` is the subset that is live here —
+`Some(PeerState)` — `peer`, `route`, `recovery`, `last`, `rights`, `live_rights`, `waiting` and
+`trouble` — read now, or `None` once the machine is dropped. Its `rights` is every row on file for
+the peer, the record's own answer — wider than `machine.rights().rights(&pair)`, because a machine
+that rebound the peer keeps the rows of the pair it left and this is the read that reaches them;
+`live_rights` is the subset that is live here —
 a standing of live and a capability this machine can serve — so a row granted on a machine that
 has since lost the supply, one a person withdrew and one a term ended are on file and not live.
 Its `trouble` is what this machine could not read or find for the peer at that instant — a record
 or a queue it could not read, or `NotPaired` when the record has gone — in that same vocabulary.
+`waiting` is how many messages the queue holds for the peer, one read of the queue and not a list it
+builds; the queue's own state — empty, waiting for a pair, untrusted, throttled or ready — is
+`machine.messages().state(&peer)`'s answer, and the snapshot does not repeat it.
 Both are true at the instant they are read: the registration while a re-registration is in flight,
 and the last refusal the pair met — a tunnel's stops counting once a direct path carries the pair,
 because it is then not what is wrong now. A machine that hosts no assistant must not be presented
@@ -386,10 +403,20 @@ offered to a dial while held as disproved, though a fresh statement from the bea
 the peer is new knowledge and is tried once more. The record's module states the tags, the rules that
 keep them disjoint, which fact is newer and what reads them.
 
-Every write takes `peers/lock` (`peer::paths::record_lock`), so a second process on one root
-cannot lose a record. A person's act and the ceremony try it for a bounded time; every other write
-— a claim, the runner's prune, an ending, a proof, a disproof — answers `RecordError::Busy` at
-once. `RecordError::deferrable` is the one rule for what a retry may outlast.
+A record this build did not write is refused, naming the file; the record's module lists what it
+refuses and the repair.
+
+Every write takes `peers/lock` (`peer::paths::record_lock`), so a second process on one root cannot
+lose a record. A person's act, the ceremony and the default a pair comes into being with try it for
+a bounded time and answer `RecordError::Busy` if another writer holds it longer than a publish
+takes; every other write — a claim, the runner's prune, an ending, a proof, a disproof — answers
+`Busy` at once. An act that finds, under the lock, that another process withdrew the pair's trust
+while it was reading is refused with `RecordError::TrustWithdrawn`: the record was not written. An
+act that finds the record gone, or with no pairing moment because the runner has since written a
+stranger's, is refused with `RecordError::Unpaired`, which names the fact it would have written —
+a right, a default, a binding or a withdrawal — and that fact was not written. What the entry such
+a refused act already wrote stands for is the audit log's *Why written before*, as it is for an act
+a crash cut short. `RecordError::deferrable` is the one rule for what a retry may outlast.
 
 A finished ceremony binds the peer to the assistant in the machine's binding when it has one and
 issues the pair's default; a machine that hosts no assistant binds nothing, and its pair is
@@ -406,12 +433,19 @@ key is what the record keeps, with `Role` saying which side of it this machine w
 `Comparison`, `PairError` and `COMPARISON_SYMBOLS` are the rest; the
 ceremony is commit-then-reveal over the beacon flights, bounded by `Limits`, and the
 six symbols derive from both machines' full public keys and both fresh values, so the comparison a
-person makes is over the keys the connections will verify.
+person makes is over the keys the connections will verify. A flight's bytes are this build's
+exactly: the paired flag and the confirmation bit accept the two values this build writes and are
+refused at any other, so what a person compares and confirms is never guessed from a byte this build
+never sends. A flight from another build is recognised by its shape and answered as a version
+disagreement — but only when it is written the way this build writes one, flags and confirmation
+included, which is how a person learns the two machines differ rather than waiting out a timeout;
+anything else is an unrecognised payload and is dropped.
 
 ## Rights
 
 A right is `(peer, assistant, capability, term, issuer, withdrawn)`. The five capabilities and
-the closed list are `Capability`'s, including what "see the screen" covers; four are served
+the closed list are `Capability`'s — `Capability::ALL` is the list, for a product rendering them —
+including what "see the screen" covers; four are served
 today, each by one supply the product may wire: write to me by the delivery sink, put files on me
 by the file sink, see the screen by the capture, and work on me by the executor.
 "Take files from me" is served by nothing and stays inert. A machine cannot serve what it was not
@@ -434,7 +468,12 @@ floor's answer, because the record is read again before the answer is used.
 `machine.audit()` is the private log, `machine.audit().entries()` reads it, and
 `machine.audit().removed()` says how many entries each part has given way. `AuditLog` states
 what is recorded, the ordering, the torn tail and the bytes. Its act codes and refusal codes are
-closed sets — one per act and one per refusal fact — and the log keeps them as bytes.
+closed sets — one per act and one per refusal fact — and the log keeps them as bytes. The codes are
+numbered and a retired one is never reused: act code 8 named a write refused for attributing it to a
+peer, a state this build no longer has (a grant names the person who took it), and it stays unused,
+as do the two field tags that act carried, `0x0d` and `0x0e`. An entry naming a capability byte
+outside the five is refused as a whole, naming the file — a log is either this build's or it is not,
+and deleting it discards the history it holds.
 
 The log is one file in two parts, each with its own byte budget inside the file's cap: the person's
 part is one mebibyte and holds only the acts a person took, and only another of the person's own
@@ -473,10 +512,14 @@ the whole of `identity::keyfile` (including `load_or_create` and `file_in`),
 `identity::access`'s rule machinery (objects, accounts, entries, access lists and the rule
 functions; what a host is shown is `identity::{Insecurity, Remedy, RootRefusal}`), `PeerId`, and the
 `tunnel` module with its bounds and its socket (`Tunnelled`,
-`Socket`, `Unavailable`, `STAGE_BUDGET`, `PAIR_BUDGET`, `RETRY`, `TUNNEL_PEER`). The record's
-`Attempt`, a transfer's `Offering` and an action's `ActionKind` are the
-layers' own and are not named by the seam either. The ceremony's `pair::Ceremony`, `pair::Turn` and
-`pair::run` are not re-exported or named by the seam.
+`Socket`, `Unavailable`, `STAGE_BUDGET`, `PAIR_BUDGET`, `RETRY`, `TUNNEL_PEER`). The message
+layer's wire types and their encode and decode helpers are closed too: no public signature names
+them, and only this crate's message layer and the rig build or read a raw frame. `ActionAnswer` is
+public because `Machine::request` and `Machine::invoke` return it; the wire form it is read from is
+crate-internal, and only this crate's own request loop and the rig read one.
+The record's `Attempt`, a transfer's `Offering`
+and an action's `ActionKind` are the layers' own and are not named by the seam either. The
+ceremony's `pair::Ceremony`, `pair::Turn` and `pair::run` are not re-exported or named by the seam.
 
 The layer handles carry no product's verbs: `Actions::request`, `Messages::send`,
 `Transfers::send`, `Views::start` and `Rights::audit` are not public, and the verbs are
@@ -498,12 +541,13 @@ reachable from the published crate.
 `Rights::rights` is a fresh read of one pair's rows, `Rights::live` the rows live here now and
 `Rights::standing` where one row stands, and `Rights::bound_pair`
 is the pair a person's act names, so all are the seam's own vocabulary; `Machine::claim` is the
-far side's fact, read so a product on a machine that hosts no assistant can bind on it. `Recovery`
-is the seam's projection of the internal pacing, and it carries the dial's own failure — a
-`Refusal` — for the layers that show it. `Route` and `PeerState.route` are the seam's projection
+far side's fact, read so a product on a machine that hosts no assistant can bind on it.
+`Timestamp::plus` moves a moment forward by a span, which a product showing a term's end acts on.
+`Recovery` is the seam's projection of the internal pacing, and it carries the dial's own failure —
+a `Refusal` — for the layers that show it. `Route` and `PeerState.route` are the seam's projection
 of how the pair's live connection is carried, and `TunnelReason` names why the beacon would not
-carry it; the tunnel module itself, its budgets and its socket stay internal, and the rig
-reaches them through `internals`. `Rights::decide`, `Question`, `Decision`, `Speaker`,
+carry it; the tunnel module itself, its budgets and its socket stay internal, and the rig reaches
+them through `internals`. `Rights::decide`, `Question`, `Decision`, `Speaker`,
 `on_acquaintance` and `end_expired` are closed: the seam's layers and the machine runner own them,
 and a product that asked would be deciding for the pair. The layer handles (`Messages`, `Actions`,
 `Transfers`, `Views`, `Rights`, `AuditLog`) are public but their constructors are crate-internal, so
@@ -528,15 +572,27 @@ each platform's rules are compiled only with that platform
 (`#[cfg(any(<platform>, feature = "internals"))]`), so the consumer build compiles the rules its
 own reader calls and the rig compiles every platform's.
 
-A constant is public only when a host acts on it: a bound it must plan around, a size it may fill,
-a window it may spend. In `peer` those are `MAX_BODY_BYTES`, `MAX_QUEUE`,
-`MAX_ACTION_BODY_BYTES`, `MAX_RESULT_BYTES`, `ACTION_ID_BYTES`, `MAX_TOOL_NAME_BYTES`,
-`MAX_CATALOGUE_BYTES`, `MAX_LABEL_BYTES`, `MAX_TRANSFER_BYTES`, `MAX_RUNNING_TRANSFERS`,
-`MAX_UNFINISHED_BYTES`, `MAX_FRAME_BYTES`, `MIN_INTERVAL`, `MAX_INTERVAL`, `MIN_THROTTLE_WAIT`,
-`COMPARISON_SYMBOLS` and `MIN_ATTEMPT_LIFETIME`; in `identity` it is `FINGERPRINT_LEN`. A
-constant a layer paces itself with — a per-window rate, a retention window, a chunk size — or one
-that spells a storage format's internal layout stays internal: a caller never sizes a record, a
-log, a queue's fields, an action memory's or a transfer's frame by hand.
+The surface holds what a product acts on. A type is public when a public signature names it, a
+constant when a host acts on it, and a method when the product calls it — and "the product" is
+this seam and what this README documents for it, not this crate's own callers, so a documented read
+stays public even where nothing in this tree calls it. A few public methods are here that rule would
+not keep, and they stay: `Capability::as_byte` and `Capability::from_byte`, because a capability and
+the byte a record keeps of it are one value and this crate's own readers and writers are the only
+callers of the pair; the codecs of a value a product receives and keeps — an identifier's bytes and
+its hex, a digest's bytes and a digest from bytes, a moment's whole seconds, and the fact's own pair
+of `Fact::encode` and `Fact::decode`, which only this crate and the rig call; and
+`Messages::pending` with `Transfers::incoming`, `Transfers::stop_incoming` and `Actions::unknown`,
+which a repair tool reads where a runner no longer serves the pair. None of them is a second way to
+do a product's work.
+
+In `peer` the constants a host acts on — a bound it must plan around, a size it may fill, a window
+it may spend — are `MAX_BODY_BYTES`, `MAX_QUEUE`, `MAX_ACTION_BODY_BYTES`, `MAX_RESULT_BYTES`,
+`ACTION_ID_BYTES`, `MAX_TOOL_NAME_BYTES`, `MAX_CATALOGUE_BYTES`, `MAX_LABEL_BYTES`,
+`MAX_TRANSFER_BYTES`, `MAX_RUNNING_TRANSFERS`, `MAX_UNFINISHED_BYTES`, `MAX_FRAME_BYTES`,
+`MIN_INTERVAL`, `MAX_INTERVAL`, `MIN_THROTTLE_WAIT`, `COMPARISON_SYMBOLS` and
+`MIN_ATTEMPT_LIFETIME`; in `identity` it is `FINGERPRINT_LEN`. A per-window rate, a retention
+window, a chunk size and a storage format's internal layout stay internal: a caller never sizes a
+record, a log, a queue's fields, an action memory's or a transfer's frame by hand.
 
 ## Recovery
 
@@ -711,9 +767,11 @@ all cannot take one ever: `Deliveries` states what it answers instead and what a
 Sending needs no such supply, so a machine that can take no message still composes and offers them.
 
 A pair is named by this machine's binding or by the far side's claim, and
-`QueueState::WaitingForPair` states the one case a message waits in. A pair of two machines that each
-host no assistant stays unnamed, which is not a product configuration: the machine that hosts the
-assistants is the one whose binding names them.
+`QueueState::WaitingForPair` states the one case a message waits in. `machine.messages().state(&peer)`
+is that state's read, and the `waiting` count beside it in `PeerState` is the same queue's depth, so
+a product that shows both reads the state from the queue and the depth from the snapshot. A pair of
+two machines that each host no assistant stays unnamed, which is not a product configuration: the
+machine that hosts the assistants is the one whose binding names them.
 
 The peer runner reads the pair's connection and hands each frame to its layer. A fault of the
 moment is retried inside the runner; a decision — bad bytes, a pair not paired, withdrawn or
@@ -775,8 +833,11 @@ four gibibytes: an offer whose file would take it past that is refused as
 `TransferLimit::Unfinished`, a typed refusal a person acts on by clearing the place, and nothing
 already kept is evicted to make room. A product with its own storage writes its own `Sink`, and
 `Sink` states what it must answer: its `held`, `write` and `assembled`, and `ended`,
-which says how every transfer it wrote into ended. `Held::taken` is what the sink already holds
-under an offered name.
+which says how every transfer it wrote into ended. A `Held` is four fields and no constructor: its
+`taken` says the final name is already kept here with content the sink cannot vouch for — answered
+`conflict`, never "already complete" — its `full` says the place cannot take the file, and its
+`bytes` and `toward` are what a partial file holds and the digest it was assembling toward — a
+shape only the sink knows, which a constructor could not express.
 
 A panicking `Source` is answered as `TransferFailure::SourceUnreadable` and a panicking `Sink` as
 `TransferFailure::StoreFailed`, neither taking the machine's loop down. A machine with no sink
@@ -820,7 +881,9 @@ viewer asks no local rights question and cannot answer one for the far side. The
 watching only; a machine with no capture supply cannot grant it, in the same way a machine with no
 file sink cannot grant "put files on me" — the grant is refused, and a row granted earlier is
 refused at use with a recorded `Refusal::NotSupplied`, which the viewer reads as a refusal at the
-floor step.
+floor step. A watched machine with no screen tells the viewer so in its answer, which is a status
+and not a refusal of the viewer's right; the answer's statuses are a closed numbered set, and the
+number that once named a machine not serving the screen went with that state and is never reused.
 
 ## Two processes on one root
 

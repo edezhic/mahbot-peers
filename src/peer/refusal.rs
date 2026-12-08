@@ -611,6 +611,15 @@ impl From<crate::peer::record::RecordError> for Refusal {
                 detail: error.to_string(),
             };
         }
+        // A write that lost the race with a withdrawal is the trust being gone, which is the
+        // refusal the act would have met a moment earlier; a write that found no pairing moment on
+        // file is the same answer for the same reason.
+        if matches!(error, RecordError::TrustWithdrawn { .. }) {
+            return Self::TrustWithdrawn;
+        }
+        if matches!(error, RecordError::Unpaired { .. }) {
+            return Self::NotPaired;
+        }
         let detail = error.to_string();
         if matches!(
             error,

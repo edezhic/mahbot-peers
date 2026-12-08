@@ -537,46 +537,6 @@ pub struct Held {
     pub full: bool,
 }
 
-impl Held {
-    /// A name the sink holds nothing of.
-    #[must_use]
-    pub const fn nothing() -> Self {
-        Self {
-            bytes: 0,
-            toward: None,
-            taken: false,
-            full: false,
-        }
-    }
-
-    /// A final name the sink will not publish over.
-    #[must_use]
-    pub const fn taken() -> Self {
-        Self {
-            bytes: 0,
-            toward: None,
-            taken: true,
-            full: false,
-        }
-    }
-
-    /// A place that cannot take the offered file until a person clears it.
-    ///
-    /// Answered as [`TransferLimit::Unfinished`] before a byte moves, with no delay: nothing the
-    /// sender does makes room, and nothing this sink already holds is evicted to make it. A sink
-    /// that also knows something about the name reports the `full` field set on that answer
-    /// instead, so a conflict about the name is still answered as one.
-    #[must_use]
-    pub const fn full() -> Self {
-        Self {
-            bytes: 0,
-            toward: None,
-            taken: false,
-            full: true,
-        }
-    }
-}
-
 /// What one write to a [`Sink`] produced.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

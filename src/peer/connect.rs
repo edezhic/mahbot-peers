@@ -419,8 +419,7 @@ pub const KEEPER_SETTLE: Duration = Duration::from_secs(10);
 /// An address a handshake completed at within this window is dialled before the beacon is asked;
 /// an older one is dialled beside the beacon's answer instead, so an external address that no
 /// longer works cannot delay asking for ever. It is a preference and never an expiry: an old
-/// address is still dialled, because a beacon that is down must not take a pair with it, and an
-/// address whose age the record does not know is treated as fresh.
+/// address is still dialled, because a beacon that is down must not take a pair with it.
 pub const ADDRESS_FRESH: Duration = Duration::from_secs(300);
 
 /// How long a connection may go without a sign of life from the peer before this
@@ -4577,20 +4576,11 @@ impl Remembered {
 /// refusal names is the order that dial tried, and not the record's: a stale address newer than a
 /// fresh one is reported after it. What this split is for is which stage each address is dialled
 /// in, and that is what [`ADDRESS_FRESH`] decides.
-///
-/// An address whose age the record does not know is fresh: an unknown age is not a stale one,
-/// and treating it as stale would put an address that may well work behind the beacon.
 fn aged(record: &PeerRecord, now: Timestamp) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
-    record
-        .addresses()
-        .iter()
-        .copied()
-        .partition(|address| match record.learned_at(*address) {
-            None => true,
-            Some(at) => {
-                now.unix_seconds().saturating_sub(at.unix_seconds()) < ADDRESS_FRESH.as_secs()
-            }
-        })
+    record.addresses().iter().copied().partition(|address| {
+        let at = record.moment_of(*address);
+        now.unix_seconds().saturating_sub(at.unix_seconds()) < ADDRESS_FRESH.as_secs()
+    })
 }
 
 /// The refusal a punch answers when it has nothing to dial: the beacon has no address for the

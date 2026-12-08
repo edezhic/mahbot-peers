@@ -14,7 +14,7 @@
 
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    Act, ActionAnswer, ActionError, ActionId, Authority, Capability, Limits, NoFloor, Step,
+    Act, ActionAnswer, ActionError, ActionId, Capability, Limits, NoFloor, Step,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -85,7 +85,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
         ready
             .main
             .rights()?
-            .grant(&pair, Capability::WORK, Authority::Person(egor), None)
+            .grant(&pair, Capability::WORK, egor, None)
             .map_err(|error| error.to_string())?;
         let again = request(&ready, id(1), b"echo").await?;
         if !ran_with(&again, b"ok") {
@@ -450,7 +450,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
         ready
             .main
             .rights()?
-            .grant(&pair, Capability::WORK, Authority::Person(egor), None)
+            .grant(&pair, Capability::WORK, egor, None)
             .map_err(|error| error.to_string())?;
         let action = id(1);
         let answer = offer_bytes(&connection, &unknown_kind(action)).await?;

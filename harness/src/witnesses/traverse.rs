@@ -1019,8 +1019,8 @@ pub(crate) fn a_candidate_from_the_network_is_filtered() -> Result<(), String> {
     })
 }
 
-/// The address list is newest first and bounded at `MAX_REMEMBERED_ADDRESSES`, and a
-/// hand-edited record's list reads back as written.
+/// The address list is newest first and bounded at `MAX_REMEMBERED_ADDRESSES`, and a hand-edited
+/// record that lists an address with no moment is refused rather than read with an unknown age.
 pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1057,8 +1057,9 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
                 record.last_address()
             ));
         }
-        // A hand-edited record: the name, one address in the list, and no moment for it.
-        let older = SocketAddr::from(([10, 0, 0, 7], 41_000));
+        // A hand-edited record: the name, one address in the list, and no moment for it. This
+        // build writes a moment for every address it lists, so the file is refused naming the
+        // field, not read with an unknown age for the address.
         let mut list = vec![1];
         list.extend_from_slice(&[4, 10, 0, 0, 7]);
         list.extend_from_slice(&41_000u16.to_be_bytes());
@@ -1071,37 +1072,12 @@ pub(crate) fn the_address_list_is_newest_first_and_bounded() -> Result<(), Strin
             .storage()
             .write_record(&peer.fingerprint(), &bytes)
             .map_err(io_error)?;
-        let record = machine
-            .reopen_records()
-            .map_err(|error| error.to_string())?
-            .get(&peer.fingerprint())
-            .ok_or("the record vanished")?;
-        if record.addresses() != [older] {
-            return Err(format!(
-                "a hand-edited record's list reads as {:?}",
-                record.addresses()
-            ));
-        }
-        if record.learned_at(older).is_some() {
-            return Err(format!(
-                "a hand-edited record's address carries a moment: {:?}",
-                record.learned_at(older)
-            ));
-        }
-        store
-            .record_address(&peer.fingerprint(), addresses[5], NOW)
-            .map_err(|error| error.to_string())?;
-        let record = machine
-            .reopen_records()
-            .map_err(|error| error.to_string())?
-            .get(&peer.fingerprint())
-            .ok_or("the record vanished")?;
-        if record.addresses() != [addresses[5], older] {
-            return Err(format!(
-                "a proof did not compose with the hand-edited list: {:?}",
-                record.addresses()
-            ));
-        }
+        super::peer::record_refused_at(
+            &machine,
+            &peer.fingerprint(),
+            0x0c,
+            "a record listing an address with no moment",
+        )?;
         Ok(())
     })
 }

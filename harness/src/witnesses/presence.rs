@@ -18,10 +18,11 @@ use mahbot_peers::internals::peer::{MAX_HELD, MAX_PENDING, RECOVERY_DIALS, Regis
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
+use crate::messages::FixedMoment;
 use crate::raw::{RawClient, Rogue, RogueBeacon};
 use crate::sim::{Sim, within};
 
-use super::peer::{Pairing, Shown, now, pair_together, pair_with_delay, paired};
+use super::peer::{NOW, Pairing, Shown, pair_together, pair_with_delay, paired};
 use super::support::{Woken, io_error, keep_findable, poll_once, signed_introduction};
 
 /// Push one opaque introduction from `sender` to `target` over `beacon`.
@@ -257,6 +258,7 @@ pub(crate) fn a_flight_that_arrives_before_the_person_starts_is_held() -> Result
         let left_shown = Shown::accepting();
         let right_shown = Shown::accepting();
         let (left_outcome, right_outcome) = within(&sim, Duration::from_secs(120), async {
+            let moment = FixedMoment(NOW);
             // The initiator is polled first, and its opening reaches the other machine while that
             // machine's person has not begun: the flight has nobody to go to yet.
             let responder = async {
@@ -266,7 +268,7 @@ pub(crate) fn a_flight_that_arrives_before_the_person_starts_is_held() -> Result
                     &right.identity,
                     Opening::Respond,
                     &right_store,
-                    now,
+                    &moment,
                     right_shown.clone(),
                 )
                 .await
@@ -277,7 +279,7 @@ pub(crate) fn a_flight_that_arrives_before_the_person_starts_is_held() -> Result
                     &left.identity,
                     Opening::Initiate(right.fingerprint()),
                     &left_store,
-                    now,
+                    &moment,
                     left_shown.clone(),
                 ),
                 responder,
@@ -316,6 +318,7 @@ pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), 
         let absent = sim.machine().map_err(io_error)?;
         let left_store = left.records();
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let moment = FixedMoment(NOW);
         let failed = within(
             &sim,
             Duration::from_secs(120),
@@ -324,7 +327,7 @@ pub(crate) fn an_undelivered_flight_is_not_an_unregistered_peer() -> Result<(), 
                 &left.identity,
                 Opening::Initiate(absent.fingerprint()),
                 &left_store,
-                now,
+                &moment,
                 Shown::accepting(),
             ),
         )
@@ -438,13 +441,14 @@ pub(crate) fn two_peers_pair_with_one_machine_at_once() -> Result<(), String> {
         let second_shown = Shown::accepting();
         let (first_outcome, second_outcome, one, two) =
             within(&sim, Duration::from_secs(120), async {
+                let moment = FixedMoment(NOW);
                 tokio::join!(
                     pair::run(
                         &first_presence,
                         &first.identity,
                         Opening::Initiate(left.fingerprint()),
                         &first_store,
-                        now,
+                        &moment,
                         first_shown.clone(),
                     ),
                     pair::run(
@@ -452,7 +456,7 @@ pub(crate) fn two_peers_pair_with_one_machine_at_once() -> Result<(), String> {
                         &second.identity,
                         Opening::Initiate(left.fingerprint()),
                         &second_store,
-                        now,
+                        &moment,
                         second_shown.clone(),
                     ),
                     pair::run(
@@ -460,7 +464,7 @@ pub(crate) fn two_peers_pair_with_one_machine_at_once() -> Result<(), String> {
                         &left.identity,
                         Opening::Respond,
                         &left_store,
-                        now,
+                        &moment,
                         left_first.clone(),
                     ),
                     pair::run(
@@ -468,7 +472,7 @@ pub(crate) fn two_peers_pair_with_one_machine_at_once() -> Result<(), String> {
                         &left.identity,
                         Opening::Respond,
                         &left_store,
-                        now,
+                        &moment,
                         left_second.clone(),
                     ),
                 )
@@ -1150,6 +1154,7 @@ pub(crate) fn a_stale_confirmation_is_not_obeyed_in_a_claimed_slot() -> Result<(
         // confirmation is the first one the target's ceremony sees.
         let target_shown = Shown::accepting();
         let (target_outcome, _, _) = within(&sim, Duration::from_secs(120), async {
+            let moment = FixedMoment(NOW);
             let intrude = async {
                 // The slot exists once the target's ceremony has claimed the peer, and the
                 // comparison is shown once the real answer arrived: the stale confirmation is
@@ -1165,7 +1170,7 @@ pub(crate) fn a_stale_confirmation_is_not_obeyed_in_a_claimed_slot() -> Result<(
                     &target.identity,
                     Opening::Initiate(sender.fingerprint()),
                     &target_store,
-                    now,
+                    &moment,
                     target_shown.clone(),
                 ),
                 pair::run(
@@ -1173,7 +1178,7 @@ pub(crate) fn a_stale_confirmation_is_not_obeyed_in_a_claimed_slot() -> Result<(
                     &sender.identity,
                     Opening::Respond,
                     &sender_store,
-                    now,
+                    &moment,
                     Shown::taking(sim.clock(), PAIR_FLIGHT_TIMEOUT + Duration::from_secs(5)),
                 ),
                 intrude,

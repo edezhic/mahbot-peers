@@ -23,11 +23,11 @@ use mahbot_peers::internals::peer::audit::MAX_FILE_BYTES;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    Act, Answer, Authority, Capability, Decision, DropReason, Dropped, Envelope, Floor, Gap,
-    InboxError, KEEPER_SETTLE, MAX_BODY_BYTES, MAX_EXCHANGE_BYTES, MAX_OFFERS_PER_WINDOW,
-    MAX_QUEUE, MAX_RECEIPTS, MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, MIN_THROTTLE_WAIT,
-    Message, MessageError, MessageMalformed, NoFloor, Pair, Question, QueueState, RECOVERY_DIALS,
-    Recovery, Refusal, RefusedReason, Speaker, Started, Step, TAKEN_RETENTION, Timestamp,
+    Act, Answer, Capability, Decision, DropReason, Dropped, Envelope, Floor, Gap, InboxError,
+    KEEPER_SETTLE, MAX_BODY_BYTES, MAX_EXCHANGE_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE,
+    MAX_RECEIPTS, MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, MIN_THROTTLE_WAIT, Message,
+    MessageError, MessageMalformed, NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Recovery,
+    Refusal, RefusedReason, Speaker, Started, Step, TAKEN_RETENTION, Timestamp,
 };
 use quinn::Connection;
 
@@ -54,7 +54,7 @@ async fn offer_raw(connection: &Connection, message: &Message) -> Result<Answer,
 /// Offer one frame's bytes and read the answer, so a case can send a frame the typed
 /// messages would not produce.
 async fn offer_bytes(connection: &Connection, bytes: &[u8]) -> Result<Answer, String> {
-    Answer::decode(&offer_frame(connection, bytes, ANSWER_BYTES).await?)
+    messages::decode_answer(&offer_frame(connection, bytes, ANSWER_BYTES).await?)
         .map_err(|error| error.to_string())
 }
 
@@ -2343,7 +2343,7 @@ pub(crate) fn a_peer_that_will_not_take_the_answer_does_not_park_the_pair() -> R
         };
         if read
             .as_ref()
-            .is_ok_and(|bytes| Answer::decode(bytes).is_ok())
+            .is_ok_and(|bytes| messages::decode_answer(bytes).is_ok())
         {
             return Err(format!(
                 "the peer read a whole answer through a one-byte window: {read:?}"
@@ -3241,7 +3241,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
         connected
             .main
             .rights()?
-            .grant(&pair, Capability::WRITE, Authority::Person(owner), None)
+            .grant(&pair, Capability::WRITE, owner, None)
             .map_err(|error| error.to_string())?;
         messages::send(
             &connected.laptop_messages.messages,
@@ -3490,7 +3490,7 @@ pub(crate) fn a_message_throttle_from_the_wire_is_bounded() -> Result<(), String
         bytes.push(1);
         bytes.extend_from_slice(&field(0x01, &[3]));
         bytes.extend_from_slice(&field(0x02, &named.to_be_bytes()));
-        let answer = Answer::decode(&bytes).map_err(|error| error.to_string())?;
+        let answer = messages::decode_answer(&bytes).map_err(|error| error.to_string())?;
         let Answer::Throttled { retry_after } = answer else {
             return Err(format!(
                 "a throttle frame naming {named} seconds was decoded as `{answer:?}`, not a \
@@ -4450,6 +4450,43 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
                 &path,
             )?;
         }
+        // A queue missing the field this build always writes: the high-water mark.
+        let mut no_high_water = QUEUE_MAGIC.to_vec();
+        no_high_water.push(1);
+        no_high_water.extend_from_slice(&field(0x01, &1u64.to_be_bytes()));
+        refused_and_kept(
+            &laptop,
+            &messaging,
+            &peer,
+            &no_high_water,
+            "its field 0x02 is missing",
+            &path,
+        )?;
+        // A scalar the queue writes once, written twice: the next count appears a second time.
+        let mut twice = bytes.clone();
+        twice.extend_from_slice(&field(0x01, &1u64.to_be_bytes()));
+        refused_and_kept(
+            &laptop,
+            &messaging,
+            &peer,
+            &twice,
+            "its field 0x01 appears twice",
+            &path,
+        )?;
+        // The same inside a queued message: its own count appears a second time.
+        let doubled = rewrite(&bytes, QUEUE_MAGIC.len() + 1, 0x03, |body| {
+            let mut doubled = body.to_vec();
+            doubled.extend_from_slice(&field(0x02, &1u64.to_be_bytes()));
+            doubled
+        })?;
+        refused_and_kept(
+            &laptop,
+            &messaging,
+            &peer,
+            &doubled,
+            "its field 0x02 appears twice",
+            &path,
+        )?;
         // Bytes that are not a queue are refused, not read as an empty one.
         laptop
             .storage()

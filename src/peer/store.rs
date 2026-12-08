@@ -14,19 +14,16 @@
 //!   one rename, so a reader never sees a half-written file and a crash leaves the previous
 //!   one in place.
 //! - **One writer at a time, on this machine and on the root.** This process writes one
-//!   file at a time: a mutex is held across the whole read-modify-publish, so two tasks
-//!   cannot lose each other's work. A lock file is held for the same span, so the
+//!   file at a time: a mutex is held across the read-modify-publish — for the peer record,
+//!   across the change and the publish, its re-read coming first — so two tasks cannot
+//!   lose each other's work. A lock file is held for the whole span either way, so the
 //!   self-update window's second process cannot lose a write either. The queues and the
 //!   action memories take one lock per peer, so a second process writing another peer's file
-//!   never waits for this one; the peer record takes the directory's one [`LOCK`], because a
-//!   record is removed when a ceremony with a stranger ends and a per-peer lock file left beside
-//!   it would be one file per invented identity. A record's writer chooses what it does with a
-//!   held lock: a person's act — and the pairing ceremony a person's comparison drives — tries it
-//!   for a bounded time, because an act that cannot land is one a person has to repeat, and every
-//!   other write answers [`Fault::Busy`] rather than stalling a reactor behind another writer
-//!   ([`Locking`]). A fact that must not be lost is not waited for either: a write that does not
-//!   land hands it to the record store's held set and answers the refusal it met, and
-//!   `RecordStore::hold` states the bound on that set and when a held fact is dropped.
+//!   never waits for this one; the peer record takes the directory's one [`LOCK`], whose own
+//!   doc says why. What a writer does with a held lock is [`Locking`]'s. A fact that must not be
+//!   lost is not waited for either: a write that does not land hands it to the record store's
+//!   held set and answers the refusal it met, and `RecordStore::hold` states the bound on that
+//!   set and when a held fact is dropped.
 //! - **The files are private.** The directory and every file are held to the key file's
 //!   rule, and a file reachable by another account is refused rather than read.
 
@@ -61,11 +58,8 @@ pub(crate) enum Fault {
     Io { path: PathBuf, source: io::Error },
     /// The file, or the directory holding it, is reachable by another account.
     Insecure { path: PathBuf, reason: Insecurity },
-    /// Another writer holds the lock: this peer's own lock file, or the directory's one [`LOCK`]
-    /// for a layer whose files are removed, so the writer may be publishing another peer's file.
-    /// For a person's act — and the pairing ceremony a person's comparison drives — it is the
-    /// answer after the bounded attempt, so the act is refused rather than written without its
-    /// lock; for every other write it is the answer at once.
+    /// Another writer holds the lock: this peer's own lock file, or the directory's one
+    /// [`LOCK`]. What a writer does with a held lock is [`Locking`]'s.
     Busy(PeerId),
 }
 
@@ -122,7 +116,7 @@ impl Files {
         if !root.is_dir() {
             return Err(Fault::RootMissing(root.to_owned()));
         }
-        let dir = dir_in(root, name);
+        let dir = root.join(name);
         private::create_private_dir(&dir).map_err(|error| mapped(error, &dir))?;
         Ok(Self {
             dir,
@@ -233,10 +227,8 @@ impl<'a> Held<'a> {
 /// One lock file, taken for the span of a read-modify-publish.
 ///
 /// One implementation of "take a lock file, or answer that another writer holds it", shared by
-/// the message and action layers — one lock per peer, so a second process writing another peer's
-/// file never waits for this one — and by the peer record, which takes the directory's one
-/// [`LOCK`]. Either way the second process a self-update leaves on the root cannot lose a write to
-/// any of them.
+/// [`Files::lock`] and [`crate::peer::record::RecordStore::locked`]; [`LOCK`] says which file
+/// each takes.
 pub(crate) struct Lock {
     file: File,
 }
@@ -244,15 +236,12 @@ pub(crate) struct Lock {
 impl Lock {
     /// Take `path`'s lock, trying `attempts` times before answering `None`.
     ///
-    /// One attempt is the plain `try_lock`: what a background write does — [`ONE_ATTEMPT`] names
-    /// them — so such a path never stalls a reactor behind another writer. More attempts are what a
-    /// write a person has to make does: an act that cannot land is one a person repeats, and the
-    /// holder is publishing one small file. The bound is a count and not a duration because a
-    /// synchronous call has no timer to pause on and no clock of its own to measure a wait with;
-    /// each attempt yields the processor, which is what lets the holder — in this process or the
-    /// other one — finish its publish between two attempts. A holder that never lets go costs the
-    /// attempts and no more, and the caller answers that the records are held instead of freezing
-    /// on a lock nobody may ever release.
+    /// One attempt is the plain `try_lock`, which never stalls a reactor behind another writer.
+    /// The bound is a count and not a duration because a synchronous call has no timer to pause on
+    /// and no clock of its own to measure a wait with; each attempt yields the processor, which is
+    /// what lets the holder — in this process or the other one — finish its publish between two
+    /// attempts. A holder that never lets go costs the attempts and no more, and the caller answers
+    /// [`Fault::Busy`] instead of freezing on a lock nobody may ever release.
     pub(crate) fn take(path: &Path, attempts: u32) -> Result<Option<Self>, Fault> {
         let file = lock_file(path)?;
         for _ in 0..attempts {
@@ -275,23 +264,23 @@ impl Lock {
 /// disproof of an address, and a message queue's or action memory's publish.
 pub(crate) const ONE_ATTEMPT: u32 = 1;
 
-/// How many times a person's act — and the pairing ceremony a person's comparison drives — tries
-/// the lock before it answers that the records are held.
+/// How many times a write that waits tries the lock before it answers that the records are held.
 ///
-/// The holder is publishing one small file, so this is a bound on how long that publish is waited
-/// for, not a retry policy: an attempt is a scheduler round trip, so a publish that is making
-/// progress is over within the first few, and the rest are the room a host with one processor
-/// needs. It ends, which is the property the number is here for.
+/// [`Locking`] names the writes that wait. The holder is publishing one small file, so this is a
+/// bound on how long that publish is waited for, not a retry policy: an attempt is a scheduler
+/// round trip, so a publish that is making progress is over within the first few, and the rest are
+/// the room a host with one processor needs. It ends, which is the property the number is here for.
 pub(crate) const LOCK_ATTEMPTS: u32 = 1 << 14;
 
 /// What a writer does when another process holds the lock.
 ///
 /// The choice is the caller's, and it is about what the write is: a person's act — and the pairing
 /// ceremony a person's comparison drives, whose writes are one step of that act — tries the lock
-/// for a bounded time, and every other write takes the one attempt that is not a wait
-/// ([`ONE_ATTEMPT`] names them), so a background path never stalls a reactor behind another
-/// writer. A fact about an address the attempt does not win is held by the record store, which
-/// states the bound and the ways a held fact is lost.
+/// for a bounded time, and so does the default a pair comes into being with, which is written once
+/// per pair; every other write takes the one attempt that is not a wait ([`ONE_ATTEMPT`] names
+/// them), so the writes a peer's behaviour causes again and again never stall a reactor behind
+/// another writer. A fact about an address the attempt does not win is held by the record store,
+/// which states the bound and the ways a held fact is lost.
 ///
 /// A layer that chooses here takes the lock file before this process's writer, so the bounded
 /// attempt holds nothing of the store. [`Files::lock`] is the other order — its one writer for the
@@ -358,11 +347,6 @@ pub(crate) fn read_coded<T: Coded>(path: &Path) -> Result<T, T::Error> {
     T::decode(path, &bytes)
 }
 
-/// The directory under `root` that holds one layer's files.
-pub(crate) fn dir_in(root: &Path, name: &str) -> PathBuf {
-    root.join(name)
-}
-
 /// One peer's file path inside `dir`.
 pub(crate) fn path_in(dir: &Path, peer: &PeerId, name: &str) -> PathBuf {
     dir.join(format!("{}.{name}", hex::encode(peer.as_bytes())))
@@ -370,7 +354,7 @@ pub(crate) fn path_in(dir: &Path, peer: &PeerId, name: &str) -> PathBuf {
 
 /// One peer's lock file path inside `dir`.
 pub(crate) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
-    dir.join(format!("{}.{LOCK}", hex::encode(peer.as_bytes())))
+    path_in(dir, peer, LOCK)
 }
 
 /// The directory's one lock file, for a layer whose files are removed.

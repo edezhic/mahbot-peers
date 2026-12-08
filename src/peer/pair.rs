@@ -66,6 +66,7 @@ use crate::identity::{Fingerprint, Identity, PublicKey};
 use crate::peer::PROTOCOL_VERSION;
 use crate::peer::address;
 use crate::peer::binding::version_disagreement;
+use crate::peer::moment::Moment;
 use crate::peer::presence::{Flights, Presence};
 use crate::peer::record::{RecordError, Timestamp};
 use crate::peer::refusal::Refusal;
@@ -132,7 +133,7 @@ pub struct Comparison([u8; COMPARISON_SYMBOLS]);
 impl Comparison {
     /// The symbols as the bytes `Display` writes.
     #[must_use]
-    pub const fn as_bytes(&self) -> &[u8; COMPARISON_SYMBOLS] {
+    pub(crate) const fn bytes(&self) -> &[u8; COMPARISON_SYMBOLS] {
         &self.0
     }
 
@@ -279,9 +280,11 @@ impl Body {
 /// The one question an introduction payload that arrived from the network is asked before it is
 /// allowed near a ceremony. A payload that is not one of these must never reach a ceremony, so a
 /// payload this build does not understand is dropped rather than delivered. A flight of another
-/// build is one of these: it reaches the ceremony, which refuses it as the version fact, rather
-/// than being dropped and leaving a person to wait out a timeout. Whether it opens cannot be read
-/// from another build's number, so it is offered as an opening.
+/// build written the way this build writes one is one of these: it reaches the ceremony, which
+/// refuses it as the version fact, rather than being dropped and leaving a person to wait out a
+/// timeout. One written otherwise is not recognised here and is dropped like any other
+/// unrecognised payload. Whether it opens cannot be read from another build's number, so it is
+/// offered as an opening.
 pub(crate) fn ceremony_flight(payload: &[u8]) -> Option<bool> {
     match Message::parse(payload) {
         Ok(message) => Some(message.kind() == Kind::Commit),
@@ -295,9 +298,13 @@ pub(crate) fn ceremony_flight(payload: &[u8]) -> Option<bool> {
 ///
 /// The shape is what tells a flight of another build from a payload that is no flight at all; a
 /// build whose message shape differs is indistinguishable from an unrecognised payload and stays
-/// dropped. The sender is unauthenticated here — anyone the beacon introduces can put a payload on
-/// a waiting responder's ceremony — so all this decides is whether that payload is refused as a
-/// version disagreement; nothing is booked against the sender.
+/// dropped. The shape is this build's exactly, flags and confirmation bit included: a foreign
+/// flight that sets a reserved flag bit or sends a confirmation byte other than 0 or 1 is not
+/// recognised as a version disagreement — it is an unrecognised payload, dropped like any other,
+/// and the person waits out the ceremony's bound. The sender is unauthenticated here — anyone the
+/// beacon introduces can put a payload on a waiting responder's ceremony — so all this decides is
+/// whether that payload is refused as a version disagreement; nothing is booked against the
+/// sender.
 fn foreign_flight(payload: &[u8]) -> bool {
     match payload.split_first() {
         Some((&version, rest)) => version != PROTOCOL_VERSION && Message::body(rest).is_ok(),
@@ -335,6 +342,17 @@ impl Message {
         let (&flags, rest) = rest
             .split_first()
             .ok_or(PairError::Malformed("the message has no flags"))?;
+        // This build writes 0 or 1 and nothing else: a reserved bit or a second meaning is a shape
+        // it never produces, so it is refused rather than read as "paired".
+        let already_paired = match flags {
+            0 => false,
+            1 => true,
+            _ => {
+                return Err(PairError::Malformed(
+                    "the flags are not one this build writes",
+                ));
+            }
+        };
         let (address, body) = address::decode(rest)
             .ok_or(PairError::Malformed("the message has no address field"))?;
         let body = match kind {
@@ -355,8 +373,17 @@ impl Message {
                 let (&accepted, binding) = body
                     .split_first()
                     .ok_or(PairError::Malformed("the confirmation has no bit"))?;
+                let accepted = match accepted {
+                    0 => false,
+                    1 => true,
+                    _ => {
+                        return Err(PairError::Malformed(
+                            "the confirmation is not one this build writes",
+                        ));
+                    }
+                };
                 Body::Confirmation {
-                    accepted: accepted != 0,
+                    accepted,
                     binding: array(binding, "the confirmation binding is not 32 bytes")?,
                 }
             }
@@ -365,7 +392,7 @@ impl Message {
             },
         };
         Ok(Self {
-            already_paired: flags & 1 != 0,
+            already_paired,
             address,
             body,
         })
@@ -868,7 +895,7 @@ where
 ///
 /// `store` is the machine runner's one record store: the ceremony reads the attempt and the
 /// pairing through it and writes its outcome back to it, so the pair it leaves is the pair the
-/// runner's layers see. `now` supplies every moment the record needs — the attempt's start and
+/// runner's layers see. `moment` supplies every moment the record needs — the attempt's start and
 /// the pairing's — because the library never reads a clock. `person` is the human comparison: it
 /// is given the six symbols and answers whether they matched the other machine's. It is awaited,
 /// so a person who takes minutes does not block the reactor; a caller with a blocking UI
@@ -879,16 +906,15 @@ where
 /// about the peer: the peer has done nothing the crate observed. A machine whose own registration
 /// is not held at the beacon cannot be reached by the other side at all; the machine runner's
 /// state says so as [`crate::peer::MachineState::registration`], which is what a product shows.
-pub async fn run<N, P>(
+pub async fn run<P>(
     presence: &Presence,
     me: &Identity,
     opening: Opening,
     store: &crate::peer::record::RecordStore,
-    now: N,
+    moment: &dyn Moment,
     person: P,
 ) -> Result<Outcome, PairError>
 where
-    N: Fn() -> Timestamp,
     P: Person,
 {
     let mut person = person;
@@ -961,15 +987,15 @@ where
         if let Some(bytes) = first.send {
             send(presence, peer, &bytes).await?;
         }
-        return finish(presence, store, &now, &ceremony, outcome).await;
+        return finish(presence, store, moment, &ceremony, outcome).await;
     }
     let attempt = store
-        .begin_attempt(&peer, now())
+        .begin_attempt(&peer, moment.now())
         .map_err(PairError::Record)?;
     let flight = Flight {
         presence,
         store,
-        now: &now,
+        moment,
         expires_at: attempt.expires_at,
     };
     // Boxed: `drive` is a 16.7 KiB future that `clippy::large_futures` refuses inline, and the rig
@@ -1007,10 +1033,10 @@ async fn send(presence: &Presence, peer: Fingerprint, bytes: &[u8]) -> Result<()
 
 /// What the driver and the turn applier share: the machine's presence, the flights it is waiting
 /// on, the record, the machine's clock and the instant the attempt stops being one.
-struct Flight<'a, N> {
+struct Flight<'a> {
     presence: &'a Presence,
     store: &'a crate::peer::record::RecordStore,
-    now: &'a N,
+    moment: &'a dyn Moment,
     expires_at: Timestamp,
 }
 
@@ -1019,28 +1045,27 @@ struct Flight<'a, N> {
 /// Every wait is measured from the attempt's expiry, never from the moment the last
 /// flight arrived: a stranger's introduction, or a peer that keeps sending stale
 /// flights, cannot extend the attempt.
-async fn drive<N, P>(
+async fn drive<P>(
     ceremony: &mut Ceremony,
     first: Turn,
     peer: Fingerprint,
     person: &mut P,
-    flight: &Flight<'_, N>,
+    flight: &Flight<'_>,
     flights: &Flights<'_>,
 ) -> Result<Outcome, PairError>
 where
-    N: Fn() -> Timestamp,
     P: Person,
 {
     if let Some(outcome) = apply(first, ceremony, peer, person, flight).await? {
         return Ok(outcome);
     }
-    let now = flight.now;
+    let moment = flight.moment;
     let expires_at = flight.expires_at;
     loop {
         // A machine flight waits at most PAIR_FLIGHT_TIMEOUT. A confirmation waits for what is
         // left of the attempt: the peer's own person is comparing the same string, and a slow
         // human is not a dropped link.
-        let remaining = expires_at.remaining(now());
+        let remaining = expires_at.remaining(moment.now());
         if remaining.is_zero() {
             return Err(PairError::AttemptExpired { peer });
         }
@@ -1051,7 +1076,7 @@ where
         };
         let Some(introduction) = timeout(&**flight.presence.runtime(), bound, flights.next()).await
         else {
-            if now() >= expires_at {
+            if moment.now() >= expires_at {
                 return Err(PairError::AttemptExpired { peer });
             }
             return Err(PairError::FlightTimeout { peer, after: bound });
@@ -1064,7 +1089,7 @@ where
                 // restarted in one write.
                 flight
                     .store
-                    .restart_attempt(&peer, now())
+                    .restart_attempt(&peer, moment.now())
                     .map_err(PairError::Record)?;
                 let already = flight.store.is_paired(&peer);
                 let (responder, turn) = Ceremony::answer(
@@ -1094,22 +1119,21 @@ where
 ///
 /// The person's answer is awaited against what is left of the attempt, so a person
 /// who walks away expires the attempt instead of parking the ceremony for ever.
-async fn apply<N, P>(
+async fn apply<P>(
     turn: Turn,
     ceremony: &mut Ceremony,
     peer: Fingerprint,
     person: &mut P,
-    flight: &Flight<'_, N>,
+    flight: &Flight<'_>,
 ) -> Result<Option<Outcome>, PairError>
 where
-    N: Fn() -> Timestamp,
     P: Person,
 {
     if let Some(bytes) = turn.send {
         send(flight.presence, peer, &bytes).await?;
     }
     if let Some(comparison) = turn.show {
-        let remaining = flight.expires_at.remaining((flight.now)());
+        let remaining = flight.expires_at.remaining(flight.moment.now());
         if remaining.is_zero() {
             return Err(PairError::AttemptExpired { peer });
         }
@@ -1127,24 +1151,36 @@ where
             send(flight.presence, peer, &bytes).await?;
         }
         if let Some(outcome) = answer.outcome {
-            return finish(flight.presence, flight.store, flight.now, ceremony, outcome)
-                .await
-                .map(Some);
+            return finish(
+                flight.presence,
+                flight.store,
+                flight.moment,
+                ceremony,
+                outcome,
+            )
+            .await
+            .map(Some);
         }
     }
     match turn.outcome {
-        Some(outcome) => finish(flight.presence, flight.store, flight.now, ceremony, outcome)
-            .await
-            .map(Some),
+        Some(outcome) => finish(
+            flight.presence,
+            flight.store,
+            flight.moment,
+            ceremony,
+            outcome,
+        )
+        .await
+        .map(Some),
         None => Ok(None),
     }
 }
 
 /// Record what an outcome means and hand it back.
-async fn finish<N: Fn() -> Timestamp>(
+async fn finish(
     presence: &Presence,
     store: &crate::peer::record::RecordStore,
-    now: &N,
+    moment: &dyn Moment,
     ceremony: &Ceremony,
     outcome: Outcome,
 ) -> Result<Outcome, PairError> {
@@ -1158,7 +1194,12 @@ async fn finish<N: Fn() -> Timestamp>(
                 .peer_key
                 .as_ref()
                 .expect("a paired ceremony received the peer's key");
-            retry_record(runtime, || store.record_pairing(key, now()), deferrable).await
+            retry_record(
+                runtime,
+                || store.record_pairing(key, moment.now()),
+                deferrable,
+            )
+            .await
         }
         Outcome::Rejected { peer } => {
             retry_record(runtime, || store.record_failure(peer), deferrable).await

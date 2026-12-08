@@ -13,6 +13,9 @@
 //! given. The count is what lets a receiver say how many it missed; the identifier is what lets it
 //! say which ones it already took.
 //!
+//! The wire form is crate-internal: the README's *What closes* states the rule these types and
+//! their codecs fall under, and the rig reaches them through `internals`.
+//!
 //! # Authorship is the connection's
 //!
 //! A message carries no author. The author is the peer the handshake proved, taken from
@@ -39,7 +42,7 @@
 //! again, so the answer is never taken on trust.
 //!
 //! Only a remembered identifier suppresses a message. One this machine took before is
-//! answered [`Answer::AlreadyTaken`]: by the peer's own account the message reached a caller,
+//! answered `Answer::AlreadyTaken`: by the peer's own account the message reached a caller,
 //! so the sender drops its copy and writes its [`Receipt`]. Every other identifier is delivered,
 //! whatever its count. The count orders and declares, and it never destroys: a count above
 //! the next expected one arrives with [`Gap::Missing`] saying how many are missing, and a
@@ -52,7 +55,7 @@
 //!
 //! A message this machine sent leaves one fact behind when the far side takes it: a [`Receipt`],
 //! its identifier and the moment this machine recorded the take. It is written when the answer is
-//! [`Answer::Taken`] or [`Answer::AlreadyTaken`] — both mean the far side's caller has the message
+//! `Answer::Taken` or `Answer::AlreadyTaken` — both mean the far side's caller has the message
 //! — and in the same durable write as the message's removal from the queue, so a crash can leave
 //! neither a message that left the outbox without its receipt nor a receipt for a message still
 //! waiting. An identifier that already has a receipt keeps it: the write is idempotent, and a
@@ -65,7 +68,7 @@
 //!
 //! Nothing is written for a message the far side refused, one this machine dropped at the end of
 //! its life or when trust was withdrawn, or one never answered; nor for an answer this build
-//! cannot read ([`Answer::Unreadable`]). A take that arrives after the message has left the queue
+//! cannot read (`Answer::Unreadable`). A take that arrives after the message has left the queue
 //! writes nothing either: its removal and its receipt are one write, so a message that is gone
 //! either has its receipt, had one that has since aged out or been shed to keep the file under its
 //! cap, or was dropped. A missing receipt is therefore not a claim that the message was not
@@ -80,7 +83,7 @@
 //!
 //! # What a refusal says, and what it does not
 //!
-//! A refusal on the wire is a class and not a sentence: [`Answer::Refused`] says the
+//! A refusal on the wire is a class and not a sentence: `Answer::Refused` says the
 //! receiver refused this message and nothing more. The receiver's words stay on
 //! the receiver — the floor is local policy — and nothing a peer sends is written
 //! into the log: the entry a sender writes when its message is refused or unreadable is
@@ -110,7 +113,7 @@
 //! message matters.
 //!
 //! A receiver throttles: it takes at most `MAX_OFFERS_PER_WINDOW` offers from one peer
-//! per `MESSAGE_WINDOW`, and answers the rest with [`Answer::Throttled`] and the delay
+//! per `MESSAGE_WINDOW`, and answers the rest with `Answer::Throttled` and the delay
 //! until the window turns. The sender remembers the delay, read as between
 //! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and `MESSAGE_WINDOW` — a peer that
 //! names nothing still waits, and one that names a century is not believed — and waits it out,
@@ -416,14 +419,13 @@ impl Answer {
 
     /// One answer, from the bytes a reply carried.
     ///
-    /// Public like the beacon's own wire: a caller reads an answer off the wire, and there is
-    /// no builder to hide it behind, because only a receiver composes one.
+    /// There is no builder to hide it behind, because only a receiver composes one.
     ///
     /// # Errors
     ///
     /// [`MessageError::Frame`], naming what is wrong with the bytes: a frame this build
     /// cannot read, a missing status, or one it does not know.
-    pub fn decode(bytes: &[u8]) -> Result<Self, MessageError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, MessageError> {
         wire::decode_answer(bytes)
     }
 }
@@ -627,7 +629,7 @@ impl Messages {
     /// [`Machine::send`](crate::peer::Machine::send).
     ///
     /// The record is re-read first: a peer this machine no longer remembers, one whose
-    /// trust it withdrew, or a pair closed by three failed comparisons is refused before
+    /// trust it withdrew, or a pair closed by failed comparisons is refused before
     /// anything is written — a message for a closed pair would otherwise wait out its
     /// retention to be dropped. The body's length is checked and nothing else about it. The
     /// message is published to the queue before this returns, so a crash after it costs
@@ -685,37 +687,34 @@ impl Messages {
     ///
     /// The store's and the record's own refusals.
     pub fn state(&self, peer: &Fingerprint) -> Result<QueueState, MessageError> {
-        self.queue(peer).map(|(state, _)| state)
-    }
-
-    /// The queue's state and its depth, read once.
-    ///
-    /// The state a product shows must be true at the instant it is read: asking [`Self::state`]
-    /// and [`Self::pending`] separately lets a message arrive between the two answers, so a read
-    /// could say the queue is empty while one message waits. One acquisition answers both.
-    ///
-    /// # Errors
-    ///
-    /// The store's and the record's own refusals.
-    pub(crate) fn queue(&self, peer: &Fingerprint) -> Result<(QueueState, usize), MessageError> {
         // The gate is read before the queue, so a pair this machine may not speak to is
         // answered by the record's word rather than the queue's contents; the queue is still
         // read, because "nothing to say" outranks "not allowed".
         let now = self.moment.now();
         let writing = self.rights.writing(peer)?;
-        let depth = self.store.pending(peer)?.len();
-        if depth == 0 {
-            return Ok((QueueState::Empty, 0));
+        if self.store.depth(peer)? == 0 {
+            return Ok(QueueState::Empty);
         }
-        let state = match writing {
+        Ok(match writing {
             Writing::Allowed(_) => match self.throttled_until(peer) {
                 Some(until) if until > now => QueueState::Throttled { until },
                 _ => QueueState::Ready,
             },
             Writing::Unbound => QueueState::WaitingForPair,
             Writing::Untrusted => QueueState::Untrusted,
-        };
-        Ok((state, depth))
+        })
+    }
+
+    /// How many messages wait for `peer`, from one read of its queue.
+    ///
+    /// The count the snapshot shows is the queue's own depth and not the length of
+    /// [`Self::pending`], which builds every envelope the queue holds.
+    ///
+    /// # Errors
+    ///
+    /// The store's own refusals: a queue that cannot be read, or one whose bytes are not a queue.
+    pub(crate) fn pending_count(&self, peer: &Fingerprint) -> Result<usize, MessageError> {
+        self.store.depth(peer)
     }
 
     /// Drop what has expired, and what belongs to a peer whose trust is withdrawn.

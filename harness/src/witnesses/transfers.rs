@@ -23,8 +23,8 @@ use mahbot_peers::internals::net::{
 };
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    ACTION_ID_BYTES, Act, ActionAnswer, ActionId, Actions, Answer, Authority, Capability,
-    Catalogue, Deliveries, Digest, Executor, Floor, InboxError, Issuer, MAX_OFFERS_PER_WINDOW,
+    ACTION_ID_BYTES, Act, ActionAnswer, ActionId, Actions, Answer, Capability, Catalogue,
+    Deliveries, Digest, Executor, Floor, InboxError, Issuer, MAX_OFFERS_PER_WINDOW,
     MAX_PUBLISHED_NAMES, MAX_TRANSFER_BYTES, MAX_TRANSFER_RESUMES, MAX_TRANSFER_STARTS,
     MAX_UNFINISHED_BYTES, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Pair, RECOVERY_DIALS,
     Recovery, Route, Sink, Step, Stored, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
@@ -424,7 +424,7 @@ fn allow_files(duo: &Duo) -> Result<(), String> {
         .grant(
             &pair(&duo.sender, &duo.assistant),
             Capability::PUT_FILES,
-            Authority::Person(person("the operator")?),
+            person("the operator")?,
             None,
         )
         .map(|_| ())
@@ -717,7 +717,7 @@ pub(crate) fn a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary
             offer_frame(&connection, b"not a message this build reads", ANSWER_BYTES),
         )
         .await??;
-        match Answer::decode(&answer) {
+        match messages::decode_answer(&answer) {
             Ok(Answer::Throttled { .. }) => {}
             other => {
                 return Err(format!(
@@ -2324,7 +2324,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
             .grant(
                 &pair(&duo.sender, &moved),
                 Capability::PUT_FILES,
-                Authority::Person(person("the operator")?),
+                person("the operator")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -3535,7 +3535,7 @@ pub(crate) fn a_product_that_only_wants_messages_still_works() -> Result<(), Str
             .grant(
                 &pair(&duo.sender, &duo.assistant),
                 Capability::WORK,
-                Authority::Person(person("the operator")?),
+                person("the operator")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -4902,7 +4902,7 @@ pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), S
         .grant(
             &pair(&duo.sender, &duo.assistant),
             Capability::WORK,
-            Authority::Person(person("the operator")?),
+            person("the operator")?,
             None,
         )
         .map_err(|error| error.to_string())?;

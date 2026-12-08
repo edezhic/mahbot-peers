@@ -3,11 +3,16 @@
 //! # The bytes
 //!
 //! `mahbot-peer-messages`, one version byte, then `[tag][len u16 big-endian][body]`
-//! fields: `0x01` the next count to mint (8, big-endian, at least one), `0x02` the
-//! highest count ever delivered (8, a high-water mark that is never lowered, and what a gap
-//! in either direction is measured from), `0x03` one queued message, repeated in count order,
+//! fields: `0x01` the next count to mint (8, big-endian, at least one, and required), `0x02` the
+//! highest count ever delivered (8, a high-water mark that is never lowered, what a gap in either
+//! direction is measured from, and required), `0x03` one queued message, repeated in count order,
 //! `0x04` one taken identifier, repeated oldest first, and `0x05` one receipt, repeated oldest
 //! first.
+//!
+//! A field this build writes at most once is refused when it appears twice, and a field it writes
+//! as a list may repeat: `0x03`, `0x04` and `0x05` are the lists here, and every other tag is a
+//! scalar. `0x01` and `0x02` are always written, so a queue without either is refused rather than
+//! read with a default.
 //!
 //! A queued message is itself a field list: `0x01` its identifier (16 bytes), `0x02` its
 //! count (8), `0x03` the moment the machine stamped it composed (8), `0x04` the moment it was
@@ -307,6 +312,11 @@ impl MessageStore {
             count,
             composed_at: at,
         })
+    }
+
+    /// How many messages wait for `peer`, from the queue's own bytes.
+    pub(crate) fn depth(&self, peer: &PeerId) -> Result<usize, MessageError> {
+        Ok(self.read(peer)?.queued.len())
     }
 
     /// The messages queued for `peer`, oldest first.
@@ -649,7 +659,7 @@ fn trim(entries: &mut Vec<Entry>, now: Timestamp, cap: usize) {
 
 /// The directory under `root` that holds the queues.
 pub(super) fn dir_in(root: &Path) -> PathBuf {
-    store::dir_in(root, DIR)
+    root.join(DIR)
 }
 
 /// The queue file's path for `peer` inside `dir`.
@@ -730,7 +740,8 @@ fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, MessageMalformed> {
 }
 
 /// Read a queue from its bytes. The version must be exactly [`VERSION`]; any other is refused,
-/// as is a field tag this build does not know.
+/// as is a field tag this build does not know, a scalar field that appears twice, and a file
+/// without either count.
 fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
     let rest = bytes
         .strip_prefix(MAGIC)
@@ -743,12 +754,19 @@ fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
         }));
     }
     let mut file = QueueFile::default();
+    let mut seen = tlv::Seen::default();
     let mut next = None;
+    let mut last = None;
     for field in tlv::Fields::new(rest) {
         let (tag, body) = field.map_err(field_fault)?;
+        // The two counts are written once and the three lists may repeat; every other tag is
+        // refused below as one this build does not write.
+        if !matches!(tag, tag::QUEUED | tag::TAKEN | tag::RECEIPT) && !seen.first(tag) {
+            return Err(framing(FramingFault::twice(tag)));
+        }
         match tag {
             tag::NEXT_COUNT => next = Some(tlv::u64_of(tag, body).map_err(field_fault)?),
-            tag::LAST_COUNT => file.last_count = tlv::u64_of(tag, body).map_err(field_fault)?,
+            tag::LAST_COUNT => last = Some(tlv::u64_of(tag, body).map_err(field_fault)?),
             tag::QUEUED => file.queued.push(read_queued(body)?),
             tag::TAKEN => file.taken.push(read_entry(body)?),
             tag::RECEIPT => file.receipts.push(read_entry(body)?),
@@ -758,6 +776,12 @@ fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
     let next = next.ok_or_else(|| {
         framing(FramingFault::Field {
             tag: tag::NEXT_COUNT,
+            detail: "is missing".to_owned(),
+        })
+    })?;
+    file.last_count = last.ok_or_else(|| {
+        framing(FramingFault::Field {
+            tag: tag::LAST_COUNT,
             detail: "is missing".to_owned(),
         })
     })?;
@@ -773,6 +797,7 @@ fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
 
 /// Read one queued message.
 fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
+    let mut seen = tlv::Seen::default();
     let mut id = None;
     let mut count = None;
     let mut composed_at = None;
@@ -780,6 +805,9 @@ fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
     let mut message = None;
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.map_err(field_fault)?;
+        if !seen.first(tag) {
+            return Err(framing(FramingFault::twice(tag)));
+        }
         match tag {
             queued_tag::ID => {
                 id = Some(EnvelopeId::from_bytes(
@@ -826,10 +854,14 @@ fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
 
 /// Read one remembered identifier: a taken one, or a receipt.
 fn read_entry(body: &[u8]) -> Result<Entry, MessageMalformed> {
+    let mut seen = tlv::Seen::default();
     let mut id = None;
     let mut at = None;
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.map_err(field_fault)?;
+        if !seen.first(tag) {
+            return Err(framing(FramingFault::twice(tag)));
+        }
         match tag {
             entry_tag::ID => {
                 id = Some(EnvelopeId::from_bytes(

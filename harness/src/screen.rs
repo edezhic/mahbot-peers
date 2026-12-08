@@ -17,8 +17,8 @@ use std::time::Duration;
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Act, Authority, Available, Capability, Capture, Captured, Comparison, Frames, Label, Pair,
-    PersonName, Running, Taken, Want, Watcher,
+    Act, Available, Capability, Capture, Captured, Comparison, Frames, Label, Pair, PersonName,
+    Running, Taken, Want, Watcher,
 };
 
 use crate::actions::Executions;
@@ -601,12 +601,7 @@ impl Duo {
     ) -> Result<(), String> {
         let pair = self.pair(on, to)?;
         on.rights()?
-            .grant(
-                &pair,
-                Capability::SEE_SCREEN,
-                Authority::Person(person()?),
-                term,
-            )
+            .grant(&pair, Capability::SEE_SCREEN, person()?, term)
             .map_err(|error| error.to_string())?;
         Ok(())
     }

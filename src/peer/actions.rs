@@ -560,14 +560,11 @@ impl ActionAnswer {
 
     /// One answer, from the bytes a reply carried.
     ///
-    /// Public like the message layer's own answer: a caller reads an answer off the wire, and
-    /// there is no builder to hide it behind, because only a receiver composes one.
-    ///
     /// # Errors
     ///
     /// [`ActionError::Frame`], naming what is wrong with the bytes: a frame this build cannot
     /// read, a missing status, or one it does not know.
-    pub fn decode(bytes: &[u8]) -> Result<Self, ActionError> {
+    pub(crate) fn decode(bytes: &[u8]) -> Result<Self, ActionError> {
         wire::decode_answer(bytes)
     }
 
@@ -786,7 +783,7 @@ impl Actions {
     /// name — and the product's verb is [`Machine::request`](crate::peer::Machine::request).
     ///
     /// The record is read first: a peer this machine no longer remembers, one whose trust it
-    /// withdrew, or a pair closed by three failed comparisons is refused before anything is
+    /// withdrew, or a pair closed by failed comparisons is refused before anything is
     /// sent. A body over [`MAX_ACTION_BODY_BYTES`] is refused, and an identifier already marked
     /// unknown for this peer is answered [`ActionAnswer::Unknown`] without being offered again.
     ///
@@ -1408,6 +1405,12 @@ pub enum ActionError {
     },
     /// The bytes of a file in `actions/` are not a memory: its own faults, plus the framing's for
     /// the bytes themselves.
+    ///
+    /// A person's to clear: a memory of another version is mended by running the build that wrote
+    /// it, and one in a shape this build does not write is deleted — which forgets the operation
+    /// identifiers it remembered, so a caller repeating one of them would run a second time. The
+    /// refusal's words say what that costs, because a person chooses it rather than being told to
+    /// tidy up.
     Malformed {
         path: PathBuf,
         reason: ActionMalformed,
@@ -1529,9 +1532,12 @@ impl fmt::Display for ActionError {
                     None => Ok(()),
                 }
             }
-            Self::Malformed { path, reason } => {
-                write!(f, "{} is not an action memory: {reason}", path.display())
-            }
+            Self::Malformed { path, reason } => write!(
+                f,
+                "{} is not an action memory: {reason}; deleting it forgets the operation identifiers \
+                 it remembers, so a caller repeating one of them would run a second time",
+                path.display()
+            ),
             Self::TooLarge { path, bytes } => write!(
                 f,
                 "{}: the memory would be {bytes} bytes, more than {MAX_ACTIONS_BYTES}; it was not written",

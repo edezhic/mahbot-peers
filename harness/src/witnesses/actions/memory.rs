@@ -13,7 +13,7 @@ use mahbot_peers::internals::peer::ActionError;
 use mahbot_peers::internals::peer::MAX_ACTIONS_BYTES;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, Authority, Capability, EXECUTION_BUDGET,
+    ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, Capability, EXECUTION_BUDGET,
     MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES, NoFloor, Timestamp,
 };
 
@@ -698,7 +698,7 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
         ready
             .main
             .rights()?
-            .grant(&pair, Capability::WORK, Authority::Person(egor), None)
+            .grant(&pair, Capability::WORK, egor, None)
             .map_err(|error| error.to_string())?;
         ready
             .main_messages
@@ -910,6 +910,19 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                 memory(&[entry(id(900), NOW, &inner)], &[], &[]),
                 "its field 0x7e is not a field this build reads",
             ),
+            (
+                "a memory whose executed identifier carries its moment field twice",
+                memory(
+                    &[entry(
+                        id(901),
+                        NOW,
+                        &field(0x02, &NOW.unix_seconds().to_be_bytes()),
+                    )],
+                    &[],
+                    &[],
+                ),
+                "its field 0x02 appears twice",
+            ),
         ] {
             ready
                 .main
@@ -934,6 +947,13 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                     }
                     if !said.contains(named) {
                         return Err(format!("{what} was refused as `{said}`, not `{named}`"));
+                    }
+                    // The refusal carries what the repair costs: deleting the file forgets the
+                    // identifiers it remembers, so a caller repeating one would run again.
+                    if !said.contains("deleting it forgets the operation identifiers") {
+                        return Err(format!(
+                            "{what} was refused without saying what deleting it costs: {said}"
+                        ));
                     }
                     // A file this build cannot read is a person's to clear or repair, whichever
                     // fault it is, as a record's is.

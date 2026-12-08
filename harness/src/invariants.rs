@@ -628,7 +628,7 @@ pub const INVARIANTS: &[Invariant] = &[
         id: "peer.one_beacon_registration",
         claim: "the machine's beacon registration is made and read in one file — the presence — and nowhere else under the crate's sources: the beacon keeps one registration per peer, so a second session that registers displaces the machine's, and a second reader takes a pushed introduction the ceremony was waiting for. The harness's rig registers raw sessions of its own, which the claim's scope leaves out; the two sessions the crate opens elsewhere — the manager's lookup and the tunnel's own ask — register nothing and read nothing, and nothing in the beacon's server or its entry point opens a client session at all",
         scope: &["src/"],
-        control: "let lifetime = session.register().await?;\nlet introduction = session.next_introduction().await?;",
+        control: "let lifetime = session.register().await?;\nlet flight = session.next_introduction_within(WAIT).await?;",
         check: one_beacon_registration,
     },
     Invariant {
@@ -1161,14 +1161,7 @@ fn one_beacon_registration(source: &Source) -> Vec<Finding> {
     if source.path == PRESENCE_FILE {
         return Vec::new();
     }
-    forbidden(
-        source,
-        &[
-            ".register()",
-            ".next_introduction(",
-            ".next_introduction_within(",
-        ],
-    )
+    forbidden(source, &[".register()", ".next_introduction_within("])
 }
 
 /// The four peer-side durable formats, whose version bytes are their own and not the peer
@@ -1245,7 +1238,6 @@ fn layer_names_no_capability(source: &Source) -> Vec<Finding> {
 const NAME_DECIDES: &[&str] = &[
     "Capability",
     "Question",
-    "Authority",
     "grant(",
     "withdraw(",
     "bind(",

@@ -534,13 +534,13 @@ pub(crate) fn beacon_relays_introductions_live_only() -> Result<(), String> {
         match within(
             &sim,
             Duration::from_secs(2),
-            recipient_session.next_introduction(),
+            recipient_session.next_introduction_within(Duration::from_secs(2)),
         )
         .await
         {
-            // Nothing was waiting: the await never resolved inside the budget.
-            Err(_) => {}
-            Ok(Ok(_)) => {
+            // Nothing was waiting: the bound passed with nothing to read.
+            Ok(Ok(None)) | Err(_) => {}
+            Ok(Ok(Some(_))) => {
                 return Err("an introduction was stored while the addressee was away".to_owned());
             }
             Ok(Err(error)) => {
@@ -1138,13 +1138,17 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
         let second_session = session(&sim, &beacon, &second).await?;
         let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
             tokio::join!(
-                first_session.tunnel(second.fingerprint()),
-                second_session.tunnel(first.fingerprint()),
+                first_session.tunnel_within(second.fingerprint(), BUDGET),
+                second_session.tunnel_within(first.fingerprint(), BUDGET),
             )
         })
         .await?;
-        let first_tunnel = first_tunnel.map_err(|error| error.to_string())?;
-        let second_tunnel = second_tunnel.map_err(|error| error.to_string())?;
+        let first_tunnel = first_tunnel
+            .map_err(|error| error.to_string())?
+            .ok_or("the beacon was silent within the tunnel budget")?;
+        let second_tunnel = second_tunnel
+            .map_err(|error| error.to_string())?
+            .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut first_send, mut first_recv, _) = first_tunnel.into_parts();
         let (mut second_send, mut second_recv, _) = second_tunnel.into_parts();
         // The beacon's whole memory names the pair and the connection it is carried on; the bytes
@@ -1229,7 +1233,12 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
         let second = sim.machine().map_err(io_error)?;
         let first_session = session(&sim, &beacon, &first).await?;
         let started = sim.clock().elapsed();
-        let answer = within(&sim, BUDGET, first_session.tunnel(second.fingerprint())).await?;
+        let answer = within(
+            &sim,
+            BUDGET,
+            first_session.tunnel_within(second.fingerprint(), BUDGET),
+        )
+        .await?;
         let spent = sim.clock().elapsed() - started;
         match answer {
             Err(BeaconError::Refused(Refusal::TunnelNotAsked)) => {}
@@ -1986,13 +1995,17 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         let second_session = session(&sim, &paced, &second).await?;
         let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
             tokio::join!(
-                first_session.tunnel(second.fingerprint()),
-                second_session.tunnel(first.fingerprint()),
+                first_session.tunnel_within(second.fingerprint(), BUDGET),
+                second_session.tunnel_within(first.fingerprint(), BUDGET),
             )
         })
         .await?;
-        let first_tunnel = first_tunnel.map_err(|error| error.to_string())?;
-        let second_tunnel = second_tunnel.map_err(|error| error.to_string())?;
+        let first_tunnel = first_tunnel
+            .map_err(|error| error.to_string())?
+            .ok_or("the beacon was silent within the tunnel budget")?;
+        let second_tunnel = second_tunnel
+            .map_err(|error| error.to_string())?
+            .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut first_send, _first_recv, _) = first_tunnel.into_parts();
         let (_second_send, mut second_recv, _) = second_tunnel.into_parts();
         let bytes = vec![0x5au8; 4096];
@@ -2027,13 +2040,17 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         let fourth_session = session(&sim, &bounded, &fourth).await?;
         let (third_tunnel, fourth_tunnel) = within(&sim, BUDGET, async {
             tokio::join!(
-                third_session.tunnel(fourth.fingerprint()),
-                fourth_session.tunnel(third.fingerprint()),
+                third_session.tunnel_within(fourth.fingerprint(), BUDGET),
+                fourth_session.tunnel_within(third.fingerprint(), BUDGET),
             )
         })
         .await?;
-        let third_tunnel = third_tunnel.map_err(|error| error.to_string())?;
-        let fourth_tunnel = fourth_tunnel.map_err(|error| error.to_string())?;
+        let third_tunnel = third_tunnel
+            .map_err(|error| error.to_string())?
+            .ok_or("the beacon was silent within the tunnel budget")?;
+        let fourth_tunnel = fourth_tunnel
+            .map_err(|error| error.to_string())?
+            .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut third_send, _third_recv, _) = third_tunnel.into_parts();
         let (_fourth_send, mut fourth_recv, _) = fourth_tunnel.into_parts();
         let over = vec![0xa5u8; 8192];
@@ -2077,13 +2094,17 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
         let second_session = session(&sim, &beacon, &second).await?;
         let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
             tokio::join!(
-                first_session.tunnel(second.fingerprint()),
-                second_session.tunnel(first.fingerprint()),
+                first_session.tunnel_within(second.fingerprint(), BUDGET),
+                second_session.tunnel_within(first.fingerprint(), BUDGET),
             )
         })
         .await?;
-        let first_tunnel = first_tunnel.map_err(|error| error.to_string())?;
-        let second_tunnel = second_tunnel.map_err(|error| error.to_string())?;
+        let first_tunnel = first_tunnel
+            .map_err(|error| error.to_string())?
+            .ok_or("the beacon was silent within the tunnel budget")?;
+        let second_tunnel = second_tunnel
+            .map_err(|error| error.to_string())?
+            .ok_or("the beacon was silent within the tunnel budget")?;
         if !beacon
             .registry()
             .lock()
@@ -2213,9 +2234,11 @@ async fn introduce(
 }
 
 async fn next_introduction(sim: &Sim, session: &Session) -> Result<Introduction, String> {
-    within(sim, BUDGET, session.next_introduction())
-        .await?
-        .map_err(|error| error.to_string())
+    match within(sim, BUDGET, session.next_introduction_within(BUDGET)).await? {
+        Ok(Some(introduction)) => Ok(introduction),
+        Ok(None) => Err("the beacon was silent within the budget".to_owned()),
+        Err(error) => Err(error.to_string()),
+    }
 }
 
 /// The push frame that carries an introduction's four fields.
@@ -2251,7 +2274,11 @@ async fn pushed(
     let session = within(sim, BUDGET, client.connect())
         .await?
         .map_err(|error| error.to_string())?;
-    within(sim, BUDGET, session.next_introduction()).await
+    match within(sim, BUDGET, session.next_introduction_within(BUDGET)).await? {
+        Ok(Some(introduction)) => Ok(Ok(introduction)),
+        Ok(None) => Err("the rogue beacon pushed no introduction within the budget".to_owned()),
+        Err(error) => Ok(Err(error)),
+    }
 }
 
 /// Send `bytes` and require the beacon to refuse them with `expected`.

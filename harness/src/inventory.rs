@@ -2497,11 +2497,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.malformed",
-        "an empty file, a foreign magic, version zero, a body with no name, a record naming a field this build does not write, a name that is not the file's, and a pairing with no public key are each refused as `Malformed`, distinct from an unreadable file and from an insecure one, none is read as a record, and the refusal names the file so a person can act on it",
+        "an empty file, a foreign magic, version zero, a body with no name, a record naming a field this build does not write, a name that is not the file's, a pairing with no public key, a field only a pair holds with no pairing moment, a record with no failure count, a field this build writes once appearing twice, an address repeated inside one list, a listed address with no moment, a moment for an address the record does not list, a disproved address still in the address list, a withdrawal with no last-withdrawal moment beside it, a withdrawal beside a default marker, a withdrawal beside a right and a last-withdrawal moment earlier than the withdrawal are each refused as `Malformed`, distinct from an unreadable file and from an insecure one, none is read as a record, and the refusal names the file so a person can act on it: the repair is deleting that file and pairing again",
     ),
     Capability::witnessed(
         "library.peer.record.version",
-        "a record of another version is refused naming the path and both versions and is never rewritten, and a record carrying a field this build does not write — or a claim whose own fact is another version — is refused the same way: a store opened over the root refuses rather than answering a record for the peer",
+        "a record of another version is refused naming the path and both versions and is never rewritten, and a record carrying a field this build does not write — a claim whose own fact is another version, or one whose fact is a shape this build does not write — is refused the same way: a store opened over the root refuses rather than answering a record for the peer",
     ),
     Capability::witnessed(
         "library.peer.record.never_unpairs",
@@ -2513,7 +2513,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.self_update_reload",
-        "two stores over one root see each other's writes after a reload: a pairing written by one is seen by the other, and a write by the other re-reads the file first, so the pairing survives and the address it added is seen after a reload; a record another process removed is answered as absent by the store's own copy as well as by a re-read, so a write that must not create it leaves the peer absent",
+        "two stores over one root see each other's writes after a reload: a pairing written by one is seen by the other, and a write by the other re-reads the file first, so the pairing survives and the address it added is seen after a reload; a record another process removed is answered as absent by the store's own copy as well as by a re-read, so a write that must not create it leaves the peer absent, and a write that refuses — a re-pairing of a pair the other store closed — leaves the store answering the record the file holds rather than the one it read before",
     ),
     Capability::witnessed(
         "library.peer.record.lock",
@@ -2524,8 +2524,12 @@ const CAPABILITIES: &[Capability] = &[
         "a person's grant takes the records' lock before it writes anything: while another writer holds `peers/lock` it answers `Busy` within a bounded time, leaves no right and leaves no entry, and the same grant lands once the lock is released",
     ),
     Capability::witnessed(
+        "library.peer.record.pair_only_fact_refused",
+        "a withdrawal on a record with no pairing moment is refused as `RecordError::Unpaired`, naming the peer and the fact it would have written; its message says that fact was not written, and the file is left as it was",
+    ),
+    Capability::witnessed(
         "library.peer.record.disproved_is_disjoint_at_read",
-        "a record whose address list and disproved list both hold one address — what a hand edit leaves — is read with the address in the disproved list alone, so the list a dial reads never holds it, and a write of this build's does not put it back",
+        "a record that lists one address in both the address list and the disproved list — what a hand edit leaves — is refused naming the file rather than read with the address in the disproved list alone, so no dial ever reads a record holding both, while a disproof of this build's leaves the address out of the list a dial reads and keeps it as disproved",
     ),
     Capability::witnessed(
         "library.peer.record.disproved",
@@ -2541,7 +2545,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.address_moment",
-        "`record_address` writes the moment the handshake proved the address and `learned_at` reads it back through the file, an address the record does not hold has no moment, a record without the moment tag reads as an unknown age, a moment for an address the list no longer holds is dropped, and a proof strictly older than the address's own moment changes nothing — not its moment and not the head of the list",
+        "`record_address` writes the moment the handshake proved the address and `learned_at` reads it back through the file, an address the record does not hold has no moment, and a record that lists an address without a moment, or names a moment for an address it does not list, is refused naming the file rather than read with an unknown age; a proof strictly older than the address's own moment changes nothing — not its moment and not the head of the list",
     ),
     Capability::witnessed(
         "library.peer.record.oversized_write",
@@ -2602,6 +2606,10 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.pairing.string_not_carried",
         "every ceremony flight is parsed by the side that receives it — the case fails if any does not — and the message schema has no field for the comparison, so none of the bytes the ceremony sends carries the string; that the beacon stores no part of the ceremony is the claim of `library.beacon.introduction_opaque`, which this case does not inspect",
+    ),
+    Capability::witnessed(
+        "library.peer.pairing.flight_bytes",
+        "a flight byte outside the two values this build writes — the opening's paired flag and the confirmation's accepted bit — is refused as malformed rather than read as true, and the ceremony that met it does not finish: only a flight written the way this build writes one is recognised at all, so what a person compares and confirms is never guessed from a byte this build never sends",
     ),
     Capability::witnessed(
         "library.peer.pairing.comparison_covers_keys",
@@ -2968,10 +2976,6 @@ const CAPABILITIES: &[Capability] = &[
         "a withdrawal, a rebind or a record that vanishes while the floor is being asked wins over the floor's answer: the record is read again, and the answer is the withdrawal's moment, the right step's want of a right for a rebind, and the right step's want of a right for a record that is gone",
     ),
     Capability::witnessed(
-        "library.peer.rights.remote_write",
-        "a write attributed to a peer is refused as a remote authority before it changes anything, leaves no right on file, and is recorded as a refused write naming the peer",
-    ),
-    Capability::witnessed(
         "library.peer.rights.untrusted",
         "a machine the store holds no record for is refused at the authenticate step, and so is a paired machine whose trust was withdrawn, whose record says so",
     ),
@@ -3102,8 +3106,8 @@ const CAPABILITIES: &[Capability] = &[
         "opening a log whose first write was cut inside the header completes the header rather than refusing it, a header whose version byte is not this build's — whole or cut short — is refused naming the path and both versions and is never rewritten, and a file whose bytes are not that header's prefix is refused as malformed",
     ),
     Capability::witnessed(
-        "library.peer.audit.label_rule",
-        "a known act whose label field carries bytes after its value is refused as a malformed entry rather than read as that value's prefix, and the log never guesses a name this build did not write",
+        "library.peer.audit.entry_shape",
+        "an entry carrying bytes after a label's value, a capability byte outside the five, or a field this build writes once appearing twice is refused as a malformed entry rather than read as something this build meant: a log is either this build's or it is not, and deleting it discards the history it holds",
     ),
     Capability::witnessed(
         "library.peer.rights.steps",
@@ -3143,7 +3147,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.access.claim_newest",
-        "a claim keeps the far side's newer decision: a re-delivered older fact changes nothing, and a newer fact replaces the claim on file",
+        "a claim keeps the far side's newer decision: a re-delivered older fact changes nothing, and a newer fact replaces the claim on file, while a claim is filed only on a record this machine holds as a pair — a peer it holds no record for is left without one, and a record holding only a stranger's failures is left as it is, so neither becomes a record holding a claim and no key",
     ),
     Capability::witnessed(
         "library.peer.access.fact_version",
@@ -3541,11 +3545,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.messages.format",
-        "a message queue of another version is refused naming the file and both versions, and so is one carrying a field this build does not write — at the queue's own level and nested inside a queued message, a taken identifier and a receipt — and the file is never rewritten; a queue this build cannot read is a person's to clear or repair, whichever fault it is, as a record's is",
+        "a message queue of another version is refused naming the file and both versions, and so is one carrying a field this build does not write — at the queue's own level and nested inside a queued message, a taken identifier and a receipt — and the file is never rewritten; a queue missing a field this build always writes and one carrying a scalar field twice, at the queue's own level or inside a queued message, are refused the same way; a queue this build cannot read is a person's to clear or repair, whichever fault it is, as a record's is",
     ),
     Capability::witnessed(
         "library.peer.messages.malformed",
-        "a file that is not a message file is refused, not believed",
+        "a file that is not a message file, one missing a required field, or one carrying a scalar field twice is refused, not believed",
     ),
     // The action layer: the identifier the caller names, the at-most-once memory, the answer
     // that never guesses, the right, and the one connection it shares with messages.
@@ -3611,11 +3615,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.format",
-        "an action memory of another version is refused naming the file and both versions, and so is one carrying a field this build does not write — at the top of the file and nested inside an executed identifier — and the file is never rewritten and no action runs over it; a memory this build cannot read is a person's to clear or repair, whichever fault it is, as a record's is",
+        "an action memory of another version is refused naming the file and both versions, and so is one carrying a field this build does not write — at the top of the file and nested inside an executed identifier — and one whose executed identifier carries a scalar field twice; the file is never rewritten and no action runs over it; a memory this build cannot read is a person's to clear, whichever fault it is, and the refusal says what deleting it costs — the operation identifiers it remembered go with it, so a caller repeating one of them would run a second time",
     ),
     Capability::witnessed(
         "library.peer.actions.malformed",
-        "a file that is not an action memory, or one past its byte cap, is refused, not believed",
+        "a file that is not an action memory, one past its byte cap, or one carrying a scalar field inside an entry twice is refused, not believed",
     ),
     Capability::witnessed(
         "library.peer.actions.right",
@@ -4627,7 +4631,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.address_list",
-        "the record remembers up to four addresses newest first, a hand-edited record's address list reads back as written with an unknown age for each address, and the list survives a fresh open",
+        "the record remembers up to four addresses newest first and the list survives a fresh open, while a hand-written record that lists an address with no moment is refused naming the file rather than read with an unknown age for that address",
     ),
     Capability::witnessed(
         "library.peer.presence.dispatch_by_kind",

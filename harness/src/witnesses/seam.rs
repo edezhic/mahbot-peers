@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Account, Act, ActionAnswer, ActionId, Authority, Binding, Capability, Catalogue, DropReason,
-    Dropped, Envelope, Instance, Issuer, Label, Listing, MessageError, NoFloor, Opening, Outcome,
-    Pair, PersonName, QueueState, Recovery, Refusal, RefusedReason, Registration, RightsError,
-    Standing, Step, Tool, TransferName, TransferOutcome, TransferState, TunnelReason,
+    Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, DropReason, Dropped,
+    Envelope, Instance, Issuer, Label, Listing, MessageError, NoFloor, Opening, Outcome, Pair,
+    PersonName, QueueState, Recovery, Refusal, RefusedReason, Registration, RightsError, Standing,
+    Step, Tool, TransferName, TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Comparison, Person};
@@ -714,12 +714,7 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
             .left_runner
             .machine
             .rights()
-            .grant(
-                &bound,
-                Capability::WORK,
-                Authority::Person(person_name("egor")?),
-                None,
-            )
+            .grant(&bound, Capability::WORK, person_name("egor")?, None)
             .map_err(|error| error.to_string())?;
         if granted.capability() != Capability::WORK {
             return Err("a person's grant beyond the default was not kept".to_owned());
@@ -812,12 +807,7 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         let owner = PersonName::new("owner").map_err(|error| error.to_string())?;
         pair.left
             .rights()?
-            .grant(
-                &left_pair,
-                Capability::WRITE,
-                Authority::Person(owner),
-                None,
-            )
+            .grant(&left_pair, Capability::WRITE, owner, None)
             .map_err(|error| error.to_string())?;
         // A message from the pair is refused at use: the row is on file, and this machine has
         // nowhere to put a message.
@@ -1523,8 +1513,8 @@ pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
 }
 
 /// The peer's state, read through `Peer::state`, shows the route, the recovery — including how
-/// long a `Waiting` dial waits and the last refusal — the rights and the queue, and drops a
-/// tunnel's refusal once a direct path carries the pair.
+/// long a `Waiting` dial waits and the last refusal — the rights and how many messages wait, and
+/// drops a tunnel's refusal once a direct path carries the pair.
 pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
     block_on(async {
         // One keeper only: the other side must not reconnect while this side's dial is made to
@@ -1933,7 +1923,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
             .grant(
                 &pair_right,
                 Capability::WORK,
-                Authority::Person(egor.clone()),
+                egor.clone(),
                 Some(Duration::from_secs(60)),
             )
             .map_err(|error| error.to_string())?;
@@ -2041,7 +2031,7 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
             .grant(
                 &pair.receiving_pair()?,
                 Capability::WORK,
-                Authority::Person(person_name("egor")?),
+                person_name("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -2081,7 +2071,7 @@ pub(crate) fn a_product_declares_tools_and_a_peer_lists_them() -> Result<(), Str
             .grant(
                 &pair.receiving_pair()?,
                 Capability::WORK,
-                Authority::Person(person_name("egor")?),
+                person_name("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -2118,7 +2108,7 @@ pub(crate) fn a_product_declares_tools_and_a_peer_lists_them() -> Result<(), Str
             .grant(
                 &pair.sending_pair()?,
                 Capability::WORK,
-                Authority::Person(person_name("egor")?),
+                person_name("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -2197,7 +2187,7 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
         match right_runner.machine.rights().grant(
             &pair,
             Capability::WORK,
-            Authority::Person(person_name("egor")?),
+            person_name("egor")?,
             None,
         ) {
             Err(RightsError::NotSupplied { capability }) if capability == Capability::WORK => {}
@@ -2288,7 +2278,7 @@ pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() 
             .grant(
                 &pair.receiving_pair()?,
                 Capability::WORK,
-                Authority::Person(person_name("egor")?),
+                person_name("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -2471,7 +2461,7 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
             .grant(
                 &pair.receiving_pair()?,
                 Capability::PUT_FILES,
-                Authority::Person(person_name("egor")?),
+                person_name("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -2537,7 +2527,7 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
             .grant(
                 &pair.receiving_pair()?,
                 Capability::PUT_FILES,
-                Authority::Person(person_name("egor")?),
+                person_name("egor")?,
                 None,
             )
             .map_err(|error| error.to_string())?;
@@ -2629,7 +2619,7 @@ pub(crate) fn a_right_lapses_on_time() -> Result<(), String> {
             .grant(
                 &pair.receiving_pair()?,
                 Capability::WORK,
-                Authority::Person(person_name("egor")?),
+                person_name("egor")?,
                 Some(Duration::from_secs(2)),
             )
             .map_err(|error| error.to_string())?;
@@ -3152,7 +3142,7 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
             .grant(
                 &receiving,
                 Capability::WORK,
-                Authority::Person(egor),
+                egor,
                 Some(Duration::from_secs(1)),
             )
             .map_err(|error| error.to_string())?;

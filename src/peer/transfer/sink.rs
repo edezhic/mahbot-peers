@@ -430,17 +430,24 @@ impl Directory {
     }
 }
 
+/// A `Held` that says nothing is held and nothing is known about the name.
+const NOTHING: Held = Held {
+    bytes: 0,
+    toward: None,
+    taken: false,
+    full: false,
+};
+
 impl Sink for Directory {
     fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64) -> Held {
         let Some(name) = bare(name) else {
-            return Held::nothing();
+            return NOTHING;
         };
         if let Some(known) = self.published_file(peer, name) {
             return Held {
                 bytes: known.length,
                 toward: Some(known.digest),
-                taken: false,
-                full: false,
+                ..NOTHING
             };
         }
         if fs::symlink_metadata(self.path_of(name)).is_ok() {
@@ -448,13 +455,16 @@ impl Sink for Directory {
             // A name this sink never published: only a sink that has published and forgotten it
             // accepts the offer, as `Directory`'s "What a repeat is answered" states.
             return if published.ever && !published.named(name.transfer()) {
-                Held::nothing()
+                NOTHING
             } else {
-                Held::taken()
+                Held {
+                    taken: true,
+                    ..NOTHING
+                }
             };
         }
         let Some(place) = self.place(peer, name.transfer()) else {
-            return Held::nothing();
+            return NOTHING;
         };
         // What the offer would leave in the place: everything it holds now, less the bytes this
         // name already holds of it — which the offer does not add a second time — plus the whole
@@ -468,11 +478,14 @@ impl Sink for Directory {
             Some((_, toward, held)) => Held {
                 bytes: held,
                 toward: Some(toward),
-                taken: false,
                 full,
+                ..NOTHING
             },
-            None if full => Held::full(),
-            None => Held::nothing(),
+            None if full => Held {
+                full: true,
+                ..NOTHING
+            },
+            None => NOTHING,
         }
     }
 

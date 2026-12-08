@@ -14,9 +14,9 @@
 //! A request waits until the transport answers, and never longer than
 //! [`BEACON_REQUEST_TIMEOUT`] of the injected runtime's time: a beacon that is
 //! gone is a bounded failure, not a session that looks open forever. That covers
-//! the handshake and the frame of a pushed introduction too;
-//! [`Session::next_introduction`]'s wait for the beacon to speak first is the
-//! caller's.
+//! the handshake and the frame of a pushed introduction too; the wait for the
+//! beacon to speak first is [`Session::next_introduction_within`]'s, bounded by
+//! the budget its caller names.
 
 use std::fmt;
 use std::net::SocketAddr;
@@ -243,32 +243,6 @@ impl Session {
         }
     }
 
-    /// The next introduction the beacon pushes to this session.
-    ///
-    /// The wait for the beacon to speak first is the caller's: a machine that has
-    /// nothing to introduce to it may wait indefinitely, and this crate has no
-    /// opinion on how long that should be. Once a stream is accepted, its frame
-    /// must arrive within [`BEACON_REQUEST_TIMEOUT`], so a beacon that opens a
-    /// stream and stalls it cannot park the caller.
-    ///
-    /// An introduction whose signature does not verify under its `from` id is
-    /// reported as [`BeaconError::UnauthenticatedIntroduction`] and never handed
-    /// back as a message: a relay can deliver bytes, but it cannot make them
-    /// speak for a key it does not hold.
-    ///
-    /// # Errors
-    ///
-    /// [`BeaconError::Unavailable`] when the session is closed or the frame does
-    /// not arrive, or the beacon's refusal.
-    pub async fn next_introduction(&self) -> Result<Introduction, BeaconError> {
-        let recv = self
-            .connection
-            .accept_uni()
-            .await
-            .map_err(|_| BeaconError::Unavailable)?;
-        self.read_introduction(recv).await
-    }
-
     /// Ask the beacon to carry this machine's bytes to and from `to`.
     ///
     /// The answer is a paired stream: what is written to it reaches `to`, and what
@@ -282,27 +256,14 @@ impl Session {
     /// end-to-end QUIC connection through it, so the beacon forwards bytes it cannot
     /// read and the pair's key check is the one a direct connection makes.
     ///
-    /// # Errors
-    ///
-    /// [`BeaconError::Unavailable`] when the session is closed or the beacon did not
-    /// answer, [`BeaconError::Refused`] when it declined, or
-    /// [`BeaconError::Unexpected`] for an answer this request does not expect.
-    pub async fn tunnel(&self, to: PeerId) -> Result<Tunnel, BeaconError> {
-        match self.tunnel_within(to, BEACON_REQUEST_TIMEOUT).await? {
-            Some(tunnel) => Ok(tunnel),
-            None => Err(BeaconError::Unavailable),
-        }
-    }
-
-    /// [`Self::tunnel`], with the whole request — writing it and waiting for the answer —
-    /// bounded by `after`.
-    ///
     /// `Ok(None)` is `after` passing with the beacon silent: the caller's own deadline and not a
     /// dead beacon, so a caller with a stage budget to keep can name the fact it already knows.
     ///
     /// # Errors
     ///
-    /// As [`Self::tunnel`], which this is the whole of.
+    /// [`BeaconError::Unavailable`] when the session is closed or the beacon did not
+    /// answer, [`BeaconError::Refused`] when it declined, or
+    /// [`BeaconError::Unexpected`] for an answer this request does not expect.
     pub async fn tunnel_within(
         &self,
         to: PeerId,
@@ -360,12 +321,10 @@ impl Session {
 
     /// The next introduction, waiting at most `after` for the beacon to speak.
     ///
-    /// [`Self::next_introduction`] waits for the caller; this one puts a bound on
-    /// the wait for a stream as well, for a caller with its own deadline — a
-    /// ceremony whose flight must not wait forever. `Ok(None)` is the bound
-    /// passing with nothing to read: the beacon is fine and the peer was silent,
-    /// which is not the same failure as a closed session. Both bounds are measured
-    /// by the injected runtime.
+    /// The wait for a stream is bounded by `after`, for a caller with its own deadline — a
+    /// ceremony whose flight must not wait forever. `Ok(None)` is the bound passing with nothing
+    /// to read: the beacon is fine and the peer was silent, which is not the same failure as a
+    /// closed session. Both bounds are measured by the injected runtime.
     ///
     /// # Errors
     ///
