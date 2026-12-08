@@ -21,9 +21,9 @@
 //! signal — so what a client does with the close is pinned by the harness, and the signal
 //! itself is left to the operator's check.
 //!
-//! The beacon is the owner's service on the owner's Unix host: this crate is built there and
-//! nowhere else, and the `compile_error!` below is what says so. The library's cross-platform
-//! promise is `mahbot-beacon`'s, not this binary's.
+//! The beacon is the owner's service on the owner's Unix host: this crate is built for that host
+//! and runs there and nowhere else, and the `compile_error!` below is what says so. The library's
+//! cross-platform promise is `mahbot-beacon`'s, not this binary's.
 
 #![warn(clippy::pedantic)]
 #![allow(
@@ -34,7 +34,7 @@
 
 #[cfg(not(unix))]
 compile_error!(
-    "the beacon server is a service for the owner's Unix host; it is built there and nowhere else"
+    "the beacon server is a service for the owner's Unix host; it is built for that host and nowhere else"
 );
 
 use std::io::Write;

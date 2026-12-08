@@ -1,0 +1,222 @@
+# The gates `README.md` lists under "Building and testing", on a push to `main` and on
+# every pull request, and the beacon deployed when a push changes what it is built from.
+# Actions are pinned by commit rather than by tag: a tag is a mutable pointer, and the
+# deploy job below holds a key that can install a root-owned unit on the owner's host.
+name: gates
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A pull request may be cancelled by its next push; `main` may not, because a
+  # cancelled run can stop between installing a binary and verifying it.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: always
+  # Incremental artifacts are keyed to the build directory's path and are never worth
+  # carrying between runs: off, so a cache holds only what a build reads.
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  format:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - run: cargo fmt --all -- --check
+
+  lint:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # Each job restores and saves its own cache: the jobs run in parallel, and two saving
+      # the same key race over it. `cargo package --offline` needs a registry a build in the
+      # same job has warmed. The one pair that must share — `test` and `slow`, which compile
+      # the same thing — is keyed on `test` rather than on the job, below.
+      - &cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-${{ github.job }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-${{ github.job }}-
+      - run: cargo clippy --workspace --all-targets -- -D warnings
+
+  docs:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *cache
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
+
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # The slow job compiles the same profile over the same features, so both key on
+      # that rather than on the job, and one build serves both.
+      - &test-cache
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            target
+          key: ${{ runner.os }}-test-${{ hashFiles('Cargo.lock') }}
+          restore-keys: ${{ runner.os }}-test-
+      # Root `cargo test`, never `--workspace`: the rig's runtime is the default members'.
+      - run: cargo test
+
+  slow:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *test-cache
+      - run: cargo test -p mahbot-peers-harness --test summary -- --ignored
+
+  consumer:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *cache
+      # The published surface, `internals` off: its feature set shares no artifacts.
+      - run: cargo check -p mahbot-peers
+      - run: cargo clippy -p mahbot-peers --lib -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mahbot-peers
+
+  windows:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *cache
+      - run: rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
+      - run: cargo check -p mahbot-peers-windows-check --target x86_64-pc-windows-msvc
+      - run: cargo clippy -p mahbot-peers-windows-check --target x86_64-pc-windows-msvc -- -D warnings
+      - run: cargo check -p mahbot-peers-windows-check --target x86_64-pc-windows-gnu
+      - run: cargo clippy -p mahbot-peers-windows-check --target x86_64-pc-windows-gnu -- -D warnings
+
+  package:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *cache
+      # The build first: `--offline` needs a registry this job has already filled.
+      - run: cargo build -p mahbot-peers
+      - run: cargo package --offline -p mahbot-peers
+      # The tarball is the published crate and nothing else of this checkout's: `src/` is the
+      # crate's only directory, so any other one that leaks in is a directory every consumer
+      # downloads. Read from the listing rather than from the manifest's `exclude`, so a
+      # directory added tomorrow is caught without editing this too, and fail on a listing that
+      # could not be read: a check that scanned nothing has proven nothing.
+      - run: |
+          listing=$(cargo package --list --offline -p mahbot-peers) || exit 1
+          [ -n "$listing" ] || { echo "the published crate's file list is empty" >&2; exit 1; }
+          if printf '%s\n' "$listing" | grep -E '^[^/]+/' | grep -v '^src/'; then
+            echo "the published crate carries a directory that is not its own" >&2
+            exit 1
+          fi
+
+  binaries:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *cache
+      # Each on its own: both enable `quinn/runtime-tokio`, which would give the
+      # harness's tokio a `time` feature it deliberately does without.
+      - run: cargo build -p mahbot-beacon-server
+      - run: cargo build -p mahbot-peers-example
+
+  deploy-check:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      # The deploy script's own branches, against stubs of systemd, sudo and journalctl.
+      # Nothing else in this repository executes them.
+      - run: bash deploy/beacon-deploy.test.sh
+
+  # Whether this push can have changed the beacon, decided from the push itself: its
+  # own code, the library it is built from, the manifests and the compiler pin that
+  # choose either, or the unit that runs it. Anything else — a document, a test case,
+  # this workflow, the deploy script, which every deploy ships again anyway — runs the
+  # gates and deploys nothing, because a restart drops every registration and every
+  # carried tunnel.
+  changes:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    outputs:
+      beacon: ${{ steps.diff.outputs.beacon }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+      - id: diff
+        run: |
+          base='${{ github.event.before }}'
+          if [ -z "$base" ] || ! git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "no previous commit to compare against: treating the beacon as changed"
+            echo "beacon=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git diff --name-only "$base" '${{ github.sha }}' \
+            | grep -E '^(src/|beacon/|beacon-server/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|deploy/mahbot-beacon\.service$)' >/dev/null; then
+            echo "beacon=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "beacon=false" >> "$GITHUB_OUTPUT"
+          fi
+
+  # Nothing here runs unless every gate above passed: a failed gate never deploys. The
+  # result checks are spelled out rather than left to what `needs` implies, because this
+  # job's own condition replaces that rule.
+  deploy:
+    needs: [changes, format, lint, docs, test, slow, consumer, windows, package, binaries, deploy-check]
+    if: >-
+      always() && !cancelled() && github.event_name == 'push' &&
+      needs.changes.outputs.beacon == 'true' &&
+      !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+      - *cache
+      # Native, on the runner whose release matches the host's: the binary links
+      # against the runner's libc, so the two must not drift apart.
+      - run: cargo build --release -p mahbot-beacon-server
+      - name: install the deploy key and the host's
+        env:
+          KEY: ${{ secrets.BEACON_DEPLOY_KEY }}
+          KNOWN_HOSTS: ${{ secrets.BEACON_KNOWN_HOSTS }}
+        run: |
+          : "${KEY:?BEACON_DEPLOY_KEY is not set}" "${KNOWN_HOSTS:?BEACON_KNOWN_HOSTS is not set}"
+          install -m 700 -d ~/.ssh
+          # Written with the mask already in place: the key must never exist readable by
+          # anyone else, not even for the moment a chmod would take.
+          ( umask 077
+            printf '%s\n' "$KEY" > ~/.ssh/id_deploy
+            printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts )
+      - name: ship, restart and verify
+        env:
+          HOST: ${{ vars.BEACON_HOST }}
+          ACCOUNT: ${{ vars.BEACON_USER }}
+        run: |
+          : "${HOST:?BEACON_HOST is not set}" "${ACCOUNT:?BEACON_USER is not set}"
+          ssh_opts=(-i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes
+                    -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
+          # A directory of the deploy account's own, mode 0700, in its home rather than in
+          # /tmp: a staged binary under a predictable name could be swapped by another local
+          # account before it runs as the account that may install units, and /tmp is
+          # sometimes mounted noexec. The trap removes it on any exit.
+          staging=$(ssh "${ssh_opts[@]}" "$ACCOUNT@$HOST" 'mktemp -d "$HOME/deploy.XXXXXXXX"') || exit 1
+          trap 'ssh "${ssh_opts[@]}" "$ACCOUNT@$HOST" "rm -rf $staging" >/dev/null 2>&1 || true' EXIT
+          scp "${ssh_opts[@]}" target/release/mahbot-beacon-server "$ACCOUNT@$HOST:$staging/mahbot-beacon-server"
+          scp "${ssh_opts[@]}" deploy/mahbot-beacon.service "$ACCOUNT@$HOST:$staging/mahbot-beacon.service"
+          scp "${ssh_opts[@]}" deploy/beacon-deploy.sh "$ACCOUNT@$HOST:$staging/beacon-deploy.sh"
+          ssh "${ssh_opts[@]}" "$ACCOUNT@$HOST" \
+            "bash $staging/beacon-deploy.sh --unit-file $staging/mahbot-beacon.service --binary $staging/mahbot-beacon-server"
