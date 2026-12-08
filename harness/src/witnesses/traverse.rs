@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::internals::beacon::{Beacon, Refusal, Response};
+use mahbot_peers::internals::beacon::{Beacon, Frame, Refusal, Response};
 use mahbot_peers::internals::peer::pair::{Ceremony, PAIR_FLIGHT_TIMEOUT};
 use mahbot_peers::internals::peer::tunnel::TUNNEL_PEER;
 use mahbot_peers::internals::peer::{
@@ -604,8 +604,8 @@ fn dead_addresses(count: usize) -> Vec<SocketAddr> {
 /// what the crate would never produce — too many candidates, a refused address, a payload
 /// outside the closed set.
 fn coordination_payload(addresses: &[std::net::SocketAddr]) -> Vec<u8> {
-    let mut bytes = b"mahbot-peers coordinate v1".to_vec();
-    bytes.push(1);
+    let mut bytes = b"mahbot-peers coordinate".to_vec();
+    bytes.push(mahbot_peers::internals::peer::PROTOCOL_VERSION);
     bytes.push(u8::try_from(addresses.len()).expect("a payload names at most 255 addresses"));
     for address in addresses {
         match address {
@@ -1184,6 +1184,12 @@ pub(crate) fn a_coordination_payload_rearms_a_wait_at_most_once() -> Result<(), 
         left.records()
             .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
+        // The peer trusts this machine too, so the listener below accepts its handshake: a peer
+        // that refused it would make every re-armed dial spend the tunnel stage, and the duplicate
+        // this case pushes would arrive after the re-arm interval had passed on its own.
+        peer.records()
+            .record_pairing(left.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
         let peer_presence = keep_findable(&sim, &beacon, &peer).await?;
         let reachable = sim
             .link()
@@ -1401,6 +1407,101 @@ pub(crate) fn a_beacon_that_answered_is_not_unreachable() -> Result<(), String> 
                     "the {what} names a blocked network after the beacon answered: {text}"
                 ));
             }
+        }
+        Ok(())
+    })
+}
+
+/// A beacon speaking another version of the beacon protocol is its own answer, not a network
+/// failure: the dial names both versions and a person updates the beacon.
+pub(crate) fn a_dial_through_a_beacon_of_another_version_names_it() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        left.records()
+            .record_pairing(peer.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let spoken = mahbot_peers::internals::beacon::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        // A rogue at the beacon's key that answers every request under another version, so the
+        // client's own frame check is what refuses it.
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::Reply(
+                Frame::new(
+                    theirs,
+                    // The registered answer, with a lifetime a beacon would name.
+                    0x81,
+                    60u32.to_be_bytes().to_vec(),
+                )
+                .encode(),
+            ),
+        )
+        .map_err(|error| error.to_string())?;
+        let manager = Connections::new(
+            &left.identity,
+            left.records(),
+            crate::messages::manager_moment(&sim),
+            Some(Beacon::new(
+                left.endpoint().map_err(|error| error.to_string())?,
+                sim.clock().runtime(),
+                rogue.address(),
+                beacon.key(),
+                left.identity.clone(),
+            )),
+            sim.clock().runtime(),
+            &left.transport,
+        )
+        .map_err(|error| error.to_string())?;
+        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        let answer = within(
+            &sim,
+            Duration::from_secs(120),
+            manager.connect(&endpoint, &peer.fingerprint()),
+        )
+        .await?;
+        let Err(failure) = answer else {
+            return Err("a beacon of another version answered a connection".to_owned());
+        };
+        match &failure {
+            ConnectFailure::BeaconVersion {
+                spoken: ours,
+                theirs: answered,
+                ..
+            } if *ours == spoken && *answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "a beacon of another version was answered `{other}`, not as its version"
+                ));
+            }
+        }
+        // The one refusal a product reads, and it is a person's to act on.
+        let refusal = mahbot_peers::internals::peer::refusal::from_connect(failure);
+        match &refusal {
+            mahbot_peers::peer::Refusal::BeaconVersion {
+                spoken: ours,
+                theirs: answered,
+            } if *ours == spoken && *answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "the beacon's version reads as `{other}`, not as `Refusal::BeaconVersion`"
+                ));
+            }
+        }
+        if !refusal.person_can_help() {
+            return Err("a beacon of another version is not a person's to fix".to_owned());
+        }
+        // One sentence for the fact, whichever of the four types reports it.
+        let text = refusal.to_string();
+        let expected =
+            format!("version {theirs} of the beacon protocol and this machine speaks {spoken}");
+        if !text.contains(&expected) {
+            return Err(format!(
+                "the beacon's version sentence names neither build: {text}"
+            ));
         }
         Ok(())
     })
@@ -2121,6 +2222,12 @@ pub(crate) fn a_punch_of_many_candidates_is_one_dial() -> Result<(), String> {
         let peer = sim.machine_behind(Nat::full_cone()).map_err(io_error)?;
         left.records()
             .record_pairing(peer.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        // The peer trusts this machine too, so the listener below accepts its handshake: a peer
+        // that refused it would make every re-armed dial spend the tunnel stage, and the duplicate
+        // this case pushes would arrive after the re-arm interval had passed on its own.
+        peer.records()
+            .record_pairing(left.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let peer_presence = keep_findable(&sim, &beacon, &peer).await?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;

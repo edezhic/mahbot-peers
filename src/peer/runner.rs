@@ -460,7 +460,8 @@ pub enum Recovery {
         after: Duration,
         /// How many of this episode's dials reached nothing.
         dial: u32,
-        /// What the last one met.
+        /// What the last dial of this episode met. A connection that arrived from another build is
+        /// not a dial of the pair, so its answer is [`PeerState::last`] and not this.
         last: Option<Refusal>,
     },
     /// This episode is used up; the pair is dialled once a re-check after this long.
@@ -469,8 +470,10 @@ pub enum Recovery {
         after: Duration,
         /// How many of the episode's dials reached nothing.
         dials: u32,
-        /// What the last one met.
-        last: Refusal,
+        /// What the last dial of the episode met; `None` once the pair's own connection disproved
+        /// it, which only a version refusal can be. An arrival is not a dial, and its answer is
+        /// [`PeerState::last`].
+        last: Option<Refusal>,
     },
     /// Nothing dials it again by itself until a person acts.
     Stopped {
@@ -491,7 +494,11 @@ pub struct PeerState {
     pub route: Option<Route>,
     /// What the recovery policy is doing.
     pub recovery: Recovery,
-    /// The last refusal the pair met. A tunnel's stops being it once a direct path carries the pair.
+    /// The last refusal the pair met — by a dial, or by a connection that arrived while the pair
+    /// held no connection of its own; an arrival on a live pair is not kept, because the connection
+    /// there is the peer at this build's version. A tunnel's stops being it once a direct path
+    /// carries the pair. It is wider than `recovery`'s own `last`, which is what the last dial met:
+    /// a version refusal from an arrival is here alone, because it was not a dial.
     pub last: Option<Refusal>,
     /// Every row on file for this peer, per assistant, as the record carries them — a row a person
     /// withdrew, one a term ended and one whose capability this machine cannot serve are all here.
@@ -1560,7 +1567,7 @@ fn progress(recovery: &Pacing, watched: bool, now: std::time::Instant) -> Recove
         Pacing::Exhausted { until, dials, last } => Recovery::Exhausted {
             after: until.saturating_duration_since(now),
             dials: *dials,
-            last: crate::peer::refusal::from_connect(last.clone()),
+            last: last.clone().map(crate::peer::refusal::from_connect),
         },
     }
 }

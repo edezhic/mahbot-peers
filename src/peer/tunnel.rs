@@ -108,11 +108,24 @@ const QUEUE_BYTES: usize = 512 * 1024;
 const MAX_DATAGRAM_BYTES: usize = 4 * 1024;
 
 /// Why a tunnel could not be established.
+///
+/// Four answers, which a product shows differently: the beacon could not be asked, it is another
+/// build, it refused the pair, or it already carries it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unavailable {
     /// The beacon could not be asked, or stopped answering.
     Beacon(String),
+    /// The beacon speaks another version of the beacon protocol.
+    ///
+    /// Not [`Self::Beacon`]: the service answered, and what it answered is that the two sides are
+    /// different builds. A person updates the beacon, and the attempt may be made again.
+    BeaconVersion {
+        /// The version the beacon speaks.
+        beacon: u8,
+        /// The version this machine speaks.
+        spoken: u8,
+    },
     /// The beacon would not carry the pair.
     Refused(TunnelReason),
     /// The beacon already carries a tunnel for this pair, so a second request had nothing to pair
@@ -142,9 +155,8 @@ pub struct Tunnelled {
 ///
 /// # Errors
 ///
-/// [`Unavailable::Beacon`] when the beacon could not be reached or answered,
-/// [`Unavailable::Refused`] when it declined to carry the pair, and [`Unavailable::Carried`] when
-/// it already carries it — the three facts a product shows differently.
+/// `Unavailable` says which of its four facts: the beacon could not be reached or answered, it
+/// speaks another version of its protocol, it declined to carry the pair, or it already carries it.
 pub async fn open(
     beacon: &Beacon,
     peer: &Fingerprint,
@@ -218,6 +230,9 @@ async fn tunnelled(
                 }
                 refused = Some(reason);
                 sleep(runtime.as_ref(), RETRY).await;
+            }
+            Err(BeaconError::VersionMismatch { beacon, spoken }) => {
+                return Err(Unavailable::BeaconVersion { beacon, spoken });
             }
             Err(error) => return Err(Unavailable::Beacon(error.to_string())),
         }

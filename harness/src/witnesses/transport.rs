@@ -382,44 +382,6 @@ async fn abandon_dial(client: &Machine, server: &Machine) -> Result<(), String> 
     Ok(())
 }
 
-pub(crate) fn alpn_mismatch_is_refused() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        // Both of the library's configurations offer the crate's protocol and
-        // nothing else.
-        let policy: Arc<dyn PeerPolicy> = Arc::new(TrustSet::default());
-        let client_alpn = mahbot_peers::internals::tls::client_config(
-            &client.identity,
-            Arc::clone(&policy),
-            ALPN,
-        )
-        .map_err(|error| error.to_string())?
-        .alpn_protocols;
-        let server_alpn =
-            mahbot_peers::internals::tls::server_config(&server.identity, policy, ALPN)
-                .map_err(|error| error.to_string())?
-                .alpn_protocols;
-        for (side, alpn) in [("client", client_alpn), ("server", server_alpn)] {
-            if alpn != vec![ALPN.to_vec()] {
-                return Err(format!(
-                    "the {side} configuration offers {alpn:?}, not the crate's ALPN"
-                ));
-            }
-        }
-        // A server that speaks another protocol must not complete a handshake,
-        // even though both sides pin each other's key.
-        let mut tls = server_tls(&server)?;
-        tls.alpn_protocols = vec![b"mahbot-peers/other".to_vec()];
-        let endpoint = endpoint_over(&sim, &server, tls)?;
-        match connect_over(&client, &server, &endpoint, Duration::from_secs(2)).await {
-            Ok(_) => Err("a peer speaking another ALPN completed the handshake".to_owned()),
-            Err(ConnectError::Connection(_)) => Ok(()),
-            Err(other) => Err(format!("the refusal came from the wrong layer: {other}")),
-        }
-    })
-}
-
 pub(crate) fn closed_custom_endpoint_is_reported() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;

@@ -8,10 +8,10 @@
 //! the moment (8, seconds) — for an executed identifier the moment it ran, for a mark the
 //! moment the result stopped coming back.
 //!
-//! A field this build does not know is kept and written back, after the fields it knows: a
-//! rewrite may move it, which changes no meaning. That holds at every level. A version above
-//! this build's is read as this version's prefix and its unknown fields are preserved; a
-//! version of zero is not a memory. Tags are appended, never inserted.
+//! The version this build writes is the only one it reads; any other is refused, naming the file
+//! and both versions, and the file is never rewritten. A field tag this build does not know is
+//! refused the same way: there is no additivity and no forward compatibility. Tags are appended,
+//! never inserted, and a tag's meaning never changes.
 //!
 //! # What it guarantees
 //!
@@ -59,11 +59,11 @@ const EXTENSION: &str = "actions";
 /// The bytes every memory opens with.
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
-/// The format this build writes. A version of zero is not a memory; a higher version is read as
-/// this version's prefix.
+/// The format this build writes. Any other version is refused, naming the file and both versions,
+/// and the file is never rewritten.
 const VERSION: u8 = 1;
 
-/// A memory file's field tags. Unknown tags are preserved, not refused.
+/// A memory file's field tags. A tag this build does not know is refused, not preserved.
 mod tag {
     pub const EXECUTED: u8 = 0x01;
     pub const UNKNOWN: u8 = 0x02;
@@ -91,8 +91,6 @@ pub(crate) enum Remembered {
 struct MemoryFile {
     executed: Vec<Entry>,
     unknown: Vec<Entry>,
-    /// Fields a newer build wrote, kept byte for byte and written back at the end.
-    fields: Vec<(u8, Vec<u8>)>,
 }
 
 impl MemoryFile {
@@ -130,8 +128,6 @@ struct Entry {
     id: ActionId,
     /// The moment it was executed, or the moment its result stopped coming back.
     at: Timestamp,
-    /// Fields a newer build wrote inside this entry, kept and written back.
-    unknown: Vec<(u8, Vec<u8>)>,
 }
 
 /// The action memories of one storage root.
@@ -177,11 +173,7 @@ impl ActionStore {
         if file.executed.len() >= MAX_EXECUTED {
             return Ok(Remembered::Full);
         }
-        file.executed.push(Entry {
-            id,
-            at: now,
-            unknown: Vec::new(),
-        });
+        file.executed.push(Entry { id, at: now });
         self.write(peer, &mut file)?;
         Ok(Remembered::Inserted)
     }
@@ -224,11 +216,7 @@ impl ActionStore {
         if file.unknown.iter().any(|entry| entry.id == id) {
             return Ok(());
         }
-        file.unknown.push(Entry {
-            id,
-            at: now,
-            unknown: Vec::new(),
-        });
+        file.unknown.push(Entry { id, at: now });
         if file.unknown.len() > MAX_UNKNOWN {
             let excess = file.unknown.len() - MAX_UNKNOWN;
             file.unknown.drain(..excess);
@@ -386,9 +374,6 @@ fn encode(file: &MemoryFile) -> Result<Vec<u8>, ActionMalformed> {
     for entry in &file.unknown {
         put(&mut bytes, tag::UNKNOWN, &entry_bytes(entry)?)?;
     }
-    for (tag, body) in &file.fields {
-        put(&mut bytes, *tag, body)?;
-    }
     Ok(bytes)
 }
 
@@ -401,21 +386,21 @@ fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, ActionMalformed> {
         entry_tag::AT,
         &entry.at.unix_seconds().to_be_bytes(),
     )?;
-    for (tag, unknown) in &entry.unknown {
-        put(&mut body, *tag, unknown)?;
-    }
     Ok(body)
 }
 
-/// Read a memory from its bytes. A version above [`VERSION`] is read as this version's prefix;
-/// its unknown fields are preserved.
+/// Read a memory from its bytes. The version must be exactly [`VERSION`]; any other is refused,
+/// as is a field tag this build does not know.
 fn decode(bytes: &[u8]) -> Result<MemoryFile, ActionMalformed> {
     let rest = bytes
         .strip_prefix(MAGIC)
         .ok_or(framing(FramingFault::Magic))?;
     let (&version, rest) = rest.split_first().ok_or(framing(FramingFault::Truncated))?;
-    if version == 0 {
-        return Err(framing(FramingFault::Version { found: version }));
+    if version != VERSION {
+        return Err(framing(FramingFault::Version {
+            found: version,
+            spoken: VERSION,
+        }));
     }
     let mut file = MemoryFile::default();
     for field in tlv::Fields::new(rest) {
@@ -423,7 +408,7 @@ fn decode(bytes: &[u8]) -> Result<MemoryFile, ActionMalformed> {
         match tag {
             tag::EXECUTED => file.executed.push(read_entry(body)?),
             tag::UNKNOWN => file.unknown.push(read_entry(body)?),
-            _ => file.fields.push((tag, body.to_vec())),
+            _ => return Err(unknown_field(tag)),
         }
     }
     Ok(file)
@@ -433,7 +418,6 @@ fn decode(bytes: &[u8]) -> Result<MemoryFile, ActionMalformed> {
 fn read_entry(bytes: &[u8]) -> Result<Entry, ActionMalformed> {
     let mut id = None;
     let mut at = None;
-    let mut unknown = Vec::new();
     for field in tlv::Fields::new(bytes) {
         let (tag, body) = field.map_err(field_fault)?;
         match tag {
@@ -447,7 +431,7 @@ fn read_entry(bytes: &[u8]) -> Result<Entry, ActionMalformed> {
                     tlv::u64_of(tag, body).map_err(field_fault)?,
                 ));
             }
-            _ => unknown.push((tag, body.to_vec())),
+            _ => return Err(unknown_field(tag)),
         }
     }
     Ok(Entry {
@@ -463,7 +447,6 @@ fn read_entry(bytes: &[u8]) -> Result<Entry, ActionMalformed> {
                 detail: "is missing",
             })
         })?,
-        unknown,
     })
 }
 
@@ -487,6 +470,14 @@ fn field_fault(error: tlv::FieldError) -> ActionMalformed {
     framing(FramingFault::Field {
         tag: error.tag,
         detail: error.detail.to_owned(),
+    })
+}
+
+/// A field tag this build does not read.
+fn unknown_field(tag: u8) -> ActionMalformed {
+    framing(FramingFault::Field {
+        tag,
+        detail: "is not a field this build reads".to_owned(),
     })
 }
 

@@ -130,7 +130,7 @@ pub mod peer {
         ACTION_BUDGET, ACTION_MEMORY_RETENTION, ACTION_WINDOW, EXECUTION_BUDGET, MAX_ACTIONS_BYTES,
         MAX_ACTIONS_PER_WINDOW,
     };
-    pub use crate::peer::binding::EXCHANGE_BUDGET;
+    pub use crate::peer::binding::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
     pub use crate::peer::connect::{
         ADDRESS_FRESH, Connections, DIAL_BUDGET, KEEPER_SETTLE, RECOVERY_FORGET, Started,
         TRUST_POLL, VANISH_BOUND, Vanish,
@@ -202,11 +202,12 @@ pub mod peer {
     }
 
     /// The tunnel's synthetic far end, which a case asserts is never dialled and never written to a
-    /// record, and the three causes a tunnel closes the pair's connection with, which a case
-    /// compares against to prove the pair blames the beacon only for what the beacon did.
+    /// record, the three causes a tunnel closes the pair's connection with, which a case compares
+    /// against to prove the pair blames the beacon only for what the beacon did, and the stage
+    /// itself, which a case drives from the peer's own end to answer a version of its choosing.
     pub mod tunnel {
         pub use crate::peer::tunnel::{
-            TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
+            TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER, open,
         };
     }
 

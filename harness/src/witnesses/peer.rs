@@ -1423,8 +1423,7 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
 
 /// A remembered address carries the moment it last answered, a record without that moment reads
 /// as an unknown age rather than a lie, a moment for an address the list no longer holds is
-/// dropped, an unknown tag survives a rewrite, and a proof strictly older than the address's own
-/// moment changes nothing at all.
+/// dropped, and a proof strictly older than the address's own moment changes nothing at all.
 pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1477,14 +1476,12 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         if record.learned_at(older).is_some() {
             return Err("a record without a moment invented one".to_owned());
         }
-        // A moment whose address the composed list does not hold is dropped on read, and an
-        // unknown tag is kept through a rewrite this build makes.
+        // A moment whose address the composed list does not hold is dropped on read.
         let stranger = SocketAddr::from(([10, 0, 0, 14], 4114));
         let mut moments = vec![1];
         moments.extend_from_slice(&address_bytes(stranger));
         moments.extend_from_slice(&learned.unix_seconds().to_be_bytes());
         record_field(&mut bytes, 0x0c, &moments);
-        record_field(&mut bytes, 0x7f, &[0xde, 0xad, 0xbe]);
         machine
             .storage()
             .write_record(&peer.fingerprint(), &bytes)
@@ -1499,16 +1496,6 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         store
             .record_address(&peer.fingerprint(), address, learned)
             .map_err(|error| error.to_string())?;
-        let rewritten = machine
-            .storage()
-            .read_record(&peer.fingerprint())
-            .map_err(io_error)?;
-        if !rewritten
-            .windows(3)
-            .any(|window| window == [0xde, 0xad, 0xbe])
-        {
-            return Err("a rewrite dropped a field this build does not know".to_owned());
-        }
         // A proof strictly older than the address's own recorded moment changes nothing at all, not
         // even the head of the list: the record keeps the newer moment and the order it had.
         let newer = SocketAddr::from(([10, 0, 0, 15], 4115));
@@ -1576,10 +1563,20 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
                     bytes.push(1);
-                    bytes.extend_from_slice(&[0x7f, 0x00, 0x00]);
                     bytes
                 },
                 |reason| matches!(reason, RecordMalformed::NoName),
+            ),
+            (
+                "a field this build does not write",
+                {
+                    let mut bytes = b"mahbot-peer-record".to_vec();
+                    bytes.push(1);
+                    record_field(&mut bytes, 0x01, peer.as_bytes());
+                    record_field(&mut bytes, 0x7f, &[0xde, 0xad, 0xbe]);
+                    bytes
+                },
+                |reason| matches!(reason, RecordMalformed::Field { tag: 0x7f, .. }),
             ),
             (
                 "a name that is not the file's",
@@ -1636,7 +1633,13 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
     })
 }
 
-pub(crate) fn peer_record_reads_unknown_fields() -> Result<(), String> {
+/// A record of another version is refused, naming the file and both versions, and so is a record
+/// carrying a field this build does not write: neither is read, neither is rewritten, and a store
+/// opened over the root refuses rather than answering a record for the peer.
+///
+/// There is no additivity and no forward compatibility in a record, so a file a later build wrote
+/// is a file this build refuses rather than one it reads as its own prefix and writes back.
+pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
@@ -1645,43 +1648,71 @@ pub(crate) fn peer_record_reads_unknown_fields() -> Result<(), String> {
         store
             .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
-        // A newer build: a higher version and a field this one does not know.
         let storage = machine.storage();
-        let mut bytes = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
-        bytes[b"mahbot-peer-record".len()] = 2;
-        bytes.extend_from_slice(&[0x7f, 0x00, 0x03, 0xde, 0xad, 0xbe]);
-        storage
-            .write_record(&peer.fingerprint(), &bytes)
-            .map_err(io_error)?;
-
-        let store = machine.reopen_records()?;
-        let record = store
-            .get(&peer.fingerprint())
-            .ok_or("a record of a newer version was not read")?;
-        if !record.is_paired() {
-            return Err("a record of a newer version lost its pairing".to_owned());
-        }
-        // A write this build makes must put the unknown field back.
-        store
-            .record_address(
-                &peer.fingerprint(),
-                std::net::SocketAddr::from(([10, 0, 0, 1], 1)),
-                NOW,
-            )
-            .map_err(|error| error.to_string())?;
-        let rewritten = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
-        if !rewritten
-            .windows(3)
-            .any(|window| window == [0xde, 0xad, 0xbe])
-        {
-            return Err("a rewrite dropped a field this build does not know".to_owned());
-        }
-        if rewritten[b"mahbot-peer-record".len()] != 2 {
-            return Err("a rewrite downgraded the version byte".to_owned());
-        }
-        let store = machine.reopen_records()?;
-        if !store.is_paired(&peer.fingerprint()) {
-            return Err("the rewritten record lost its pairing".to_owned());
+        let written = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
+        let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
+        // A version this build does not write, and separately a field it does not write: both are
+        // a file another build wrote, and both are refused.
+        let mut newer = written.clone();
+        newer[b"mahbot-peer-record".len()] = 2;
+        let mut stranger = written.clone();
+        stranger.extend_from_slice(&[0x7f, 0x00, 0x03, 0xde, 0xad, 0xbe]);
+        // And a claim this build cannot read: the fact stored inside the record carries the peer
+        // protocol's version, and a record holding another build's is refused naming the path
+        // rather than read as one with no claim.
+        let mut nested = written.clone();
+        let mut fact = b"mahbot-peer-binding".to_vec();
+        fact.push(2);
+        nested.push(0x07);
+        nested.extend_from_slice(
+            &u16::try_from(fact.len())
+                .expect("a fact fits in u16")
+                .to_be_bytes(),
+        );
+        nested.extend_from_slice(&fact);
+        for (what, planted, named) in [
+            (
+                "a record of another version",
+                &newer,
+                "the version byte is 2; this build writes 1",
+            ),
+            (
+                "a record carrying a field this build does not write",
+                &stranger,
+                "field 0x7f is not a field this build reads",
+            ),
+            (
+                "a record carrying a claim of another version",
+                &nested,
+                "field 0x07 the fact's version byte is 2; this build writes 1",
+            ),
+        ] {
+            storage
+                .write_record(&peer.fingerprint(), planted)
+                .map_err(io_error)?;
+            match machine.root.records_typed() {
+                Err(RecordError::Malformed {
+                    path: refused,
+                    reason,
+                }) => {
+                    let said = reason.to_string();
+                    if !said.contains(named) {
+                        return Err(format!("{what} was refused as `{said}`, not `{named}`"));
+                    }
+                    if refused != path {
+                        return Err(format!(
+                            "{what} was refused naming {}, not {}",
+                            refused.display(),
+                            path.display()
+                        ));
+                    }
+                }
+                Err(error) => return Err(format!("{what} was refused as `{error}`")),
+                Ok(_) => return Err(format!("{what} was read as a record")),
+            }
+            if storage.read_record(&peer.fingerprint()).map_err(io_error)? != *planted {
+                return Err(format!("the refusal of {what} rewrote the file"));
+            }
         }
         Ok(())
     })
@@ -2815,6 +2846,125 @@ pub(crate) fn pairing_respond_ignores_a_foreign_payload() -> Result<(), String> 
     })
 }
 
+/// A pairing attempt over the beacon that meets another build answers the version fact.
+///
+/// The flight is a ceremony message apart from its number: the presence hands it to the ceremony,
+/// which refuses it as [`mahbot_peers::peer::PairError::Version`] naming both numbers, so the
+/// person is shown a build disagreement instead of waiting out a timeout. Nothing is booked against
+/// the sender and no comparison is shown. The version byte is outside the signature, so anyone who
+/// can see the attempt — the beacon included — can send one: it must not count toward the failed
+/// comparisons that close a pair, and a genuine ceremony after it must still pair.
+pub(crate) fn pairing_answers_a_flight_of_another_build() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let third = sim.machine().map_err(io_error)?;
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        let left_store = left.records();
+        let third_store = third.records();
+        let shown = Shown::accepting();
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let third_presence = keep_findable(&sim, &beacon, &third).await?;
+        // Two failed comparisons are already on file, so one more would close the pair.
+        for _ in 0..2 {
+            left_store
+                .record_failure(&third.fingerprint())
+                .map_err(|error| error.to_string())?;
+        }
+        let (_, mut opening) = Ceremony::initiate(
+            third.identity.public_key(),
+            left.fingerprint(),
+            Some(third.addr()),
+            false,
+        )
+        .map_err(|error| error.to_string())?;
+        opening[0] = theirs;
+        third_presence
+            .introduce(left.fingerprint(), &opening)
+            .await
+            .map_err(|error| error.to_string())?;
+        let outcome = within(
+            &sim,
+            Duration::from_secs(90),
+            pair::run(
+                &left_presence,
+                &left.identity,
+                Opening::Respond,
+                &left_store,
+                now,
+                shown.clone(),
+            ),
+        )
+        .await?;
+        match outcome {
+            Err(mahbot_peers::internals::peer::PairError::Version {
+                spoken: ours,
+                theirs: answered,
+            }) if ours == spoken && answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "a flight of another build was answered `{other:?}`, not as its version"
+                ));
+            }
+        }
+        if !shown.seen().is_empty() {
+            return Err("a flight of another build showed a comparison".to_owned());
+        }
+        let record = left_store.get(&third.fingerprint()).ok_or_else(|| {
+            "the attempt a flight of another build started has no record".to_owned()
+        })?;
+        if record.failures() != 2 {
+            return Err(format!(
+                "a flight of another build counted as a failed comparison: {} on file, not 2",
+                record.failures()
+            ));
+        }
+        if record.is_paired() {
+            return Err("a flight of another build paired its sender".to_owned());
+        }
+        if left_store.is_closed(&third.fingerprint()) {
+            return Err("a flight of another build closed the pair".to_owned());
+        }
+        // The attempt the stranger's flight started is left to its own expiry, so the case ends it:
+        // what it is about is the count, and a genuine ceremony must still pair.
+        left_store
+            .end_attempt(&third.fingerprint())
+            .map_err(|error| error.to_string())?;
+        let (left_outcome, third_outcome) = within(&sim, Duration::from_secs(90), async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Respond,
+                    &left_store,
+                    now,
+                    shown.clone(),
+                ),
+                pair::run(
+                    &third_presence,
+                    &third.identity,
+                    Opening::Initiate(left.fingerprint()),
+                    &third_store,
+                    now,
+                    Shown::accepting(),
+                ),
+            )
+        })
+        .await?;
+        let left_outcome = left_outcome.map_err(|error| error.to_string());
+        let third_outcome = third_outcome.map_err(|error| error.to_string());
+        if !paired(&left_outcome) || !paired(&third_outcome) {
+            return Err(format!(
+                "a genuine ceremony after a flight of another build did not pair: \
+                 {left_outcome:?} / {third_outcome:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn pairing_respond_waits_for_its_peer() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -3140,21 +3290,16 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
         store
             .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
-        // Pad the record with an unknown field to just under the cap, as a newer
-        // build could: the address field this build adds would cross it.
+        // Pad the record with `DEFAULT` markers for distinct assistants, as a machine that has
+        // bound this peer to many assistants has them: the address field this build adds would
+        // cross the cap.
         let mut bytes = machine
             .storage()
             .read_record(&peer.fingerprint())
             .map_err(io_error)?;
         let cap = usize::try_from(mahbot_peers::internals::peer::MAX_RECORD_BYTES)
             .expect("the cap fits usize");
-        let pad = cap
-            .saturating_sub(6)
-            .checked_sub(bytes.len() + 3)
-            .ok_or("the base record is already near the cap")?;
-        bytes.push(0x7f);
-        bytes.extend_from_slice(&u16::try_from(pad).expect("a small pad").to_be_bytes());
-        bytes.resize(bytes.len() + pad, 0xaa);
+        pad_with_defaults(&mut bytes, cap - 6)?;
         machine
             .storage()
             .write_record(&peer.fingerprint(), &bytes)
@@ -3186,6 +3331,53 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+/// Pad `bytes` with `DEFAULT` markers for distinct assistants until it reaches `room` bytes.
+///
+/// A marker is the pair's assistant and the moment the default acted, and a record refuses a
+/// repeated assistant, so every marker names a different one. Each label is as wide as the room
+/// left allows, so the padding lands exactly on `room` — which is what makes the next write the
+/// one that crosses the cap.
+fn pad_with_defaults(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
+    let mut index = 0u32;
+    while bytes.len() < room {
+        // `[tag][len u16]`, the label's own `[len u16]`, and the marker's moment.
+        let width = (room - bytes.len()).saturating_sub(13).min(MAX_LABEL_BYTES);
+        if width == 0 {
+            return Err("the record cannot be padded to the cap with markers".to_owned());
+        }
+        // A label is never empty, and one marker is never the same assistant as another: the
+        // digits name the marker, and the padding after them only fills the width. The last
+        // marker's room can be narrower than the digits need, so it carries a filler no other
+        // marker uses.
+        let name = {
+            let digits = index.to_string();
+            if digits.len() < width {
+                let mut name = digits;
+                name.push_str(&"a".repeat(width - name.len()));
+                name
+            } else if digits.len() == width {
+                digits
+            } else {
+                "z".repeat(width)
+            }
+        };
+        if name.len() != width {
+            return Err("the padding's label did not fit its width".to_owned());
+        }
+        let mut body = Vec::with_capacity(width + 10);
+        body.extend_from_slice(
+            &u16::try_from(width)
+                .map_err(|_| "a label is at most 128 bytes".to_owned())?
+                .to_be_bytes(),
+        );
+        body.extend_from_slice(name.as_bytes());
+        body.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
+        record_field(bytes, 0x08, &body);
+        index += 1;
+    }
+    Ok(())
 }
 
 /// How many pairs one peer record accumulates before the cap has to hold: the number of
@@ -3516,6 +3708,24 @@ pub(crate) fn pairing_tolerates_a_reordered_opening() -> Result<(), String> {
             Err(mahbot_peers::internals::peer::PairError::Malformed(_))
         ) {
             return Err("an opening its key did not sign was answered".to_owned());
+        }
+        // A flight the peer signed under another version of the protocol is that fact and not a
+        // malformed message: the version travels in the payload, and the two machines must run
+        // the same one.
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let mut other = to_left.payload().to_vec();
+        other[0] = spoken + 1;
+        let newer = signed_introduction(&right, &left, other)?;
+        match left_ceremony.receive(&newer) {
+            Err(mahbot_peers::internals::peer::PairError::Version {
+                spoken: ours,
+                theirs,
+            }) if ours == spoken && theirs == spoken + 1 => {}
+            other => {
+                return Err(format!(
+                    "a flight under another version was answered {other:?}, not as its version"
+                ));
+            }
         }
         // The ceremony still completes, with that one comparison.
         let reveal = left_step.send.ok_or("the winner sent no fresh value")?;

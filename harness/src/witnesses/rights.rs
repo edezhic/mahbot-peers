@@ -18,8 +18,8 @@ use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::rights;
 use mahbot_peers::internals::peer::{
     Act, AuditError, Authority, Capability, Claim, Decision, Entry, GrantKind, Issuer, Label,
-    NoFloor, Pair, PersonName, Question, RecordError, Refusal, Rights, RightsError, Speaker,
-    Standing, Step, Timestamp, WriteRefusal,
+    NoFloor, Pair, PersonName, Question, RecordError, RecordMalformed, Refusal, Rights,
+    RightsError, Speaker, Standing, Step, Timestamp, WriteRefusal,
 };
 use mahbot_peers::peer::{AuditLog, DefaultAct, Restored};
 
@@ -121,10 +121,9 @@ pub(super) fn paired_machines(sim: &Sim) -> Result<(Machine, Machine), String> {
 /// Wait until the exchange left `peer`'s claim in `store`, optionally one naming
 /// `assistant`.
 ///
-/// The exchange runs on its own task after adoption, so a case that asserts on a
-/// claim waits for it the way a person waits for a screen to fill: the clock is
-/// driven and the task polled. The exchange measures its own frames before it keeps
-/// the claim, so a claim on file is also the measurement landed. The read is `reread`,
+/// The exchange runs before the connection is adopted, and the claim is written after the
+/// adoption, so a case that asserts on a claim waits for it the way a person waits for a
+/// screen to fill: the clock is driven and the task polled. The read is `reread`,
 /// so a store opened before the claim landed sees it: the claim is written by the
 /// manager's own handle, not this one. A second connection replaces the claim only
 /// when the other machine's newer fact arrives, so a case that asserts on a new
@@ -368,9 +367,8 @@ pub(crate) fn default_issues_write_to_me_and_nothing_else() -> Result<(), String
 ///
 /// The byte a record carries is five for file ingress and six and nine are no capability at
 /// all; the two names differ, because a reader that confused them would read a grant to land
-/// files as a grant to take them. The five are the whole list, and a right a newer build wrote
-/// for a byte this one does not know is kept on file and written back untouched, so the
-/// vocabulary can grow without losing what it does not yet read.
+/// files as a grant to take them. The five are the whole list, and a byte this build does not
+/// know is no capability of it.
 pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
     block_on(async {
         if Capability::PUT_FILES.as_byte() != 5 {
@@ -399,51 +397,6 @@ pub(crate) fn the_two_file_permissions_are_distinct() -> Result<(), String> {
         }
         if take != "take files from me" {
             return Err(format!("`take files from me` reads as `{take}`"));
-        }
-
-        // A right a newer build wrote for a byte this build does not know: it is not one of
-        // the pair's rights, and a later write of the record keeps its field byte for byte.
-        let sim = Sim::new().map_err(io_error)?;
-        let main = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let guest = label("guest")?;
-        main.records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        let pair = pair(&peer, &guest);
-        mahbot_peers::internals::peer::rights::on_acquaintance(&main.rights()?, &pair, NOW)
-            .map_err(|error| error.to_string())?;
-        let crafted = craft_unknown_capability(&main, &peer.fingerprint(), &guest)?;
-        let reopened_moment = crate::messages::layer_moment(main.clock.clone());
-        let reopened = mahbot_peers::internals::peer::rights::new(
-            main.reopen_records()?,
-            main.audit()?,
-            Arc::clone(&reopened_moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
-        let file = rights_on_file(&reopened, &pair)?;
-        if file.len() != 1 || file[0].capability() != Capability::WRITE {
-            return Err(format!(
-                "the right for byte nine surfaced among {} rights",
-                file.len()
-            ));
-        }
-        reopened
-            .grant(
-                &pair,
-                Capability::WORK,
-                Authority::Person(person("egor")?),
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        let rewritten = main
-            .storage()
-            .read_record(&peer.fingerprint())
-            .map_err(io_error)?;
-        if !rewritten
-            .windows(crafted.len())
-            .any(|window| window == crafted.as_slice())
-        {
-            return Err("the rewrite dropped the field for the unknown capability".to_owned());
         }
         Ok(())
     })
@@ -2560,9 +2513,9 @@ pub(crate) fn the_authenticate_refusals_are_kept_apart() -> Result<(), String> {
 /// record for `peer`, and answer the field's bytes.
 ///
 /// The shape is a newer build's: the assistant, no term, the default issuer, no withdrawal,
-/// and an ending with no term — which is a shape this build refuses for a capability it
-/// knows and keeps untouched for one it does not. The field is appended to the record as a
-/// newer build would have written it, because nothing in this build can produce it.
+/// and an ending with no term. The field is appended to the record as a newer build would have
+/// written it, because nothing in this build can produce it: a capability this build does not
+/// know is a field it does not read, and the whole record is refused.
 fn craft_unknown_capability(
     machine: &Machine,
     peer: &PeerId,
@@ -2587,9 +2540,13 @@ fn craft_unknown_capability(
     Ok(crafted)
 }
 
-/// A right for a capability this build does not know satisfies no question and is kept
-/// byte for byte when the record is rewritten.
-pub(crate) fn a_right_for_an_unknown_capability_is_never_satisfied() -> Result<(), String> {
+/// A right for a capability this build does not know is refused as a malformed field naming that
+/// capability, and the record is never rewritten.
+///
+/// A capability is part of the field's shape, so a byte this build does not know is a field it
+/// does not read: there is no "kept untouched" for it, and no question is ever answered beside
+/// one, because no store can be opened over the file.
+pub(crate) fn a_right_for_an_unknown_capability_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let main = sim.machine().map_err(io_error)?;
@@ -2608,51 +2565,45 @@ pub(crate) fn a_right_for_an_unknown_capability_is_never_satisfied() -> Result<(
         drop(rights);
         drop(store);
 
-        let reopened = mahbot_peers::internals::peer::rights::new(
-            main.reopen_records()?,
-            main.audit()?,
-            crate::messages::layer_moment(main.clock.clone()),
-        );
         let storage = main.storage();
-        let file = rights_on_file(&reopened, &pair)?;
-        if file.len() != 1 || file[0].capability() != Capability::WRITE {
-            return Err(format!(
-                "the unknown capability surfaced among {} rights",
-                file.len()
-            ));
+        let path = mahbot_peers::peer::paths::record(main.root.path(), &peer.fingerprint());
+        let planted = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
+        match main.root.records_typed() {
+            Err(RecordError::Malformed {
+                path: refused,
+                reason: RecordMalformed::Field { tag: 0x09, detail },
+            }) => {
+                if !detail.contains("capability this build does not know") {
+                    return Err(format!(
+                        "the right for byte nine was refused as `{detail}`, not as a capability \
+                         this build does not know"
+                    ));
+                }
+                if refused != path {
+                    return Err(format!(
+                        "the right for byte nine was refused naming {}, not {}",
+                        refused.display(),
+                        path.display()
+                    ));
+                }
+            }
+            Err(error) => {
+                return Err(format!(
+                    "the right for byte nine was refused as `{error}`, not as its field"
+                ));
+            }
+            Ok(_) => {
+                return Err("a record holding the right for byte nine was read".to_owned());
+            }
         }
-        let refusal = refused(
-            mahbot_peers::internals::peer::rights::decide(
-                &reopened,
-                &question(&peer, &guest, Capability::WORK),
-                &NoFloor,
-                NOW,
-            )
-            .map_err(|error| error.to_string())?,
-        )?;
-        if refusal
-            != (Refusal::NoRight {
-                capability: Capability::WORK,
-            })
-        {
-            return Err(format!(
-                "a question beside the unknown right refused as {refusal}"
-            ));
+        if storage.read_record(&peer.fingerprint()).map_err(io_error)? != planted {
+            return Err("the refusal rewrote the record".to_owned());
         }
-        reopened
-            .grant(
-                &pair,
-                Capability::WORK,
-                Authority::Person(person("egor")?),
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        let rewritten = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
-        if !rewritten
+        if !planted
             .windows(crafted.len())
             .any(|window| window == crafted.as_slice())
         {
-            return Err("the rewrite dropped the field for the unknown capability".to_owned());
+            return Err("the crafted field is not in the file it was written to".to_owned());
         }
         Ok(())
     })
@@ -3219,7 +3170,7 @@ pub(crate) fn the_audit_rechecks_privacy_on_every_append() -> Result<(), String>
 
 /// A create cut inside the header leaves the header's own prefix, so opening the log
 /// completes the header rather than refusing it; bytes that are not that prefix are
-/// corruption.
+/// corruption, and a short header carrying another build's version byte is that version.
 pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -3266,6 +3217,62 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
         if !entries.iter().any(|entry| entry.at == at) {
             return Err("the entry appended after the repair is not in the log".to_owned());
         }
+        // A header this build did not write is refused as that version, naming the path and both
+        // numbers: the log's own format follows the same exact-match rule as every other durable
+        // format, and the file is never rewritten under a version this build does not read.
+        let mut wrong = header.clone();
+        let version_at = b"mahbot-peer-audit".len();
+        if let Some(byte) = wrong.get_mut(version_at) {
+            *byte = byte.wrapping_add(1);
+        } else {
+            return Err("the log's header is shorter than its magic".to_owned());
+        }
+        storage.write_audit(&wrong).map_err(io_error)?;
+        match storage.audit() {
+            Err(AuditError::Malformed { path, detail }) => {
+                if path.file_name().and_then(|name| name.to_str()) != Some("audit.log") {
+                    return Err(format!(
+                        "a log of another version was refused without naming its path: {}",
+                        path.display()
+                    ));
+                }
+                if !detail.contains("the version byte is 2; this build writes 1") {
+                    return Err(format!(
+                        "a log of another version was refused as `{detail}`, not as that version"
+                    ));
+                }
+            }
+            Ok(_) => return Err("a log of another version was opened".to_owned()),
+            Err(other) => {
+                return Err(format!(
+                    "a log of another version refused as `{other}`, not as malformed"
+                ));
+            }
+        }
+        if storage.read_audit().map_err(io_error)? != wrong {
+            return Err("the log of another version was rewritten".to_owned());
+        }
+        // A header cut short under another build's number is that fact as well, not a truncated
+        // start: the version byte is read before the rest of the header is asked for.
+        let mut short = b"mahbot-peer-audit".to_vec();
+        short.push(wrong[version_at]);
+        storage.write_audit(&short).map_err(io_error)?;
+        match storage.audit() {
+            Err(AuditError::Malformed { detail, .. }) => {
+                if !detail.contains("the version byte is 2; this build writes 1") {
+                    return Err(format!(
+                        "a short header of another version was refused as `{detail}`, not as that \
+                         version"
+                    ));
+                }
+            }
+            Ok(_) => return Err("a short header of another version was opened".to_owned()),
+            Err(other) => {
+                return Err(format!(
+                    "a short header of another version refused as `{other}`, not as malformed"
+                ));
+            }
+        }
         storage.write_audit(b"garbage").map_err(io_error)?;
         match storage.audit() {
             Err(AuditError::Malformed { .. }) => {}
@@ -3280,9 +3287,9 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
     })
 }
 
-/// An audit field carrying bytes after its label is not this build's shape of that
-/// field: the act is kept as its code rather than read as a name this build never wrote.
-pub(crate) fn an_audit_field_with_bytes_after_its_label_keeps_its_code() -> Result<(), String> {
+/// An audit field carrying bytes after its label is not this build's shape of that field: the log
+/// refuses the entry rather than reading a name this build never wrote.
+pub(crate) fn an_audit_field_with_bytes_after_its_label_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
@@ -3320,14 +3327,14 @@ pub(crate) fn an_audit_field_with_bytes_after_its_label_keeps_its_code() -> Resu
         );
         file.extend_from_slice(&entry);
         storage.write_audit(&file).map_err(io_error)?;
-        let entries = storage
-            .audit()
-            .and_then(|log| log.entries())
-            .map_err(|error| error.to_string())?;
-        match entries.last().map(|entry| &entry.act) {
-            Some(Act::Unrecognised { code: 1 }) => Ok(()),
-            other => Err(format!(
-                "a grant with bytes after its label's value read as {other:?}, not as its code"
+        match storage.audit().and_then(|log| log.entries()) {
+            Err(AuditError::Malformed { .. }) => Ok(()),
+            Ok(entries) => Err(format!(
+                "a grant with bytes after its label's value was read as {:?}, not refused",
+                entries.last().map(|entry| &entry.act)
+            )),
+            Err(other) => Err(format!(
+                "a grant with bytes after its label's value refused as `{other}`, not as malformed"
             )),
         }
     })

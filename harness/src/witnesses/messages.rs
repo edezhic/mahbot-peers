@@ -23,11 +23,11 @@ use mahbot_peers::internals::peer::audit::MAX_FILE_BYTES;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    Act, Answer, Authority, Capability, Decision, DropReason, Dropped, EXCHANGE_BUDGET, Envelope,
-    Floor, Gap, InboxError, KEEPER_SETTLE, MAX_BODY_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE,
-    MAX_RECEIPTS, MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, MIN_THROTTLE_WAIT, Message,
-    MessageError, NoFloor, Pair, Question, QueueState, RECOVERY_DIALS, Recovery, Refusal,
-    RefusedReason, Speaker, Started, Step, TAKEN_RETENTION, Timestamp,
+    Act, Answer, Authority, Capability, Decision, DropReason, Dropped, Envelope, Floor, Gap,
+    InboxError, KEEPER_SETTLE, MAX_BODY_BYTES, MAX_EXCHANGE_BYTES, MAX_OFFERS_PER_WINDOW,
+    MAX_QUEUE, MAX_RECEIPTS, MESSAGE_BUDGET, MESSAGE_RETENTION, MESSAGE_WINDOW, MIN_THROTTLE_WAIT,
+    Message, MessageError, MessageMalformed, NoFloor, Pair, Question, QueueState, RECOVERY_DIALS,
+    Recovery, Refusal, RefusedReason, Speaker, Started, Step, TAKEN_RETENTION, Timestamp,
 };
 use quinn::Connection;
 
@@ -59,7 +59,7 @@ async fn offer_bytes(connection: &Connection, bytes: &[u8]) -> Result<Answer, St
 }
 
 /// How many bytes of an answer a case reads. Comfortably more than the longest answer this
-/// build writes — a magic, a version, a status and one four-byte delay — so a longer answer
+/// build writes — a magic, a form, a status and one four-byte delay — so a longer answer
 /// does not turn the rig's read into a failure of its own.
 const ANSWER_BYTES: usize = 256;
 
@@ -75,7 +75,7 @@ const PROMPT: Duration = Duration::from_secs(5);
 /// How long a case waits for a service to end when it only cares that it did.
 const LONG: Duration = Duration::from_secs(120);
 
-/// The bytes a message frame opens with: the offset of its version byte is this length.
+/// The bytes a message frame opens with: the offset of its form byte is this length.
 const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
 /// The bytes a queue file opens with: the offset of its version byte is this length.
@@ -94,11 +94,11 @@ fn queue_head(next: u64, last: u64) -> Vec<u8> {
 }
 
 /// The frame with the body of its first `tag` field replaced by `with`'s answer, keeping
-/// its magic, its version and every other field as they are.
+/// its magic, the byte after it and every other field as they are.
 ///
-/// One walk for the two shapes a case has to produce: a queue file whose nested record a
-/// newer build grew, and a message frame whose count a sender renumbered. `head` is the
-/// magic and the version byte, which are copied and never walked. A frame with no such
+/// One walk for the two shapes a case has to produce: a queue file whose queued message carries
+/// a field this build does not write, and a message frame whose count a sender renumbered.
+/// `head` is the magic and the byte after it, which are copied and never walked. A frame with no such
 /// field is a mistake in the case, not a frame the format allows, so it is an error.
 fn rewrite(
     frame: &[u8],
@@ -108,7 +108,7 @@ fn rewrite(
 ) -> Result<Vec<u8>, String> {
     let mut out = frame
         .get(..head)
-        .ok_or("a frame is shorter than its magic and version")?
+        .ok_or("a frame is shorter than its magic and form")?
         .to_vec();
     let mut rest = &frame[head..];
     let mut replaced = false;
@@ -475,11 +475,14 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
     })
 }
 
-/// A queue that cannot grow is refused: a file a newer build filled to just under the cap
-/// takes no further message, and the refusal leaves the file exactly as it was.
+/// A queue that cannot grow is refused: a file filled with the identifiers this machine took,
+/// to just under the cap, takes no further message, and the refusal leaves the file exactly as
+/// it was.
 ///
-/// The cap is the module's own `MAX_MESSAGES_BYTES`, and one queued message is tens of bytes,
-/// so the planted file leaves less than one message's room.
+/// The cap is the module's own `MAX_MESSAGES_BYTES`, and one queued message is tens of bytes, so
+/// the planted file leaves less than one message's room. A taken identifier is the field to pad
+/// with: it is the one the format repeats without a bound of its own on read, and the write path
+/// never sheds it — a receipt would be shed to make the room.
 pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -488,16 +491,16 @@ pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
         const CAP: usize = MAX_MESSAGES_BYTES as usize;
         const ROOM: usize = CAP - 32;
         let mut planted = queue_head(1, 0);
-        // Fields this build does not know, as a newer build leaves them: a body is bounded
-        // by the format's two-byte length, so several of them carry the file to the cap.
-        let filler = [b'x'; 60_000];
-        while planted.len() + filler.len() + 3 < ROOM {
-            planted.extend_from_slice(&field(0x7f, &filler));
+        let mut index = 0u64;
+        while planted.len() + 33 <= ROOM {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&index.to_be_bytes());
+            planted.extend_from_slice(&entry_field(0x04, &id, NOW, &[]));
+            index += 1;
         }
-        planted.extend_from_slice(&field(0x7f, &vec![b'x'; ROOM - planted.len() - 3]));
-        if planted.len() != ROOM {
+        if planted.len() + 66 <= CAP {
             return Err(format!(
-                "the planted queue is {} bytes, not the {ROOM} the case needs",
+                "the planted queue is {} bytes, which leaves room for one more message",
                 planted.len()
             ));
         }
@@ -2300,16 +2303,15 @@ pub(crate) fn a_peer_that_will_not_take_the_answer_does_not_park_the_pair() -> R
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         main_messages.serve(&main_managed.connections, &laptop);
-        let (_endpoint, connection) =
-            raw_peer(&sim, &laptop, main.fingerprint(), main.addr(), Some(1)).await?;
-        // The binding exchange owns the first stream a kept connection carries. With a
-        // one-byte window it cannot finish either, so the case lets its budget pass before
-        // the pair's receiving task is attached.
-        sim.clock()
-            .advance(EXCHANGE_BUDGET + Duration::from_secs(1))
-            .await;
-        sim.clock().settle().await;
-
+        let (_endpoint, connection) = raw_peer(
+            &sim,
+            &laptop,
+            main.fingerprint(),
+            main.addr(),
+            Some(1),
+            Some(mahbot_peers::internals::peer::PROTOCOL_VERSION),
+        )
+        .await?;
         let first = messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
@@ -2388,18 +2390,21 @@ async fn offer_without_reading(
 
 /// A far side the case drives by hand: `peer`'s identity and trust, a fresh socket on the
 /// simulated link, dialing `at`. `window`, when given, is the stream window it advertises — one
-/// no transport this crate builds would, for a case about a peer that will not read.
+/// no transport this crate builds would, for a case about a peer that will not read. `version` is
+/// the number it speaks on the version exchange, or `None` for a peer that opens no stream and
+/// says nothing at all.
 ///
 /// The endpoint is handed back beside the connection because dropping it closes the
 /// connection. The identity is `peer`'s, so this machine sees the pair's own peer dialing;
 /// the socket is a fresh address on the simulated link, so nothing is shared with the
 /// machine's own endpoint.
-async fn raw_peer(
+pub(super) async fn raw_peer(
     sim: &Sim,
     peer: &Machine,
     trusts: Fingerprint,
     at: SocketAddr,
     window: Option<u32>,
+    version: Option<u8>,
 ) -> Result<(quinn::Endpoint, Connection), String> {
     let policy = TrustSet::default();
     policy.insert(trusts);
@@ -2430,6 +2435,19 @@ async fn raw_peer(
         .map_err(|error| error.to_string())?
         .await
         .map_err(|error| error.to_string())?;
+    // The manager reads the version before it adopts a connection, so a raw dialer speaks it
+    // first: the number the caller asked for and no fact, which is a peer that holds none.
+    if let Some(version) = version {
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| error.to_string())?;
+        send.write_all(&[version])
+            .await
+            .map_err(|error| error.to_string())?;
+        send.finish().map_err(|error| error.to_string())?;
+        let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
+    }
     Ok((endpoint, connection))
 }
 
@@ -2505,8 +2523,15 @@ async fn hand_driven_sender(
     let peer = main.fingerprint();
     let envelope =
         messages::send(&messages.messages, &peer, body).map_err(|error| error.to_string())?;
-    let (endpoint, connection) =
-        raw_peer(sim, &main, laptop.fingerprint(), laptop.addr(), None).await?;
+    let (endpoint, connection) = raw_peer(
+        sim,
+        &main,
+        laptop.fingerprint(),
+        laptop.addr(),
+        None,
+        Some(mahbot_peers::internals::peer::PROTOCOL_VERSION),
+    )
+    .await?;
     let offer = within(sim, Duration::from_secs(120), next_offer(&connection)).await??;
     Ok((
         HandDriven {
@@ -4347,13 +4372,15 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
     })
 }
 
-/// A message file's unknown fields are kept and written back, and bytes that are not a
-/// message file are refused rather than believed.
+/// A queue file of another version is refused, naming the file and both versions, and so is one
+/// carrying a field this build does not write — at the top of the file and nested inside a queued
+/// message, a taken identifier and a receipt. The file is never rewritten. A queue this build cannot
+/// read is a person's to clear or repair, whichever fault it is, as a record's is.
 ///
-/// One level per round: the queue's own fields, and one nested inside a queued message, a taken
-/// identifier and a receipt. Each round publishes a file a newer build grew and makes this build
-/// rewrite it by queueing one more message.
-pub(crate) fn a_message_file_is_additive_and_refuses_garbage() -> Result<(), String> {
+/// There is no additivity and no forward compatibility in a queue: a file a later build wrote is
+/// refused rather than read as this build's prefix and written back. One level per round, and
+/// each round asks the layer to rewrite the file by queueing one more message.
+pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
@@ -4361,47 +4388,68 @@ pub(crate) fn a_message_file_is_additive_and_refuses_garbage() -> Result<(), Str
         let peer = main.fingerprint();
         messages::send(&messaging.messages, &peer, b"the first")
             .map_err(|error| error.to_string())?;
-        let mut bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
-        // One field of a newer build: tag, length, body, after everything this build knows.
-        let top = field(0x7f, b"kept-by-a-newer-build");
-        bytes.extend_from_slice(&top);
-        let rewritten = rewrite_keeps(&laptop, &messaging, &peer, &bytes, &top, b"the second", 2)?;
-        // A field of a newer build nested inside the queue's own `0x03`: a build that grew one
-        // queued message's body appends there, and the rewrite must keep it too.
-        let inner = field(0x7e, b"nested-by-a-newer-build");
-        let grown = rewrite(&rewritten, QUEUE_MAGIC.len() + 1, 0x03, |body| {
+        let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
+        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
+        // A version this build does not write. The answer a record or a key file of another version
+        // gives is read from the same refusal that names the path and the words.
+        let mut newer = bytes.clone();
+        newer[QUEUE_MAGIC.len()] = 2;
+        let refused = refused_and_kept(
+            &laptop,
+            &messaging,
+            &peer,
+            &newer,
+            "the version byte is 2; this build writes 1",
+            &path,
+        )?;
+        if !refused.person_can_help() {
+            return Err("a queue of another version is not a person's to mend".to_owned());
+        }
+        // One field of another build, after everything this build knows.
+        let top = field(0x7f, b"written-by-another-build");
+        let mut with_top = bytes.clone();
+        with_top.extend_from_slice(&top);
+        refused_and_kept(
+            &laptop,
+            &messaging,
+            &peer,
+            &with_top,
+            "its field 0x7f is not a field this build reads",
+            &path,
+        )?;
+        // The same nested inside the queue's own `0x03`: a build that grew one queued message
+        // appends there.
+        let inner = field(0x7e, b"nested-in-a-queued-message");
+        let grown = rewrite(&bytes, QUEUE_MAGIC.len() + 1, 0x03, |body| {
             let mut grown = body.to_vec();
             grown.extend_from_slice(&inner);
             grown
         })?;
-        let rewritten = rewrite_keeps(&laptop, &messaging, &peer, &grown, &inner, b"the third", 3)?;
-        // The same inside a taken identifier and inside a receipt: the module's "at every level"
-        // claim covers those too, and a queue file is a file — no delivery is needed to put an
-        // entry there.
-        let inside = field(0x7d, b"nested-in-a-taken-identifier");
-        let mut with_taken = rewritten.clone();
-        with_taken.extend_from_slice(&entry_field(0x04, &[0x11; 16], NOW, &inside));
-        let rewritten = rewrite_keeps(
+        refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &with_taken,
-            &inside,
-            b"the fourth",
-            4,
+            &grown,
+            "its field 0x7e is not a field this build reads",
+            &path,
         )?;
-        let in_receipt = field(0x7c, b"nested-in-a-receipt");
-        let mut with_receipt = rewritten.clone();
-        with_receipt.extend_from_slice(&entry_field(0x05, &[0x22; 16], NOW, &in_receipt));
-        rewrite_keeps(
-            &laptop,
-            &messaging,
-            &peer,
-            &with_receipt,
-            &in_receipt,
-            b"the fifth",
-            5,
-        )?;
+        // And inside a taken identifier and a receipt: a queue file is a file, so no delivery is
+        // needed to put an entry there.
+        for (tag, nested, what) in [
+            (0x04u8, field(0x7d, b"nested-in-a-taken-identifier"), 0x7du8),
+            (0x05u8, field(0x7c, b"nested-in-a-receipt"), 0x7cu8),
+        ] {
+            let mut planted = bytes.clone();
+            planted.extend_from_slice(&entry_field(tag, &[tag; 16], NOW, &nested));
+            refused_and_kept(
+                &laptop,
+                &messaging,
+                &peer,
+                &planted,
+                &format!("its field {what:#04x} is not a field this build reads"),
+                &path,
+            )?;
+        }
         // Bytes that are not a queue are refused, not read as an empty one.
         laptop
             .storage()
@@ -4420,43 +4468,53 @@ pub(crate) fn a_message_file_is_additive_and_refuses_garbage() -> Result<(), Str
     })
 }
 
-/// Publish `grown` as `peer`'s queue, make the layer rewrite it by queueing one more message, and
-/// answer the rewritten file once `kept` — the bytes a newer build wrote — came through it.
-///
-/// `holds` is how many messages the rewritten queue must have.
-fn rewrite_keeps(
+/// Publish `planted` as `peer`'s queue, ask the layer to rewrite it by queueing one more message,
+/// and check the refusal names `path` and says `named` — and that the file is byte for byte what
+/// was planted. The refusal is handed back, so a case that is about the answer itself asks it
+/// rather than planting the same bytes a second time.
+fn refused_and_kept(
     laptop: &Machine,
     messaging: &Messaging,
     peer: &Fingerprint,
-    grown: &[u8],
-    kept: &[u8],
-    body: &[u8],
-    holds: usize,
-) -> Result<Vec<u8>, String> {
+    planted: &[u8],
+    named: &str,
+    path: &std::path::Path,
+) -> Result<MessageMalformed, String> {
     laptop
         .storage()
-        .write_message(peer, grown)
+        .write_message(peer, planted)
         .map_err(io_error)?;
-    messages::send(&messaging.messages, peer, body).map_err(|error| error.to_string())?;
-    let rewritten = laptop.storage().read_message(peer).map_err(io_error)?;
-    if !holds_bytes(&rewritten, kept) {
-        return Err(format!(
-            "the rewrite dropped a field a newer build wrote (tag {:#04x}), so the format is not \
-             additive",
-            kept.first().copied().unwrap_or_default()
-        ));
+    match messages::send(&messaging.messages, peer, b"one more") {
+        Err(MessageError::Malformed {
+            path: refused,
+            reason,
+        }) => {
+            if refused != path {
+                return Err(format!(
+                    "a queue of another build was refused naming {}, not {}",
+                    refused.display(),
+                    path.display()
+                ));
+            }
+            let said = reason.to_string();
+            if !said.contains(named) {
+                return Err(format!(
+                    "a queue of another build was refused as `{said}`, not `{named}`"
+                ));
+            }
+            if laptop.storage().read_message(peer).map_err(io_error)? != planted {
+                return Err("the refusal rewrote the queue".to_owned());
+            }
+            Ok(reason)
+        }
+        Err(error) => Err(format!(
+            "a queue of another build was refused as `{error}`, not as its fields"
+        )),
+        Ok(envelope) => Err(format!(
+            "a queue of another build accepted count {} as well",
+            envelope.count()
+        )),
     }
-    let pending = messaging
-        .messages
-        .pending(peer)
-        .map_err(|error| error.to_string())?;
-    if pending.len() != holds {
-        return Err(format!(
-            "the rewritten queue holds {} messages, not {holds}",
-            pending.len()
-        ));
-    }
-    Ok(rewritten)
 }
 
 // ---------------------------------------------------------------------------
@@ -4520,8 +4578,8 @@ fn queued_field(
     field(0x03, &queued)
 }
 
-/// One taken identifier's or receipt's outer field, with `unknown` — a newer build's fields — at
-/// the end of its body.
+/// One taken identifier's or receipt's outer field, with `unknown` — a field this build does not
+/// write — at the end of its body.
 fn entry_field(tag: u8, id: &[u8; 16], at: Timestamp, unknown: &[u8]) -> Vec<u8> {
     let mut entry = field(0x01, id);
     entry.extend_from_slice(&field(0x02, &at.unix_seconds().to_be_bytes()));
@@ -5029,12 +5087,22 @@ pub(crate) fn a_full_receipt_list_sheds_the_oldest_rather_than_passing_the_cap()
             id[..8].copy_from_slice(&index.to_be_bytes());
             bytes.extend_from_slice(&entry_field(0x05, &id, NOW, &[]));
         }
-        // A newer build's field, sized so the file sits just under its cap: the message this
-        // case queues would pass it.
+        // Taken identifiers, sized so the file sits just under its cap: the message this case
+        // queues would pass it. They are the field the write path never sheds, so the room has
+        // to come from the receipts.
         let target = MAX_MESSAGES_BYTES as usize - 1;
-        while target - bytes.len() >= 3 {
-            let length = (target - bytes.len() - 3).min(u16::MAX as usize);
-            bytes.extend_from_slice(&field(0x7f, &vec![0xa5; length]));
+        let mut index = 0u64;
+        while bytes.len() + 33 <= target {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&index.to_be_bytes());
+            bytes.extend_from_slice(&entry_field(0x04, &id, NOW, &[]));
+            index += 1;
+        }
+        if bytes.len() + 62 <= MAX_MESSAGES_BYTES as usize {
+            return Err(format!(
+                "the planted queue is {} bytes, which leaves room for the message this case sends",
+                bytes.len()
+            ));
         }
         laptop
             .storage()

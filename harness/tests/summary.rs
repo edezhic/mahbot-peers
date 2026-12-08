@@ -26,6 +26,12 @@ use mahbot_peers_harness::inventory::{
 };
 use mahbot_peers_harness::witnesses;
 
+/// The most cases the standard run may hold.
+const STANDARD_CEILING: usize = 600;
+
+/// The most cases the slow run may hold.
+const SLOW_CEILING: usize = 130;
+
 /// The inventory is the two-way pairing, over both runs: an entry with no case and a case with no
 /// entry are each a failure, and a case is a case wherever it runs.
 #[test]
@@ -58,9 +64,11 @@ fn every_slow_case_passes() {
 /// accumulate there whichever run they came from, and the slow ceiling fails when the slow run
 /// becomes the place cases are parked. The standard ceiling guards the budget that matters rather
 /// than the count: the run must stay well under two minutes, and it does by a wide margin, so the
-/// ceiling is raised deliberately as cases land. Which cases are slow is the `slow:` marker in the
-/// table, where a move is reviewed with the case it moves, and `harness/tests/costs.rs` is how the
-/// costs behind a move are measured again.
+/// ceiling is raised deliberately as cases land. Each ceiling sits above the count it was last
+/// argued at, so the figure a run reports and the figure it is pinned to agree without being the
+/// same number. Which cases are slow is the `slow:` marker in the table, where a move is reviewed
+/// with the case it moves, and `harness/tests/costs.rs` is how the costs behind a move are measured
+/// again.
 #[test]
 fn the_split_is_the_one_argued_here() {
     let standard = witnesses::standard().len();
@@ -71,12 +79,12 @@ fn the_split_is_the_one_argued_here() {
         standard + slow
     );
     assert!(
-        standard <= 581,
-        "the standard run holds {standard} cases: growth past this is a decision about the run's cost, not a side effect of adding a case"
+        standard <= STANDARD_CEILING,
+        "the standard run holds {standard} cases, past the {STANDARD_CEILING} this split was argued at: growth past this is a decision about the run's cost, not a side effect of adding a case"
     );
     assert!(
-        slow <= 130,
-        "the slow run holds {slow} cases: it is for the cases whose cost is the work they do, not the ones the standard run would rather not pay for"
+        slow <= SLOW_CEILING,
+        "the slow run holds {slow} cases, past the {SLOW_CEILING} this split was argued at: it is for the cases whose cost is the work they do, not the ones the standard run would rather not pay for"
     );
 }
 

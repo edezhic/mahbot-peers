@@ -29,7 +29,7 @@ use mahbot_peers::internals::peer::{
 use mahbot_peers::internals::peer::{ActionId, DIAL_BUDGET, TRUST_POLL};
 
 use crate::beacon::TestBeacon;
-use crate::clock::block_on;
+use crate::clock::{block_on, block_on_slow};
 use crate::link::{FaultPlan, Rates};
 use crate::messages::{Messaging, wait_for};
 use crate::sim::{Sim, within};
@@ -46,7 +46,7 @@ use super::super::support::{
     socket, spawn_keeper, wait_live,
 };
 use super::{
-    ACTION_MAGIC, ACTION_VERSION, LONG, NOW, id, offer_bytes, ran_with, ready, request,
+    ACTION_FORM, ACTION_MAGIC, LONG, NOW, id, offer_bytes, ran_with, ready, request,
     wait_for_executions,
 };
 
@@ -59,7 +59,7 @@ const FILLED: Duration = Duration::from_millis(200);
 /// A request frame: the magic, this build's version and the fields a case writes.
 fn frame(fields: &[Vec<u8>]) -> Vec<u8> {
     let mut bytes = ACTION_MAGIC.to_vec();
-    bytes.push(ACTION_VERSION);
+    bytes.push(ACTION_FORM);
     for field in fields {
         bytes.extend_from_slice(field);
     }
@@ -196,7 +196,7 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
         // The identifier must be sixteen bytes, the kind is required, and the frame is read
         // whole or not at all.
         let mut oversized = ACTION_MAGIC.to_vec();
-        oversized.push(ACTION_VERSION);
+        oversized.push(ACTION_FORM);
         oversized.extend_from_slice(&vec![b'x'; MAX_ACTION_BODY_BYTES * 2]);
         let shapes = [
             frame(&[field(0x01, b"abc")]),
@@ -246,7 +246,7 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
 pub(crate) fn a_retry_after_is_bounded() -> Result<(), String> {
     for (named, want) in [(u32::MAX, ACTION_WINDOW), (0, MIN_THROTTLE_WAIT)] {
         let mut bytes = ANSWER_MAGIC.to_vec();
-        bytes.push(ACTION_VERSION);
+        bytes.push(ACTION_FORM);
         bytes.extend_from_slice(&field(0x01, &[9]));
         bytes.extend_from_slice(&field(0x04, &named.to_be_bytes()));
         let answer = ActionAnswer::decode(&bytes).map_err(|error| error.to_string())?;
@@ -1223,7 +1223,7 @@ pub(crate) fn an_answer_behind_a_write_that_did_not_finish_is_read() -> Result<(
         .map_err(|error| error.to_string())?;
         stalled.push((send, recv));
         let mut answer = ANSWER_MAGIC.to_vec();
-        answer.push(ACTION_VERSION);
+        answer.push(ACTION_FORM);
         answer.extend_from_slice(&field(0x01, &[9]));
         answer.extend_from_slice(&field(0x04, &5u32.to_be_bytes()));
         let main = ready
@@ -1339,7 +1339,9 @@ pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
 /// with that failure rather than the deferral, in the answer and in the state the product reads.
 #[cfg(unix)]
 pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> {
-    block_on(async {
+    // The case drives a dial's whole budget and then a request's, a few milliseconds of virtual
+    // time at a step, so its poll count is the walk it does rather than a spin.
+    block_on_slow(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
@@ -1507,11 +1509,9 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             Recovery::Waiting {
                 last: Some(last), ..
             }
-            | Recovery::Exhausted { last, .. }
-                if !matches!(last, ConnectFailure::Deferred { .. }) =>
-            {
-                last
-            }
+            | Recovery::Exhausted {
+                last: Some(last), ..
+            } if !matches!(last, ConnectFailure::Deferred { .. }) => last,
             other => {
                 return Err(format!(
                     "the ask that met a silent peer left the pair reading `{other}`, not a \
@@ -1549,8 +1549,9 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             Recovery::Waiting {
                 last: Some(last), ..
             }
-            | Recovery::Exhausted { last, .. }
-                if last == real => {}
+            | Recovery::Exhausted {
+                last: Some(last), ..
+            } if last == real => {}
             other => {
                 return Err(format!(
                     "the answer named `{real}` while the state reads `{other}`"

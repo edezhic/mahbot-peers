@@ -266,7 +266,7 @@ pub const ENTRY_FILE: &str = "beacon-server/src/main.rs";
 /// and the wall clock. It is a host, not the library, so it is scanned for everything else.
 pub const EXAMPLE_FILE: &str = "example/src/main.rs";
 
-/// The binding exchange: it takes the first stream a kept connection carries, on the side that
+/// The binding exchange: it takes the first stream a connection carries, on the side that
 /// accepted the connection.
 pub const BINDING_FILE: &str = "src/peer/binding.rs";
 
@@ -330,7 +330,7 @@ pub const EXEMPT: &[Exemption] = &[
     Exemption {
         path: BINDING_FILE,
         exempt_from: &["peer.one_stream_acceptor"],
-        reason: "one of the pair's two stream acceptors: the binding exchange takes the first stream a kept connection carries, on the side that accepted the connection. It answers `peer.one_acceptor_per_file` with exactly one `accept_bi` call site, and every other invariant scans it like any other source.",
+        reason: "one of the pair's two stream acceptors: the binding exchange takes the first stream a connection carries, on the side that accepted it. It answers `peer.one_acceptor_per_file` with exactly one `accept_bi` call site, and every other invariant scans it like any other source.",
     },
     Exemption {
         path: INBOX_FILE,
@@ -504,7 +504,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "workspace.every_failure_answers_person_can_help",
-        claim: "every host-reachable type whose name marks it as a failure — `*Error`, `*Refusal`, `*Failure`, `*Malformed`, `*Reason` — or as an outcome or reason a state answer carries answers `person_can_help`, so the one question about failure has one place to ask it",
+        claim: "every host-reachable type whose name marks it as a failure — `*Error`, `*Refusal`, `*Failure`, `*Malformed`, `*Reason` — or as an outcome or reason a state answer carries answers `person_can_help`, so the one question about failure has one place to ask it. The one type that does not is `FramingFault`, the vocabulary a message or action frame and a queue or action memory are worded in: who mends one is its carrier's question — the peer's build for bytes that arrived, a person for a file on this machine's own root — so the carriers answer and the shared vocabulary states the rule instead",
         scope: &["src/"],
         control: "pub enum SomethingError { One }\npub enum OtherError { Two }\nimpl OtherError {\n    fn person_can_help(&self) -> bool { true }\n}\n",
         check: every_failure_answers_person_can_help,
@@ -612,7 +612,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "peer.one_stream_acceptor",
-        claim: "the pair's connection is accepted in two files the exemption table names — the binding exchange, which owns the first stream a kept connection carries, and the inbox, which owns every stream after it and decides by the frame's magic which layer it belongs to — and in no other file under the peer layer; no service takes a stream of its own",
+        claim: "the pair's connection is accepted in two files the exemption table names — the binding exchange, which owns the first stream a connection carries, and the inbox, which owns every stream after it and decides by the frame's magic which layer it belongs to — and in no other file under the peer layer; no service takes a stream of its own",
         scope: &["src/peer.rs", "src/peer/"],
         control: "let (send, recv) = connection.accept_bi().await?;",
         check: one_stream_acceptor,
@@ -630,6 +630,13 @@ pub const INVARIANTS: &[Invariant] = &[
         scope: &["src/"],
         control: "let lifetime = session.register().await?;\nlet introduction = session.next_introduction().await?;",
         check: one_beacon_registration,
+    },
+    Invariant {
+        id: "peer.one_protocol_version",
+        claim: "the peer protocol's version is one constant — `PROTOCOL_VERSION`, declared once beside the exchange that carries it and the byte a fact carries whether the fact is sent or kept — and no frame or payload module declares a `*VERSION` constant of its own; the four peer-side durable files each carry their own, and those four are the only other place a `*VERSION` constant belongs in the peer layer",
+        scope: &["src/peer.rs", "src/peer/"],
+        control: "const PAYLOAD_VERSION: u8 = 1;",
+        check: one_peer_protocol_version,
     },
 ];
 
@@ -736,6 +743,24 @@ fn no_process_global_state(source: &Source) -> Vec<Finding> {
     findings
 }
 
+/// One code line with its attribute prefix and visibility stripped, so what is left starts at the
+/// item itself.
+fn item_of(line: &str) -> Option<&str> {
+    let mut rest = line.trim();
+    // An attribute written on the same line as the item: `#[cfg(test)] static …`.
+    while let Some(attribute) = rest.strip_prefix("#[") {
+        rest = attribute[attribute.find(']')? + 1..].trim_start();
+    }
+    if let Some(visibility) = rest.strip_prefix("pub") {
+        let visibility = visibility.trim_start();
+        rest = match visibility.strip_prefix('(') {
+            Some(group) => group[group.find(')')? + 1..].trim_start(),
+            None => visibility,
+        };
+    }
+    Some(rest)
+}
+
 /// Whether one code line opens a `static` item, whatever its visibility and
 /// attribute prefix.
 ///
@@ -743,25 +768,8 @@ fn no_process_global_state(source: &Source) -> Vec<Finding> {
 /// so a line that ends at the `static` keyword counts: the declaration is what
 /// matters, not what follows it.
 fn declares_static(line: &str) -> bool {
-    let mut rest = line.trim();
-    // An attribute written on the same line as the item: `#[cfg(test)] static …`.
-    while let Some(attribute) = rest.strip_prefix("#[") {
-        let Some(end) = attribute.find(']') else {
-            return false;
-        };
-        rest = attribute[end + 1..].trim_start();
-    }
-    if let Some(visibility) = rest.strip_prefix("pub") {
-        let visibility = visibility.trim_start();
-        rest = match visibility.strip_prefix('(') {
-            Some(group) => match group.find(')') {
-                Some(end) => group[end + 1..].trim_start(),
-                None => return false,
-            },
-            None => visibility,
-        };
-    }
-    rest.strip_prefix("static")
+    item_of(line)
+        .and_then(|rest| rest.strip_prefix("static"))
         .is_some_and(|after| after.is_empty() || after.starts_with(|c: char| c.is_whitespace()))
 }
 
@@ -953,13 +961,7 @@ fn answers_the_person_question(name: &str) -> bool {
         || name.ends_with("Reason")
         || matches!(
             name,
-            "Insecurity"
-                | "FramingFault"
-                | "Step"
-                | "ActionAnswer"
-                | "Listing"
-                | "TransferLimit"
-                | "ViewOutcome"
+            "Insecurity" | "Step" | "ActionAnswer" | "Listing" | "TransferLimit" | "ViewOutcome"
         )
 }
 
@@ -1167,6 +1169,62 @@ fn one_beacon_registration(source: &Source) -> Vec<Finding> {
             ".next_introduction_within(",
         ],
     )
+}
+
+/// The four peer-side durable formats, whose version bytes are their own and not the peer
+/// protocol's: disk, not wire. The key file's is the identity's, outside this scope.
+const DISK_VERSION_FILES: &[&str] = &[
+    "src/peer/actions/store.rs",
+    "src/peer/audit.rs",
+    "src/peer/messages/store.rs",
+    "src/peer/record.rs",
+];
+
+/// A `const` whose name ends in `VERSION`, with its declared name.
+fn declared_version(line: &str) -> Option<&str> {
+    let name = item_of(line)?
+        .strip_prefix("const ")?
+        .split(':')
+        .next()?
+        .trim();
+    name.ends_with("VERSION").then_some(name)
+}
+
+/// The peer protocol's version is one constant, and only the peer-side durable formats carry
+/// another.
+///
+/// Every frame and payload of the peer protocol reads the same number, so a wire format that grew
+/// its own `*VERSION` constant would be a second number to move in step with the first. The four
+/// durable formats this scan covers — the record, the audit log, the message queue and the action
+/// memory — each carry their own version under the same exact-match rule, and those four files are
+/// the one place such a constant belongs outside `PROTOCOL_VERSION`, which is declared once beside
+/// the exchange that carries it. The stored fact is not a fifth number: its byte is
+/// `PROTOCOL_VERSION` itself, because the fact is the exchange's payload and is kept in a record.
+/// The key file's own version and the beacon protocol's are outside the peer layer and outside this
+/// scan.
+fn one_peer_protocol_version(source: &Source) -> Vec<Finding> {
+    let mut findings = Vec::new();
+    for (line, text) in code_lines(&source.text) {
+        let Some(name) = declared_version(text) else {
+            continue;
+        };
+        let allowed = if name == "PROTOCOL_VERSION" {
+            source.path == "src/peer/binding.rs"
+        } else {
+            DISK_VERSION_FILES.contains(&source.path.as_str())
+        };
+        if !allowed {
+            findings.push(Finding {
+                path: source.path.clone(),
+                line,
+                detail: format!(
+                    "declares `{name}`, a second version beside `PROTOCOL_VERSION`: {}",
+                    text.trim()
+                ),
+            });
+        }
+    }
+    findings
 }
 
 /// A peer layer names no capability and asks no question of its own.

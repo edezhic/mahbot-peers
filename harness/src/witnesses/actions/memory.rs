@@ -25,7 +25,7 @@ use crate::sim::{Sim, within};
 #[cfg(unix)]
 use super::super::rights::paired_machines;
 use super::super::rights::{label, person};
-use super::super::support::{field, holds_bytes, io_error, pair};
+use super::super::support::{field, io_error, pair};
 use super::{LONG, NOW, PROMPT, Ready, id, ran_with, ready, request, wait_for_executions};
 
 /// The bytes every memory opens with, before its version.
@@ -34,7 +34,8 @@ const MAGIC: &[u8] = b"mahbot-peer-actions";
 /// The version this build writes.
 const VERSION: u8 = 1;
 
-/// One entry's body: its identifier, its moment, and any field a newer build added inside it.
+/// One entry's body: its identifier, its moment, and any field a case nests inside it — a field
+/// this build does not write, which is what makes the memory one it refuses.
 fn entry(id: ActionId, at: Timestamp, extra: &[u8]) -> Vec<u8> {
     let mut body = field(0x01, id.as_bytes());
     body.extend_from_slice(&field(0x02, &at.unix_seconds().to_be_bytes()));
@@ -867,9 +868,15 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
     })
 }
 
-/// A memory's unknown fields are kept and written back at every level, and bytes that are not a
-/// memory are refused rather than believed.
-pub(crate) fn an_action_file_is_additive_and_refuses_garbage() -> Result<(), String> {
+/// An action memory of another version is refused, naming the file and both versions, and so is
+/// one carrying a field this build does not write — at the top of the file and nested inside an
+/// executed identifier. The file is never rewritten, and no action runs over it.
+///
+/// There is no additivity and no forward compatibility in a memory: a file a later build wrote is
+/// refused rather than read as this build's prefix and written back. Bytes that are not a memory,
+/// a version of zero and a file past the cap stay refused by their own errors. A memory this build
+/// cannot read is a person's to clear or repair, whichever fault it is, as a record's is.
+pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
@@ -878,57 +885,77 @@ pub(crate) fn an_action_file_is_additive_and_refuses_garbage() -> Result<(), Str
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        // One field of a newer build, at the top of the file and inside an entry this build
-        // reads: a build that grows the memory appends there.
-        let top = field(0x7f, b"kept-by-a-newer-build");
-        let inner = field(0x7f, b"kept-inside-an-entry");
-        let crafted = memory(
-            &[entry(id(900), NOW, &inner)],
-            &[],
-            std::slice::from_ref(&top),
-        );
-        ready
-            .main
-            .root
-            .write_action(&ready.laptop.fingerprint(), &crafted)
-            .map_err(io_error)?;
-        // A real execution makes the layer read the file and write the whole of it back.
-        let ran = request(&ready, id(1), b"echo").await?;
-        if !ran_with(&ran, b"done") {
-            return Err(format!(
-                "an action over a memory a newer build wrote was answered `{ran:?}`, not a run"
-            ));
-        }
-        let rewritten = ready
-            .main
-            .root
-            .read_action(&ready.laptop.fingerprint())
-            .map_err(io_error)?;
-        if !holds_bytes(&rewritten, &top) {
-            return Err(
-                "the rewrite dropped a field this build does not know, so the format is not \
-                 additive"
-                    .to_owned(),
-            );
-        }
-        if !holds_bytes(&rewritten, &inner) {
-            return Err(
-                "the rewrite dropped a field nested inside an executed identifier, so the \
-                 format is not additive below the top"
-                    .to_owned(),
-            );
+        let peer = ready.laptop.fingerprint();
+        let path = mahbot_peers::peer::paths::action_memory(ready.main.root.path(), &peer);
+        // A version this build does not write, a field of another build at the top of the file,
+        // and one nested inside an executed identifier this build reads: each is refused, and
+        // none is rewritten by the layer that has to read it.
+        let mut newer = memory(&[], &[], &[]);
+        newer[MAGIC.len()] = 2;
+        let top = field(0x7f, b"written-by-another-build");
+        let inner = field(0x7e, b"nested-in-an-executed-identifier");
+        for (what, planted, named) in [
+            (
+                "a memory of another version",
+                newer,
+                "the version byte is 2; this build writes 1",
+            ),
+            (
+                "a memory carrying a field this build does not write",
+                memory(&[], &[], std::slice::from_ref(&top)),
+                "its field 0x7f is not a field this build reads",
+            ),
+            (
+                "a memory carrying a field nested inside an executed identifier",
+                memory(&[entry(id(900), NOW, &inner)], &[], &[]),
+                "its field 0x7e is not a field this build reads",
+            ),
+        ] {
+            ready
+                .main
+                .root
+                .write_action(&peer, &planted)
+                .map_err(io_error)?;
+            // A real request makes the layer read the file: nothing runs over a memory it cannot
+            // read, and the answer says so rather than naming a run.
+            let ran = request(&ready, id(1), b"echo").await?;
+            if !matches!(ran, ActionAnswer::Unknown) {
+                return Err(format!(
+                    "an action over {what} was answered `{ran:?}`, not `Unknown`"
+                ));
+            }
+            match ready.main_messages.actions.unknown(&peer) {
+                Err(error) => {
+                    let said = error.to_string();
+                    if !said.contains(&path.display().to_string()) {
+                        return Err(format!(
+                            "{what} was refused without naming the file: {said}"
+                        ));
+                    }
+                    if !said.contains(named) {
+                        return Err(format!("{what} was refused as `{said}`, not `{named}`"));
+                    }
+                    // A file this build cannot read is a person's to clear or repair, whichever
+                    // fault it is, as a record's is.
+                    if !error.person_can_help() {
+                        return Err(format!("{what} is not a person's to clear or repair"));
+                    }
+                }
+                Ok(marks) => {
+                    return Err(format!("{what} was read as {} marks", marks.len()));
+                }
+            }
+            if ready.main.root.read_action(&peer).map_err(io_error)? != planted {
+                return Err(format!("the refusal of {what} rewrote the file"));
+            }
         }
         // Bytes that are not a memory are refused, not read as an empty one.
         ready
             .main
             .root
-            .write_action(&ready.laptop.fingerprint(), b"not an action memory")
+            .write_action(&peer, b"not an action memory")
             .map_err(io_error)?;
-        match ready
-            .main_messages
-            .actions
-            .unknown(&ready.laptop.fingerprint())
-        {
+        match ready.main_messages.actions.unknown(&peer) {
             Err(error) if error.to_string().contains("is not an action memory") => {}
             Err(error) => {
                 return Err(format!(
@@ -949,13 +976,9 @@ pub(crate) fn an_action_file_is_additive_and_refuses_garbage() -> Result<(), Str
         ready
             .main
             .root
-            .write_action(&ready.laptop.fingerprint(), &unversioned)
+            .write_action(&peer, &unversioned)
             .map_err(io_error)?;
-        match ready
-            .main_messages
-            .actions
-            .unknown(&ready.laptop.fingerprint())
-        {
+        match ready.main_messages.actions.unknown(&peer) {
             Err(error) if error.to_string().contains("is not an action memory") => {}
             Err(error) => {
                 return Err(format!("a memory of version zero was refused as `{error}`"));

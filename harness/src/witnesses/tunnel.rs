@@ -16,9 +16,10 @@ use mahbot_peers::internals::peer::tunnel::{
     TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
 };
 use mahbot_peers::internals::peer::{
-    ConnectFailure, Connections, RECOVERY_DIALS, RECOVERY_FIRST_GAP, Recovery as DialRecovery,
-    Route, StopCause, TRUST_POLL,
+    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, RECOVERY_DIALS, RECOVERY_FIRST_GAP,
+    Recovery as DialRecovery, Route, StopCause, TRUST_POLL,
 };
+use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
     ActionAnswer, ActionId, Authority, Capability, Catalogue, Label, Listing, MIN_INTERVAL, Pair,
     PersonName, Recovery as StateRecovery, Refusal, Tool, TransferName, TransferState,
@@ -42,7 +43,7 @@ use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
 use super::peer::Shown;
-use super::support::{io_error, spawn_keeper};
+use super::support::{answer_version, io_error, spawn_keeper};
 
 /// Two paired machines, a manager each, and the two connections their dials produced.
 struct TunnelPair {
@@ -310,6 +311,145 @@ pub(crate) fn teaches_no_address() -> Result<(), String> {
             return Err(format!(
                 "a refusal names the tunnel's synthetic address: {sentence}"
             ));
+        }
+        Ok(())
+    })
+}
+
+/// A version disagreement met through the tunnel is the same fact as one met at an address.
+///
+/// The beacon carries the pair when no direct path does, and the peer's end of the tunnel answers
+/// with another build: the dial answers `ConnectFailure::Version` naming both versions, nothing is
+/// adopted, the episode is spent, and the refusal a product reads is `Refusal::Version` — worded
+/// for a connection, because a tunnel teaches no address to forget.
+pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        let main = sim.machine().map_err(io_error)?;
+        let laptop = sim.machine().map_err(io_error)?;
+        let laptop_id = laptop.fingerprint();
+        let main_id = main.fingerprint();
+        // Paired in their records and with no address either: the beacon is the only way between
+        // the two machines.
+        for (store, key) in [
+            (main.records(), laptop.identity.public_key()),
+            (laptop.records(), main.identity.public_key()),
+        ] {
+            store
+                .record_pairing(key, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        sim.link().blocks(main.addr(), laptop.addr());
+        sim.link().blocks(laptop.addr(), main.addr());
+        let managed = Managed::start(&sim, &beacon, &main, &main.records())?;
+        // The peer's end of the tunnel, asked for as the laptop and answered with another build.
+        // The beacon holds a lone request for its consent window and then refuses it, so the ask is
+        // repeated until the main's own stage meets it.
+        let client = beacon.client(&laptop).map_err(|error| error.to_string())?;
+        let runtime = sim.clock().runtime();
+        let policy: Arc<dyn PeerPolicy> = Arc::new(laptop.records());
+        let identity = laptop.identity.clone();
+        let transport = laptop.transport;
+        let asking = tokio::spawn(async move {
+            let mut last = String::from("the beacon never answered");
+            for _ in 0..120 {
+                match mahbot_peers::internals::peer::tunnel::open(
+                    &client,
+                    &main_id,
+                    &identity,
+                    &runtime,
+                    Arc::clone(&policy),
+                    &transport,
+                )
+                .await
+                {
+                    Ok(tunnelled) => {
+                        let connection = tunnelled.connection.clone();
+                        if laptop_id < main_id {
+                            if let Ok((mut send, mut recv)) = connection.open_bi().await {
+                                let _ = send.write_all(&[theirs]).await;
+                                let _ = send.finish();
+                                let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
+                            }
+                        } else {
+                            answer_version(&connection, theirs).await;
+                        }
+                        let _ = connection.closed().await;
+                        return Ok::<(), String>(());
+                    }
+                    Err(error) => last = format!("{error:?}"),
+                }
+                tokio::task::yield_now().await;
+            }
+            Err(format!("the tunnel was never carried: {last}"))
+        });
+        let (state, failure) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &laptop_id),
+        )
+        .await?;
+        asking.abort();
+        match &failure {
+            Some(ConnectFailure::Version {
+                spoken: ours,
+                theirs: answered,
+                ..
+            }) if *ours == spoken && *answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "a tunnel of another build was answered `{other:?}`, not as its version"
+                ));
+            }
+        }
+        if managed.connections.live(&laptop_id).is_some() {
+            return Err("a tunnel of another build was adopted".to_owned());
+        }
+        match state {
+            DialRecovery::Exhausted {
+                last:
+                    Some(ConnectFailure::Version {
+                        spoken: ours,
+                        theirs: answered,
+                        ..
+                    }),
+                ..
+            } if ours == spoken && answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "a tunnel of another build left the pair reading `{other}`, not the version \
+                     fact"
+                ));
+            }
+        }
+        // The refusal is worded for the connection, not for an address: the tunnel teaches none.
+        let refusal = mahbot_peers::internals::peer::refusal::from_connect(
+            failure.expect("the match above proved the dial answered a version"),
+        );
+        let text = refusal.to_string();
+        if !text.contains("a connection that answered with") || text.contains("address") {
+            return Err(format!(
+                "the refusal a tunnelled disagreement becomes names an address: {text}"
+            ));
+        }
+        let rows = main
+            .audit()
+            .map_err(|error| error.to_string())?
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry.act,
+                    mahbot_peers::internals::peer::Act::VersionRefused { .. }
+                )
+            })
+            .count();
+        if rows != 1 {
+            return Err(format!("the dial wrote {rows} version rows, not one"));
         }
         Ok(())
     })
@@ -963,42 +1103,51 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
         pair.left_live
             .close(0u32.into(), b"the pair's connection ends");
         // The side that closed it knows it did; the side that saw it end knows the peer did.
-        for (side, manager, peer) in [
+        for (side, manager, peer, ended) in [
             (
                 "left",
                 &pair.left_managed.connections,
                 pair.right.fingerprint(),
+                &pair.left_live,
             ),
             (
                 "right",
                 &pair.right_managed.connections,
                 pair.left.fingerprint(),
+                &pair.right_live,
             ),
         ] {
             // The keeper judges the connection it lost, and may already have dialled again: the
-            // answer it recorded must never be the beacon's own words.
+            // answer it kept must never be the beacon's own words. A connection the pair got use
+            // of is ordinary churn and is judged with no cause named, so the wait is for the pair
+            // to let the connection go rather than for one transient state — and the answer is
+            // read from the failure the manager keeps, which outlives the reconnection.
             let named = within(&sim, Duration::from_secs(120), async {
                 loop {
-                    match manager.recovery(&peer) {
-                        DialRecovery::Waiting {
-                            last: Some(failure),
-                            ..
-                        }
-                        | DialRecovery::Exhausted { last: failure, .. } => {
-                            return Ok::<ConnectFailure, String>(failure);
-                        }
+                    let judged = match manager.recovery(&peer) {
                         DialRecovery::Stopped { cause } => {
                             return Err(format!(
                                 "the pair stopped after closing its own tunnel: {cause}"
                             ));
                         }
-                        _ => {}
+                        DialRecovery::Unwatched => false,
+                        // A live connection is the one this case closed until the pair has let
+                        // it go; a dial in flight or a wait is the keeper acting on that.
+                        DialRecovery::Connected => !manager
+                            .live(&peer)
+                            .is_some_and(|live| live.stable_id() == ended.stable_id()),
+                        _ => true,
+                    };
+                    if judged {
+                        return Ok::<Option<ConnectFailure>, String>(
+                            mahbot_peers::internals::peer::last_failure(manager, &peer),
+                        );
                     }
                     sim.clock().advance(Duration::from_millis(100)).await;
                 }
             })
             .await??;
-            if let ConnectFailure::TunnelEnded { cause, .. } = &named
+            if let Some(ConnectFailure::TunnelEnded { cause, .. }) = &named
                 && (cause == TUNNEL_GONE_CAUSE || cause == TUNNEL_LIMIT_CAUSE)
             {
                 return Err(format!(
@@ -1117,7 +1266,10 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
                         last: Some(failure),
                         ..
                     }
-                    | DialRecovery::Exhausted { last: failure, .. } => {
+                    | DialRecovery::Exhausted {
+                        last: Some(failure),
+                        ..
+                    } => {
                         let text = failure.to_string();
                         if text.contains("beacon") {
                             return Ok::<String, String>(text);
@@ -1682,7 +1834,10 @@ fn named_refusal(state: &mahbot_peers::peer::PeerState) -> String {
             last: Some(failure),
             ..
         } => named = failure.to_string(),
-        StateRecovery::Exhausted { last: failure, .. } => named = failure.to_string(),
+        StateRecovery::Exhausted {
+            last: Some(failure),
+            ..
+        } => named = failure.to_string(),
         _ => {}
     }
     named
@@ -1948,12 +2103,22 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
                 "the mispaired tunnel was adopted as the other machine's connection".to_owned(),
             );
         }
-        // The other side asked for this machine and got it, so its own check passes and it keeps
-        // the connection: what the tunnel refuses is a key it did not ask for, not tunnels.
-        if other_answer.is_err() {
-            return Err(format!(
-                "the side that got the peer it asked for answered {other_answer:?}"
-            ));
+        // The other side asked for this machine and got it, so its own key check passes: what the
+        // tunnel refuses is a key it did not ask for, not tunnels. It is not adopted either,
+        // because this side's refusal closed the link before the version exchange could finish.
+        match other_answer {
+            Err(ConnectFailure::TunnelEnded { .. }) => {}
+            other => {
+                return Err(format!(
+                    "the side that got the peer it asked for answered `{other:?}`, not the \
+                     tunnel's end"
+                ));
+            }
+        }
+        if other_manager.live(&asking).is_some() {
+            return Err(
+                "the side that got the peer it asked for adopted the mispaired tunnel".to_owned(),
+            );
         }
         Ok(())
     })

@@ -28,7 +28,7 @@ use super::super::support::{
     connected, field, holds_bytes, io_error, pair, single_ending, wait_live,
 };
 use super::{
-    ACTION_MAGIC, ACTION_VERSION, PROMPT, bind_and_grant, id, offer_bytes, ran_with, ready, request,
+    ACTION_FORM, ACTION_MAGIC, PROMPT, bind_and_grant, id, offer_bytes, ran_with, ready, request,
 };
 
 /// A refusal names the step that refused it and is not remembered: the same operation, under the
@@ -421,7 +421,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
         // A request of a kind this build does not know, with the identifier the case names.
         let unknown_kind = |action: ActionId| {
             let mut frame = ACTION_MAGIC.to_vec();
-            frame.push(ACTION_VERSION);
+            frame.push(ACTION_FORM);
             frame.extend_from_slice(&field(0x01, action.as_bytes()));
             // Kind 3 is not a kind this build knows; a command is 1 and a tool call is 2.
             frame.extend_from_slice(&field(0x02, &[3]));

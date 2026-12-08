@@ -1,10 +1,10 @@
 //! The one retry policy for a pair: episodes, growing gaps, and the state a caller reads.
 //!
-//! # A dial is not an attempt
+//! # A pairing attempt is never called a dial
 //!
-//! One connection try is a *dial*. The word *attempt* already means a pairing attempt in
-//! this crate ([`crate::peer::Attempt`]) and is not used for these, so the two
-//! cannot be confused in a state, a constant or a report.
+//! One connection try is a *dial*. The word *attempt* also names a pairing attempt (`Attempt`) and
+//! is used for a dial as well, so a dial may be spoken of as an attempt but a pairing attempt is
+//! never called a dial.
 //!
 //! # An episode
 //!
@@ -23,7 +23,7 @@
 //! status, and it spends no dial of the episode and is never recorded as what the pair last met:
 //! the dial is given back and the next one waits one keeper round, as after a local fault, so a
 //! beacon that keeps answering it is asked once a round rather than at handshake rate and a pair
-//! whose own tunnel is being made is not pushed along the episode by the attempts that watched it.
+//! whose own tunnel is being made is not pushed along the episode by the dials that watched it.
 //!
 //! # A connection that carried nothing is paced, not counted
 //!
@@ -90,9 +90,20 @@
 //! The beacon's answer that it already carries the pair is retried too, and it is not a failure at
 //! all: see the module's *A status is not a failed dial* note.
 //!
+//! An address that answers with another build is not a route to the peer — it is forgotten, as an
+//! address that answers with another key is — and a dial that reached the peer elsewhere is not
+//! refused at all. A dial that reached nothing is answered as that disagreement and retried on the
+//! slow re-check rather than a dial at a time: the repair is a person's, running the same version
+//! on both sides, so the episode is spent at once ([`Recovery::spent`]). It is an episode that ran
+//! out, not a stop: the re-check still dials, the peer's own connection after the update is adopted
+//! like any other and clears the fact ([`Recovery::reached`]), and a reason to dial starts a fresh
+//! episode. Nothing a product does restarts a runner for it, not even for a pair that is left with
+//! no address at all.
+//!
 //! A refusal of trust is never retried, and neither is a pair with no beacon and no remembered
 //! address: the first is decided locally and only a person changes it, and the second is
-//! configuration rather than network. Both stop the keeper and both are named in
+//! configuration rather than network — except for the pair the paragraph above leaves with no
+//! address. Both stop the keeper and both are named in
 //! [`StopCause`]. Neither is permanent: a stop is re-opened once its cause has gone — a
 //! person restoring trust, or an address learned from the peer — and then the pair is dialled
 //! by the next keeper or the next `ensure`. A record this machine could not read *this
@@ -102,7 +113,12 @@
 //! # What this state is not
 //!
 //! It is not an audit entry. The audit answers who allowed what, and a connection retry is
-//! nobody's decision: filling the log with them would drown the record of what was allowed.
+//! nobody's decision: filling the log with them would drown the record of what was allowed. The
+//! one exception is a version disagreement: it says which build a machine speaks rather than how a
+//! dial went, so a dial writes one row and a connection that arrives from another build writes one
+//! row for each arrival ([`Act::VersionRefused`](crate::peer::Act)). A dial's row is paced by
+//! [`Recovery::spent`] with the rest of its episode; an arrival is not a dial and nothing here paces
+//! it.
 //! Retrying is *visible* — [`Recovery`] is readable at any time through `Connections::recovery`
 //! — and it is not durable: a restart begins a fresh episode, which is the same answer a durable
 //! state would give and one fewer thing that can be wrong on disk.
@@ -112,6 +128,7 @@ use std::net::SocketAddr;
 use std::time::{Duration, Instant};
 
 use crate::identity::{Fingerprint, PeerId};
+use crate::peer::binding::version_disagreement;
 use crate::peer::connect::TRUST_POLL;
 
 /// Why the pair could not be connected.
@@ -123,6 +140,35 @@ pub enum ConnectFailure {
     /// that did not answer, because the failures are classes and the cause is the detail a
     /// reader acts on.
     BeaconUnreachable { peer: Fingerprint, cause: String },
+    /// A connection answered with the peer's key and another version of the peer protocol.
+    ///
+    /// The version byte is read before any frame, so nothing else on that connection is read and
+    /// the connection is not kept. It is not [`Self::NoDirectPath`] — the path worked and the peer
+    /// answered — and it is not a security fact about an address either. A direct address that
+    /// answered so is forgotten like one that answered with another key, so this is the answer of a
+    /// dial that reached the peer nowhere, and its pacing is the module's *What is retried and what
+    /// is not*. The fact is about the connection, whichever stage of the dial reached it: a tunnel
+    /// is refused as this too, and it teaches no address to forget. The refusal it becomes names
+    /// both versions and the peer whose key the connection answered with.
+    Version {
+        peer: Fingerprint,
+        /// The version this machine speaks.
+        spoken: u8,
+        /// The version the peer speaks.
+        theirs: u8,
+    },
+    /// The beacon speaks another version of the beacon protocol.
+    ///
+    /// A fact about the service and not about the pair: the peer may still be reachable by a direct
+    /// path, and the dial is retried because the beacon can be upgraded. The registration state
+    /// says the same thing beside it.
+    BeaconVersion {
+        peer: Fingerprint,
+        /// The version this machine speaks.
+        spoken: u8,
+        /// The version the beacon speaks.
+        theirs: u8,
+    },
     /// The peer's address is known and no connection could be made — or a dial's
     /// handshake completed but the tie-break dropped it while the pair held nothing.
     ///
@@ -225,7 +271,8 @@ pub enum ConnectFailure {
     Carried,
     /// There is no beacon configured and the record remembers no address, so this machine
     /// has nowhere to dial. Configuration, not a network state that can pass: a person
-    /// configures a beacon or pairs again, and nothing here is retried.
+    /// configures a beacon or pairs again, and nothing here is retried. The pair the module's
+    /// version paragraph leaves with no address is not this stop.
     Nowhere { peer: Fingerprint },
 }
 
@@ -246,6 +293,22 @@ impl fmt::Display for ConnectFailure {
                 // beacon here would assert one the first case rules out, and calling it
                 // unreachable would name a cause the other two just ruled out.
                 write!(f, "could not reach {peer}: {cause}")
+            }
+            Self::Version {
+                peer,
+                spoken,
+                theirs,
+            } => {
+                write!(f, "a connection that answered with {peer}'s key speaks ")?;
+                version_disagreement(f, *spoken, *theirs)
+            }
+            Self::BeaconVersion {
+                peer,
+                spoken,
+                theirs,
+            } => {
+                write!(f, "the beacon a dial for {peer} reached speaks ")?;
+                crate::beacon::version_disagreement(f, *spoken, *theirs)
             }
             Self::NoDirectPath {
                 peer,
@@ -486,11 +549,13 @@ pub enum Recovery {
         /// used does not add one, neither does a local fault that deferred a dial, and neither does
         /// a status the beacon answered.
         dial: u32,
-        /// What the pair last met, kept so a reader is told the reason and not only the count. It
-        /// is not always what earned this wait: a status the beacon answered
+        /// What the last dial of this episode met, kept so a reader is told the reason and not only
+        /// the count. It is not always what earned this wait: a status the beacon answered
         /// ([`ConnectFailure::Carried`]) earns the wait without becoming the reason, so with `dial`
         /// at zero this can be a local fault, a connection the pair did not use, or the reason the
-        /// pair had before a status gave the dial back.
+        /// pair had before a status gave the dial back. An answer a connection that *arrived* gave
+        /// is not here — an arrival is not a dial — and `crate::peer::PeerState::last` is where a
+        /// product reads it.
         last: Option<ConnectFailure>,
     },
     /// This episode is used up. The pair is dialled again at `until`, one dial a re-check,
@@ -508,8 +573,10 @@ pub enum Recovery {
         until: Instant,
         /// How many of the episode's dials reached nothing.
         dials: u32,
-        /// What the last one met.
-        last: ConnectFailure,
+        /// What the last dial of the episode met; `None` once the peer's own connection disproved
+        /// it, which only a version refusal can be. An arrival's answer is not here, for
+        /// [`Self::Waiting`]'s reason.
+        last: Option<ConnectFailure>,
     },
     /// Nothing dials it again by itself: a keeper returns here and stays returned, and a
     /// service path that met a refusal stops the pair here too.
@@ -623,10 +690,30 @@ impl Recovery {
             Self::Exhausted {
                 until: now + after(dial, recheck),
                 dials: dial,
-                last: failure,
+                last: Some(failure),
             }
         } else {
             Self::waiting(now + after(dial, recheck), dial, Some(failure))
+        };
+    }
+
+    /// The dial met a connection that speaks another version of the peer protocol, and reached the
+    /// peer nowhere: this episode is spent at once — the module's *What is retried and what is not*
+    /// says why that is an episode and not a stop, and [`Self::reached`] is what clears it once the
+    /// peer is updated.
+    ///
+    /// Total over every state, as [`Self::failed`] is: a stop stays a stop, an episode already used
+    /// up keeps its count, and a pair no keeper has run for has no episode to spend.
+    pub(crate) fn spent(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
+        let dials = match self {
+            Self::Dialling { .. } | Self::Waiting { .. } => RECOVERY_DIALS,
+            Self::Exhausted { dials, .. } => *dials,
+            Self::Unwatched | Self::Connected | Self::Stopped { .. } => return,
+        };
+        *self = Self::Exhausted {
+            until: now + recheck,
+            dials,
+            last: Some(failure),
         };
     }
 
@@ -683,7 +770,7 @@ impl Recovery {
                 *self = Self::Exhausted {
                     until: now + recheck,
                     dials: *dials,
-                    last: failure,
+                    last: Some(failure),
                 };
                 return;
             }
@@ -777,6 +864,25 @@ impl Recovery {
         }
     }
 
+    /// The pair's own connection disproved a version refusal on file: the fact was about the
+    /// connection that answered, and the peer speaks this build's version elsewhere.
+    ///
+    /// Only the reason goes — the episode keeps its count and its pace, because nothing about the
+    /// dials changed. A refusal of another kind is a fact about the peer and stays, so the version
+    /// is checked here and not left to the caller; the manager's own copy of the last refusal is a
+    /// separate fact and clears itself.
+    pub(crate) fn reached(&mut self) {
+        let last = match self {
+            Self::Dialling { last, .. }
+            | Self::Waiting { last, .. }
+            | Self::Exhausted { last, .. } => last,
+            Self::Unwatched | Self::Connected | Self::Stopped { .. } => return,
+        };
+        if matches!(last, Some(ConnectFailure::Version { .. })) {
+            *last = None;
+        }
+    }
+
     /// A caller runs the keeper for the pair again: a person's answer to whatever stopped the
     /// last one, so a stop is cleared and the episode starts over.
     pub(crate) fn restarted(&mut self, now: Instant) {
@@ -857,8 +963,7 @@ impl Recovery {
     /// each carry their own copy of it.
     pub(crate) fn down(&self, peer: Fingerprint) -> Option<ConnectFailure> {
         match self {
-            Self::Waiting { last, .. } => last.clone(),
-            Self::Exhausted { last, .. } => Some(last.clone()),
+            Self::Waiting { last, .. } | Self::Exhausted { last, .. } => last.clone(),
             Self::Stopped { cause } => Some(cause.clone().failure(peer)),
             Self::Unwatched | Self::Connected | Self::Dialling { .. } => None,
         }
@@ -907,11 +1012,17 @@ impl fmt::Display for Recovery {
                 }
                 Ok(())
             }
-            Self::Exhausted { dials, last, .. } => write!(
-                f,
-                "not connected: {dials} dials have reached nothing, the last of which met {last}; \
-                 the episode is used up"
-            ),
+            Self::Exhausted { dials, last, .. } => {
+                write!(
+                    f,
+                    "not connected: {dials} dials have reached nothing, the last of which met ",
+                )?;
+                match last {
+                    Some(last) => write!(f, "{last}")?,
+                    None => f.write_str("a fact the pair's own connection disproved")?,
+                }
+                f.write_str("; the episode is used up")
+            }
             Self::Stopped { cause } => write!(f, "stopped: {cause}"),
         }
     }

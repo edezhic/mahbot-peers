@@ -757,11 +757,6 @@ const WITNESSES: &[Witness] = &[
         transport::keep_alive_holds_a_quiet_connection
     ),
     witness!(
-        "alpn_mismatch_is_refused",
-        ["library.tls.alpn"],
-        transport::alpn_mismatch_is_refused
-    ),
-    witness!(
         "inventory_check_is_two_way",
         ["harness.check.inventory_two_way"],
         checks::inventory_check_is_two_way
@@ -1008,9 +1003,9 @@ const WITNESSES: &[Witness] = &[
         peer::peer_record_refuses_garbage
     ),
     witness!(
-        "peer_record_reads_unknown_fields",
-        ["library.peer.record.additive"],
-        peer::peer_record_reads_unknown_fields
+        "a_record_of_another_version_is_refused",
+        ["library.peer.record.version"],
+        peer::a_record_of_another_version_is_refused
     ),
     witness!(
         "peer_record_never_unpairs",
@@ -1161,6 +1156,11 @@ const WITNESSES: &[Witness] = &[
         "pairing_respond_ignores_a_foreign_payload",
         ["library.peer.pairing.respond_ignores_strangers"],
         peer::pairing_respond_ignores_a_foreign_payload
+    ),
+    witness!(
+        "pairing_answers_a_flight_of_another_build",
+        ["library.peer.pairing.version"],
+        peer::pairing_answers_a_flight_of_another_build
     ),
     witness!(
         "pairing_flight_timeout_is_not_a_beacon_outage",
@@ -1642,9 +1642,9 @@ const WITNESSES: &[Witness] = &[
         rights::the_audit_repairs_a_torn_header
     ),
     witness!(
-        "an_audit_field_with_bytes_after_its_label_keeps_its_code",
+        "an_audit_field_with_bytes_after_its_label_is_refused",
         ["library.peer.audit.label_rule"],
-        rights::an_audit_field_with_bytes_after_its_label_keeps_its_code
+        rights::an_audit_field_with_bytes_after_its_label_is_refused
     ),
     witness!(
         "every_refusal_names_its_own_step",
@@ -1672,9 +1672,9 @@ const WITNESSES: &[Witness] = &[
         rights::the_defaults_acts_are_peer_driven
     ),
     witness!(
-        "a_right_for_an_unknown_capability_is_never_satisfied",
+        "a_right_for_an_unknown_capability_is_refused",
         ["library.peer.record.unknown_capability"],
-        rights::a_right_for_an_unknown_capability_is_never_satisfied
+        rights::a_right_for_an_unknown_capability_is_refused
     ),
     witness!(
         "a_claim_keeps_the_newer_decision",
@@ -1682,9 +1682,9 @@ const WITNESSES: &[Witness] = &[
         binding::a_claim_keeps_the_newer_decision
     ),
     witness!(
-        "a_fact_of_a_newer_version_is_read_as_this_versions_prefix",
+        "a_fact_of_another_version_is_refused",
         ["library.peer.access.fact_version"],
-        binding::a_fact_of_a_newer_version_is_read_as_this_versions_prefix
+        binding::a_fact_of_another_version_is_refused
     ),
     witness!(
         "a_label_is_a_name_a_person_can_be_shown",
@@ -1700,6 +1700,49 @@ const WITNESSES: &[Witness] = &[
         "a_peer_without_a_binding_leaves_no_claim",
         ["library.peer.binding.no_fact"],
         binding::a_peer_without_a_binding_leaves_no_claim
+    ),
+    witness!(
+        "a_peer_of_another_version_is_refused",
+        [
+            "library.peer.binding.version",
+            "library.peer.binding.version_not_a_path"
+        ],
+        binding::a_peer_of_another_version_is_refused
+    ),
+    witness!(
+        "a_peer_that_answers_no_version_is_not_adopted",
+        ["library.peer.binding.version_unread"],
+        binding::a_peer_that_answers_no_version_is_not_adopted
+    ),
+    witness!(
+        "a_peer_whose_exchange_cannot_be_read_is_not_adopted",
+        ["library.peer.binding.version_unreadable"],
+        binding::a_peer_whose_exchange_cannot_be_read_is_not_adopted
+    ),
+    witness!(
+        "a_copy_of_the_peer_on_another_build_is_not_a_route",
+        ["library.peer.binding.version_forgotten"],
+        binding::a_copy_of_the_peer_on_another_build_is_not_a_route
+    ),
+    witness!(
+        "an_updated_peer_clears_the_spent_episode",
+        ["library.peer.binding.version_clears"],
+        binding::an_updated_peer_clears_the_spent_episode
+    ),
+    witness!(
+        "an_inbound_copy_on_another_build_does_not_disturb_the_pair",
+        ["library.peer.binding.version_inbound"],
+        binding::an_inbound_copy_on_another_build_does_not_disturb_the_pair
+    ),
+    witness!(
+        "a_set_of_another_build_is_refused_once",
+        ["library.peer.binding.version_once"],
+        binding::a_set_of_another_build_is_refused_once
+    ),
+    witness!(
+        "a_pair_with_no_address_keeps_the_version_fact",
+        ["library.peer.binding.version_nowhere"],
+        binding::a_pair_with_no_address_keeps_the_version_fact
     ),
     witness!(
         slow: "a_binding_only_connection_carried_nothing",
@@ -1743,6 +1786,11 @@ const WITNESSES: &[Witness] = &[
         "presence_keeps_registration_alive",
         ["library.peer.presence.refresh"],
         connection::presence_keeps_registration_alive
+    ),
+    witness!(
+        "a_beacon_of_another_version_is_not_unreachable",
+        ["library.peer.presence.version_mismatch"],
+        presence::a_beacon_of_another_version_is_not_unreachable
     ),
     witness!(
         "machine_restarts_over_the_same_root",
@@ -1977,12 +2025,12 @@ const WITNESSES: &[Witness] = &[
         messages::a_body_cannot_reach_a_capability
     ),
     witness!(
-        "a_message_file_is_additive_and_refuses_garbage",
+        "a_message_file_of_another_version_is_refused",
         [
             "library.peer.messages.format",
             "library.peer.messages.malformed"
         ],
-        messages::a_message_file_is_additive_and_refuses_garbage
+        messages::a_message_file_of_another_version_is_refused
     ),
     witness!(
         "a_taken_message_leaves_a_receipt",
@@ -2098,12 +2146,12 @@ const WITNESSES: &[Witness] = &[
         actions::memory::a_body_is_handed_over_as_written
     ),
     witness!(
-        "an_action_file_is_additive_and_refuses_garbage",
+        "an_action_file_of_another_version_is_refused",
         [
             "library.peer.actions.format",
             "library.peer.actions.malformed"
         ],
-        actions::memory::an_action_file_is_additive_and_refuses_garbage
+        actions::memory::an_action_file_of_another_version_is_refused
     ),
     witness!(
         "a_refused_action_names_its_step_and_runs_once_the_right_is_given",
@@ -3148,6 +3196,11 @@ const WITNESSES: &[Witness] = &[
         traverse::a_beacon_that_answered_is_not_unreachable
     ),
     witness!(
+        "a_dial_through_a_beacon_of_another_version_names_it",
+        ["library.peer.traverse.beacon_version"],
+        traverse::a_dial_through_a_beacon_of_another_version_names_it
+    ),
+    witness!(
         "a_wrong_key_is_its_own_answer",
         ["library.peer.traverse.wrong_key"],
         traverse::a_wrong_key_is_its_own_answer
@@ -3241,6 +3294,11 @@ const WITNESSES: &[Witness] = &[
         "tunnel_teardown",
         ["library.peer.tunnel.teardown"],
         tunnel::tunnel_teardown
+    ),
+    witness!(
+        "a_tunnel_of_another_build_is_refused",
+        ["library.peer.tunnel.version"],
+        tunnel::a_tunnel_of_another_build_is_refused
     ),
     witness!(
         "direct_wins",

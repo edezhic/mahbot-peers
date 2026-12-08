@@ -28,8 +28,10 @@
 //! next round dials instead of refreshing a connection that answers nothing. A beacon that is
 //! down does not end the loop: it waits out the same growing gap a pair's recovery uses —
 //! [`crate::peer::recovery`] — and opens a new session, so the machine registers itself again
-//! once the beacon answers. [`Registration`] says which of the two is happening, so a product can
-//! show "the beacon is not reachable" instead of looking as though nothing is wrong.
+//! once the beacon answers. A beacon that answers with another version of its protocol is not a
+//! network outage, and it is not registered either: [`Registration`] tells the two apart, so a
+//! product can say "the beacon is not reachable" or "the beacon is another build" instead of
+//! looking as though nothing is wrong.
 //!
 //! Each registration is followed by one question — the address the beacon observed for this
 //! machine — and the answer is kept here: it is what the machine offers in its own candidate list,
@@ -153,17 +155,17 @@ pub const MAX_PENDING: usize = 4;
 ///
 /// Not durable: a restart registers again, which is the same answer a stored state would give and
 /// one fewer thing that can be wrong on disk. [`Display`](fmt::Display) says what the state is
-/// rather than when; [`Self::Unreachable`] names how long until the next try as a duration from
-/// the read, never a runtime instant. The state is the attempt in progress's own answer, so it is
-/// true at the instant it is read, a renewal in flight included: nothing of an attempt that has
-/// been superseded can be written over it.
+/// rather than when; [`Self::Unreachable`] and [`Self::VersionMismatch`] name how long until the
+/// next try as a duration from the read, never a runtime instant. The state is the attempt in
+/// progress's own answer, so it is true at the instant it is read, a renewal in flight included:
+/// nothing of an attempt that has been superseded can be written over it.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Registration {
     /// Nothing is registered: the presence is not running, or it has not finished its first
     /// connect-and-register. A runner that ended leaves it here, so a machine nothing is
-    /// accepting for is not shown as registered. It leaves this state for [`Self::Registered`]
-    /// or [`Self::Unreachable`] when a dial answers.
+    /// accepting for is not shown as registered. It leaves this state for [`Self::Registered`],
+    /// [`Self::Unreachable`] or [`Self::VersionMismatch`] when a dial answers.
     Idle,
     /// The attempt in progress registered on a session that was open then, and the registration
     /// loop refreshes it before the beacon forgets it — it starts the next round at a third of the
@@ -174,13 +176,14 @@ pub enum Registration {
     /// The session the attempt before it held is closed if there was one — the beacon observes a
     /// machine's address on the connection it is asked over, and the old address is the one the
     /// change may have invalidated — and so is every session a dial of that attempt produces. A
-    /// fresh attempt that cannot reach the beacon replaces it with [`Self::Unreachable`], which
-    /// names the next try.
+    /// fresh attempt that cannot reach the beacon replaces it with [`Self::Unreachable`], and one
+    /// that meets another beacon version with [`Self::VersionMismatch`]; both name the next try.
     Renewing,
     /// The beacon could not be reached or would not take the registration. `dials` is how many
     /// of this episode have failed and `last` is what the beacon or the transport said. Once the
     /// episode is used up the loop keeps trying at the slow re-check, and the display says the
-    /// episode is used up rather than counting past the cap.
+    /// episode is used up rather than counting past the cap. A beacon that answered under another
+    /// protocol version is not this: it answered, so it is [`Self::VersionMismatch`].
     Unreachable {
         /// How long until the next try is due. Zero while a try is in flight.
         after: Duration,
@@ -189,6 +192,19 @@ pub enum Registration {
         /// What the last one met, in the beacon's or the transport's own words — the far side's,
         /// shown to a person and never a decision this crate makes from.
         last: String,
+    },
+    /// The beacon speaks another version of the beacon protocol, so nothing was registered.
+    ///
+    /// Not [`Self::Unreachable`]: the beacon answered, and what it said is that the two sides are
+    /// different builds — a person updates the beacon rather than the network. The registration
+    /// keeps trying at the same pacing, because the beacon can be updated under it.
+    VersionMismatch {
+        /// How long until the next try is due. Zero while a try is in flight.
+        after: Duration,
+        /// The version the beacon speaks.
+        beacon: u8,
+        /// The version this machine speaks.
+        spoken: u8,
     },
 }
 
@@ -209,6 +225,10 @@ impl fmt::Display for Registration {
                     )
                 }
             }
+            Self::VersionMismatch { beacon, spoken, .. } => {
+                f.write_str("the beacon speaks ")?;
+                crate::beacon::version_disagreement(f, *spoken, *beacon)
+            }
         }
     }
 }
@@ -227,6 +247,11 @@ enum Status {
         dials: u32,
         last: String,
     },
+    VersionMismatch {
+        retry_at: Instant,
+        beacon: u8,
+        spoken: u8,
+    },
 }
 
 impl Status {
@@ -244,6 +269,15 @@ impl Status {
                 after: retry_at.saturating_duration_since(now),
                 dials: *dials,
                 last: last.clone(),
+            },
+            Self::VersionMismatch {
+                retry_at,
+                beacon,
+                spoken,
+            } => Registration::VersionMismatch {
+                after: retry_at.saturating_duration_since(now),
+                beacon: *beacon,
+                spoken: *spoken,
             },
         }
     }
@@ -391,8 +425,9 @@ impl Presence {
     /// it — a dial in flight produces a session this call's successor refuses to install and
     /// closes, a registration round in flight writes nothing, and an address observed on the
     /// closed session is not put back — so nothing of the old attempt survives the change. An
-    /// outage the fresh attempt then meets is reported as [`Registration::Unreachable`], with the
-    /// moment of the next try.
+    /// outage the fresh attempt then meets is reported as [`Registration::Unreachable`], and a
+    /// beacon of another build as [`Registration::VersionMismatch`]; both name the moment of the
+    /// next try.
     pub fn renew(&self) {
         self.inner.renew();
     }
@@ -1175,7 +1210,7 @@ async fn keep(inner: Arc<Inner>, run: u64) {
             let session = match inner.beacon.connect().await {
                 Ok(session) => session,
                 Err(error) => {
-                    inner.unreachable(&mut dials, &error, token).await;
+                    inner.failed_dial(&mut dials, &error, token).await;
                     continue;
                 }
             };
@@ -1221,7 +1256,7 @@ async fn keep(inner: Arc<Inner>, run: u64) {
                 // made over a connection, and the next round dials a new one. The attempt that is
                 // current owns the live session, so this does not take it.
                 inner.close(token, b"this machine's registration failed on this session");
-                inner.unreachable(&mut dials, &error, token).await;
+                inner.failed_dial(&mut dials, &error, token).await;
             }
         }
     }
@@ -1259,20 +1294,31 @@ async fn read(inner: Arc<Inner>, run: u64) {
 impl Inner {
     /// Wait out the gap after one failed dial of the beacon and record why it failed.
     ///
+    /// A beacon that answered under another protocol version is recorded as
+    /// [`Registration::VersionMismatch`], and everything else as [`Registration::Unreachable`]:
+    /// the two are different facts for the product, but the same pacing, because a beacon can be
+    /// updated under the loop as it runs.
+    ///
     /// The failure is recorded only for the attempt that is current: a task whose attempt has been
     /// superseded returns at its next check instead of waiting out a gap for a presence that has
     /// moved on.
-    async fn unreachable(&self, dials: &mut u32, error: &BeaconError, token: u64) {
+    async fn failed_dial(&self, dials: &mut u32, error: &BeaconError, token: u64) {
         *dials = dials.saturating_add(1).min(RECOVERY_DIALS);
         let wait = after(*dials, recheck(&self.beacon.me()));
-        let reported = self.set(
-            token,
-            Status::Unreachable {
-                retry_at: self.runtime().now() + wait,
+        let retry_at = self.runtime().now() + wait;
+        let state = match error {
+            BeaconError::VersionMismatch { beacon, spoken } => Status::VersionMismatch {
+                retry_at,
+                beacon: *beacon,
+                spoken: *spoken,
+            },
+            _ => Status::Unreachable {
+                retry_at,
                 dials: *dials,
                 last: error.to_string(),
             },
-        );
+        };
+        let reported = self.set(token, state);
         if !reported {
             return;
         }

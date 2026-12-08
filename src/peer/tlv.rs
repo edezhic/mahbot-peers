@@ -98,42 +98,40 @@ impl<'a> Iterator for Fields<'a> {
     }
 }
 
-/// What is wrong with the framing of a layer's bytes: the four faults a file and a frame can
-/// share.
+/// What is wrong with the framing of a layer's bytes.
 ///
-/// A file's own refusal adds the faults only a file can have, so a fault a frame cannot
-/// produce is not expressible where a frame's reason is expected.
+/// A frame is magic, form and fields, so the faults a frame produces are [`Self::Magic`],
+/// [`Self::Truncated`] and [`Self::Field`]; [`Self::Version`] is a stored file's fault, because a
+/// file's bytes carry their version where a frame carries its form. The four are one vocabulary so
+/// that a layer words both sides with one type: a frame's reader never produces [`Self::Version`],
+/// and a file's own refusal adds the faults only a file can have beside it.
+///
+/// Who can mend one is the carrier's question, not the fault's: a frame's bytes arrived on a
+/// connection and only the peer's build changes them, while a stored file is this machine's own
+/// state — cleared or repaired on the machine a person runs — so a layer answers
+/// `person_can_help` for its own carrier rather than here.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum FramingFault {
-    /// The bytes do not open with the magic they should.
+    /// The bytes do not open with the magic and form this layer writes.
     Magic,
-    /// The bytes open with the magic and stop before their version byte.
+    /// The bytes open with the magic and stop before the byte that follows it.
     Truncated,
-    /// The version byte is zero, which is not a version.
-    Version { found: u8 },
+    /// A stored file's version byte is not the one this build writes.
+    Version { found: u8, spoken: u8 },
     /// A known field has the wrong shape or length.
     Field { tag: u8, detail: String },
-}
-
-impl FramingFault {
-    /// Whether a person's act can change this: the one question every failure answers the same way.
-    ///
-    /// These are bytes this build does not read — another machine's frame, or a file written to a
-    /// shape it does not know — and no person's act changes them.
-    #[must_use]
-    pub const fn person_can_help(&self) -> bool {
-        false
-    }
 }
 
 impl fmt::Display for FramingFault {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Magic => f.write_str("it does not begin with the magic"),
-            Self::Truncated => f.write_str("it stops before its version byte"),
-            Self::Version { found } => {
-                write!(f, "the version byte is {found}, which is not a version")
+            Self::Magic => {
+                f.write_str("it does not begin with the magic and form this build writes")
+            }
+            Self::Truncated => f.write_str("it stops before the byte that follows the magic"),
+            Self::Version { found, spoken } => {
+                write!(f, "the version byte is {found}; this build writes {spoken}")
             }
             Self::Field { tag, detail } => write!(f, "its field {tag:#04x} {detail}"),
         }

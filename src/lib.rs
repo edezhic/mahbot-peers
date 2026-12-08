@@ -29,6 +29,8 @@ mod private;
 pub mod peer;
 // TLS 1.3 with raw public keys, pinned to the peer's fingerprint.
 mod tls;
+// The one wording of a version disagreement; the peer protocol and the beacon both use it.
+mod version;
 
 // The one named mechanism the workspace's own rig and the beacon use to reach what
 // the published crate closes. Never part of a default build.

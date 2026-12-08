@@ -119,7 +119,7 @@ use std::time::{Duration, Instant};
 
 use quinn::{RecvStream, Runtime, SendStream, VarInt};
 
-use crate::beacon::{sleep, timeout};
+use crate::beacon::timeout;
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::access::{Pair, PersonName};
 use crate::peer::audit::{Act, AuditLog, Entry};
@@ -182,8 +182,8 @@ pub const SCREEN_SILENCE: Duration = Duration::from_secs(600);
 
 /// How long a viewer waits for the watched machine's answer to its request.
 ///
-/// The whole start is bounded by it — the wait for the binding exchange, the stream, the request
-/// and the answer — and a budget that passes leaves the class of what it interrupted: nothing
+/// The whole start is bounded by it — the stream, the request and the answer — and a budget that
+/// passes leaves the class of what it interrupted: nothing
 /// arrived is [`ViewRefusal::Silent`] on a live connection and [`ViewRefusal::NotConnected`] when
 /// the connection went first, and an answer cut short is [`ViewRefusal::Unreadable`] either way.
 pub const SCREEN_START_BUDGET: Duration = Duration::from_secs(15);
@@ -240,13 +240,11 @@ const SCREEN_WORD: Duration = Duration::from_secs(5);
 /// to a half it will not write on again.
 const SCREEN_RESET_CODE: u32 = 1;
 
-// The gate's promise, the clamp's, and the start's, checked where they are made: a frame fits one
+// The gate's promise, the clamp's and the start's, checked where they are made: a frame fits one
 // stream's window, two transfers and a view in each direction fit the connection's, the stall bound
-// is longer than the slowest pace a view may run at, that pace is no longer than the round the
+// is longer than the slowest pace a view may run at, and that pace is no longer than the round the
 // right is re-read on — which is what makes "a view ends within the round" true rather than a
-// sentence that a raised ceiling would quietly falsify — and the binding exchange bounds itself
-// more tightly than a start, which is what makes a start's wait for it end before the start's own
-// budget.
+// sentence that a raised ceiling would quietly falsify.
 const _: () = assert!(MAX_FRAME_BYTES <= crate::net::MAX_STREAM_BYTES);
 const _: () = assert!(
     2 * MAX_FRAME_BYTES + 2 * crate::net::MAX_STREAM_BYTES <= crate::net::MAX_BUFFERED_BYTES
@@ -255,8 +253,6 @@ const _: () = assert!(MAX_INTERVAL.as_secs() < SCREEN_STALL.as_secs());
 const _: () = assert!(SCREEN_STALL.as_secs() < SCREEN_SILENCE.as_secs());
 const _: () = assert!(MIN_INTERVAL.as_millis() < MAX_INTERVAL.as_millis());
 const _: () = assert!(MAX_INTERVAL.as_millis() <= TRUST_POLL.as_millis());
-const _: () =
-    assert!(crate::peer::binding::EXCHANGE_BUDGET.as_secs() < SCREEN_START_BUDGET.as_secs());
 
 /// The size and the pace a viewer asks for, and the pace and size the watched machine applied.
 ///
@@ -500,7 +496,7 @@ pub enum ViewOutcome {
     /// waiting out its stall bound.
     Unsent,
     /// The watched machine's half of the stream carried something this build does not take: a
-    /// magic or a version it does not read, a frame larger than the size this view applied, or a
+    /// magic or a form it does not read, a frame larger than the size this view applied, or a
     /// word it cannot decode.
     Unreadable,
     /// The watched machine's half of the stream carried nothing for `SCREEN_SILENCE`, on a
@@ -631,13 +627,13 @@ pub enum ViewRefusal {
     /// The watched machine's screen supply panicked instead of answering whether it can capture, so
     /// that machine had no answer to give. Its product is broken; the machine is not.
     Failed,
-    /// Nothing came back from the watched machine on a connection that stayed live: the pair's
-    /// binding exchange did not finish, no stream could be opened, the request could not be
-    /// written, or the answer's stream ended with nothing on it — whether the start's budget
-    /// passed first or the stream ended first. A machine that answered anything at all is never
-    /// this class, and a connection that closed is [`Self::NotConnected`].
+    /// Nothing came back from the watched machine on a connection that stayed live: no stream could
+    /// be opened, the request could not be written, or the answer's stream ended with nothing on
+    /// it — whether the start's budget passed first or the stream ended first. A machine that
+    /// answered anything at all is never this class, and a connection that closed is
+    /// [`Self::NotConnected`].
     Silent,
-    /// The exchange carried something this build does not read: the watched machine's answer, an
+    /// The stream carried something this build does not read: the watched machine's answer, an
     /// answer that stopped part-way — its half ended, or a budget passed, before the frame was
     /// whole — or a request the watched machine could not decode and answered as much.
     Unreadable,
@@ -918,7 +914,7 @@ enum Unread {
         /// Whether any byte of the frame arrived before the budget went.
         begun: bool,
     },
-    /// The bytes are not a frame this build reads: another magic or version, or a body longer than
+    /// The bytes are not a frame this build reads: another magic or form, or a body longer than
     /// the caller takes.
     Unreadable,
 }
@@ -1206,9 +1202,9 @@ impl Views {
     /// Ask the watched machine for a view on the pair's connection, and answer the clamp it
     /// applied with the stream the frames will arrive on.
     ///
-    /// One budget for the whole ask: the wait for the binding exchange, the stream, the request
-    /// and the answer all draw on `SCREEN_START_BUDGET`, so a slow exchange cannot hand the
-    /// request a second allowance. A start whose connection is gone before any of the answer
+    /// One budget for the whole ask: the stream, the request and the answer all draw on
+    /// `SCREEN_START_BUDGET`, so a slow answer cannot hand the request a second allowance. A start
+    /// whose connection is gone before any of the answer
     /// arrived is [`ViewRefusal::NotConnected`]; one whose budget passes on a live connection with
     /// nothing arrived is [`ViewRefusal::Silent`]; one answered with bytes this build does not
     /// read, or with an answer that stopped part-way, is [`ViewRefusal::Unreadable`].
@@ -1230,20 +1226,6 @@ impl Views {
                 live
             }
         };
-        // The binding exchange owns the first stream a kept connection carries, so a start waits
-        // for it: a stream opened before it would be taken for the exchange's, and the viewer would
-        // read the peer's binding fact as its answer.
-        while !traffic.exchange_done() {
-            if closed(traffic) {
-                return Err(ViewRefusal::NotConnected);
-            }
-            // The exchange bounds itself by `EXCHANGE_BUDGET`, which is shorter than this budget, so
-            // this wait ends there; the check is the backstop for an exchange task that never landed.
-            if left().is_zero() {
-                return Err(unanswered(ViewRefusal::Silent));
-            }
-            sleep(&*runtime, SCREEN_POLL).await;
-        }
         let Some(opened) = timeout(&*runtime, left(), connection.open_bi()).await else {
             return Err(unanswered(ViewRefusal::Silent));
         };

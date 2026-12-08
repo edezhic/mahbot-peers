@@ -9,15 +9,16 @@ use std::time::Duration;
 
 use mahbot_beacon::core::REGISTRATION_TTL;
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::beacon::{BeaconError, Request};
+use mahbot_peers::internals::beacon::{Beacon, BeaconError, Frame, Request};
 use mahbot_peers::internals::identity::SIGNATURE_LEN;
 use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, PAIR_FLIGHT_TIMEOUT};
+use mahbot_peers::internals::peer::presence::open as open_presence;
 use mahbot_peers::internals::peer::{MAX_HELD, MAX_PENDING, RECOVERY_DIALS, Registration};
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
-use crate::raw::RawClient;
+use crate::raw::{RawClient, Rogue, RogueBeacon};
 use crate::sim::{Sim, within};
 
 use super::peer::{Pairing, Shown, now, pair_together, pair_with_delay, paired};
@@ -1196,6 +1197,65 @@ pub(crate) fn a_stale_confirmation_is_not_obeyed_in_a_claimed_slot() -> Result<(
                 target_shown.seen().len()
             ));
         }
+        Ok(())
+    })
+}
+
+/// A beacon answering under another version of the beacon protocol is that fact, not an
+/// unreachable service.
+///
+/// The beacon answered — its handshake completed with the pinned key — and what it said is that
+/// the two sides are different builds. The presence's state names both versions and says what a
+/// person does about it, where a network failure would say the beacon could not be reached.
+pub(crate) fn a_beacon_of_another_version_is_not_unreachable() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let spoken = mahbot_peers::internals::beacon::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        // A rogue at the beacon's own key that answers every request under another version: only
+        // the protocol can say what happened.
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::Reply(
+                Frame::new(
+                    theirs,
+                    // The registered answer, with a lifetime a beacon would name.
+                    0x81,
+                    60u32.to_be_bytes().to_vec(),
+                )
+                .encode(),
+            ),
+        )
+        .map_err(|error| error.to_string())?;
+        let presence = open_presence(Beacon::new(
+            machine.endpoint().map_err(|error| error.to_string())?,
+            sim.clock().runtime(),
+            rogue.address(),
+            beacon.key(),
+            machine.identity.clone(),
+        ));
+        within(&sim, Duration::from_secs(120), async {
+            loop {
+                match presence.state() {
+                    Registration::VersionMismatch {
+                        beacon: answered,
+                        spoken: ours,
+                        ..
+                    } if answered == theirs && ours == spoken => return Ok::<(), String>(()),
+                    Registration::Unreachable { last, .. } => {
+                        return Err(format!(
+                            "a beacon of another version was reported unreachable: {last}"
+                        ));
+                    }
+                    _ => {}
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
         Ok(())
     })
 }

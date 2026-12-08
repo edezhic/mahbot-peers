@@ -9,18 +9,44 @@ use std::net::SocketAddr;
 
 use crate::identity::Fingerprint;
 use crate::peer::access::Capability;
+use crate::peer::binding::version_disagreement;
 use crate::peer::record::Timestamp;
 
 /// Why a pair is not working, in the one vocabulary the product is shown.
 ///
-/// A refusal is a fact about this machine or about what an address answered, never a claim
-/// about the peer itself. The two connection-manager shapes for "another machine's key
+/// A refusal is a fact about this machine or about what a connection or an address answered, never
+/// a claim about the peer itself. The two connection-manager shapes for "another machine's key
 /// answered" are one variant here, carrying the addresses it answered from.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// The transport did not attest the peer, so nothing about a pair applies.
     NotAuthenticated,
+    /// A connection answered with the peer's key and another version of the peer protocol.
+    ///
+    /// The version travels once per connection, before any frame, so nothing on that connection is
+    /// read and the connection is not kept. The rule is the peer module's *One version* — this
+    /// build's number is read and any other refused — and the act it names here is the update that
+    /// makes the two machines one build, which is why [`Self::person_can_help`] is true. The fact is
+    /// about the connection that answered and not about the peer: a direct address that answered so
+    /// is not a route and is forgotten, so the peer may still be reachable at another one.
+    Version {
+        /// The version this build speaks.
+        spoken: u8,
+        /// The version the peer speaks.
+        theirs: u8,
+    },
+    /// The beacon speaks another version of the beacon protocol.
+    ///
+    /// A fact about the service and not about the pair: the peer may still be reachable by a direct
+    /// path, and the registration keeps trying because the beacon can be upgraded. A person's act
+    /// is that upgrade, which is why [`Self::person_can_help`] is true.
+    BeaconVersion {
+        /// The version this build speaks.
+        spoken: u8,
+        /// The version the beacon speaks.
+        theirs: u8,
+    },
     /// This machine has no record of the peer, or its record does not say a person paired it.
     NotPaired,
     /// A person withdrew this machine's trust in the peer.
@@ -286,6 +312,8 @@ impl Refusal {
             | Self::TrustWithdrawn
             | Self::Closed
             | Self::RecordUnusable { .. }
+            | Self::Version { .. }
+            | Self::BeaconVersion { .. }
             | Self::RightWithdrawn { .. }
             | Self::RightEnded { .. }
             | Self::NoRight { .. }
@@ -311,6 +339,14 @@ impl fmt::Display for Refusal {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAuthenticated => f.write_str("the connection did not prove which peer it is"),
+            Self::Version { spoken, theirs } => {
+                f.write_str("a connection that answered with the peer's key speaks ")?;
+                version_disagreement(f, *spoken, *theirs)
+            }
+            Self::BeaconVersion { spoken, theirs } => {
+                f.write_str("the beacon speaks ")?;
+                crate::beacon::version_disagreement(f, *spoken, *theirs)
+            }
             Self::NotPaired => f.write_str("no person paired this machine with the peer"),
             Self::TrustWithdrawn => f.write_str("trust in the peer was withdrawn"),
             Self::Closed => {
@@ -408,6 +444,10 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
     use crate::peer::recovery::ConnectFailure;
     match failure {
         ConnectFailure::BeaconUnreachable { cause, .. } => Refusal::BeaconUnreachable { cause },
+        ConnectFailure::Version { spoken, theirs, .. } => Refusal::Version { spoken, theirs },
+        ConnectFailure::BeaconVersion { spoken, theirs, .. } => {
+            Refusal::BeaconVersion { spoken, theirs }
+        }
         ConnectFailure::NoDirectPath {
             candidates, cause, ..
         } => Refusal::NoPath { candidates, cause },
@@ -560,8 +600,9 @@ impl From<crate::peer::rights::RightsError> for Refusal {
 /// access lets another account change it, or its bytes are not a record this build reads — is
 /// [`Refusal::RecordUnusable`] when a person's act repairs it. Every other answer follows
 /// [`crate::peer::RecordError::person_can_help`]: a record fault a person repairs is a layer
-/// decision, and the peer's claim bytes, this machine's own binding value and an access list the
-/// platform could not read are no person's.
+/// decision, a claim the peer sent is answered by what is wrong with its bytes — another build's
+/// fact is a person's to mend, as any other version fault is — and this machine's own binding value
+/// and an access list the platform could not read are no person's.
 impl From<crate::peer::record::RecordError> for Refusal {
     fn from(error: crate::peer::record::RecordError) -> Self {
         use crate::peer::record::RecordError;
@@ -587,7 +628,8 @@ impl From<crate::peer::record::RecordError> for Refusal {
 }
 
 /// The beacon's own error, read into the one vocabulary: a beacon that could not be asked is the
-/// fact that says so, a reason it gives for not carrying a pair is [`Refusal::Tunnel`]'s own, the
+/// fact that says so, one that speaks another version of its protocol is that fact and not an
+/// unreachable service, a reason it gives for not carrying a pair is [`Refusal::Tunnel`]'s own, the
 /// status that it already carries the pair and an exchange that did not finish in its bound are
 /// both [`Refusal::Momentary`], and every other answer is a fault no person's act changes, whose
 /// detail says which.
@@ -598,6 +640,10 @@ impl From<crate::beacon::BeaconError> for Refusal {
         match &error {
             BeaconError::Unavailable | BeaconError::Transport(_) => Self::BeaconUnreachable {
                 cause: error.to_string(),
+            },
+            BeaconError::VersionMismatch { beacon, spoken } => Self::BeaconVersion {
+                spoken: *spoken,
+                theirs: *beacon,
             },
             BeaconError::Refused(reason) => match reason {
                 BeaconRefusal::TunnelNotAsked => Self::Tunnel {
@@ -617,6 +663,9 @@ impl From<crate::beacon::BeaconError> for Refusal {
                 BeaconRefusal::Slow => Self::Momentary {
                     detail: error.to_string(),
                 },
+                // A code is read only after the frame's own version matched, so a beacon of another
+                // build arrives as `BeaconError::VersionMismatch` above and never as this code: an
+                // answer that names a version disagreement under this build's version is malformed.
                 _ => Self::Failed {
                     detail: error.to_string(),
                 },

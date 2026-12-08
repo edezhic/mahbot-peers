@@ -223,10 +223,10 @@ pub(crate) const MAX_MESSAGE_BYTES: usize = MAX_BODY_BYTES + 256;
 
 /// How many bytes of an answer this build reads.
 ///
-/// An answer is 30 bytes at most — its 18-byte magic, a version, a status and at most one
-/// delay — and the set grows by appending, so the cap leaves room for a field a newer build
-/// adds. An answer longer than this is not read whole, which is no answer at all: the sender
-/// keeps the message and offers it again rather than trusting a frame it could not read.
+/// An answer is at most its magic, its form byte, a status and one four-byte delay, so this is a
+/// cap with headroom rather than a shape: an answer longer than it is not read whole, which is no
+/// answer at all, and the sender keeps the message and offers it again rather than trusting a
+/// frame it could not read.
 const ANSWER_WIRE_BYTES: usize = 256;
 
 /// The name of an envelope: 16 bytes, minted once at the sender.
@@ -759,9 +759,8 @@ impl Messages {
     /// swept every `SWEEP_EVERY`, not every round, because the offer's own gate is re-read each
     /// time and only the drop of an expired message waits for the sweep.
     ///
-    /// The first stream a kept connection carries belongs to the binding exchange, so no
-    /// offer is made until that exchange has finished: the receiving side would otherwise
-    /// take the exchange's stream for a message.
+    /// The binding exchange runs before adoption, so a live connection's first stream is free for
+    /// an offer: the receiving side has no exchange stream to mistake for a message.
     ///
     /// # Errors
     ///
@@ -821,10 +820,6 @@ impl Messages {
                 sleep(&*self.runtime, wait).await;
                 continue;
             };
-            if !traffic.exchange_done() {
-                sleep(&*self.runtime, MESSAGE_POLL).await;
-                continue;
-            }
             // The gate before the queue: a pair that may not be spoken to must not pay for
             // reading and decoding its head every round. A gate that cannot be answered is
             // this machine's record or log refusing, which is the same refusal class as a queue
@@ -1212,8 +1207,8 @@ pub enum MessageError {
     Io { path: PathBuf, source: io::Error },
     /// A file is reachable by an account the rule does not allow.
     Insecure { path: PathBuf, reason: Insecurity },
-    /// The bytes of a file in `messages/` are not a queue: its own faults, plus the
-    /// framing's ([`FramingFault`]) for what a file shares with a frame.
+    /// The bytes of a file in `messages/` are not a queue: its own faults, plus the framing's
+    /// ([`FramingFault`]) for the bytes themselves.
     Malformed {
         path: PathBuf,
         reason: MessageMalformed,
@@ -1244,9 +1239,10 @@ pub enum MessageError {
     Audit(AuditError),
     /// The decision refused, in the decision's own words.
     Rights(RightsError),
-    /// The bytes are not a frame this layer writes, naming which part of the framing is
-    /// wrong. The vocabulary is shared with a queue file's [`MessageMalformed::Framing`],
-    /// which adds the faults only a file can have; a frame's refusal carries no path.
+    /// The bytes are not a frame this layer writes, naming which part of the framing is wrong.
+    /// The vocabulary is shared with a queue file's [`MessageMalformed::Framing`]; a frame's
+    /// refusal carries no path, produces no version fault, and is nobody's to mend but the peer's,
+    /// which is why it answers [`Self::person_can_help`] false.
     Frame { reason: FramingFault },
     /// The system's randomness is unavailable, so no identifier can be minted.
     Random,
@@ -1297,17 +1293,15 @@ pub enum MessageMalformed {
     TooLarge { bytes: u64 },
     /// The file name is not a queue name.
     Name { name: String },
-    /// A fault the file shares with a frame: the framing's own vocabulary, written once.
+    /// A fault of the bytes themselves: the framing's own vocabulary, written once in
+    /// `crate::peer::tlv`.
     Framing(FramingFault),
 }
 
-/// What is wrong with the framing of this layer's bytes: the four faults a file and a frame
-/// can share.
+/// The framing's faults, re-exported from `crate::peer::tlv` where they are written once: the
+/// vocabulary a message frame and a queue file are both worded in.
 ///
-/// A queue file's refusal adds the faults only a file can have ([`MessageMalformed`]), so a
-/// fault a frame cannot produce is not expressible where a frame's reason is expected. The
-/// faults themselves are the framing's, written once in `crate::peer::tlv` and shared with
-/// the action layer.
+/// A queue's refusal adds the faults only a file can have ([`MessageMalformed`]).
 pub use crate::peer::tlv::FramingFault;
 
 impl fmt::Display for MessageError {
@@ -1446,8 +1440,8 @@ impl MessageError {
     /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry; a delivery sink
     /// that panicked and an unavailable entropy source are this machine's own failures, and a root
     /// the host mistyped, a body the host composed past the cap and a peer's full queue are the
-    /// host's or the moment's, not an act the product offers a person. Everything else is a
-    /// person's to repair.
+    /// host's or the moment's, not an act the product offers a person, and a frame this build cannot
+    /// read is the peer's build's rather than a person's. Everything else is a person's to repair.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
@@ -1457,8 +1451,8 @@ impl MessageError {
             Self::Rights(error) => error.person_can_help(),
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
-            Self::Frame { reason } => reason.person_can_help(),
-            Self::Delivery { .. }
+            Self::Frame { .. }
+            | Self::Delivery { .. }
             | Self::Random
             | Self::RootMissing { .. }
             | Self::Body { .. }
@@ -1471,13 +1465,11 @@ impl MessageError {
 impl MessageMalformed {
     /// Whether a person's act can change this: the one question every failure answers the same way.
     ///
-    /// A file this layer cannot read at all is a person's to clear; a fault in its framing is the
-    /// framing's own answer, which is no person's.
+    /// Every fault of a queue's bytes is a person's, whichever it is, for
+    /// [`crate::peer::RecordMalformed::person_can_help`]'s reason: the file is this machine's own
+    /// state.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
-        match self {
-            Self::Framing(reason) => reason.person_can_help(),
-            _ => true,
-        }
+        true
     }
 }

@@ -46,8 +46,8 @@ use crate::transfers::{Generated, Received, Store, drive_transfer, drive_transfe
 use super::connection::{self, Managed};
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    binding, counted_dial, field, io_error, keep_findable, offer_frame, pair, round_trip,
-    spawn_keeper, wait_live,
+    answer_exchange, binding, counted_dial, field, io_error, keep_findable, offer_frame, pair,
+    round_trip, spawn_keeper, wait_live,
 };
 
 /// How long the connection, the layers and the transfer may take, in virtual time.
@@ -5419,11 +5419,14 @@ fn answer_frame(body: &[u8]) -> Vec<u8> {
 
 /// A raw receiving side: a transport with no layer under it.
 ///
-/// Every accepted connection answers the binding exchange — the first stream a kept connection
-/// carries — and then runs `body` for that connection, which is where a case says what the peer
-/// answers. Nothing here decides anything or reads anything into an offer, which is what lets a
-/// case answer with a frame this build's receiver would never write.
-fn raw_side<F, Fut>(machine: &Machine, body: F) -> Result<tokio::task::JoinHandle<()>, String>
+/// `body` runs for every accepted connection, and it is where a case says what the peer does with
+/// the version exchange the dialler opens: most answer it with [`answer_exchange`], and one
+/// deliberately answers nothing. Nothing here decides anything or reads anything into an offer,
+/// which is what lets a case answer with a frame this build's receiver would never write.
+pub(super) fn raw_side<F, Fut>(
+    machine: &Machine,
+    body: F,
+) -> Result<tokio::task::JoinHandle<()>, String>
 where
     F: Fn(quinn::Connection) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
@@ -5440,15 +5443,6 @@ where
             tokio::spawn(body(connection));
         }
     }))
-}
-
-/// Answer the binding exchange, which owns the first stream a kept connection carries: the fact
-/// is a few labels and a moment, far inside this bound.
-async fn answer_exchange(connection: &quinn::Connection) {
-    if let Ok((mut send, mut recv)) = connection.accept_bi().await {
-        let _ = recv.read_to_end(1024).await;
-        let _ = send.finish();
-    }
 }
 
 /// Read an offer's opening bytes: what it says is the receiving layer's business, and this side
@@ -8541,24 +8535,16 @@ pub(crate) fn an_attempt_that_never_left_is_still_the_first_offer() -> Result<()
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let raw = raw_pair_with(&sim, &beacon, raw_running_receiver).await?;
         let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        // The pair's connection, once its binding exchange has finished: the exchange owns the
-        // first stream, and a stream this case opens before it would be taken for the exchange.
+        // The pair's connection: the version exchange runs before adoption, so a live connection
+        // is one this case may open its own streams on.
         let traffic = raw
             .managed
             .connections
             .traffic(&raw.receiver.fingerprint())
             .ok_or("the pair has no live connection")?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            raw.managed
-                .connections
-                .traffic(&raw.receiver.fingerprint())
-                .is_some_and(|each| each.exchange_done())
-        })
-        .await?;
         // Every stream the connection will give, held: the transfer's first attempt is then one
         // that waits for credit it will not get, and gives up without writing an offer. The count
-        // is the connection's own — one of its streams is the binding exchange's, which the pair
-        // has not let go of — rather than a number this case picked, so the probe is never the
+        // is the connection's own rather than a number this case picked, so the probe is never the
         // thing that blocks.
         let connection = traffic.connection().clone();
         let mut held = Vec::new();

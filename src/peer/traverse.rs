@@ -40,6 +40,7 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use crate::peer::PROTOCOL_VERSION;
 use crate::peer::address;
 use crate::peer::pair;
 
@@ -74,13 +75,10 @@ pub const PUNCH_REARM: Duration = Duration::from_secs(5);
 
 /// The bytes every coordination payload opens with.
 ///
-/// The name carries the version as well as the version byte that follows it, so a payload of
-/// another version is refused at its first byte rather than read as this one — and it starts with
-/// `m`, which no ceremony flight does.
-const MAGIC: &[u8] = b"mahbot-peers coordinate v1";
-
-/// The coordination format this build writes. Any other version is refused at its first byte.
-const VERSION: u8 = 1;
+/// The name carries no version: the byte that follows it is the peer protocol's, so a payload of
+/// another version is refused at that byte rather than read as this one. It starts with `m`, which
+/// no ceremony flight does.
+const MAGIC: &[u8] = b"mahbot-peers coordinate";
 
 /// The addresses one punch may dial, deduplicated and capped at `MAX_CANDIDATES`.
 #[derive(Clone)]
@@ -116,7 +114,7 @@ impl Candidates {
         }
         let mut bytes = Vec::with_capacity(MAGIC.len() + 2 + self.addresses.len() * 27);
         bytes.extend_from_slice(MAGIC);
-        bytes.push(VERSION);
+        bytes.push(PROTOCOL_VERSION);
         // The count always has a byte: [`Self::new`] caps the set at `MAX_CANDIDATES`.
         bytes.push(
             u8::try_from(self.addresses.len())
@@ -138,7 +136,7 @@ impl Candidates {
     pub(crate) fn decode(payload: &[u8]) -> Option<Self> {
         let rest = payload.strip_prefix(MAGIC)?;
         let (&version, rest) = rest.split_first()?;
-        if version != VERSION {
+        if version != PROTOCOL_VERSION {
             return None;
         }
         let (&count, mut rest) = rest.split_first()?;
@@ -164,7 +162,8 @@ pub(crate) enum Payload {
     /// A ceremony flight, and whether it can start a ceremony: only an opening is worth holding
     /// for a person who has not started yet.
     Ceremony {
-        /// Whether it is an opening.
+        /// Whether it is an opening. A flight of another build is offered as one: its version is
+        /// read by the ceremony, which answers the build fact, and whether it opens cannot be read.
         opens: bool,
     },
     /// A coordination payload: the candidate list above.
@@ -179,7 +178,9 @@ pub(crate) enum Payload {
 /// magic makes that structural: the two cannot be confused in either direction. A payload that
 /// is neither is [`Payload::Unknown`], and the caller drops it — an unrecognised payload must
 /// never be allowed to end a ceremony. A flight is parsed once, and the same parse answers
-/// whether it opens a ceremony.
+/// whether it opens a ceremony. A flight of another build is a flight: it is handed on so the
+/// ceremony answers [`crate::peer::PairError::Version`] instead of leaving a person to wait out a
+/// timeout.
 pub(crate) fn classify(payload: &[u8]) -> Payload {
     if let Some(candidates) = Candidates::decode(payload) {
         return Payload::Coordination(candidates);
@@ -377,15 +378,36 @@ where
     .await
 }
 
-/// One dial of a set, and what it answered.
+/// Run every future to its end and answer all their outputs, in the order given.
 ///
-/// A dial that failed keeps its fault rather than reporting it: the whole set is answered in
-/// input order once every one of them is over, so a caller reads the addresses in the order it
-/// asked for them.
-struct Pending<'a, T, E> {
-    address: SocketAddr,
-    dial: Option<Dial<'a, T, E>>,
-    failure: Option<E>,
+/// No future is dropped early and none can cancel another: the caller bounds each with the budget
+/// it carries, which is how a set of exchanges shares one deadline without one silent member
+/// hiding the others' answers.
+pub(crate) async fn join_all<F: Future + Unpin>(futures: Vec<F>) -> Vec<F::Output> {
+    let mut pending: Vec<Option<F>> = futures.into_iter().map(Some).collect();
+    let mut answers: Vec<Option<F::Output>> = pending.iter().map(|_| None).collect();
+    std::future::poll_fn(|context| {
+        for (index, each) in pending.iter_mut().enumerate() {
+            let Some(future) = each.as_mut() else {
+                continue;
+            };
+            if let Poll::Ready(output) = Pin::new(future).poll(context) {
+                answers[index] = Some(output);
+                *each = None;
+            }
+        }
+        if pending.iter().all(Option::is_none) {
+            Poll::Ready(
+                std::mem::take(&mut answers)
+                    .into_iter()
+                    .map(|answer| answer.expect("every future answered before this poll returned"))
+                    .collect(),
+            )
+        } else {
+            Poll::Pending
+        }
+    })
+    .await
 }
 
 /// Dial every address at once and answer everything that happened.
@@ -396,46 +418,21 @@ struct Pending<'a, T, E> {
 /// Every dial is polled to its own end, and every connection one of them completes is handed
 /// back rather than dropped: the peer accepts a handshake the moment it completes, so a dial
 /// this side abandoned could leave the pair holding a connection this side does not know about,
-/// and the two machines would keep different ones. A dial that fails keeps its fault; the
-/// failures are in input order and the successes in the order they completed, and the caller
-/// builds the set with at most `MAX_CANDIDATES` entries.
+/// and the two machines would keep different ones. A dial that fails keeps its fault, and both
+/// lists are in the order the dials were given in; the caller builds the set with at most
+/// `MAX_CANDIDATES` entries.
 pub(crate) async fn dial_all<T, E>(
     dials: Vec<(SocketAddr, Dial<'_, T, E>)>,
 ) -> (Vec<(SocketAddr, T)>, Vec<(SocketAddr, E)>) {
-    let mut pending: Vec<Pending<'_, T, E>> = dials
-        .into_iter()
-        .map(|(address, dial)| Pending {
-            address,
-            dial: Some(dial),
-            failure: None,
-        })
-        .collect();
-    let mut reached: Vec<(SocketAddr, T)> = Vec::new();
-    std::future::poll_fn(|context| {
-        for each in &mut pending {
-            let Some(dial) = each.dial.as_mut() else {
-                continue;
-            };
-            match dial.as_mut().poll(context) {
-                Poll::Pending => {}
-                Poll::Ready(Ok(connection)) => {
-                    each.dial = None;
-                    reached.push((each.address, connection));
-                }
-                Poll::Ready(Err(error)) => {
-                    each.dial = None;
-                    each.failure = Some(error);
-                }
-            }
+    let addresses: Vec<SocketAddr> = dials.iter().map(|(address, _)| *address).collect();
+    let outcomes = join_all(dials.into_iter().map(|(_, dial)| dial).collect()).await;
+    let mut reached = Vec::new();
+    let mut failures = Vec::new();
+    for (address, outcome) in addresses.into_iter().zip(outcomes) {
+        match outcome {
+            Ok(connection) => reached.push((address, connection)),
+            Err(error) => failures.push((address, error)),
         }
-        if pending.iter().all(|each| each.dial.is_none()) {
-            let failures = pending
-                .iter_mut()
-                .filter_map(|each| each.failure.take().map(|failure| (each.address, failure)))
-                .collect();
-            return Poll::Ready((std::mem::take(&mut reached), failures));
-        }
-        Poll::Pending
-    })
-    .await
+    }
+    (reached, failures)
 }

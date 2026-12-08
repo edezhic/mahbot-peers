@@ -44,7 +44,8 @@ pub const DEFAULT_KEEP_ALIVE: Duration = Duration::from_secs(10);
 /// back into a reason: [`Refusal::OwnIdentity`] for a peer that presented this
 /// machine's own key — a copy of the storage root — and [`Refusal::Untrusted`] for
 /// a key this machine does not remember. `None` is a failure that is about
-/// something else entirely: a timeout, a version mismatch, a closed endpoint.
+/// something else entirely: a timeout, a QUIC packet version this machine does not
+/// speak, a closed endpoint.
 ///
 /// It is diagnostic, in both directions. The decision was the verifier's and
 /// cannot be revisited here; and the text may have been written by the far side —

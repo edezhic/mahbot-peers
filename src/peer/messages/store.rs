@@ -15,12 +15,10 @@
 //! shape — `0x01` its identifier (16) and `0x02` the moment (8) — and only the outer tag says
 //! which it is.
 //!
-//! A field this build does not know is kept and written back, after the fields it knows:
-//! a rewrite may move it, which changes no meaning. That holds at every level — a queue's
-//! own fields and those of a queued message, a taken identifier or a receipt. A version above
-//! this build's is read as this version's prefix and its unknown fields are preserved; a
-//! version of zero is not a queue. Tags are appended, never inserted, and a tag's meaning never
-//! changes.
+//! The version this build writes is the only one it reads; any other is refused, naming the file
+//! and both versions, and the file is never rewritten. A field tag this build does not know is
+//! refused the same way: there is no additivity and no forward compatibility. Tags are appended,
+//! never inserted, and a tag's meaning never changes.
 //!
 //! # What it guarantees
 //!
@@ -31,8 +29,8 @@
 //!   costs neither a message nor a take — and refuses a file still over the cap before the
 //!   temporary file is written, so this build never publishes a file it cannot read back. The
 //!   worst case this build's own fields produce — every message at its body cap, every taken
-//!   identifier and every receipt — fits under the cap, so the shedding only bites when a newer
-//!   build's unknown fields have grown the file.
+//!   identifier and every receipt — fits under the cap, so this build's own file never needs a
+//!   byte shed.
 //! - **A queue is private.** The directory and every file are held to the key file's rule,
 //!   and a file reachable by another account is refused rather than read.
 //!
@@ -77,11 +75,11 @@ const EXTENSION: &str = "messages";
 /// The bytes every queue opens with.
 const MAGIC: &[u8] = b"mahbot-peer-messages";
 
-/// The queue format this build writes. A version of zero is not a queue; a higher version is read
-/// as this version's prefix.
+/// The queue format this build writes. Any other version is refused, naming the file and both
+/// versions, and the file is never rewritten.
 const VERSION: u8 = 1;
 
-/// A queue file's field tags. Unknown tags are preserved, not refused.
+/// A queue file's field tags. A tag this build does not know is refused, not preserved.
 mod tag {
     pub const NEXT_COUNT: u8 = 0x01;
     pub const LAST_COUNT: u8 = 0x02;
@@ -129,8 +127,6 @@ struct QueueFile {
     taken: Vec<Entry>,
     /// The messages this machine sent that the far side took, oldest first.
     receipts: Vec<Entry>,
-    /// Fields a newer build wrote, kept byte for byte and written back at the end.
-    unknown: Vec<(u8, Vec<u8>)>,
 }
 
 impl Default for QueueFile {
@@ -141,7 +137,6 @@ impl Default for QueueFile {
             queued: Vec::new(),
             taken: Vec::new(),
             receipts: Vec::new(),
-            unknown: Vec::new(),
         }
     }
 }
@@ -222,8 +217,6 @@ struct Queued {
     /// The moment it was queued: local, never sent, and what retention is measured from.
     at: Timestamp,
     body: Vec<u8>,
-    /// Fields a newer build wrote inside this message, kept and written back.
-    unknown: Vec<(u8, Vec<u8>)>,
 }
 
 impl Queued {
@@ -243,8 +236,6 @@ struct Entry {
     /// The moment it was taken, or the moment this machine recorded the far side's take: what its
     /// retention is measured from.
     at: Timestamp,
-    /// Fields a newer build wrote inside this record, kept and written back.
-    unknown: Vec<(u8, Vec<u8>)>,
 }
 
 /// The queues of one storage root.
@@ -309,7 +300,6 @@ impl MessageStore {
             composed_at: at,
             at,
             body: body.to_vec(),
-            unknown: Vec::new(),
         });
         self.write(peer, &mut file)?;
         Ok(Envelope {
@@ -391,11 +381,7 @@ impl MessageStore {
         if let Some(at) = receipt
             && !file.receipts.iter().any(|entry| entry.id == *id)
         {
-            file.receipts.push(Entry {
-                id: *id,
-                at,
-                unknown: Vec::new(),
-            });
+            file.receipts.push(Entry { id: *id, at });
             trim(&mut file.receipts, at, MAX_RECEIPTS);
         }
         self.write(peer, &mut file)
@@ -479,11 +465,7 @@ impl MessageStore {
             return Ok(());
         }
         file.last_count = file.last_count.max(count);
-        file.taken.push(Entry {
-            id,
-            at: now,
-            unknown: Vec::new(),
-        });
+        file.taken.push(Entry { id, at: now });
         trim(&mut file.taken, now, MAX_TAKEN);
         self.write(sender, &mut file)
     }
@@ -724,9 +706,6 @@ fn encode(file: &QueueFile) -> Result<Vec<u8>, MessageMalformed> {
             &queued.at.unix_seconds().to_be_bytes(),
         )?;
         put(&mut body, queued_tag::BODY, &queued.body)?;
-        for (tag, unknown) in &queued.unknown {
-            put(&mut body, *tag, unknown)?;
-        }
         put(&mut bytes, tag::QUEUED, &body)?;
     }
     for entry in &file.taken {
@@ -734,9 +713,6 @@ fn encode(file: &QueueFile) -> Result<Vec<u8>, MessageMalformed> {
     }
     for entry in &file.receipts {
         put(&mut bytes, tag::RECEIPT, &entry_bytes(entry)?)?;
-    }
-    for (tag, body) in &file.unknown {
-        put(&mut bytes, *tag, body)?;
     }
     Ok(bytes)
 }
@@ -750,21 +726,21 @@ fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, MessageMalformed> {
         entry_tag::AT,
         &entry.at.unix_seconds().to_be_bytes(),
     )?;
-    for (tag, unknown) in &entry.unknown {
-        put(&mut body, *tag, unknown)?;
-    }
     Ok(body)
 }
 
-/// Read a queue from its bytes. A version above [`VERSION`] is read as this version's
-/// prefix; its unknown fields are preserved.
+/// Read a queue from its bytes. The version must be exactly [`VERSION`]; any other is refused,
+/// as is a field tag this build does not know.
 fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
     let rest = bytes
         .strip_prefix(MAGIC)
         .ok_or(framing(FramingFault::Magic))?;
     let (&version, rest) = rest.split_first().ok_or(framing(FramingFault::Truncated))?;
-    if version == 0 {
-        return Err(framing(FramingFault::Version { found: version }));
+    if version != VERSION {
+        return Err(framing(FramingFault::Version {
+            found: version,
+            spoken: VERSION,
+        }));
     }
     let mut file = QueueFile::default();
     let mut next = None;
@@ -776,7 +752,7 @@ fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
             tag::QUEUED => file.queued.push(read_queued(body)?),
             tag::TAKEN => file.taken.push(read_entry(body)?),
             tag::RECEIPT => file.receipts.push(read_entry(body)?),
-            other => file.unknown.push((other, body.to_vec())),
+            _ => return Err(unknown_field(tag)),
         }
     }
     let next = next.ok_or_else(|| {
@@ -802,7 +778,6 @@ fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
     let mut composed_at = None;
     let mut queued_at = None;
     let mut message = None;
-    let mut unknown = Vec::new();
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.map_err(field_fault)?;
         match tag {
@@ -831,7 +806,7 @@ fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
                 }
                 message = Some(body.to_vec());
             }
-            other => unknown.push((other, body.to_vec())),
+            _ => return Err(unknown_field(tag)),
         }
     }
     let missing = |tag| {
@@ -846,7 +821,6 @@ fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
         composed_at: composed_at.ok_or_else(|| missing(queued_tag::COMPOSED_AT))?,
         at: queued_at.ok_or_else(|| missing(queued_tag::QUEUED_AT))?,
         body: message.ok_or_else(|| missing(queued_tag::BODY))?,
-        unknown,
     })
 }
 
@@ -854,7 +828,6 @@ fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
 fn read_entry(body: &[u8]) -> Result<Entry, MessageMalformed> {
     let mut id = None;
     let mut at = None;
-    let mut unknown = Vec::new();
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.map_err(field_fault)?;
         match tag {
@@ -868,7 +841,7 @@ fn read_entry(body: &[u8]) -> Result<Entry, MessageMalformed> {
                     tlv::u64_of(tag, body).map_err(field_fault)?,
                 ));
             }
-            other => unknown.push((other, body.to_vec())),
+            _ => return Err(unknown_field(tag)),
         }
     }
     let missing = |tag| {
@@ -880,7 +853,6 @@ fn read_entry(body: &[u8]) -> Result<Entry, MessageMalformed> {
     Ok(Entry {
         id: id.ok_or_else(|| missing(entry_tag::ID))?,
         at: at.ok_or_else(|| missing(entry_tag::AT))?,
-        unknown,
     })
 }
 
@@ -914,6 +886,14 @@ fn field_fault(error: tlv::FieldError) -> MessageMalformed {
     framing(FramingFault::Field {
         tag: error.tag,
         detail: error.detail.to_owned(),
+    })
+}
+
+/// A field tag this build does not read.
+fn unknown_field(tag: u8) -> MessageMalformed {
+    framing(FramingFault::Field {
+        tag,
+        detail: "is not a field this build reads".to_owned(),
     })
 }
 

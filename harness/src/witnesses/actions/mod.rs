@@ -47,9 +47,9 @@
 //! `a_flood_of_actions_is_throttled_and_messages_are_unaffected`, and the panic guard fails
 //! `a_panicking_executor_ends_the_service` and `an_eagerly_panicking_executor_ends_the_service`.
 //!
-//! The cases about the body carried verbatim, the identifier's hex round-trip, the additive file,
-//! the privacy mode and the beacon's silence are the only ones here whose guard is a copy, a mode
-//! or a constant.
+//! The cases about the body carried verbatim, the identifier's hex round-trip, the file of
+//! another version, the privacy mode and the beacon's silence are the only ones here whose guard
+//! is a copy, a mode or a constant.
 //!
 //! The release-before-answer order has no case: the window between the release and the answer is
 //! one the rig has no hook into, so the order is held structurally instead — the two answers that
@@ -91,8 +91,9 @@ pub(super) const LONG: Duration = Duration::from_secs(300);
 /// The bytes an action frame opens with, as `src/peer/actions/wire.rs` spells them.
 pub(super) const ACTION_MAGIC: &[u8] = b"mahbot-peer-action";
 
-/// The frame version this build writes.
-pub(super) const ACTION_VERSION: u8 = 1;
+/// The form byte an action frame carries after its magic, as `src/peer/actions/wire.rs` spells
+/// it: a frame's form, not a version.
+pub(super) const ACTION_FORM: u8 = 1;
 
 /// Whether an answer is a run whose result is exactly `expected`.
 pub(super) fn ran_with(outcome: &ActionAnswer, expected: &[u8]) -> bool {

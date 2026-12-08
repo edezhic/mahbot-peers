@@ -46,7 +46,7 @@ use super::connection::Managed;
 use super::rights::{
     AUDIT_HEADER, LEAST_PART, SMALL_LOG_BYTES, empty_log, fill_log, person, small_log,
 };
-use super::support::{binding, field, io_error, wait_live};
+use super::support::{answer_exchange, binding, field, io_error, wait_live};
 
 /// How long a case waits for the fact it expects, in virtual time: a view's own pace is seconds,
 /// and a bound a case has to cross is crossed with [`Duo::advance`] rather than by waiting here.
@@ -2641,14 +2641,6 @@ impl Bare {
     }
 }
 
-/// Answer the binding exchange, which owns the first stream a kept connection carries.
-async fn answer_exchange(connection: &Connection) {
-    if let Ok((mut send, mut recv)) = connection.accept_bi().await {
-        let _ = recv.read_to_end(1024).await;
-        let _ = send.finish();
-    }
-}
-
 /// Read a request's opening bytes: what it asks is the viewer's business and this side has none.
 async fn read_request(recv: &mut RecvStream) {
     let mut request = [0u8; 256];
@@ -3511,7 +3503,7 @@ fn request_header(length: usize) -> Vec<u8> {
 
 /// One field of an answer frame's body, by tag.
 fn answer_field(answer: &[u8], tag: u8) -> Option<&[u8]> {
-    // The answer's magic, then its version byte and its stated body length.
+    // The answer's magic, then its form byte and its stated body length.
     let mut rest = answer.get(b"mahbot-peer-screen-answer".len() + 1 + 4..)?;
     while let Some((&found, tail)) = rest.split_first() {
         let (length, tail) = tail.split_at_checked(2)?;

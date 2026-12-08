@@ -22,9 +22,9 @@ one public path — there are no root re-exports — so `Transport`, `TransportE
 
 The library reads no ambient state, with two exceptions: the shipped file sink resolves the
 directory it was given once, when it is opened, and the storage root is resolved once when the
-machine judges it. It writes no process-wide value. `Machine::open` takes a `MachineConfig`, built in one way:
-`MachineConfig::new(root, socket, runtime, moment, floor)` — the five supplies a machine cannot
-run without: the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
+machine judges it. It writes no process-wide value. `Machine::open` takes a `MachineConfig`, built in
+one way: `MachineConfig::new(root, socket, runtime, moment, floor)` — the five supplies a machine
+cannot run without: the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
 over, the `Moment` every layer records from and the host's `Floor` — then a named method for each
 capability the product may add: `.beacon(BeaconConfig::new(address, pinned))`, `.deliveries`,
 `.executor`, `.tools(Catalogue)`, `.source`, `.sink`, `.capture`, `.frames`, `.watcher`,
@@ -78,19 +78,71 @@ vocabulary for a pair that is not working, and `Refusal::person_can_help` says w
 act can change it: a pairing, a trust, a right, a record this machine will not use and a layer
 decision are a person's to repair; the network, the beacon, a moment, another machine's bytes, a
 configuration the host passed, this machine's own supplies and the host's floor are not. Every
-public failure type answers that same question with the same
-sentence, and the answer a layer gives is the answer the `Refusal` it converts to gives — a fault of
-the moment is the machine's to retry, not a person's to mend. A step-only answer — a view or a
-transfer refused on the wire, a listing, an action — answers it from its step: the coarsest answer
-that holds for every refusal the step carries, so a host is never told a person cannot help when a
-person can. Every public enum is
-`#[non_exhaustive]`, so a host's match always needs a wildcard and the compiler never silently
-misses a future variant. A status is not a refusal: a view already running and a transfer already
-under the same name are answers, not failures. `Refusal::Floor` prints "the floor refused: …" and
-`RefusedReason::Rights` prints "the receiver refused the message". A key file's or a storage
-root's refusal names the path, the fact and, where the rule appends one, a runnable command:
+public failure type answers that same question, and the answer a layer gives is the answer the
+`Refusal` it converts to gives — a fault of the moment is the machine's to retry, not a person's to
+mend. The one type that does not is `FramingFault`, the vocabulary a message or action frame and
+the files those layers keep are worded in: who mends one is its carrier's question, so a frame's
+refusal answers false, because only the peer's build changes bytes that arrived, and a file's
+answers true, because a person clears or repairs a file on the machine they run. A step-only answer
+— a view or a transfer refused on the wire, a listing, an action — answers it from its step: the
+coarsest answer that holds for every refusal the step carries, so a host is never told a person
+cannot help when a person can.
+Every public enum is `#[non_exhaustive]`, so a host's match always needs a wildcard and the compiler
+never silently misses a future variant. A status is not a refusal: a view already running and a
+transfer already under the same name are answers, not failures. `Refusal::Floor` prints "the floor
+refused: …" and `RefusedReason::Rights` prints "the receiver refused the message". A key file's or a
+storage root's refusal names the path, the fact and, where the rule appends one, a runnable command:
 `identity::Insecurity` is the fact (with `fact()`, `remedy(path)` and `person_can_help()`),
 `identity::Remedy` the command where one exists, and `identity::RootRefusal` the three together.
+
+## One version
+
+There is one version per protocol, and one rule for all of them: the version this build speaks is
+read and anything else is refused, naming both, with no negotiation, no downgrade and no
+compatibility path. The two sides of a pair run the same build of this crate.
+
+The peer protocol has a single version. It travels in the exchange every connection opens with —
+read before the connection is kept, so a peer of another version completes the handshake and is then
+answered with `Refusal::Version { spoken, theirs }` instead of being adopted and misread, or reported
+as a network that will not carry traffic. An address that answers with the peer's key and another
+build is not a route to the peer: it is forgotten, exactly as an address that answers with another
+key is, and a dial that reached the peer at another address is not refused. The version is
+deliberately not in the TLS application-protocol name, where a mismatch fails before a byte is
+exchanged and can name only one side, and not in a frame's leading byte: those are a frame's form,
+and an answer's opening differs from its request's on purpose. A field tag a frame does not write is
+refused with the frame, so nothing is tolerated inside a form either. The same number travels in the
+two payloads a pair has the beacon relay — the ceremony's and the punch's — because those never
+touch a connection; a ceremony flight under another version is `PairError::Version`, and a punch
+payload of another version is dropped as an unrecognised payload, which is all a side channel can
+be. The fact the exchange carries is versioned by that same number, so the exchange holds one
+version and not a frame's and a payload's, and a claim kept in a record says which build's protocol
+produced it.
+
+The beacon protocol carries its own version in every frame. A beacon of another version is
+`Registration::VersionMismatch { after, beacon, spoken }` — a fact about a service a person updates,
+not `Registration::Unreachable`, which is a network that may come back — and a dial that meets it
+answers `Refusal::BeaconVersion`. Retrying continues on the ordinary pacing, because the beacon can
+be upgraded under it.
+
+The durable formats — the key file, the peer record, the audit log, the message queue and the action
+memory — each carry their own version, and the rule is the same one: the version this build writes
+is read, anything else is refused naming the path and both versions, and the file is never
+rewritten. A file of another build is a person's to mend — running the build that wrote it — exactly
+as a version disagreement on the wire is. A field a format does not write is refused like a version
+it does not write, so nothing is tolerated inside a version either. Raising a version is the owner's
+decision, made together with a migration, and never something a build does quietly; until then every
+format stays where it is.
+
+A version disagreement on the wire is a person's to mend — run the same version on both machines,
+or update the beacon — so `Refusal::Version`, `Refusal::BeaconVersion` and `PairError::Version`
+answer `person_can_help` true, and their sentence names that act. The machine that holds the pair
+writes a peer-protocol version disagreement to the audit log before it closes the connection that
+answered with another build: one row for a dial, however many of its addresses answered with another
+build and whether or not it reached the peer elsewhere, and one row for each connection that arrives
+from another build, because an arrival is not a dial. A ceremony flight of another version is refused
+before any pair exists, so it writes no row: the audit is the pair's. Three other disagreements
+cannot be written there: the key file is refused before a log exists, the log cannot record its own
+refusal, and the start-up prune of records precedes it. The beacon keeps no log by design.
 
 ## The storage root
 
@@ -233,8 +285,9 @@ Time is the machine's: it is given one clock, the `Moment` in `MachineConfig::ne
 everything from it. No public call takes a moment — `machine.send(peer, body)`,
 `machine.rights().grant(pair, capability, by, term)` and every other act read the machine's clock
 — and no public shape carries an instant from the runtime: `Recovery::Waiting { after, .. }` and
-`Recovery::Exhausted { after, .. }` carry a `Duration` to wait, and so does
-`Registration::Unreachable { after, .. }`. `Binding::new(account, instance, assistant)` takes no
+`Recovery::Exhausted { after, .. }` carry a `Duration` to wait, and so do
+`Registration::Unreachable { after, .. }` and `Registration::VersionMismatch { after, .. }`.
+`Binding::new(account, instance, assistant)` takes no
 moment either: the machine stamps the decision when it records the binding.
 
 A person's acts are on `machine.rights()`: `grant`, `withdraw`, `withdraw_trust`, `restore_trust`,
@@ -279,7 +332,8 @@ ended is dialled again only when the product runs it again; restarting is the pr
 
 `machine.state()` gives an optional `Registration` (`Idle` — not registered, whether because the
 runner is not running or because no dial has answered yet — `Registered`, `Renewing`,
-`Unreachable { after, dials, last }`), `Vec<PairedPeer>` and two faults of its own, `trouble`
+`Unreachable { after, dials, last }`, or `VersionMismatch { after, beacon, spoken }` when the
+beacon answered that it is another build), `Vec<PairedPeer>` and two faults of its own, `trouble`
 and `unread`. Each `PairedPeer` carries the peer, the assistant it is bound to when this machine
 has bound one, and its own `trouble` — why this machine could not read that peer's record — so one
 unreadable record is shown beside the peer it belongs to instead of hiding the rest. The machine's
@@ -323,14 +377,14 @@ does not compile.
 ## The peer record and the pair
 
 A peer record has two levels, the machine's and the connection's, in one file
-per peer under `peers/`. Its format is additive and versioned, and the record's own module states
+per peer under `peers/`. Its format is versioned and exact, and the record's own module states
 it and the rules every write keeps.
 
 The record keeps the addresses a handshake proved, each with the moment it last did, and the ones
-that answered with another machine's key, which are not offered to a dial while held as disproved,
-though a fresh statement from the beacon, the caller or the peer is new knowledge and is tried
-once more. The record's module states the tags, the rules that keep them disjoint, which fact is
-newer and what reads them.
+that answered with another machine's key or with the peer's key and another build, which are not
+offered to a dial while held as disproved, though a fresh statement from the beacon, the caller or
+the peer is new knowledge and is tried once more. The record's module states the tags, the rules that
+keep them disjoint, which fact is newer and what reads them.
 
 Every write takes `peers/lock` (`peer::paths::record_lock`), so a second process on one root
 cannot lose a record. A person's act and the ceremony try it for a bounded time; every other write
@@ -492,7 +546,10 @@ product started was cancelled, or a stop's cause a person has since removed; `Co
 `Dialling { dial }`; `Waiting { after, dial, last }`;
 `Exhausted { after, dials, last }` once an episode is used up and the pair is dialled once a
 re-check; or `Stopped { cause }`, a stop that still holds and that nothing dials past by itself.
-Both waits are a `Duration` to the next dial, never an instant.
+Both waits are a `Duration` to the next dial, never an instant, and the state's `last` is what the
+last dial met — empty once the peer's own connection has disproved it. `PeerState.last` is wider:
+it is the last refusal the pair met, a connection that arrived included while the pair held no
+connection of its own, which is why a version refusal from an arrival is there and not in the state.
 
 The dial order is: the caller's hint, then every address the record proved recently, then the
 beacon — and, at the beacon, the punch that lets two machines behind network address translation
@@ -504,15 +561,24 @@ them, and a coordination payload from the peer brings the next dial forward.
 `Refusal::Momentary` is the one answer the runner retries inside itself. A beacon that already
 carries the pair answers it too, but that answer is a status: the recovery policy paces it and
 counts nothing against the pair, as it does for a fault on this machine. Every other dial outcome —
-`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `TunnelLost`, `Tunnel` — is retried by the
-recovery policy and does not end the runner either; the product shows it as the last refusal. The
-runner ends on a decision: a pair a person stopped, a record that has gone or cannot be read, a peer
-with nowhere to dial at all (`Nowhere`: no beacon configured and no address remembered), or a frame
-the reading service must refuse. A pair with a usable beacon is never out of ways to reach the peer
-by itself: its addresses may all be disproved and the beacon may know nothing today, and the tunnel
-is still there to ask for tomorrow. The product shows that reason and, where `person_can_help` is
-true, waits for the person. A refusal's text may have been written by the far side, so nothing
-decides trust or a retry from it.
+`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `BeaconVersion`, `TunnelLost`, `Tunnel` — is
+retried by the recovery policy and does not end the runner either; the product shows it as the last
+refusal.
+
+A version disagreement (`Version`) ends the episode rather than being paced a dial at a time: the
+repair is a person's — running the same version on both sides — so the pair waits the re-check, and
+the state names both versions and the act that mends it. Nothing is stopped by it: the updated
+peer's own connection is adopted like any other and the state clears with it, so a product never
+restarts a runner because a peer was upgraded. A pair left with no address at all by that rule is
+not `Nowhere` either — the peer is still there, and its own connection re-opens the pair.
+
+The runner ends on a decision: a pair a person stopped, a record that has gone or cannot be read, a peer
+with nowhere to dial at all (`Nowhere`: no beacon configured, no address remembered, and no version
+refusal on file — see above), or a frame the reading service must refuse. A pair with a usable beacon
+is never out of ways to reach the peer by itself: its addresses may all be disproved and the beacon
+may know nothing today, and the tunnel is still there to ask for tomorrow. The product shows that
+reason and, where `person_can_help` is true, waits for the person. A refusal's text may have been
+written by the far side, so nothing decides trust or a retry from it.
 
 ## Presence at the beacon
 
@@ -521,8 +587,10 @@ starts, stays registered while the run lasts, takes the beacon up again after an
 one reader of what the beacon pushes. When the run ends the registration is stopped, and the state
 reads `Idle` — not registered — so a machine nothing is accepting for is not shown as findable.
 The product does not build or hold one. `MachineState.registration` is what a person is
-shown: `Idle`, `Registered`, `Renewing`, or `Unreachable { after, dials, last }`, where `after` is
-a `Duration` to the next try.
+shown: `Idle`, `Registered`, `Renewing`, `Unreachable { after, dials, last }`, or
+`VersionMismatch { after, beacon, spoken }` — a beacon that answered that it speaks another
+version of its protocol, which a person fixes by updating the beacon rather than the network —
+where `after` is a `Duration` to the next try.
 `machine.network_changed()` tells the machine runner the network changed; the runner re-registers
 and reports `Renewing` until the beacon answers.
 
@@ -560,9 +628,9 @@ the beacon does.
 The tunnel is the fallback, and a live direct connection always wins. A tunnel that completes while
 a direct connection is live is dropped, and a direct connection that arrives while a tunnel carries
 the pair replaces it: the tunnel's connection is closed rather than converted, and the pair continues
-direct. Nothing tries to migrate a live tunnel into a direct one — a connection cannot be moved — and
-the next attempt after one ends starts with the direct path again. The tunnel teaches the record no
-address: the endpoints it reports are placeholders, never dialled and never remembered.
+direct. Nothing tries to migrate a live tunnel into a direct one — a connection cannot be moved —
+and the next attempt after one ends starts with the direct path again. The tunnel teaches the record
+no address: the endpoints it reports are placeholders, never dialled and never remembered.
 
 When the beacon goes away the pair's connection ends and the state names it:
 `Refusal::TunnelLost { cause }` for a connection the beacon was carrying — the beacon went away,
@@ -618,9 +686,9 @@ with it. Nothing about the tunnel is remembered on disk either side.
 The internal dial outcome `NoDirectPath` — shown as `Refusal::NoPath` — means exactly what its
 name says: there was neither a direct path nor a usable beacon. A beacon that refused answers
 `Refusal::Tunnel { reason }`, one that could not be asked answers
-`Refusal::BeaconUnreachable`, and one that already carries the pair answers
-`Refusal::Momentary`. There is no separate opt-out switch: the beacon is either configured
-with `.beacon(...)` or it is not.
+`Refusal::BeaconUnreachable`, one that speaks another version of its own protocol answers
+`Refusal::BeaconVersion`, and one that already carries the pair answers `Refusal::Momentary`. There
+is no separate opt-out switch: the beacon is either configured with `.beacon(...)` or it is not.
 
 ## Messages
 
@@ -794,8 +862,9 @@ window, the carried and waiting caps, the hold a carried place is charged for, a
 rate and quota — are `beacon/src/core.rs`'s and `beacon/src/server.rs`'s to state. It never holds
 the bytes it forwards: it copies one direction each way, paced, and frees a pair's slot when either
 machine's connection to it ends, when a direction passes its quota, or when the tunnel carries
-nothing for the hold. The beacon speaks protocol version 1: an introduction push carries the
-sender's 1334-byte public key beside a 2420-byte signature.
+nothing for the hold. The beacon's protocol version is its own and travels in every frame: a client
+that speaks another one is answered with that fact, and never reads a body it does not know. An
+introduction push carries the sender's 1334-byte public key beside a 2420-byte signature.
 
 ## Building and testing
 
@@ -910,16 +979,16 @@ Every capability is a recorded case or a declared unproducible with its reason a
 every row of the internal dial outcome table is a recorded case or a declared gap. The inventory
 pairs every capability with its case and every case with its capability; how many there are is what
 `harness/tests/summary.rs` counts, and the ceilings it pins are where growth is a decision about the
-run's cost. `harness/` is that rig, and is never published. `harness/src/witnesses/seam.rs` is product-only: the file itself
-never names `mahbot_peers::internals`, and the inventory refuses that file if its text names the
-mechanism as code — `seam_rig.rs` is where states a consumer cannot arrange are driven. The rig's
-shared fixtures — its machine handle, beacon and record helpers — are built on that mechanism, so
-every case reaches closed items through them, the seam file included; the rule is one fact about
-that one file rather than a mark per case, because a mark would be `Rig` for almost every case and
-prove nothing. What proves the closure instead is the consumer-view gate: `cargo check`, `cargo
-clippy` and `cargo doc` for `mahbot-peers` alone, with `internals` off, which is the build the
-published crate has. The check also refuses a procedure that names a non-public item, so an
-operator's steps stay things a consumer can call.
+run's cost. `harness/` is that rig, and is never published. `harness/src/witnesses/seam.rs` is
+product-only: the file itself never names `mahbot_peers::internals`, and the inventory refuses that
+file if its text names the mechanism as code — `seam_rig.rs` is where states a consumer cannot
+arrange are driven. The rig's shared fixtures — its machine handle, beacon and record helpers — are
+built on that mechanism, so every case reaches closed items through them, the seam file included;
+the rule is one fact about that one file rather than a mark per case, because a mark would be `Rig`
+for almost every case and prove nothing. What proves the closure instead is the consumer-view gate:
+`cargo check`, `cargo clippy` and `cargo doc` for `mahbot-peers` alone, with `internals` off, which
+is the build the published crate has. The check also refuses a procedure that names a non-public
+item, so an operator's steps stay things a consumer can call.
 
 Nothing here was measured on a real network: the suite opens no socket and starts no process, so
 the topology, the translation model and the dial order are simulated and what a real router does

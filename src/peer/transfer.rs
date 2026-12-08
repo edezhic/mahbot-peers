@@ -1967,20 +1967,6 @@ impl Transfers {
                 }
                 continue;
             };
-            // A connection whose binding exchange has not finished is not one this machine can
-            // offer a file on yet: the receiving side's one reader is what answers the exchange,
-            // and a transfer parked here is waiting for it. The wait bound ends it rather than
-            // leaving the handle reading `waiting` for ever — the same shape as a pair that is
-            // not there at all, because from here the two are the same thing.
-            if !traffic.exchange_done() {
-                if let Some(state) = self
-                    .wait_out(shared, &mut bounds, TRANSFER_POLL, TransferFailure::NoPair)
-                    .await
-                {
-                    return state;
-                }
-                continue;
-            }
             // The stall bound: time on a live connection without the receiving machine's offset
             // growing. A connection coming back does not clear it — that would let a peer that
             // cycles one hold a transfer, and one of this machine's places for the peer, without
@@ -3358,7 +3344,7 @@ async fn answer(runtime: &dyn Runtime, send: SendStream, answer: &TransferAnswer
 /// header states.
 ///
 /// `magic` is the frame's own opening — an answer's is longer than an offer's, so the reader
-/// cannot assume the shorter one — `header` is its magic, version and length, and `cap` the
+/// cannot assume the shorter one — `header` is its magic, form and length, and `cap` the
 /// largest body it may carry. What comes back says where the frame got to: [`Frame::Whole`] is
 /// one this build may read, [`Frame::Broken`] is a body past `cap` or bytes that do not open
 /// with `magic` at all, and [`Frame::Quiet`] and [`Frame::Gone`] are a frame still arriving and a

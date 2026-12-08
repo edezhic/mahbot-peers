@@ -1,8 +1,15 @@
 //! The binding as a wire fact and the manager's handling of it: the claim keeps the
-//! other machine's newer decision, a fact of a newer version is read as this
-//! version's prefix, a malformed fact changes nothing, a connection that only
-//! exchanged its binding carried nothing, a withdrawn machine is not reached, and a
-//! rebind takes effect at the next connection.
+//! other machine's newer decision, a fact of another version is refused, a peer of
+//! another peer-protocol version is refused before its connection is adopted — once per
+//! dial however many addresses answered — one that answers no version, or an exchange
+//! that cannot be read, is not adopted either, an address that answers with another build
+//! is forgotten while the peer's own build in the same set is adopted, a copy that dials in
+//! is refused without disturbing a live pair, a pair left with no address by that rule keeps
+//! the version fact instead of stopping, the episode such a refusal spends is cleared by the
+//! peer's own connection once it is updated — in the reason it keeps and in the state it
+//! reads, with no keeper ending and no runner restarted — a malformed fact changes nothing, a
+//! connection that only exchanged its binding carried nothing, a withdrawn machine is not
+//! reached, and a rebind takes effect at the next connection.
 //!
 //! Every case runs over the simulated link and the injected clock. Nothing here opens
 //! a socket or starts a process.
@@ -16,25 +23,30 @@
 //! the pin runs, and the key the far side presents is refused as untrusted.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::peer::MAX_LABEL_BYTES;
 use mahbot_peers::internals::peer::{
-    Account, Binding, Capability, ConnectFailure, Connections, Fact, FactError, Instance, Label,
-    LabelError, NoFloor, NotTrustedCause, Pair, Question, RECOVERY_DIALS, RecordError, Recovery,
-    Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
+    Account, Act, Binding, Capability, ConnectFailure, Connections, Entry, Fact, FactError,
+    Instance, Label, LabelError, MAX_EXCHANGE_BYTES, NoFloor, NotTrustedCause, Pair, Question,
+    RECOVERY_DIALS, RECOVERY_RECHECK, RecordError, Recovery, Refusal, Speaker, StopCause,
+    Timestamp, fact_decided_at,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
+use crate::machine::Machine;
 use crate::sim::{Sim, within};
 
 use super::connection::Managed;
+use super::messages::raw_peer;
 use super::peer::NOW;
 use super::rights::{label, paired_machines, person, refused, wait_claim};
-use super::support::{io_error, spawn_keeper};
+use super::support::{answer_exchange, answer_version, io_error, spawn_keeper};
+use super::transfers::raw_side;
 
 /// The bytes a fact opens with: the offset of its version byte is this length.
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
@@ -234,9 +246,15 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
     })
 }
 
-/// A fact of a version this build does not write is read as this version's prefix, and
-/// a fact this build cannot read at all is refused field by field.
-pub(crate) fn a_fact_of_a_newer_version_is_read_as_this_versions_prefix() -> Result<(), String> {
+/// A fact of another version is refused, naming both versions, and so is a fact carrying a field
+/// this build does not write; a version of zero, bytes that are not a fact and a fact naming no
+/// assistant stay refused by their own errors. A fact of another build is a person's to mend —
+/// running the build that wrote it — and a field this build does not read is not.
+///
+/// There is no additivity and no forward compatibility in a fact either: the disk format it is
+/// stored in demands an exact match, and a later build's fact is refused rather than read as this
+/// build's prefix.
+pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let admin = label("admin")?;
         let fact = binding_at(&admin)?.fact().clone();
@@ -245,14 +263,39 @@ pub(crate) fn a_fact_of_a_newer_version_is_read_as_this_versions_prefix() -> Res
         let decoded = Fact::decode(&bytes).map_err(|error| error.to_string())?;
         same_fields(&decoded, &fact)?;
 
-        // A version above this build's, with a field this build does not know: the
-        // known fields are read and the unknown one is ignored.
+        // A version above this build's.
         let mut newer = bytes.clone();
         newer[FACT_MAGIC.len()] = 2;
-        newer.extend_from_slice(&[0x7f, 0x00, 0x00]);
-        let read = Fact::decode(&newer)
-            .map_err(|error| format!("a fact of a newer version was refused: {error}"))?;
-        same_fields(&read, &fact)?;
+        let refused = Fact::decode(&newer)
+            .err()
+            .ok_or("a fact of another version was read as this build's")?;
+        if !matches!(refused, FactError::Version { found: 2 }) {
+            return Err(format!(
+                "a fact of another version read as {refused:?}, not a refusal of version 2"
+            ));
+        }
+        if !refused.person_can_help() {
+            return Err("a fact of another version is not a person's to mend".to_owned());
+        }
+
+        // A field this build does not write, under this build's version.
+        let mut stranger = bytes.clone();
+        stranger.extend_from_slice(&[0x7f, 0x00, 0x00]);
+        let refused = Fact::decode(&stranger)
+            .err()
+            .ok_or("a fact carrying a field this build does not write was read")?;
+        if !matches!(refused, FactError::Field { tag: 0x7f, .. }) {
+            return Err(format!(
+                "a fact carrying a field this build does not write read as {refused:?}, not a \
+                 field refusal"
+            ));
+        }
+        if refused.person_can_help() {
+            return Err(
+                "a fact carrying a field this build does not write answered as a person's to mend"
+                    .to_owned(),
+            );
+        }
 
         // A version byte of zero is not a fact.
         let mut zero = bytes.clone();
@@ -469,9 +512,9 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
                 "the episode was used up after {dials} dials, not {RECOVERY_DIALS}"
             ));
         }
-        if !matches!(last, ConnectFailure::Ended { .. }) {
+        if !matches!(last, Some(ConnectFailure::Ended { .. })) {
             return Err(format!(
-                "the used-up episode names `{last}`, not the connection that carried nothing"
+                "the used-up episode names `{last:?}`, not the connection that carried nothing"
             ));
         }
         keeper.abort();
@@ -483,6 +526,904 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
                 claim.fact().assistant(),
                 admin
             ));
+        }
+        Ok(())
+    })
+}
+
+/// A peer speaking another version of the peer protocol is refused as that fact, in both
+/// directions.
+///
+/// The version is settled once per connection, by the binding exchange, before the connection is
+/// adopted: the dial answers `ConnectFailure::Version` and spends the pair's episode at once, so
+/// the state names the two versions; the accept closes the connection and spends nothing, because
+/// an arrival is not a dial; neither adopts it, and each appends one `Act::VersionRefused` naming
+/// both to the audit log. The refusal a product reads is `Refusal::Version` — a person runs the
+/// same version on both machines — and never `NoPath`.
+pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        let (main, laptop) = paired_machines(&sim)?;
+        let peer = laptop.fingerprint();
+        // The dial: the peer's remembered address answers with the peer's identity and a number
+        // this build does not speak, which is the one thing a case may not ask the library for.
+        let raw = raw_side(&laptop, move |connection| async move {
+            answer_version(&connection, theirs).await;
+            let _ = connection.closed().await;
+        })?;
+        let managed = Managed::start(&sim, &beacon, &main, &main.records())?;
+        // The keeper's own entry point, because a version refusal is a fact about the pair's
+        // episode: a service-path dial on a pair no keeper has run for has no episode to spend.
+        let (state, failure) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        let Some(failure) = failure else {
+            return Err("a peer of another version answered a connection".to_owned());
+        };
+        match &failure {
+            ConnectFailure::Version {
+                spoken: ours,
+                theirs: answered,
+                ..
+            } if *ours == spoken && *answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "a peer of another version was answered `{other}`, not as its version"
+                ));
+            }
+        }
+        if managed.connections.live(&peer).is_some() {
+            return Err("a connection to a peer of another version was adopted".to_owned());
+        }
+        if !matches!(
+            mahbot_peers::internals::peer::last_failure(&managed.connections, &peer),
+            Some(ConnectFailure::Version { .. })
+        ) {
+            return Err("the manager's last failure does not name the version".to_owned());
+        }
+        // The episode is spent at once rather than a dial at a time: the repair is a person's, so
+        // the pair waits the slow re-check and the state names the two versions.
+        match state {
+            Recovery::Exhausted {
+                last:
+                    Some(ConnectFailure::Version {
+                        spoken: ours,
+                        theirs: answered,
+                        ..
+                    }),
+                dials,
+                ..
+            } if ours == spoken && answered == theirs && dials == RECOVERY_DIALS => {}
+            other => {
+                return Err(format!(
+                    "a peer of another version left the pair reading `{other}`, not an episode \
+                     spent naming the two versions"
+                ));
+            }
+        }
+        // The refusal a product reads names the build, and a person is who fixes it.
+        let refusal = mahbot_peers::internals::peer::refusal::from_connect(failure.clone());
+        match &refusal {
+            Refusal::Version {
+                spoken: ours,
+                theirs: answered,
+            } if *ours == spoken && *answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "the version disagreement reads as `{other}`, not as `Refusal::Version`"
+                ));
+            }
+        }
+        if !refusal.person_can_help() {
+            return Err("a version disagreement is not a person's to fix".to_owned());
+        }
+        let before = refused_versions(&main)?;
+        if before.len() != 1 {
+            return Err(format!(
+                "the dial left {} version refusals in the log, not one",
+                before.len()
+            ));
+        }
+        match &before[0].act {
+            Act::VersionRefused {
+                peer: named,
+                spoken: ours,
+                theirs: answered,
+            } if *named == peer && *ours == spoken && *answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "the dial's audit entry is `{other:?}`, not the version it refused"
+                ));
+            }
+        }
+        raw.abort();
+        // The accept: a raw client presenting the peer's identity dials this machine and speaks
+        // another number on the first stream.
+        let (_endpoint, connection) = raw_peer(
+            &sim,
+            &laptop,
+            main.fingerprint(),
+            main.addr(),
+            None,
+            Some(theirs),
+        )
+        .await?;
+        // The connection is closed rather than adopted, and the pair's recovery names why.
+        within(&sim, Duration::from_secs(60), connection.closed()).await?;
+        if managed.connections.live(&peer).is_some() {
+            return Err("an accepted connection of another version was adopted".to_owned());
+        }
+        if !matches!(
+            mahbot_peers::internals::peer::last_failure(&managed.connections, &peer),
+            Some(ConnectFailure::Version { .. })
+        ) {
+            return Err("the manager's last failure does not name the accepted version".to_owned());
+        }
+        let after = refused_versions(&main)?;
+        if after.len() != before.len() + 1 {
+            return Err(format!(
+                "the accept left {} version refusals in the log, not one more than the dial's {}",
+                after.len(),
+                before.len()
+            ));
+        }
+        match &after[after.len() - 1].act {
+            Act::VersionRefused {
+                peer: named,
+                spoken: ours,
+                theirs: answered,
+            } if *named == peer && *ours == spoken && *answered == theirs => Ok(()),
+            other => Err(format!(
+                "the accept's audit entry is `{other:?}`, not the version it refused"
+            )),
+        }
+    })
+}
+
+/// A peer that answers the handshake and says nothing on the version exchange is not adopted.
+///
+/// The exchange is what settles the version, so a stream that ends with no number on it is not a
+/// peer this build can read: the connection is closed, nothing is adopted, and the dial names the
+/// exchange rather than the tie-break or a blocked network. Nothing was read, so no disagreement is
+/// recorded — there is no version to name.
+pub(crate) fn a_peer_that_answers_no_version_is_not_adopted() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let peer = laptop.fingerprint();
+        // The far side answers the handshake, reads the exchange's frame and finishes without
+        // writing one of its own: no number, no fact.
+        let raw = raw_side(&laptop, |connection| async move {
+            if let Ok((_, mut recv)) = connection.accept_bi().await {
+                let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
+            }
+            let _ = connection.closed().await;
+        })?;
+        // No beacon, so the direct attempt is the whole dial and its answer is the one a product
+        // reads.
+        let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
+        let answer = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.connect(&managed.endpoint, &peer),
+        )
+        .await?;
+        let Err(failure) = answer else {
+            return Err("a peer that answered no version was adopted".to_owned());
+        };
+        let cause = match &failure {
+            ConnectFailure::NoDirectPath { cause, .. }
+            | ConnectFailure::BeaconUnreachable { cause, .. } => cause,
+            other => {
+                return Err(format!(
+                    "a peer that answered no version was answered `{other}`, not as the exchange"
+                ));
+            }
+        };
+        if !cause.contains("did not answer the version exchange") {
+            return Err(format!(
+                "the dial's cause is `{cause}`, not the exchange the peer never finished"
+            ));
+        }
+        if managed.connections.live(&peer).is_some() {
+            return Err("a peer that answered no version was adopted".to_owned());
+        }
+        if !refused_versions(&main)?.is_empty() {
+            return Err(
+                "a peer that answered no version left a version refusal in the log".to_owned(),
+            );
+        }
+        raw.abort();
+        // The accept: a raw client presenting the peer's identity completes the handshake and
+        // opens no stream at all, so this machine reads no version either.
+        let (_endpoint, connection) =
+            raw_peer(&sim, &laptop, main.fingerprint(), main.addr(), None, None).await?;
+        let end = within(&sim, Duration::from_secs(60), connection.closed()).await?;
+        match &end {
+            quinn::ConnectionError::ApplicationClosed(close)
+                if std::str::from_utf8(&close.reason)
+                    .is_ok_and(|text| text.contains("did not answer the version exchange")) => {}
+            other => {
+                return Err(format!(
+                    "an accepted connection that answered no version closed with {other:?}"
+                ));
+            }
+        }
+        if managed.connections.live(&peer).is_some() {
+            return Err("an accepted connection that answered no version was adopted".to_owned());
+        }
+        if !refused_versions(&main)?.is_empty() {
+            return Err(
+                "an accepted connection that answered no version left a version refusal in the log"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// Every version refusal in `machine`'s audit log, in the order the log holds them.
+fn refused_versions(machine: &Machine) -> Result<Vec<Entry>, String> {
+    Ok(machine
+        .audit()?
+        .entries()
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .filter(|entry| matches!(entry.act, Act::VersionRefused { .. }))
+        .collect())
+}
+
+/// A pair left with no address by a version refusal is not the `Nowhere` stop.
+///
+/// The refusal forgets the only address the record held, so the next ask has nowhere to dial — the
+/// one stop a service path makes — but the last address answered with another build, so the dial is
+/// counted like any other that produced nothing and the version fact stays what the pair reads. No
+/// second row is written: nothing answered this time.
+pub(crate) fn a_pair_with_no_address_keeps_the_version_fact() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        let (main, laptop) = paired_machines(&sim)?;
+        let peer = laptop.fingerprint();
+        let raw = raw_side(&laptop, move |connection| async move {
+            answer_version(&connection, theirs).await;
+            let _ = connection.closed().await;
+        })?;
+        let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
+        // The first ask reaches the peer's only address, which answers with another build and is
+        // forgotten.
+        let (_, first) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if !matches!(first, Some(ConnectFailure::Version { .. })) {
+            return Err(format!(
+                "an address of another build was answered `{first:?}`, not as its version"
+            ));
+        }
+        if main
+            .records()
+            .reread(&peer)
+            .map_err(|error| error.to_string())?
+            .is_some_and(|record| record.addresses().contains(&laptop.addr()))
+        {
+            return Err("the address that answered with another build is still a route".to_owned());
+        }
+        // The second ask has nowhere to dial at all, which is the configuration stop — except for
+        // the pair the version rule leaves that way. A spent episode dials at the slow re-check,
+        // so the ask is made when one is due.
+        sim.clock()
+            .advance(RECOVERY_RECHECK + Duration::from_secs(1))
+            .await;
+        let (state, second) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if matches!(state, Recovery::Stopped { .. }) {
+            return Err(format!(
+                "a pair left with no address by a version refusal read `{state}`, which stops a \
+                 runner a person would have to start again after updating the peer"
+            ));
+        }
+        match state {
+            Recovery::Exhausted {
+                last:
+                    Some(ConnectFailure::Version {
+                        spoken: ours,
+                        theirs: answered,
+                        ..
+                    }),
+                ..
+            } if ours == spoken && answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "the ask with nowhere to dial left the pair reading `{other}`, not the version \
+                     fact"
+                ));
+            }
+        }
+        if !matches!(second, Some(ConnectFailure::Version { .. })) {
+            return Err(format!(
+                "the ask with nowhere to dial answered `{second:?}`, not the version fact"
+            ));
+        }
+        if refused_versions(&main)?.len() != 1 {
+            return Err(format!(
+                "an ask that reached nothing wrote {} rows, not the one the first dial wrote",
+                refused_versions(&main)?.len()
+            ));
+        }
+        raw.abort();
+        Ok(())
+    })
+}
+
+/// A dial whose exchange cannot be read is not adopted either.
+///
+/// The exchange is what settles the version, and a stream a far side resets, or a frame longer than
+/// the exchange's own limit, says nothing a reader can read: the connection is closed and the peer is
+/// not adopted, so nothing this build would misread is ever kept. Nothing was read, so no
+/// disagreement is recorded — there is no version to name.
+pub(crate) fn a_peer_whose_exchange_cannot_be_read_is_not_adopted() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let peer = laptop.fingerprint();
+        // The first far side resets the stream it is handed; the second writes one byte past the
+        // longest exchange this build reads. Both are ways of answering nothing.
+        let answered = Arc::new(AtomicUsize::new(0));
+        let raw = raw_side(&laptop, {
+            let answered = Arc::clone(&answered);
+            move |connection| {
+                let answered = Arc::clone(&answered);
+                async move {
+                    let Ok((mut send, mut recv)) = connection.accept_bi().await else {
+                        return;
+                    };
+                    let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
+                    if answered.fetch_add(1, Ordering::SeqCst) == 0 {
+                        let _ = send.reset(0u32.into());
+                    } else {
+                        let past = vec![
+                            mahbot_peers::internals::peer::PROTOCOL_VERSION;
+                            MAX_EXCHANGE_BYTES + 1
+                        ];
+                        let _ = send.write_all(&past).await;
+                        let _ = send.finish();
+                    }
+                    let _ = connection.closed().await;
+                }
+            }
+        })?;
+        let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
+        for attempt in ["a reset exchange", "an over-long exchange"] {
+            let answer = within(
+                &sim,
+                Duration::from_secs(120),
+                managed.connections.connect(&managed.endpoint, &peer),
+            )
+            .await?;
+            let Err(failure) = answer else {
+                return Err(format!("{attempt} was adopted"));
+            };
+            let cause = match &failure {
+                ConnectFailure::NoDirectPath { cause, .. }
+                | ConnectFailure::BeaconUnreachable { cause, .. } => cause,
+                other => {
+                    return Err(format!(
+                        "{attempt} was answered `{other}`, not as the exchange"
+                    ));
+                }
+            };
+            if !cause.contains("did not answer the version exchange") {
+                return Err(format!(
+                    "{attempt} answered `{cause}`, not the exchange the peer never finished"
+                ));
+            }
+            if managed.connections.live(&peer).is_some() {
+                return Err(format!("{attempt} was adopted"));
+            }
+        }
+        if answered.load(Ordering::SeqCst) != 2 {
+            return Err(format!(
+                "the far side answered {} connections, not the two this case dialled",
+                answered.load(Ordering::SeqCst)
+            ));
+        }
+        if !refused_versions(&main)?.is_empty() {
+            return Err("an unreadable exchange left a version refusal in the log".to_owned());
+        }
+        raw.abort();
+        Ok(())
+    })
+}
+
+/// An address that answers with the peer's key and another build is not a route to the peer.
+///
+/// A record that proved three paths for one peer makes the dial reach all of them at once, and two
+/// of them are copies of the peer's key running another build: the copy is closed and forgotten
+/// like an address that answered with another key, the address that speaks this build's version is
+/// adopted, one row is written, and no episode is spent because the dial reached the peer.
+pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        let (main, laptop) = paired_machines(&sim)?;
+        let peer = laptop.fingerprint();
+        // One peer at three addresses: the machine a person paired with, whose address the pairing
+        // recorded first, and two copies of its key restored onto machines of their own, which is
+        // how a record comes to hold several proved paths for one peer. The paired machine answers
+        // this build's number and the copies answer another.
+        let answered = Arc::new(AtomicUsize::new(0));
+        let at_peer = Arc::clone(&answered);
+        let raw = raw_side(&laptop, move |connection| {
+            let at_peer = Arc::clone(&at_peer);
+            async move {
+                at_peer.fetch_add(1, Ordering::SeqCst);
+                answer_exchange(&connection).await;
+                let _ = connection.closed().await;
+            }
+        })?;
+        let mut copies = Vec::new();
+        for _ in 0..2 {
+            let copy = sim.clone_of(&laptop).map_err(io_error)?;
+            copy.trust(&main);
+            main.records()
+                .record_address(&peer, copy.addr(), NOW)
+                .map_err(|error| error.to_string())?;
+            let at_copy = Arc::clone(&answered);
+            let served = raw_side(&copy, move |connection| {
+                let at_copy = Arc::clone(&at_copy);
+                async move {
+                    at_copy.fetch_add(1, Ordering::SeqCst);
+                    answer_version(&connection, theirs).await;
+                    let _ = connection.closed().await;
+                }
+            })?;
+            copies.push((copy, served));
+        }
+        // The paired machine's own address is recorded last, so it heads the remembered set; the
+        // dial tries the whole set at once and adopts whatever answers this build's version.
+        main.records()
+            .record_address(&peer, laptop.addr(), NOW)
+            .map_err(|error| error.to_string())?;
+        let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
+        let (state, failure) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if let Some(failure) = failure {
+            return Err(format!(
+                "a set that held the peer's own build was answered `{failure}`, not reached"
+            ));
+        }
+        if managed.connections.live(&peer).is_none() {
+            return Err("the address that speaks this build's version was not adopted".to_owned());
+        }
+        if answered.load(Ordering::SeqCst) != 3 {
+            return Err(format!(
+                "the dial reached {} of the peer's three addresses, not all",
+                answered.load(Ordering::SeqCst)
+            ));
+        }
+        let rows = refused_versions(&main)?;
+        if rows.len() != 1 {
+            return Err(format!(
+                "one dial at a set that answered with two builds wrote {} rows, not one",
+                rows.len()
+            ));
+        }
+        // The copies are not routes to the peer: their addresses are out of the record, and the
+        // address that answered with this build's version is still there.
+        let record = main
+            .records()
+            .reread(&peer)
+            .map_err(|error| error.to_string())?
+            .ok_or("the pair's record is gone after the dial")?;
+        for (copy, _) in &copies {
+            if record.addresses().contains(&copy.addr()) {
+                return Err(format!(
+                    "{} answered with another build and is still a route to the peer",
+                    copy.addr()
+                ));
+            }
+        }
+        if !record.addresses().contains(&laptop.addr()) {
+            return Err("the address that speaks this build's version left the record".to_owned());
+        }
+        // Nothing was spent, and the pair has no version refusal on file: the dial reached the
+        // peer, and a refusal says what the pair last met. Disconnecting proves it, because the
+        // state a product shows for a down pair is the one the episode left.
+        if matches!(state, Recovery::Exhausted { .. }) {
+            return Err(format!(
+                "a set that held the peer's own build left the pair reading `{state}`, not reached"
+            ));
+        }
+        if mahbot_peers::internals::peer::last_failure(&managed.connections, &peer).is_some() {
+            return Err("a set that held the peer's own build left a refusal on file".to_owned());
+        }
+        if !managed.connections.disconnect(&peer) {
+            return Err("the pair's connection was gone before the case could drop it".to_owned());
+        }
+        if let Recovery::Exhausted { last, .. } = managed.connections.recovery(&peer) {
+            return Err(format!(
+                "the pair dropped to `Exhausted {{ last: {last:?} }}`, so a copy's refusal spent \
+                 the episode"
+            ));
+        }
+        raw.abort();
+        for (_, served) in copies {
+            served.abort();
+        }
+        Ok(())
+    })
+}
+
+/// The episode a version refusal spends is cleared by the peer's own connection after the update.
+///
+/// The refusal is a fact about the build, and the repair is a person's: once the peer runs this
+/// build, its own connection is adopted, the pair reads connected, and the state names no version
+/// — with nothing restarted and no second row.
+pub(crate) fn an_updated_peer_clears_the_spent_episode() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        let (main, laptop) = paired_machines(&sim)?;
+        let peer = laptop.fingerprint();
+        // The peer answers at its own address with another build: the dial reaches nothing and the
+        // episode is spent.
+        let stale = raw_side(&laptop, move |connection| async move {
+            answer_version(&connection, theirs).await;
+            let _ = connection.closed().await;
+        })?;
+        let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
+        let (state, failure) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if !matches!(failure, Some(ConnectFailure::Version { .. })) {
+            return Err(format!(
+                "a peer of another version was answered `{failure:?}`, not as its version"
+            ));
+        }
+        if !matches!(state, Recovery::Exhausted { .. }) {
+            return Err(format!(
+                "a peer of another version left the pair reading `{state}`, not a spent episode"
+            ));
+        }
+        stale.abort();
+        // The pair has no route left at all — the peer's one address was forgotten — and a keeper
+        // the product runs must not end on that: it waits, the pair keeps the version fact, and the
+        // peer's own connection is what re-opens it. A keeper that ended here would make a person
+        // start the runner again after updating the peer.
+        let keeper = spawn_keeper(&managed, &laptop);
+        for _ in 0..16 {
+            tokio::task::yield_now().await;
+        }
+        sim.clock().advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        if keeper.is_finished() {
+            let cause = keeper.await.map_err(|error| error.to_string())?;
+            return Err(format!(
+                "a keeper for a pair whose only address answered with another build ended with \
+                 `{cause}`"
+            ));
+        }
+        if let Recovery::Stopped { cause } = managed.connections.recovery(&peer) {
+            return Err(format!(
+                "the pair stopped with `{cause}`, not with the version fact a person reads"
+            ));
+        }
+        // The peer is updated and reaches out. Its own connection must simply work: adopted,
+        // connected, and nothing restarted.
+        let updated = Managed::start_without_beacon(&sim, &laptop, &laptop.records())?;
+        within(&sim, Duration::from_secs(120), async {
+            updated
+                .connections
+                .connect_with(&updated.endpoint, &main.fingerprint(), Some(main.addr()))
+                .await
+        })
+        .await?
+        .map_err(|failure| format!("the updated peer could not reach the machine: {failure}"))?;
+        let state = managed.connections.recovery(&peer);
+        if !matches!(state, Recovery::Connected) {
+            return Err(format!(
+                "the updated peer's own connection left the pair reading `{state}`, not connected"
+            ));
+        }
+        if managed.connections.live(&peer).is_none() {
+            return Err("the updated peer's own connection was not adopted".to_owned());
+        }
+        // The fact is gone from what a product shows, not merely outranked by the live connection:
+        // a version refusal on file would come back the moment the pair dropped.
+        if let Some(last) = mahbot_peers::internals::peer::last_failure(&managed.connections, &peer)
+        {
+            return Err(format!(
+                "the updated peer's own connection left `{last}` on file, so the state never cleared"
+            ));
+        }
+        // A live connection hides the policy's own state, so the case drops it to read what the
+        // pair keeps: no version anywhere, whatever the episode's own count is by then.
+        if let Some(live) = managed.connections.live(&peer) {
+            live.close(0u32.into(), b"the case drops the connection");
+        }
+        match managed.connections.recovery(&peer) {
+            Recovery::Exhausted {
+                last: Some(last), ..
+            }
+            | Recovery::Waiting {
+                last: Some(last), ..
+            } => {
+                return Err(format!(
+                    "the updated peer's own connection left the pair naming `{last}`, which the \
+                     peer's own build disproved"
+                ));
+            }
+            Recovery::Stopped { cause } => {
+                return Err(format!("the pair stopped with `{cause}` after the update"));
+            }
+            _ => {}
+        }
+        let rows = refused_versions(&main)?;
+        if rows.len() != 1 {
+            return Err(format!(
+                "the updated peer's own connection wrote {} version rows in all, not the one the \
+                 refusal wrote",
+                rows.len()
+            ));
+        }
+        if keeper.is_finished() {
+            return Err("the keeper ended when the updated peer connected".to_owned());
+        }
+        keeper.abort();
+        Ok(())
+    })
+}
+
+/// An inbound connection from a copy of the peer on another build is refused and recorded, and a
+/// pair that is live is not disturbed by it.
+///
+/// The rule is about the connection that answered, so the fact is kept only for a pair that holds
+/// nothing: a copy dialling in is one row, one closed connection, and a pair that stays connected
+/// with no version refusal on file. On a pair that is down it moves neither the episode nor its
+/// re-check — an arrival is not a dial — so a copy cannot keep the pair from dialling.
+pub(crate) fn an_inbound_copy_on_another_build_does_not_disturb_the_pair() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        let (main, laptop) = paired_machines(&sim)?;
+        let peer = laptop.fingerprint();
+        let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
+        let serving = Managed::start_without_beacon(&sim, &laptop, &laptop.records())?;
+        // The pair is live: the laptop's own build reached this machine first.
+        within(&sim, Duration::from_secs(120), async {
+            serving
+                .connections
+                .connect_with(&serving.endpoint, &main.fingerprint(), Some(main.addr()))
+                .await
+        })
+        .await?
+        .map_err(|failure| format!("the peer could not reach the machine: {failure}"))?;
+        if managed.connections.live(&peer).is_none() {
+            return Err("the pair was not live before the copy dialled in".to_owned());
+        }
+        // A copy of the peer's key restored onto another machine, running another build, dials in.
+        let copy = sim.clone_of(&laptop).map_err(io_error)?;
+        copy.trust(&main);
+        let (endpoint, connection) = raw_peer(
+            &sim,
+            &copy,
+            main.fingerprint(),
+            main.addr(),
+            None,
+            Some(theirs),
+        )
+        .await?;
+        let rows = within(&sim, Duration::from_secs(60), async {
+            loop {
+                let rows = refused_versions(&main)?;
+                if !rows.is_empty() {
+                    return Ok::<_, String>(rows);
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        if rows.len() != 1 {
+            return Err(format!(
+                "a copy on another build wrote {} version rows, not one",
+                rows.len()
+            ));
+        }
+        // The pair the copy disturbed is the same one it never reached: still connected, with no
+        // version refusal on file.
+        if managed.connections.live(&peer).is_none() {
+            return Err("an inbound copy on another build dropped the pair".to_owned());
+        }
+        if !matches!(managed.connections.recovery(&peer), Recovery::Connected) {
+            return Err(
+                "an inbound copy on another build left the pair reading as down".to_owned(),
+            );
+        }
+        if let Some(last) = mahbot_peers::internals::peer::last_failure(&managed.connections, &peer)
+        {
+            return Err(format!(
+                "an inbound copy on another build left `{last}` on file"
+            ));
+        }
+        if connection.close_reason().is_none() {
+            return Err("the copy's connection was not closed".to_owned());
+        }
+        endpoint.close(0u32.into(), b"the case is done");
+        // The pair is down, with an episode behind it: a dial that reached nothing is what gives the
+        // state a pace, and that pace is what a copy could push. The peer's own address is blocked
+        // for the dial, and the copy dials in from its own.
+        if let Some(live) = managed.connections.live(&peer) {
+            live.close(0u32.into(), b"the case drops the pair");
+        }
+        sim.link().blocks(main.addr(), laptop.addr());
+        sim.link().blocks(laptop.addr(), main.addr());
+        let (state, _) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if !matches!(state, Recovery::Waiting { .. }) {
+            return Err(format!("the pair did not go down to a pace: `{state}`"));
+        }
+        let before = managed.connections.recovery(&peer);
+        for _ in 0..2 {
+            let (endpoint, connection) = raw_peer(
+                &sim,
+                &copy,
+                main.fingerprint(),
+                main.addr(),
+                None,
+                Some(theirs),
+            )
+            .await?;
+            within(&sim, Duration::from_secs(60), async {
+                while connection.close_reason().is_none() {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
+            endpoint.close(0u32.into(), b"the case is done");
+        }
+        let after = managed.connections.recovery(&peer);
+        if after != before {
+            return Err(format!(
+                "a copy dialling in on a down pair moved its recovery from `{before}` to `{after}`"
+            ));
+        }
+        match mahbot_peers::internals::peer::last_failure(&managed.connections, &peer) {
+            Some(ConnectFailure::Version { .. }) => {}
+            other => {
+                return Err(format!(
+                    "a pair left down by a copy on another build names `{other:?}`, not the version"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A dial whose only addresses answer with another build writes one row and spends one episode.
+///
+/// One dial, however many addresses answered: the record keeps none of them, and a pair left
+/// with no route at all is not the `Nowhere` stop — the version fact is what it reads, and the
+/// peer's own connection after the update re-opens it.
+pub(crate) fn a_set_of_another_build_is_refused_once() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
+        let theirs = spoken + 1;
+        let (main, laptop) = paired_machines(&sim)?;
+        let peer = laptop.fingerprint();
+        // The record remembers two addresses for the peer, and both are copies of its key restored
+        // onto machines of their own that speak another build. The paired machine's own address is
+        // dropped, so the dial has nowhere that speaks this build.
+        main.records()
+            .forget_address(&peer, laptop.addr(), NOW)
+            .map_err(|error| error.to_string())?;
+        let answered = Arc::new(AtomicUsize::new(0));
+        let mut copies = Vec::new();
+        for _ in 0..2 {
+            let copy = sim.clone_of(&laptop).map_err(io_error)?;
+            copy.trust(&main);
+            main.records()
+                .record_address(&peer, copy.addr(), NOW)
+                .map_err(|error| error.to_string())?;
+            let at_copy = Arc::clone(&answered);
+            let served = raw_side(&copy, move |connection| {
+                let at_copy = Arc::clone(&at_copy);
+                async move {
+                    at_copy.fetch_add(1, Ordering::SeqCst);
+                    answer_version(&connection, theirs).await;
+                    let _ = connection.closed().await;
+                }
+            })?;
+            copies.push((copy, served));
+        }
+        let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
+        let (state, failure) = within(
+            &sim,
+            Duration::from_secs(120),
+            managed.connections.ensure(&managed.endpoint, &peer),
+        )
+        .await?;
+        if !matches!(failure, Some(ConnectFailure::Version { .. })) {
+            return Err(format!(
+                "a set of another build was answered `{failure:?}`, not as its version"
+            ));
+        }
+        if answered.load(Ordering::SeqCst) != 2 {
+            return Err(format!(
+                "the dial reached {} of the peer's two addresses, not both",
+                answered.load(Ordering::SeqCst)
+            ));
+        }
+        if refused_versions(&main)?.len() != 1 {
+            return Err(format!(
+                "one dial at two addresses of another build wrote {} rows, not one",
+                refused_versions(&main)?.len()
+            ));
+        }
+        match state {
+            Recovery::Exhausted {
+                last:
+                    Some(ConnectFailure::Version {
+                        spoken: ours,
+                        theirs: answered,
+                        ..
+                    }),
+                dials,
+                ..
+            } if ours == spoken && answered == theirs && dials == RECOVERY_DIALS => {}
+            other => {
+                return Err(format!(
+                    "a set of another build left the pair reading `{other}`, not one spent episode"
+                ));
+            }
+        }
+        // Nowhere to dial is not the configuration stop here: the peer is still there.
+        if managed.connections.live(&peer).is_some() {
+            return Err("an address of another build was adopted".to_owned());
+        }
+        let record = main
+            .records()
+            .reread(&peer)
+            .map_err(|error| error.to_string())?
+            .ok_or("the pair's record is gone after the dial")?;
+        for (copy, _) in &copies {
+            if record.addresses().contains(&copy.addr()) {
+                return Err(format!(
+                    "{} answered with another build and is still a route to the peer",
+                    copy.addr()
+                ));
+            }
+        }
+        for (_, served) in copies {
+            served.abort();
         }
         Ok(())
     })

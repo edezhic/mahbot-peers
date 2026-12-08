@@ -12,10 +12,10 @@ use mahbot_peers::internals::beacon::Beacon;
 use mahbot_peers::internals::net::TransportError;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    ADDRESS_FRESH, ActionError, ActionId, ConnectFailure, Connections, KEEPER_SETTLE, Moment,
-    NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET,
-    RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Started, StopCause, TRUST_POLL,
-    Timestamp, TunnelReason, VANISH_BOUND, Vanish,
+    ADDRESS_FRESH, ActionError, ActionId, ConnectFailure, Connections, KEEPER_SETTLE,
+    MAX_EXCHANGE_BYTES, Moment, NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS,
+    RECOVERY_FIRST_GAP, RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore, Recovery, Refusal,
+    Registration, Started, StopCause, TRUST_POLL, Timestamp, TunnelReason, VANISH_BOUND, Vanish,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
@@ -194,7 +194,6 @@ pub(crate) fn pairing_then_direct_connection() -> Result<(), String> {
         // for, and then a word written on the dialling half is read on the accepting one.
         let live =
             wait_connected(&sim, &managed_right.connections, &left.fingerprint(), None).await?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         let mark = sim.link().trace().len();
         within(&sim, Duration::from_secs(5), round_trip(&connection, &live)).await??;
         if live.remote_address() != left.addr() {
@@ -747,10 +746,8 @@ pub(crate) fn one_connection_per_pair() -> Result<(), String> {
         {
             return Err("a keeper is not a direct path to the peer".to_owned());
         }
-        // The manager's binding exchange owns the first stream a kept connection carries, so
-        // the side that accepted finishes it before the round trip accepts a stream of its own.
-        exchange_done(&sim, &managed_left.connections, &right.fingerprint()).await?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
+        // The version exchange runs before adoption, so both sides' managers hold a connection
+        // the exchange has already finished on: a round trip's stream is the next one.
         let (client, server) = if left_started == Started::Here {
             (&left_live, &right_live)
         } else {
@@ -820,8 +817,7 @@ pub(crate) fn same_starter_tie_break_keeps_one() -> Result<(), String> {
             return Err("the accepting side did not keep the dialer's connection".to_owned());
         }
         // One connection, not two: a word written on the side that dialled is read on the
-        // side that accepted, once that side's own exchange has finished with the first stream.
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
+        // side that accepted, whose own exchange the manager finished before adopting it.
         within(
             &sim,
             Duration::from_secs(5),
@@ -867,6 +863,14 @@ pub(crate) fn tie_break_closes_the_dropped_connection() -> Result<(), String> {
         let dropped = within(&sim, Duration::from_secs(60), connecting)
             .await?
             .map_err(|error| error.to_string())?;
+        // A dial the manager takes must speak the version first: the small side reads it before
+        // the tie-break runs, and a dial that says nothing is not adopted at all.
+        let (mut send, mut recv) = dropped.open_bi().await.map_err(|error| error.to_string())?;
+        send.write_all(&[mahbot_peers::internals::peer::PROTOCOL_VERSION])
+            .await
+            .map_err(|error| error.to_string())?;
+        send.finish().map_err(|error| error.to_string())?;
+        let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
         let end = within(&sim, Duration::from_secs(10), dropped.closed())
             .await
             .map_err(|_| "the dropped dial stayed open".to_owned())?;
@@ -887,7 +891,6 @@ pub(crate) fn tie_break_closes_the_dropped_connection() -> Result<(), String> {
         if there.stable_id() == dropped.stable_id() {
             return Err("the manager kept the connection the rule dropped".to_owned());
         }
-        exchange_done(&sim, &managed_large.connections, &small.fingerprint()).await?;
         within(&sim, Duration::from_secs(5), round_trip(&kept, &there)).await??;
         Ok(())
     })
@@ -1302,7 +1305,6 @@ pub(crate) fn pairing_restart_then_keeper_reconnects() -> Result<(), String> {
         }
         let there =
             wait_connected(&sim, &managed_left.connections, &right.fingerprint(), None).await?;
-        exchange_done(&sim, &managed_left.connections, &right.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&after, &there)).await??;
         if !left_store.is_paired(&right.fingerprint())
             || !right_store.is_paired(&left.fingerprint())
@@ -1548,7 +1550,6 @@ pub(crate) fn asymmetric_liveness_does_not_split_the_pair() -> Result<(), String
             managed_left.connections.live(&right.fingerprint()),
             managed_right.connections.live(&left.fingerprint()),
         ) {
-            exchange_done(&sim, &managed_left.connections, &right.fingerprint()).await?;
             within(
                 &sim,
                 Duration::from_secs(5),
@@ -1576,7 +1577,6 @@ pub(crate) fn asymmetric_liveness_does_not_split_the_pair() -> Result<(), String
             .connections
             .live(&left.fingerprint())
             .ok_or("the right kept no connection after the retry")?;
-        exchange_done(&sim, &managed_left.connections, &right.fingerprint()).await?;
         within(
             &sim,
             Duration::from_secs(5),
@@ -1585,27 +1585,6 @@ pub(crate) fn asymmetric_liveness_does_not_split_the_pair() -> Result<(), String
         .await??;
         Ok(())
     })
-}
-
-/// Wait until the manager's own binding exchange has finished on the pair's live connection.
-///
-/// The exchange owns the first stream a kept connection carries, so a case that accepts a
-/// stream by hand waits for it first: its own accept would otherwise be handed the exchange's
-/// stream, which carries the binding rather than the word the case wrote. It is the manager of
-/// the half that will accept — the one the peer dialled — that is asked.
-async fn exchange_done(sim: &Sim, connections: &Connections, peer: &PeerId) -> Result<(), String> {
-    within(sim, Duration::from_secs(60), async {
-        loop {
-            if connections
-                .traffic(peer)
-                .is_some_and(|traffic| traffic.exchange_done())
-            {
-                return Ok::<(), String>(());
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?
 }
 
 /// Await the pair's live connection while the clock moves, optionally one whose
@@ -1698,7 +1677,6 @@ pub(crate) fn quiet_pair_stays_connected() -> Result<(), String> {
             .connections
             .live(&left.fingerprint())
             .ok_or("the quiet pair was closed on the other side")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there))
             .await?
             .map_err(|error| format!("the pair did not carry it: {error}"))?;
@@ -1765,15 +1743,10 @@ pub(crate) fn a_quiet_pair_outlives_the_vanish_bound() -> Result<(), String> {
             .live(&left.fingerprint())
             .ok_or("the quiet pair was closed on the other side")?;
         // Both keepers run, so which half dialled is read rather than assumed: the round
-        // trip is opened on that half and read on the other, once that other half's own
-        // exchange has finished with the first stream the connection carries.
+        // trip is opened on that half and read on the other. The exchange runs before
+        // adoption, so a live connection's first stream is free for it.
         let left_dialled =
             managed_left.connections.started_by(&right.fingerprint()) == Some(Started::Here);
-        if left_dialled {
-            exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
-        } else {
-            exchange_done(&sim, &managed_left.connections, &right.fingerprint()).await?;
-        }
         let (client, server) = if left_dialled {
             (&live, &there)
         } else {
@@ -1874,7 +1847,6 @@ pub(crate) fn an_unmeasured_silence_is_not_concluded() -> Result<(), String> {
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side lost its connection on a silence nothing measured")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         keeper.abort();
         // The contrast: the same machine's manager over the ordinary runtime. The unmeasured
@@ -1945,7 +1917,6 @@ pub(crate) fn keeper_reconnects_without_a_caller() -> Result<(), String> {
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side did not adopt the new connection")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&second, &there))
             .await?
             .map_err(|error| format!("the new connection carried nothing: {error}"))?;
@@ -1984,14 +1955,14 @@ pub(crate) fn keeper_bounds_a_peer_that_keeps_closing() -> Result<(), String> {
             ));
         }
         match last {
-            ConnectFailure::Ended { peer, cause, .. } if *peer == right.fingerprint() => {
+            Some(ConnectFailure::Ended { peer, cause, .. }) if *peer == right.fingerprint() => {
                 if cause.is_empty() {
                     return Err("the failure names no cause for the last close".to_owned());
                 }
             }
             other => {
                 return Err(format!(
-                    "the used-up episode names `{other}`, not the last connection that carried \
+                    "the used-up episode names `{other:?}`, not the last connection that carried \
                      nothing"
                 ));
             }
@@ -2258,8 +2229,8 @@ pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
                 "the episode was used up after {dials} dials, not {RECOVERY_DIALS}"
             ));
         }
-        if !matches!(last, ConnectFailure::BeaconUnreachable { .. }) {
-            return Err(format!("the used-up episode names `{last}`"));
+        if !matches!(last, Some(ConnectFailure::BeaconUnreachable { .. })) {
+            return Err(format!("the used-up episode names `{last:?}`"));
         }
         if keeper.is_finished() {
             return Err("the keeper stopped after one failed dial".to_owned());
@@ -2395,7 +2366,6 @@ pub(crate) fn keeper_survives_a_failed_dial_while_the_pair_connects() -> Result<
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side lost its connection")?;
-        exchange_done(&sim, &managed_left.connections, &right.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&there, &live)).await??;
         left_keeper.abort();
         right_keeper.abort();
@@ -2432,19 +2402,15 @@ fn pair_records(left: &Machine, right: &Machine) -> Result<RecordStore, String> 
     Ok(left_store)
 }
 
-/// How many bytes of a binding fact [`closing_peer`] reads before it answers: more than
-/// any fact this build writes, so a peer that sends one is read whole.
-const EXCHANGE_READ_BYTES: usize = 1024;
-
 /// A far side that accepts every connection and closes it after `script(connection,
 /// index)` of virtual time, counting the accepts: the peer the keeper's bound cases
 /// script. The closure receives the accepted connection, so a case can make it carry
 /// traffic before it closes.
 ///
-/// The peer answers the binding exchange with an empty fact, as a peer speaking this
-/// crate's protocol does. Without that answer the exchange would end only when the
-/// connection does, and everything the dialler sent in between would be measured as part
-/// of the exchange rather than as the pair's traffic.
+/// The peer answers the binding exchange with this build's version and an empty fact, as a peer
+/// speaking this crate's protocol does. Without that answer the exchange would end only when the
+/// connection does, and everything the dialler sent in between would be measured as part of the
+/// exchange rather than as the pair's traffic.
 pub(super) fn closing_peer(
     sim: &Sim,
     right: &Machine,
@@ -2461,10 +2427,7 @@ pub(super) fn closing_peer(
             };
             let exchange = connection.clone();
             tokio::spawn(async move {
-                if let Ok((mut send, mut recv)) = exchange.accept_bi().await {
-                    let _ = recv.read_to_end(EXCHANGE_READ_BYTES).await;
-                    let _ = send.finish();
-                }
+                super::support::answer_exchange(&exchange).await;
             });
             let after = script(&connection, counter.fetch_add(1, Ordering::SeqCst));
             clock.schedule(after, move || connection.close(0u32.into(), b"draining"));
@@ -2552,14 +2515,13 @@ pub(crate) fn keeper_survives_a_supersession() -> Result<(), String> {
             }
         }
         // The pair is one connection and it carries: the round trip is opened on the half of
-        // the machine that started it and read on the other's, once that other's own exchange
-        // has finished with the first stream.
+        // the machine that started it and read on the other's, whose own exchange the manager
+        // finished before adopting it.
         let (client, server) = if small.fingerprint() == left.fingerprint() {
             (&left_live, &right_live)
         } else {
             (&right_live, &left_live)
         };
-        exchange_done(&sim, &large_managed.connections, &small.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(client, server)).await??;
         left_keeper.abort();
         right_keeper.abort();
@@ -2618,7 +2580,6 @@ pub(crate) fn keeper_redials_a_link_failure() -> Result<(), String> {
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side holds no connection after the link failures")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         keeper.abort();
         Ok(())
@@ -2640,9 +2601,9 @@ pub(crate) fn keeper_redials_a_used_connection() -> Result<(), String> {
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let keeper = spawn_keeper(&managed_left, &right);
         let enough = RECOVERY_DIALS as usize + 2;
-        // Each connection is carried before the peer closes it: the stream is opened by
-        // this machine once the binding exchange is done, so it is traffic the pair made
-        // rather than part of the exchange the manager discounts.
+        // Each connection is carried before the peer closes it: the stream is opened by this
+        // machine once the manager holds the connection, which is after the exchange, so it is
+        // traffic the pair made rather than part of the exchange.
         let mut carried: Option<usize> = None;
         within(&sim, Duration::from_secs(600), async {
             loop {
@@ -2650,7 +2611,6 @@ pub(crate) fn keeper_redials_a_used_connection() -> Result<(), String> {
                     return;
                 }
                 if let Some(traffic) = managed_left.connections.traffic(&right.fingerprint())
-                    && traffic.exchange_done()
                     && carried != Some(traffic.connection().stable_id())
                 {
                     carried = Some(traffic.connection().stable_id());
@@ -2736,7 +2696,6 @@ pub(crate) fn keeper_resets_after_a_settled_connection() -> Result<(), String> {
             if (taken == 3 || taken == 6)
                 && carried != Some(taken)
                 && let Some(traffic) = managed_left.connections.traffic(&right.fingerprint())
-                && traffic.exchange_done()
             {
                 carried = Some(taken);
                 let connection = traffic.connection().clone();
@@ -2851,7 +2810,6 @@ pub(crate) fn a_cancelled_dial_is_given_back() -> Result<(), String> {
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side holds no connection after the cancelled dial")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         keeper.abort();
         // The same must hold when the pair has already had a connection and lost one the
@@ -2910,7 +2868,6 @@ pub(crate) fn a_cancelled_dial_is_given_back() -> Result<(), String> {
             wait_connected(&sim, &managed_left.connections, &right.fingerprint(), None).await?;
         let there =
             wait_connected(&sim, &managed_right.connections, &left.fingerprint(), None).await?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         keeper.abort();
         // A keeper whose own task is cancelled mid-dial gives the pair back as well: no keeper
@@ -3031,7 +2988,6 @@ pub(crate) fn a_keeper_that_stops_is_not_a_retry() -> Result<(), String> {
         }
         let there =
             wait_connected(&sim, &managed_right.connections, &left.fingerprint(), None).await?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         keeper.abort();
         Ok(())
@@ -3443,7 +3399,6 @@ pub(crate) fn a_shorter_peer_timeout_is_not_a_strike() -> Result<(), String> {
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side did not adopt the connection the keeper re-dialled")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&second, &there)).await??;
         keeper.abort();
         Ok(())
@@ -3546,7 +3501,6 @@ pub(crate) fn a_silent_pair_without_a_keep_alive_is_noticed_within_the_bound() -
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side did not adopt the connection the keeper re-dialled")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&second, &there)).await??;
         keeper.abort();
         Ok(())
@@ -3679,9 +3633,8 @@ pub(crate) fn a_stale_connection_does_not_outrank_a_fresh_one() -> Result<(), St
             return Err("the stale connection was not superseded".to_owned());
         }
         // The fresh connection is the pair's path: the peer dialled it, so a word written on
-        // the peer's half is read on this machine's, once this machine's own exchange has
-        // finished with the first stream.
-        exchange_done(&sim, &managed_left.connections, &right.fingerprint()).await?;
+        // the peer's half is read on this machine's, whose own exchange the manager finished
+        // before adopting it.
         within(&sim, Duration::from_secs(10), round_trip(&fresh, &kept)).await??;
         Ok(())
     })
@@ -3780,7 +3733,6 @@ pub(crate) fn a_burst_of_stalled_handshakes_is_accepted() -> Result<(), String> 
             .connections
             .live(&left.fingerprint())
             .ok_or("the accepting side adopted no connection during the burst")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(2), round_trip(&live, &there))
             .await?
             .map_err(|error| {
@@ -3935,7 +3887,7 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
             .await;
         let state_last = match &state {
             Recovery::Waiting { last, .. } => last.clone(),
-            Recovery::Exhausted { last, .. } => Some(last.clone()),
+            Recovery::Exhausted { last, .. } => last.clone(),
             _ => None,
         };
         if state_last.as_ref() != Some(&real) {
@@ -4077,7 +4029,6 @@ pub(crate) fn a_transient_record_fault_keeps_the_connection() -> Result<(), Stri
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side lost its connection on a local record fault")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         // A refusal would have ended the keeper; a deferral leaves it asking every round.
         if keeper.is_finished() {
@@ -4104,7 +4055,6 @@ pub(crate) fn a_transient_record_fault_keeps_the_connection() -> Result<(), Stri
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side lost its connection once the record was readable again")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&after, &there)).await??;
         keeper.abort();
         Ok(())
@@ -4262,7 +4212,7 @@ pub(crate) fn the_recovery_state_is_readable() -> Result<(), String> {
         let Recovery::Exhausted {
             until,
             dials,
-            last: failure,
+            last: Some(failure),
         } = &exhausted
         else {
             return Err(format!(
@@ -4276,7 +4226,7 @@ pub(crate) fn the_recovery_state_is_readable() -> Result<(), String> {
         }
         if !matches!(failure, ConnectFailure::BeaconUnreachable { .. }) {
             return Err(format!(
-                "the used-up episode names `{failure}`, not the address and the missing beacon"
+                "the used-up episode names `{failure:?}`, not the address and the missing beacon"
             ));
         }
         // The wait is the slow re-check, not the next gap of a run of dials: longer than every
@@ -4910,9 +4860,8 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side holds no connection after the trust was restored")?;
-        // The manager's binding exchange owns the first stream the kept connection carries, so
-        // the side that accepted finishes it before the round trip accepts a stream of its own.
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
+        // The version exchange runs before adoption, so the side that accepted has already
+        // finished it: the round trip's stream is the next one.
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         // A stop a keeper wrote is the state a person's restoration has to get past: the
         // keeper stops the pair naming the withdrawal, and the next ask re-opens it and dials
@@ -5075,7 +5024,7 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
                         last: Some(ConnectFailure::BeaconUnreachable { .. }),
                         ..
                     } | Recovery::Exhausted {
-                        last: ConnectFailure::BeaconUnreachable { .. },
+                        last: Some(ConnectFailure::BeaconUnreachable { .. }),
                         ..
                     }
                 )
@@ -5147,14 +5096,9 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
             .live(&left.fingerprint())
             .ok_or("the far side did not adopt the recovered connection")?;
         // Both keepers ran, so which half dialled is read rather than assumed: the round trip is
-        // opened on that half, and the half that accepted finishes its own exchange first.
+        // opened on that half, and the exchange ran before the manager adopted the connection.
         let left_dialled =
             managed_left.connections.started_by(&right.fingerprint()) == Some(Started::Here);
-        if left_dialled {
-            exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
-        } else {
-            exchange_done(&sim, &managed_left.connections, &right.fingerprint()).await?;
-        }
         let (client, server) = if left_dialled {
             (&here, &there)
         } else {
@@ -5237,7 +5181,6 @@ pub(crate) fn pair_recovers_after_the_peer_moves() -> Result<(), String> {
             .connections
             .live(&left.fingerprint())
             .ok_or("the far side did not adopt the connection")?;
-        exchange_done(&sim, &managed_right.connections, &left.fingerprint()).await?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         // The address the dial completed at is authenticated data, so the record holds it:
         // the peer answered there with the key this machine trusts. The address it moved from
@@ -5550,7 +5493,7 @@ pub(crate) fn a_used_up_episode_keeps_its_recheck() -> Result<(), String> {
             } = &state
                 && *after == RECOVERY_DIALS
                 && *until > before
-                && matches!(last, ConnectFailure::Ended { .. })
+                && matches!(last, Some(ConnectFailure::Ended { .. }))
             {
                 // The moment was stamped where the stall was written — the dial's own moment
                 // plus the keeper's round that noticed the close — so the wait a reader sees is

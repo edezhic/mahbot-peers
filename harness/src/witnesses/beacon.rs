@@ -760,7 +760,7 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         match within(&sim, BUDGET, session.register()).await? {
             Err(BeaconError::VersionMismatch {
                 beacon: found,
-                client: spoken,
+                spoken,
             }) if found == other && spoken == PROTOCOL_VERSION => Ok(()),
             answered => Err(format!(
                 "a version-{other} answer was not reported as a mismatch: {answered:?}"

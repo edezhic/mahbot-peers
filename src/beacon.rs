@@ -171,9 +171,15 @@ pub enum BeaconError {
     UnknownPeer(PeerId),
     /// The payload is larger than [`MAX_PAYLOAD_BYTES`].
     PayloadTooLarge(usize),
-    /// The peer speaks another protocol version. It names both, so a caller can
-    /// report a mismatch instead of retrying a frame the peer cannot read.
-    VersionMismatch { beacon: u8, client: u8 },
+    /// The peer speaks another protocol version. It names both — the version the beacon
+    /// answered under and the one this client speaks — so a caller can report a mismatch
+    /// instead of retrying a frame the peer cannot read.
+    VersionMismatch {
+        /// The version the beacon speaks.
+        beacon: u8,
+        /// The version this build speaks.
+        spoken: u8,
+    },
     /// The kind is not in the message set, or was sent in the wrong direction.
     UnknownMessage(u8),
     /// A frame or body is not what its kind implies.
@@ -204,10 +210,10 @@ impl fmt::Display for BeaconError {
                 f,
                 "an introduction of {len} bytes exceeds {MAX_PAYLOAD_BYTES}"
             ),
-            Self::VersionMismatch { beacon, client } => write!(
-                f,
-                "the beacon speaks version {beacon}, this client speaks {client}"
-            ),
+            Self::VersionMismatch { beacon, spoken } => {
+                f.write_str("the beacon speaks ")?;
+                version_disagreement(f, *spoken, *beacon)
+            }
             Self::UnknownMessage(kind) => write!(f, "{kind:#04x} is not a beacon message"),
             Self::Malformed => f.write_str("the beacon frame is malformed"),
             Self::Refused(refusal) => write!(f, "the beacon refused the request: {refusal:?}"),
@@ -232,6 +238,22 @@ impl fmt::Display for BeaconError {
 }
 
 impl std::error::Error for BeaconError {}
+
+/// The beacon protocol's disagreement, worded by `crate::version::disagreement`: the remedy is
+/// this protocol's and not the peer's — a person updates the one beacon every machine speaks to.
+pub(crate) fn version_disagreement(
+    f: &mut fmt::Formatter<'_>,
+    spoken: u8,
+    theirs: u8,
+) -> fmt::Result {
+    crate::version::disagreement(
+        f,
+        "beacon",
+        spoken,
+        theirs,
+        "a person updates the beacon to this build's version",
+    )
+}
 
 /// One opaque blob handed to a peer, with the sender's public key and its signature over
 /// everything the introduction says.

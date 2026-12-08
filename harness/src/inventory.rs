@@ -2394,7 +2394,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.wire_tunnel",
-        "the tunnel's request and its answer round-trip through the wire unchanged, the four tunnel refusals do too, and the whole set travels under protocol version 1 — where a signature is 2420 bytes",
+        "the tunnel's request and its answer round-trip through the wire unchanged, the four tunnel refusals do too, and the whole set travels under the beacon protocol's one version — where a signature is 2420 bytes",
     ),
     Capability::witnessed(
         "library.beacon.tunnel_pairing",
@@ -2465,10 +2465,6 @@ const CAPABILITIES: &[Capability] = &[
         "the default transport carries a keep-alive, so a quiet pair with nothing to carry stays connected for twice the idle timeout, and data crosses the connection that survived",
     ),
     Capability::witnessed(
-        "library.tls.alpn",
-        "both TLS configurations offer exactly the crate's ALPN and nothing else, and a peer offering a different one is refused at the handshake",
-    ),
-    Capability::witnessed(
         "library.beacon.payload_limit",
         "an introduction is built only through a checked constructor: exactly the documented size is accepted and one byte more is refused as `PayloadTooLarge`, by the client before it sends and by the server if it arrives anyway",
     ),
@@ -2491,11 +2487,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.malformed",
-        "an empty file, a foreign magic, version zero, a body with no name, a name that is not the file's, and a pairing with no public key are each refused as `Malformed`, distinct from an unreadable file and from an insecure one, none is read as a record, and the refusal names the file so a person can act on it",
+        "an empty file, a foreign magic, version zero, a body with no name, a record naming a field this build does not write, a name that is not the file's, and a pairing with no public key are each refused as `Malformed`, distinct from an unreadable file and from an insecure one, none is read as a record, and the refusal names the file so a person can act on it",
     ),
     Capability::witnessed(
-        "library.peer.record.additive",
-        "a record of a higher version with a field this build does not know is read, keeps its pairing, and has the unknown field written back by a later write, so a format change never un-pairs a machine",
+        "library.peer.record.version",
+        "a record of another version is refused naming the path and both versions and is never rewritten, and a record carrying a field this build does not write — or a claim whose own fact is another version — is refused the same way: a store opened over the root refuses rather than answering a record for the peer",
     ),
     Capability::witnessed(
         "library.peer.record.never_unpairs",
@@ -2535,11 +2531,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.address_moment",
-        "`record_address` writes the moment the handshake proved the address and `learned_at` reads it back through the file, an address the record does not hold has no moment, a record without the moment tag reads as an unknown age, a moment for an address the list no longer holds is dropped, an unknown tag survives a rewrite, and a proof strictly older than the address's own moment changes nothing — not its moment and not the head of the list",
+        "`record_address` writes the moment the handshake proved the address and `learned_at` reads it back through the file, an address the record does not hold has no moment, a record without the moment tag reads as an unknown age, a moment for an address the list no longer holds is dropped, and a proof strictly older than the address's own moment changes nothing — not its moment and not the head of the list",
     ),
     Capability::witnessed(
         "library.peer.record.oversized_write",
-        "a record left near the size cap is refused with `TooLarge` before an additive write would cross it; the file is left byte for byte as it was and still opens",
+        "a record left near the size cap — the default markers of a machine bound to many assistants fill it — is refused with `TooLarge` before the next write would cross it; the file is left byte for byte as it was and still opens",
     ),
     Capability::witnessed(
         "library.peer.record.cap",
@@ -2614,6 +2610,10 @@ const CAPABILITIES: &[Capability] = &[
         "a machine waiting to be paired is not handed a malformed payload or a well-formed non-opening flight from a stranger — the presence holds only openings — so it keeps waiting and still pairs with the real initiator, with one comparison each and no record for the stranger",
     ),
     Capability::witnessed(
+        "library.peer.pairing.version",
+        "a ceremony flight of another version arriving through the beacon is answered as that fact and not as a wait that times out: the responder's `pair` answers `PairError::Version` naming both numbers, no comparison is shown and nothing is booked against the sender; the version byte is outside the signature, so it counts nothing toward the failed comparisons that close a pair, and a genuine ceremony after it still pairs",
+    ),
+    Capability::witnessed(
         "library.peer.pairing.mediator",
         "a party with its own key between two machines produces a different string on each side, so two people who see the difference reject and the pair is recorded on neither side",
     ),
@@ -2623,7 +2623,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.pairing.reordered_opening",
-        "the loser's opening flight delivered after the winner revealed changes nothing — it produces no flight, no comparison and no outcome, the ceremony still completes, and both people see the one comparison it produced — so a reordered flight does not cost the pair its comparison or make it compare twice; a flight from a third machine is refused as the wrong sender, an opening addressed to another machine as the wrong addressee, and one that carries the peer's key without being signed by it as malformed",
+        "the loser's opening flight delivered after the winner revealed changes nothing — it produces no flight, no comparison and no outcome, the ceremony still completes, and both people see the one comparison it produced — so a reordered flight does not cost the pair its comparison or make it compare twice; a flight from a third machine is refused as the wrong sender, an opening addressed to another machine as the wrong addressee, one that carries the peer's key without being signed by it as malformed, and one the peer signed under another version of the peer protocol as that version disagreement, naming both numbers",
     ),
     Capability::witnessed(
         "library.peer.connect.direct",
@@ -2651,7 +2651,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.connect.nowhere",
-        "a pair with no beacon configured and no remembered address stops with `Nowhere` and sends nothing: configuration, not a network state that can pass; the keeper stops on its first round, and a service path that meets the same state makes the same stop rather than counting it as a failed dial",
+        "a pair with no beacon configured and no remembered address stops with `Nowhere` and sends nothing: configuration, not a network state that can pass; the keeper stops on its first round, and a service path that meets the same state makes the same stop rather than counting it as a failed dial — except where the pair last met a build disagreement, an address or an incoming connection that answered with another build, which is the version fact and not this stop",
     ),
     Capability::witnessed(
         "library.peer.connect.nowhere_failure",
@@ -2895,7 +2895,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.rights.put_files",
-        "\"put files on me\" is byte five, a right distinct from \"take files from me\": the two read differently, the five capabilities are the whole list with no byte named twice, and a right stored for a byte this build does not know is kept on file and written back untouched",
+        "\"put files on me\" is byte five, a right distinct from \"take files from me\": the two read differently, and the five capabilities are the whole list with no byte named twice",
     ),
     Capability::witnessed(
         "library.peer.rights.default_write",
@@ -3077,11 +3077,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.audit.torn_header",
-        "opening a log whose first write was cut inside the header completes the header rather than refusing it, and a file whose bytes are not that header's prefix is refused as malformed",
+        "opening a log whose first write was cut inside the header completes the header rather than refusing it, a header whose version byte is not this build's — whole or cut short — is refused naming the path and both versions and is never rewritten, and a file whose bytes are not that header's prefix is refused as malformed",
     ),
     Capability::witnessed(
         "library.peer.audit.label_rule",
-        "a known act whose label field carries bytes after its value is kept as its code rather than read as that value's prefix",
+        "a known act whose label field carries bytes after its value is refused as a malformed entry rather than read as that value's prefix, and the log never guesses a name this build did not write",
     ),
     Capability::witnessed(
         "library.peer.rights.steps",
@@ -3109,7 +3109,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.record.unknown_capability",
-        "a right for a capability this build does not know is kept out of the pair's rights and satisfies no question, and a later rewrite of the record writes the field back untouched",
+        "a right for a capability this build does not know is refused as a malformed field naming that capability, not kept out of the pair's rights: the record is never rewritten, and no store can be opened over the file to answer a right or a question beside it",
     ),
     Capability::witnessed(
         "library.peer.record.claim_rename_no_default",
@@ -3125,7 +3125,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.access.fact_version",
-        "a fact of a newer version is read as this build's prefix with its unknown fields ignored, while a version of zero, bytes that are not a fact and a fact naming no assistant are each refused by their own error",
+        "a fact whose version byte is not the peer protocol's this build speaks is refused as that version, naming both numbers, and so is a fact carrying a field this build does not write, while a version of zero, bytes that are not a fact and a fact naming no assistant are each refused by their own error; a fact of another build is a person's to mend, as a record's or a key file's version fault is, and the rest are not",
     ),
     Capability::witnessed(
         "library.peer.access.label_rules",
@@ -3138,6 +3138,42 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.binding.no_fact",
         "a peer with no binding writes nothing: the empty body is kept as no fact, no claim is written, the pairing's record stays as it was, the connection stands, and an empty body handed to the store is answered `Ok` with nothing written rather than refused",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version",
+        "a peer speaking another version of the peer protocol is refused as that fact in both directions: the dial answers `ConnectFailure::Version` and spends the pair's episode at once, so the state names the two versions and the pair waits the re-check rather than dialling a different build at handshake rate, while the accept refuses and closes the connection and spends nothing, and neither adopts it; each writes one `Act::VersionRefused` naming both versions to the audit log",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version_not_a_path",
+        "a connection-level version disagreement is reported as that fact and not as no path: the refusal is `Refusal::Version` naming both versions rather than `Refusal::NoPath`, and it is one a person can act on, because a person runs the same version on both machines",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version_unread",
+        "a peer that completes the handshake and says nothing on the version exchange is not adopted in either direction: the connection is closed with the exchange's own cause, the dial names the exchange rather than the tie-break or a blocked network, and no version refusal is logged because no number was read",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version_unreadable",
+        "an exchange that cannot be read — a stream the far side resets, or a frame past the exchange's own limit — is not adopted either: the dial names the exchange, nothing is kept, and no version refusal is logged because no number was read",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version_forgotten",
+        "an address that answers with the peer's key and another build is not a route to the peer: it is closed, forgotten like an address that answered with another key, and left out of the record, while the address that speaks this build's version in the same set is adopted — one `Act::VersionRefused` row for the dial and no episode spent, because the dial reached the peer",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version_clears",
+        "the episode a version refusal spends is cleared by the peer's own connection once it is updated: the connection is adopted, the pair reads `Connected` with no version in the state, nothing restarts a runner for it, and the update writes no second row",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version_inbound",
+        "an inbound connection from a copy of the peer on another build is refused and recorded once, and it does not disturb a pair that is live: the connection stays, the pair reads `Connected`, and the recovery state names no version — the one row is in the audit log, where every refusal is recorded; on a pair that is down it keeps the fact and moves neither the episode nor its re-check, because an arrival is not a dial of the pair",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version_once",
+        "one dial at a set of addresses that all answer with another build writes one row and spends one episode, whatever the number of addresses, and a pair left with no route at all reads the version fact rather than the configuration stop, so an updated peer's own connection can still re-open it",
+    ),
+    Capability::witnessed(
+        "library.peer.binding.version_nowhere",
+        "a pair whose only address was forgotten because it answered with another build is not the `Nowhere` stop: the next ask has nowhere to dial, is counted like any other dial that produced nothing, answers the version fact, and writes no second row",
     ),
     Capability::witnessed(
         "library.peer.connect.binding_not_traffic",
@@ -3174,6 +3210,10 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.presence.refresh",
         "a registration that is never refreshed is forgotten on the beacon's own lifetime while its session stays open, and a registration refreshed by `Presence` outlives that lifetime",
+    ),
+    Capability::witnessed(
+        "library.peer.presence.version_mismatch",
+        "a beacon answering under another version of the beacon protocol is that fact and not an unreachable service: the presence's state reads `Registration::VersionMismatch` naming both versions rather than `Registration::Unreachable`",
     ),
     Capability::witnessed(
         "library.peer.presence.one_registration",
@@ -3479,7 +3519,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.messages.format",
-        "a message file's unknown fields are kept and written back at every level — the queue's own, a queued message's, a taken identifier's and a receipt's — so the format is additive",
+        "a message queue of another version is refused naming the file and both versions, and so is one carrying a field this build does not write — at the queue's own level and nested inside a queued message, a taken identifier and a receipt — and the file is never rewritten; a queue this build cannot read is a person's to clear or repair, whichever fault it is, as a record's is",
     ),
     Capability::witnessed(
         "library.peer.messages.malformed",
@@ -3549,7 +3589,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.format",
-        "an action memory's unknown fields are kept and written back, so the format is additive",
+        "an action memory of another version is refused naming the file and both versions, and so is one carrying a field this build does not write — at the top of the file and nested inside an executed identifier — and the file is never rewritten and no action runs over it; a memory this build cannot read is a person's to clear or repair, whichever fault it is, as a record's is",
     ),
     Capability::witnessed(
         "library.peer.actions.malformed",
@@ -4539,7 +4579,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.traverse.beacon_answered",
-        "a beacon that answered without an address — it refused the lookup or speaks another version — is reported as itself, never as a beacon that could not be reached, and never with the clause about a network that may block UDP, because the answer has just ruled that out",
+        "a beacon that refused the lookup is reported as itself, never as a beacon that could not be reached, and never with the clause about a network that may block UDP, because the answer has just ruled that out",
+    ),
+    Capability::witnessed(
+        "library.peer.traverse.beacon_version",
+        "a dial that meets a beacon speaking another version of the beacon protocol answers `Refusal::BeaconVersion`, naming both versions, rather than `Refusal::BeaconUnreachable`: the beacon answered, and a person updates it rather than the network",
     ),
     Capability::witnessed(
         "library.peer.traverse.wrong_key",
@@ -4622,6 +4666,10 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.peer.tunnel.teardown",
         "a tunnelled pair's own connection ending closes the beacon's side of the tunnel: the beacon stops showing a carried tunnel for the pair, and a later dial of the same two machines is carried again instead of being answered as full — a carried slot is freed by the teardown and not by a restart",
+    ),
+    Capability::witnessed(
+        "library.peer.tunnel.version",
+        "a version disagreement met through the tunnel is the same fact as one met at an address: the dial answers `ConnectFailure::Version` naming both versions, nothing is adopted, the episode is spent, one `Act::VersionRefused` row is written, and the refusal a product reads is `Refusal::Version` worded for a connection, because a tunnel teaches no address to forget",
     ),
     Capability::witnessed(
         "library.peer.tunnel.direct_wins",

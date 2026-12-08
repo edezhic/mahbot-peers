@@ -27,9 +27,13 @@ use crate::identity::{Fingerprint, Identity, PublicKey};
 /// The protocol the peer layer speaks. Fixed here so a mismatch fails the
 /// handshake instead of reaching application code. The beacon has its own.
 ///
-/// Version 1 is this build's protocol: the identity is an ML-DSA-44 key and the exchange is
-/// hybrid. A peer that offers another ALPN is refused at the handshake.
-pub const ALPN: &[u8] = b"mahbot-peers/1";
+/// The name identifies the peer protocol and carries no version, because a version in the
+/// handshake name fails before a byte is exchanged: the fact would read as a generic transport
+/// error and could name only one side. The version travels in the connection-level exchange
+/// instead, where each side reads the other's number and the refusal names both. A peer that
+/// offers another name is still refused at the handshake, which is what keeps a beacon
+/// connection from completing here.
+pub const ALPN: &[u8] = b"mahbot-peers";
 
 /// Why a handshake refused the key a peer presented.
 ///

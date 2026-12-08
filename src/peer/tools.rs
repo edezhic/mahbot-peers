@@ -137,7 +137,7 @@ pub const MAX_CATALOGUE_BYTES: usize = 32 * 1024;
 /// it: reading the record, reaching the pair and reading the answer. It is the record read's own
 /// window plus one dial, exactly as `ACTION_BUDGET` is, because a
 /// listing is the same shape of request.
-pub const LISTING_BUDGET: Duration = Duration::from_secs(145);
+pub const LISTING_BUDGET: Duration = Duration::from_secs(185);
 // The published total is the two halves, as the action budget's is: a stage added to either
 // without re-arguing the total fails the build here rather than quietly making a caller wait
 // longer than the number it was given.
@@ -163,14 +163,14 @@ pub const MAX_LISTINGS_PER_WINDOW: u32 = 30;
 
 /// The most bytes a listing request may occupy on the wire.
 ///
-/// This build writes the magic and a version byte and nothing else, so the room is a cap with
+/// This build writes the magic and its form byte and nothing else, so the room is a cap with
 /// headroom rather than a shape: a longer request is refused without being decoded, and its sender
 /// is answered nothing.
 const LISTING_REQUEST_BYTES: usize = 64;
 
 /// How many bytes of a listing answer this build reads.
 ///
-/// An answer is a magic, a version, a status and at most a catalogue of [`MAX_CATALOGUE_BYTES`],
+/// An answer is a magic, its form byte, a status and at most a catalogue of [`MAX_CATALOGUE_BYTES`],
 /// or a four-byte delay or a one-byte step instead. The room this cap leaves above the catalogue's
 /// bound is more than the answer's own framing needs — the wire asserts it — which is what lets a
 /// catalogue at the bound come back whole; an answer longer than this is not read whole, which is

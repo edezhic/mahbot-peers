@@ -27,15 +27,16 @@
 //!   five capabilities, the rights, and the small versioned fact the binding travels as.
 //!   [`Machine::claim`] is the far side's copy of that fact, read as the hint a product binds on.
 //! - [`Refusal`], the one vocabulary for a pair that is not working, and
-//!   [`Refusal::person_can_help`], which every failure type in this module answers the same way.
+//!   [`Refusal::person_can_help`], which every failure type in this module answers the same way —
+//!   save [`FramingFault`], whose answer is its carrier's (`crate::peer::tlv` states the rule).
 //!   [`Step`] alone answers it coarsely, because the wire carries a step and not the refusal.
 //! - the acquaintance ceremony's caller side — [`Opening`], [`Person`], [`Outcome`] and the
 //!   comparison — which [`Machine::pair`] runs.
 //! - [`Rights`], the decision and the handle a person's acts are called on, with the floor.
 //! - the message, action, transfer and screen handles a machine hands out, and the tools layer's
-//!   verbs [`Machine::list_tools`] and [`Machine::invoke`]. [`crate::peer::Directory`] is the sink this crate
-//!   ships: a product names one directory and receives offered files into it, and a product with
-//!   another arrangement writes its own [`Sink`].
+//!   verbs [`Machine::list_tools`] and [`Machine::invoke`]. [`crate::peer::Directory`] is the sink
+//!   this crate ships: a product names one directory and receives offered files into it, and a
+//!   product with another arrangement writes its own [`Sink`].
 //! - [`AuditLog`], the record of the acts [`Act`] names, and states when each is written.
 //! - the record's public half is [`Limits`], [`LimitsError`], [`Timestamp`], [`RecordError`] and
 //!   [`RecordMalformed`]; the store and the record itself are internal.
@@ -54,10 +55,11 @@
 //! storage format's internal layout, stays internal: a caller never sizes a record, a log, a
 //! queue's fields, an action memory's or a transfer's frame by hand. The layers' malformed
 //! reasons are [`MessageMalformed`], [`ActionMalformed`] and [`RecordMalformed`], with
-//! [`FramingFault`] for the faults the framing shares — except the tools, transfer and screen
-//! layers, which have none: no public entry point takes a frame. A frame the crate cannot read
-//! earns the answer its layer gives: "not understood" from the message, action, transfer and
-//! screen layers, and nothing at all from the tools layer.
+//! [`FramingFault`] for the bytes a message or action frame and a queue or action memory are
+//! worded in — except the tools, transfer and screen layers, which have none: no public entry
+//! point takes a frame. A frame the crate cannot read earns the answer its layer gives: "not
+//! understood" from the message, action, transfer and screen layers, and nothing at all from the
+//! tools layer.
 //! The message wire types ([`Message`], [`Answer`]) are public because a caller names what
 //! travels and does not extend it. [`ActionAnswer`] is public because
 //! [`Machine::request`] and [`Machine::invoke`] return it, and [`Listing`] because
@@ -72,6 +74,14 @@
 //! the one public spelling. The record's lock is one file for the whole directory rather
 //! than one per peer: a record is removed when a ceremony with a stranger ends, and a lock
 //! file per peer would outlive it.
+//!
+//! # One version
+//!
+//! One rule covers the peer protocol, the beacon protocol and every durable format: the version
+//! this build writes is read and anything else is refused, with both versions named, with no
+//! negotiation, no additivity inside a version and no compatibility path. Nothing older is
+//! recognised and nothing is migrated. The README's *One version* section is the same policy told
+//! to a product's reader.
 
 use std::time::Duration;
 
@@ -103,6 +113,16 @@ pub(crate) mod tlv;
 pub(crate) mod traverse;
 pub(crate) mod tunnel;
 pub(crate) mod window;
+
+pub(crate) use binding::PROTOCOL_VERSION;
+
+/// The form byte every frame this build writes carries after its magic.
+///
+/// A frame's opening is its magic then this byte, and an answer's magic extends its request's on
+/// purpose. So the byte is a form and not a version: the peer protocol's one version is
+/// [`PROTOCOL_VERSION`], checked once per connection, and a byte that is not this build's form
+/// means the bytes are not this build's frame.
+pub(crate) const FORM: u8 = 1;
 
 /// The shortest wait a throttling answer may name, and the floor every peer's number is read to.
 ///

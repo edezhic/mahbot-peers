@@ -78,11 +78,10 @@
 //! offset is measured from. Frames follow to the end of the file:
 //! `[len u32 big-endian][body]`, each body `[tag][len u16 big-endian][body]` fields:
 //! `0x01` the moment (8, seconds) and `0x02` the act, itself `[code u8]` followed by the same
-//! field form. A frame is written once and never touched again, so a reader loses nothing by
-//! ignoring what it does not know: an unknown field is read past, an unknown act code is kept as
-//! [`Act::Unrecognised`], and a code this build knows but whose fields it cannot read — a newer
-//! build's shape of that act, or a capability this build does not know — is kept as its code too.
-//! Only the frame decides what is torn: a length that runs past the end of the file is a
+//! field form. A frame is written once and never touched again. An act code outside the closed
+//! set this build writes is refused, and so is a known code whose fields do not decode and a
+//! field tag this build does not read: the log is exact, with no tolerance for another build's
+//! shape. Only the frame decides what is torn: a length that runs past the end of the file is a
 //! half-written entry, and everything framed is complete.
 //!
 //! A header that is not this build's is refused: another magic, another version, a budget smaller
@@ -255,7 +254,7 @@ const MAX_DETAIL_BYTES: usize = 1024;
 /// past the cap by as much as one entry and its length word.
 const READ_LIMIT: u64 = MAX_FILE_BYTES + MAX_ENTRY_BYTES as u64 + 4;
 
-/// The act codes. An unknown code is kept as [`Act::Unrecognised`].
+/// The act codes. The set is closed: a code outside it is refused, never kept.
 mod code {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
@@ -273,6 +272,7 @@ mod code {
     pub const SCREEN_STOPPED: u8 = 14;
     pub const TOOL_EXECUTED: u8 = 15;
     pub const LISTING_REFUSED: u8 = 16;
+    pub const VERSION_REFUSED: u8 = 17;
 }
 
 /// The reason bytes an [`Act::Refused`] row carries, one per fact a refusal row can name.
@@ -321,6 +321,8 @@ mod field_tag {
     pub const SCREEN_BYTES: u8 = 0x17;
     pub const SCREEN_EVERY: u8 = 0x18;
     pub const TOOL_NAME: u8 = 0x19;
+    pub const SPOKEN: u8 = 0x1a;
+    pub const THEIRS: u8 = 0x1b;
 }
 
 /// The entry body's field tags.
@@ -509,15 +511,27 @@ pub enum Act {
         /// The person who stopped it.
         by: PersonName,
     },
-    /// An act a newer build wrote: kept so nothing hides, never acted on.
-    Unrecognised { code: u8 },
+    /// A peer spoke another version of the peer protocol: the version byte was read and this
+    /// build's answered, and nothing else on the connection was read or kept.
+    ///
+    /// Written by the machine that holds the pair before the refusal is answered, and it names both
+    /// versions. A dial writes one row however many of its addresses answered with another build; a
+    /// connection that arrives from one writes its own, because an arrival is not a dial. It is
+    /// peer-driven, so a peer that keeps dialling evicts its own earlier rows and never a person's.
+    VersionRefused {
+        peer: Fingerprint,
+        /// The version this machine speaks.
+        spoken: u8,
+        /// The version the peer speaks.
+        theirs: u8,
+    },
 }
 
 /// Why this machine dropped a message the receiver would not take.
 ///
 /// A closed set for this build: the log writes one byte, and a byte it does not know is not
-/// guessed. The entry is kept as [`Act::Unrecognised`] — the act's code without its fields —
-/// so a newer build's reason costs the detail of that one entry, never the log.
+/// guessed. A log carrying one is refused when it is read, and a log of another version is refused
+/// before any of its entries are read at all.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RefusedReason {
@@ -613,14 +627,12 @@ impl Act {
         }
     }
 
-    /// The peer whose behaviour caused this act, when one did.
+    /// The peer whose behaviour caused this act.
     ///
-    /// The pair's peer for every act that names a pair, the named machine for the acts that name
-    /// one without a pair, and nothing for the acts that name no peer at all — which is what the
-    /// peer-driven part's fairness rule reads: the entries that give way first are the ones the
-    /// peer that caused an overflow wrote.
+    /// The pair's peer for every act that names a pair, and the named machine for the acts that
+    /// name one without a pair. Every act this build writes names a peer.
     #[must_use]
-    pub(crate) fn peer(&self) -> Option<Fingerprint> {
+    pub(crate) fn peer(&self) -> Fingerprint {
         match self {
             Self::Granted { pair, .. }
             | Self::Refused { pair, .. }
@@ -632,13 +644,13 @@ impl Act {
             | Self::ToolExecuted { pair, .. }
             | Self::TransferAllowed { pair, .. }
             | Self::ScreenAllowed { pair, .. }
-            | Self::ScreenStopped { pair, .. } => Some(*pair.peer()),
+            | Self::ScreenStopped { pair, .. } => *pair.peer(),
             Self::TrustWithdrawn { peer, .. }
             | Self::TrustRestored { peer, .. }
             | Self::AttemptLockCleared { peer, .. }
             | Self::MessageRefused { peer, .. }
-            | Self::MessagesDropped { peer, .. } => Some(*peer),
-            Self::Unrecognised { .. } => None,
+            | Self::MessagesDropped { peer, .. }
+            | Self::VersionRefused { peer, .. } => *peer,
         }
     }
 }
@@ -662,7 +674,7 @@ pub enum GrantKind {
 ///
 /// One reason today, and a vocabulary rather than a bare key so a further reason costs
 /// a variant and a byte without reshaping the record: the log keeps the reason, and a
-/// reason a newer build wrote is kept as the act's code.
+/// reason this build does not write is refused when the log is read.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum WriteRefusal {
@@ -783,9 +795,7 @@ impl Header {
             .split_first()
             .ok_or_else(|| malformed("the file has no version byte"))?;
         if version != VERSION {
-            return Err(malformed(&format!(
-                "the version byte is {version}, which is not this build's log"
-            )));
+            return Err(malformed(&version_detail(version)));
         }
         let generation = u64::from_be_bytes(at::<8>(bytes, 18));
         let person_removed = u64::from_be_bytes(at::<8>(bytes, 26));
@@ -823,6 +833,13 @@ impl Header {
     const fn cap(&self) -> u64 {
         HEADER_BYTES + self.budget(Part::Person) + self.budget(Part::PeerDriven)
     }
+}
+
+/// What a log whose version byte is not this build's says, naming both numbers.
+///
+/// The one wording of the fact, whether the header that carries the byte is whole or short.
+fn version_detail(found: u8) -> String {
+    format!("the version byte is {found}; this build writes {VERSION}")
 }
 
 /// `N` bytes of a header, at `offset`.
@@ -1016,7 +1033,7 @@ impl AuditLog {
         framed.extend_from_slice(&body);
         let frame = framed.len() as u64;
         let part = entry.act.part();
-        let peer = entry.act.peer();
+        let peer = Some(entry.act.peer());
         let _held = self.hold(false)?;
         let mut file = self.ensure()?;
         let header = self.header_of(&mut file)?;
@@ -1201,6 +1218,16 @@ impl AuditLog {
                 source,
             })?;
         if !header.starts_with(&there) {
+            // A short file that opens with the magic and another build's version byte is that
+            // fact, not a truncated start: naming both numbers is what a person can act on.
+            if let Some(&version) = there.strip_prefix(MAGIC).and_then(<[u8]>::first)
+                && version != VERSION
+            {
+                return Err(AuditError::Malformed {
+                    path: self.path.clone(),
+                    detail: version_detail(version),
+                });
+            }
             return Err(AuditError::Malformed {
                 path: self.path.clone(),
                 detail: "the file is shorter than the log's header and is not its start".to_owned(),
@@ -1501,8 +1528,8 @@ struct Frame {
     size: u64,
     /// Which part the entry belongs to.
     part: Part,
-    /// The peer whose behaviour caused it, when one did.
-    peer: Option<Fingerprint>,
+    /// The peer whose behaviour caused it.
+    peer: Fingerprint,
 }
 
 /// What a part is short of, when the entry being written does not fit it.
@@ -1598,7 +1625,7 @@ fn victims(frames: &[Frame], short: &Shortfall) -> Eviction {
             if left + short.frame <= target {
                 break;
             }
-            if frame.part != Part::PeerDriven || frame.peer != Some(cause) {
+            if frame.part != Part::PeerDriven || frame.peer != cause {
                 continue;
             }
             left = left.saturating_sub(frame.size);
@@ -1770,6 +1797,8 @@ struct Fields {
     screen_bytes: Option<u32>,
     screen_every: Option<u32>,
     tool_name: Option<Vec<u8>>,
+    spoken: Option<u8>,
+    theirs: Option<u8>,
 }
 
 impl Fields {
@@ -1861,8 +1890,10 @@ impl Fields {
                 field_tag::SCREEN_BYTES => fields.screen_bytes = Some(read_u32(tag, body)?),
                 field_tag::SCREEN_EVERY => fields.screen_every = Some(read_u32(tag, body)?),
                 field_tag::TOOL_NAME => fields.tool_name = Some(body.to_vec()),
-                // An act field a newer build wrote: read past it, keep the rest.
-                _ => {}
+                field_tag::SPOKEN => fields.spoken = Some(one_byte(tag, body)?),
+                field_tag::THEIRS => fields.theirs = Some(one_byte(tag, body)?),
+                // An act field this build does not read is refused, never guessed.
+                _ => return Err(field_detail(tag, "is not a field this build reads")),
             }
         }
         Ok(fields)
@@ -2143,7 +2174,16 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             put_pair(&mut bytes, pair)?;
             put_person(&mut bytes, by)?;
         }
-        Act::Unrecognised { code } => bytes.push(*code),
+        Act::VersionRefused {
+            peer,
+            spoken,
+            theirs,
+        } => {
+            bytes.push(code::VERSION_REFUSED);
+            put_field(&mut bytes, field_tag::PEER, peer.as_bytes())?;
+            put_field(&mut bytes, field_tag::SPOKEN, &[*spoken])?;
+            put_field(&mut bytes, field_tag::THEIRS, &[*theirs])?;
+        }
     }
     Ok(bytes)
 }
@@ -2400,7 +2440,11 @@ fn decode_entry(body: &[u8]) -> Result<Entry, String> {
         match tag {
             entry_tag::AT => at = Some(read_moment(tag, body)?),
             entry_tag::ACT => act = Some(decode_act(body)?),
-            _ => {}
+            _ => {
+                return Err(format!(
+                    "entry field {tag:#04x} is not a field this build reads"
+                ));
+            }
         }
     }
     Ok(Entry {
@@ -2414,12 +2458,14 @@ fn decode_act(body: &[u8]) -> Result<Act, String> {
     if code == 0 {
         return Err("the act code is zero".to_owned());
     }
-    if !(code::GRANTED..=code::LISTING_REFUSED).contains(&code) {
-        return Ok(Act::Unrecognised { code });
+    if !(code::GRANTED..=code::VERSION_REFUSED).contains(&code) {
+        return Err(format!(
+            "the act code is {code}, which this build does not write"
+        ));
     }
-    // A code this build knows but whose fields it cannot read is a newer build's
-    // shape of that act: it is kept as its code, never guessed and never dropped.
-    Ok(decode_known_act(code, fields).unwrap_or(Act::Unrecognised { code }))
+    // A code this build knows but whose fields it cannot read is refused, never guessed and
+    // never dropped: the log is exact.
+    decode_known_act(code, fields)
 }
 
 /// One act this build knows, from the fields it wrote.
@@ -2554,7 +2600,14 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             pair: fields.pair()?,
             by: fields.person()?,
         }),
-        _ => Ok(Act::Unrecognised { code }),
+        code::VERSION_REFUSED => Ok(Act::VersionRefused {
+            peer: fields.peer.ok_or("the act names no machine")?,
+            spoken: fields.spoken.ok_or("the act names no spoken version")?,
+            theirs: fields.theirs.ok_or("the act names no peer version")?,
+        }),
+        _ => Err(format!(
+            "the act code is {code}, which this build does not write"
+        )),
     }
 }
 

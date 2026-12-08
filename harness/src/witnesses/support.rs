@@ -15,7 +15,9 @@ pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;
 use mahbot_peers::internals::peer::refusal_step;
 pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
-use mahbot_peers::internals::peer::{ConnectFailure, Connections, Presence, Recovery, StopCause};
+use mahbot_peers::internals::peer::{
+    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Presence, Recovery, StopCause,
+};
 pub(crate) use mahbot_peers::internals::peer::{MESSAGE_RETENTION, TRANSFER_WAIT};
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
@@ -369,11 +371,10 @@ async fn connect(
     })
 }
 
-/// Wait until `peer`'s pair holds a live connection whose binding exchange has finished,
-/// and hand it back.
+/// Wait until `peer`'s pair holds a live connection, and hand it back.
 ///
-/// The exchange owns the first stream a kept connection carries, so a case that offers
-/// by hand waits for it: its own stream would otherwise be taken for the exchange's.
+/// The version exchange runs before adoption, so a connection the manager hands out is one a case
+/// may open its own stream on.
 pub(super) async fn wait_live(
     sim: &Sim,
     connections: &mahbot_peers::internals::peer::Connections,
@@ -381,9 +382,7 @@ pub(super) async fn wait_live(
 ) -> Result<Connection, String> {
     within(sim, Duration::from_secs(120), async {
         loop {
-            if let Some(traffic) = connections.traffic(peer)
-                && traffic.exchange_done()
-            {
+            if let Some(traffic) = connections.traffic(peer) {
                 return Ok::<Connection, String>(traffic.connection().clone());
             }
             tokio::task::yield_now().await;
@@ -419,16 +418,31 @@ pub(crate) async fn carries(connection: &quinn::Connection) -> Result<(), String
 /// window.
 const TRAFFIC: &[u8] = b"traffic";
 
+/// Answer the version exchange, which owns the first stream a connection carries: `version` and no
+/// fact, which is a peer that holds none.
+pub(super) async fn answer_version(connection: &Connection, version: u8) {
+    if let Ok((mut send, mut recv)) = connection.accept_bi().await {
+        let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
+        let _ = send.write_all(&[version]).await;
+        let _ = send.finish();
+    }
+}
+
+/// Answer the version exchange with this build's number: what a real peer says, and what a case
+/// that is not about the version writes.
+pub(super) async fn answer_exchange(connection: &Connection) {
+    answer_version(connection, mahbot_peers::internals::peer::PROTOCOL_VERSION).await;
+}
+
 /// Write a word on `client`'s half of a connection and read it on `server`'s.
 ///
 /// [`carries`] proves a connection takes data; this proves the two halves a case holds are one
 /// connection and not two that merely share an address, which is what a case about a dialer
 /// receiving the wrong half has to show.
 ///
-/// A connection a manager keeps carries the manager's own binding exchange first, on the half
-/// that accepted it, so a case that round-trips such a connection waits for
-/// [`Connections::traffic`] to report the exchange done before it accepts: the exchange's stream
-/// is not the word.
+/// A manager finishes the binding exchange before it adopts a connection, so the first stream
+/// either half of a kept connection carries is the case's own word: nothing has to be drained
+/// first.
 pub(crate) async fn round_trip(client: &Connection, server: &Connection) -> Result<(), String> {
     let (mut send, _recv) = client
         .open_bi()

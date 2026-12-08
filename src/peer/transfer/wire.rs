@@ -2,7 +2,7 @@
 //!
 //! # The bytes
 //!
-//! Both frames are `magic`, one version byte, then a four-byte big-endian body length,
+//! Both frames are `magic`, one form byte, then a four-byte big-endian body length,
 //! then `[tag][len u16 big-endian][body]` fields — the framing the record, the log, the
 //! binding, a message and an action use, with one difference: the body's length is
 //! stated, because a transfer's stream carries raw file bytes after its offer and a
@@ -18,7 +18,8 @@
 //! the receiver's offset (8, with `resume` and with `running`), `0x03` the delay in whole
 //! seconds (4, only with a limit that throttles) and `0x04` which limit (one byte, only with
 //! `limit`). A refusal carries no text: the class travels, and the receiver's words
-//! stay on the receiver. The set grows by appending, and a value's meaning never changes.
+//! stay on the receiver. The set is closed: a class this build does not write is not one it
+//! reads, and neither is a field tag it does not write.
 //!
 //! A `running` answer travels twice, and both times it says the same thing: a transfer under
 //! that name is running on the receiving machine, and this is how far it has got. It is the
@@ -44,17 +45,12 @@
 //! with the transfer's stop code, because a transfer's stream carries raw file bytes after the
 //! offer and a reader cannot tell a frame in the middle of them from bytes.
 //!
-//! # What a version means
-//!
-//! Version 1 is what this build writes. A version of zero is not a frame and is not
-//! read. A version above this build's is read as this version's prefix: its fields
-//! are read and its unknown tags are ignored. A missing required field is a frame this
-//! build cannot read, and so is a body longer than the cap, and so is a stream that ends
-//! before the body its header states — a frame written short is a frame the sender
-//! finished. A status byte this build does not know is not a guess: it reaches the sender
-//! as "not understood", which is what the sender does with any answer it cannot read. The
-//! set is closed: a class this build does not know is not one it can write.
+//! A missing required field is a frame this build cannot read, and so is a body longer than the
+//! cap, and so is a stream that ends before the body its header states — a frame written short is
+//! a frame the sender finished. A status byte this build does not know is not a guess: it reaches
+//! the sender as "not understood", which is what the sender does with any answer it cannot read.
 
+use crate::peer::FORM;
 use crate::peer::transfer::{Digest, TransferAnswer, TransferLimit, TransferName};
 use crate::peer::{Step, tlv};
 use std::time::Duration;
@@ -78,24 +74,20 @@ pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-transfer-answer";
 // on a wire.
 const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
-/// The frame version this build writes. A version of zero is not a frame; a higher version is read
-/// as this version's prefix.
-const VERSION: u8 = 1;
-
-/// How many bytes a frame's magic, version and body length take.
+/// How many bytes a frame's magic, form and body length take.
 pub(super) const HEADER_BYTES: usize = OFFER_MAGIC.len() + 1 + 4;
 
 /// The same for an answer, whose magic is longer than an offer's.
 pub(super) const ANSWER_HEADER_BYTES: usize = ANSWER_MAGIC.len() + 1 + 4;
 
-/// An offer's field tags. Unknown tags are ignored.
+/// An offer's field tags. A tag this build does not write is refused.
 mod offer_tag {
     pub const NAME: u8 = 0x01;
     pub const LENGTH: u8 = 0x02;
     pub const DIGEST: u8 = 0x03;
 }
 
-/// An answer's field tags. Unknown tags are ignored.
+/// An answer's field tags. A tag this build does not write is refused.
 mod answer_tag {
     pub const STATUS: u8 = 0x01;
     pub const OFFSET: u8 = 0x02;
@@ -155,7 +147,7 @@ pub(super) fn decode_offer(bytes: &[u8]) -> Option<Offer> {
             }
             offer_tag::LENGTH => length = Some(tlv::u64_of(tag, body).ok()?),
             offer_tag::DIGEST => digest = Some(Digest::from_slice(body)?),
-            _ => {}
+            _ => return None,
         }
     }
     Some(Offer {
@@ -219,7 +211,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
                 retry_after = Some(u64::from(u32::from_be_bytes(seconds)));
             }
             answer_tag::WHICH => which = Some(one_byte(body)?),
-            _ => {}
+            _ => return None,
         }
     }
     Some(match status? {
@@ -265,7 +257,7 @@ fn frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
     let length = u32::try_from(body.len()).expect("a transfer frame is far below four gibibytes");
     let mut bytes = Vec::with_capacity(magic.len() + 5 + body.len());
     bytes.extend_from_slice(magic);
-    bytes.push(VERSION);
+    bytes.push(FORM);
     bytes.extend_from_slice(&length.to_be_bytes());
     bytes.extend_from_slice(body);
     bytes
@@ -274,8 +266,8 @@ fn frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
 /// The body of a frame, or `None` when the bytes are not one this build reads.
 fn body_of<'a>(magic: &[u8], bytes: &'a [u8]) -> Option<&'a [u8]> {
     let rest = bytes.strip_prefix(magic)?;
-    let (&version, rest) = rest.split_first()?;
-    if version == 0 {
+    let (&form, rest) = rest.split_first()?;
+    if form != FORM {
         return None;
     }
     let (length, rest) = rest.split_first_chunk::<4>()?;

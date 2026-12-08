@@ -43,8 +43,8 @@
 //!
 //! Write to me, take files from me, work on me, see the screen, put files on me. The
 //! list is closed: a capability that is not one of the five is never satisfied by
-//! anything. A right stored by a newer build for a capability this build does not know is kept
-//! and written back untouched, and no question this build can ask matches it.
+//! anything, and a record carrying one is refused rather than kept, because the durable formats
+//! read exactly what this build writes.
 //!
 //! The two file capabilities are different rights and are named so a person cannot
 //! confuse them: "put files on me" is a peer landing a file on this machine, and
@@ -62,15 +62,14 @@
 //! The plan's scope field. No capability yet names a resource it would narrow —
 //! "put files on me" included: it grants an undirected push into a place the product
 //! chooses, so there is no resource the crate could name in a right — and
-//! an invented vocabulary would fix a permanent format on a guess; the record is
-//! additive, so the field arrives as its own tag when the first capability needs
-//! it, and nothing written before it has to be unmade. A later field is a new tag of
-//! the record, never a longer body: a binding or a right body this build cannot read
-//! whole is a refusal, so a body's shape is fixed once and grows only outside.
+//! an invented vocabulary would fix a permanent format on a guess. The record reads exactly the
+//! shape it writes, so a field arrives with a new version and its migration, never as an extra
+//! tag a reader tolerates; a binding or a right body this build cannot read whole is a refusal.
 
 use std::fmt;
 
 use crate::identity::Fingerprint;
+use crate::peer::PROTOCOL_VERSION;
 use crate::peer::record::Timestamp;
 use crate::peer::tlv;
 
@@ -83,10 +82,6 @@ pub const MAX_LABEL_BYTES: usize = 128;
 
 /// The bytes a [`Fact`] opens with.
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
-
-/// The fact format this build writes. A version of zero is not a fact; a higher version is read as
-/// this version's prefix.
-const FACT_VERSION: u8 = 1;
 
 /// The fact's field tags.
 mod fact_tag {
@@ -202,8 +197,8 @@ impl Label {
     /// Read one label that must be the whole field it sits in.
     ///
     /// Bytes after the value are not this build's shape of the field, so they are
-    /// refused rather than read as the value's prefix: a field's shape is fixed once,
-    /// and a longer body is a newer build's field, not this one's.
+    /// refused rather than read as the value's prefix: a field's shape is fixed once, and
+    /// nothing is tolerated inside a version.
     pub(crate) fn decode_whole(bytes: &[u8]) -> Result<Self, String> {
         let (label, rest) = Self::decode_from(bytes)?;
         if rest.is_empty() {
@@ -332,9 +327,8 @@ impl Pair {
 
 /// The five capabilities, as a closed list.
 ///
-/// A value outside the list exists only in a right a newer build wrote: it is kept
-/// in the record and never matches a question, so a name that is not one of the five
-/// is satisfied by nothing.
+/// A value outside the list is not a capability: a name that is not one of the five is satisfied by
+/// nothing, and a record carrying one is refused when it is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Capability(u8);
 
@@ -613,10 +607,9 @@ impl Right {
         body
     }
 
-    /// Read a right's body. A capability this build does not know is not a
-    /// malformation: the record keeps the field and nothing satisfies it, so
-    /// `Ok(None)` answers "keep it untouched".
-    pub(crate) fn decode_body(body: &[u8]) -> Result<Option<Self>, String> {
+    /// Read a right's body, refusing a capability this build does not know: the record reads
+    /// exactly the shape it writes.
+    pub(crate) fn decode_body(body: &[u8]) -> Result<Self, String> {
         let (capability, rest) = body
             .split_first()
             .ok_or_else(|| "names no capability".to_owned())?;
@@ -641,25 +634,22 @@ impl Right {
         if !rest.is_empty() {
             return Err("has bytes after the right".to_owned());
         }
-        let Some(capability) = Capability::from_byte(*capability) else {
-            return Ok(None);
-        };
+        let capability = Capability::from_byte(*capability)
+            .ok_or_else(|| "names a capability this build does not know".to_owned())?;
         // An ending is what a term does: a row that names one and no term cannot be
-        // read, so the moment an ended right reports is always the term's end. The
-        // check follows the capability so that a newer build's row for a capability
-        // this build does not know is kept untouched, shape and all.
+        // read, so the moment an ended right reports is always the term's end.
         let term = match expires_at {
             Some(end) => Some(Term { end, ended_at }),
             None if ended_at.is_none() => None,
             None => return Err("names an ending with no term".to_owned()),
         };
-        Ok(Some(Self {
+        Ok(Self {
             assistant,
             capability,
             term,
             issuer,
             withdrawn_at,
-        }))
+        })
     }
 }
 
@@ -788,25 +778,25 @@ impl Claim {
 /// `mahbot-peer-binding`, one version byte, then `[tag][len u16 big-endian][body]`
 /// fields: `0x01` the account label, `0x02` the instance label, `0x03` the
 /// assistant's name, `0x04` the decision moment (8, seconds). A label is
-/// `[len u16][bytes]`. A version above this build's is read as this version's prefix
-/// and its unknown tags are ignored.
+/// `[len u16][bytes]`. The version byte is the peer protocol's own — `PROTOCOL_VERSION`, the number
+/// the exchange opens with — and not a second one: the fact is that protocol's payload, whether it
+/// is being sent or kept in a record. The version this build writes is the only one it reads, and a
+/// field tag it does not know is refused the same way: there is no additivity and no forward
+/// compatibility.
 ///
-/// # What a newer build's fields are worth
+/// # What each side keeps
 ///
-/// The two sides keep this differently. The receiver keeps the bytes it was sent
-/// verbatim — a [`Claim`] — so a field this build does not know survives there
-/// untouched. The machine that wrote the fact keeps its own decision as a [`Binding`], and
-/// rewrites it from the fields it knows on every record publish, so a field a higher version
-/// added to a binding is dropped when this build rewrites that record. That is the
-/// price of the binding being this machine's own words; a field that must survive a
-/// rewrite is a new *record* tag, which the record keeps as an unknown field.
+/// The two sides keep this differently. The receiver keeps the bytes it was sent verbatim — a
+/// [`Claim`] — so the claim on file is exactly what arrived. The machine that wrote the fact keeps
+/// its own decision as a [`Binding`], and rewrites it from the fields it knows on every record
+/// publish.
 ///
 /// The guest declaration the product makes about an assistant is not in it: who is a
 /// guest is a property of the assistant on the machine that decided, and no peer may
 /// state it. It changes no decision either — the default issues one capability, "write
 /// to me", for every assistant, which is the plan's guest floor, and a person may widen
 /// it explicitly. Storing a declaration nothing reads would freeze it in a permanent
-/// body; the formats are additive, so it arrives when a decision depends on it.
+/// body; the format is versioned, so it arrives when a decision depends on it.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fact {
     account: Account,
@@ -843,7 +833,7 @@ impl Fact {
     pub fn encode(&self) -> Result<Vec<u8>, FactError> {
         let mut bytes = Vec::with_capacity(32);
         bytes.extend_from_slice(FACT_MAGIC);
-        bytes.push(FACT_VERSION);
+        bytes.push(PROTOCOL_VERSION);
         let mut body = Vec::new();
         self.account.label().encode_into(&mut body);
         put_fact_field(&mut bytes, fact_tag::ACCOUNT, &body)?;
@@ -861,12 +851,12 @@ impl Fact {
         Ok(bytes)
     }
 
-    /// Read a fact. A missing field, a bad label, a field with bytes after its value
-    /// or a version of zero is a refusal; a higher version is this build's prefix.
+    /// Read a fact. A missing field, a bad label, a field with bytes after its value, a field tag
+    /// this build does not read, or a version other than this build's is a refusal.
     pub fn decode(bytes: &[u8]) -> Result<Self, FactError> {
         let rest = bytes.strip_prefix(FACT_MAGIC).ok_or(FactError::Magic)?;
         let (&version, rest) = rest.split_first().ok_or(FactError::Magic)?;
-        if version == 0 {
+        if version != PROTOCOL_VERSION {
             return Err(FactError::Version { found: version });
         }
         let mut account = None;
@@ -889,7 +879,12 @@ impl Fact {
                     })?;
                     decided_at = Some(Timestamp::from_unix_seconds(u64::from_be_bytes(seconds)));
                 }
-                _ => {}
+                _ => {
+                    return Err(FactError::Field {
+                        tag,
+                        detail: "is not a field this build reads".to_owned(),
+                    });
+                }
             }
         }
         Ok(Self {
@@ -953,7 +948,7 @@ fn read_label(tag: u8, body: &[u8]) -> Result<Label, FactError> {
 pub enum FactError {
     /// The bytes do not open with the fact magic.
     Magic,
-    /// The version byte is zero, which is not a fact.
+    /// The version byte is not the peer protocol's version this build speaks.
     Version { found: u8 },
     /// A field is malformed.
     Field { tag: u8, detail: String },
@@ -966,7 +961,10 @@ impl fmt::Display for FactError {
         match self {
             Self::Magic => f.write_str("the bytes are not a connection fact"),
             Self::Version { found } => {
-                write!(f, "the fact's version byte is {found}, which is not a fact")
+                write!(
+                    f,
+                    "the fact's version byte is {found}; this build writes {PROTOCOL_VERSION}"
+                )
             }
             Self::Field { tag, detail } => write!(f, "fact field {tag:#04x} {detail}"),
             Self::Missing { field } => write!(f, "the fact names no {field}"),
@@ -978,9 +976,13 @@ impl std::error::Error for FactError {}
 
 impl FactError {
     /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// A fact of another version is one a person mends by running the build that wrote it, exactly
+    /// as a record's or a key file's version fault is; the other faults are bytes this build does
+    /// not read at all, and no person's act changes them.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
-        false
+        matches!(self, Self::Version { .. })
     }
 }
 

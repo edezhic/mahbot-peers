@@ -63,7 +63,9 @@ use std::time::Duration;
 
 use crate::beacon::{BeaconError, Introduction, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PublicKey};
+use crate::peer::PROTOCOL_VERSION;
 use crate::peer::address;
+use crate::peer::binding::version_disagreement;
 use crate::peer::presence::{Flights, Presence};
 use crate::peer::record::{RecordError, Timestamp};
 use crate::peer::refusal::Refusal;
@@ -119,10 +121,6 @@ const CONFIRM_DOMAIN: &[u8] = b"mahbot-peers pairing confirmation v1";
 
 /// The domain separator of the "already paired" answer.
 const PAIRED_DOMAIN: &[u8] = b"mahbot-peers pairing already-paired v1";
-
-/// The payload version every ceremony message carries. Any other value is not a ceremony message
-/// this build reads.
-const PAYLOAD_VERSION: u8 = 1;
 
 /// The six symbols two people compare, in RFC 4648's alphabet.
 ///
@@ -271,20 +269,39 @@ impl Body {
     }
 }
 
-/// Whether `payload` is one of the closed set of ceremony flights — a message this crate's
-/// ceremony sends or reads, and nothing else — and whether it can start a ceremony, which only an
-/// opening can: it is the one flight worth holding for a person who has not started yet.
+/// Whether `payload` is a ceremony flight — a message this crate's ceremony sends or reads, or one
+/// of another build that has this build's shape — and whether it can start a ceremony, which only
+/// an opening can: it is the one flight worth holding for a person who has not started yet.
 ///
 /// `None` when the payload is not a ceremony flight at all; `Some(opens)` when it is, where
 /// `opens` says whether it can start one.
 ///
 /// The one question an introduction payload that arrived from the network is asked before it is
 /// allowed near a ceremony. A payload that is not one of these must never reach a ceremony, so a
-/// payload this build does not understand is dropped rather than delivered.
+/// payload this build does not understand is dropped rather than delivered. A flight of another
+/// build is one of these: it reaches the ceremony, which refuses it as the version fact, rather
+/// than being dropped and leaving a person to wait out a timeout. Whether it opens cannot be read
+/// from another build's number, so it is offered as an opening.
 pub(crate) fn ceremony_flight(payload: &[u8]) -> Option<bool> {
     match Message::parse(payload) {
         Ok(message) => Some(message.kind() == Kind::Commit),
+        Err(PairError::Version { .. }) if foreign_flight(payload) => Some(true),
         Err(_) => None,
+    }
+}
+
+/// Whether `payload` is a ceremony message apart from its version byte: everything after that byte
+/// parses as this build's message under this build's number.
+///
+/// The shape is what tells a flight of another build from a payload that is no flight at all; a
+/// build whose message shape differs is indistinguishable from an unrecognised payload and stays
+/// dropped. The sender is unauthenticated here — anyone the beacon introduces can put a payload on
+/// a waiting responder's ceremony — so all this decides is whether that payload is refused as a
+/// version disagreement; nothing is booked against the sender.
+fn foreign_flight(payload: &[u8]) -> bool {
+    match payload.split_first() {
+        Some((&version, rest)) => version != PROTOCOL_VERSION && Message::body(rest).is_ok(),
+        None => false,
     }
 }
 
@@ -300,9 +317,17 @@ impl Message {
         let (&version, rest) = bytes
             .split_first()
             .ok_or(PairError::Malformed("the message is empty"))?;
-        if version != PAYLOAD_VERSION {
-            return Err(PairError::Malformed("the message version is not this one"));
+        if version != PROTOCOL_VERSION {
+            return Err(PairError::Version {
+                spoken: PROTOCOL_VERSION,
+                theirs: version,
+            });
         }
+        Self::body(rest)
+    }
+
+    /// Read the bytes that follow the version byte.
+    fn body(rest: &[u8]) -> Result<Self, PairError> {
         let (&kind, rest) = rest
             .split_first()
             .ok_or(PairError::Malformed("the message has no kind"))?;
@@ -351,7 +376,7 @@ impl Message {
         // Version, kind and flag, the longest address (an IPv6 one with flow info
         // and scope), and the longest body (a 32-byte nonce and a 32-byte binding).
         let mut bytes = Vec::with_capacity(3 + 27 + 65);
-        bytes.push(PAYLOAD_VERSION);
+        bytes.push(PROTOCOL_VERSION);
         bytes.push(self.body.kind().byte());
         bytes.push(u8::from(self.already_paired));
         address::encode(&mut bytes, self.address);
@@ -1226,6 +1251,18 @@ pub enum PairError {
     /// A payload is not a ceremony message this version reads, or a flight is not the authentic
     /// flight it claims to be.
     Malformed(&'static str),
+    /// The peer's payload speaks another version of the peer protocol.
+    ///
+    /// Not [`Self::Malformed`]: the payload is a ceremony message, and what it says is that the two
+    /// machines are different builds. The rule is the peer module's *One version* — this build's
+    /// number is read and any other refused — so the two people compare again on the same version,
+    /// which is why [`Self::person_can_help`] is true.
+    Version {
+        /// The version this build speaks.
+        spoken: u8,
+        /// The version the peer speaks.
+        theirs: u8,
+    },
     /// A revealed value does not match the commitment the peer made.
     CommitmentMismatch,
     /// A flight's binding does not match this attempt: a replayed or foreign
@@ -1282,6 +1319,10 @@ impl fmt::Display for PairError {
                 "the pair with {peer} is closed on this machine until a person clears it"
             ),
             Self::Malformed(detail) => write!(f, "the ceremony message is malformed: {detail}"),
+            Self::Version { spoken, theirs } => {
+                f.write_str("the peer speaks ")?;
+                version_disagreement(f, *spoken, *theirs)
+            }
             Self::CommitmentMismatch => {
                 f.write_str("the revealed value does not match the commitment")
             }
@@ -1341,7 +1382,7 @@ impl PairError {
             Self::Beacon(refusal) => refusal.person_can_help(),
             Self::Record(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
-            Self::NotPaired | Self::Closed { .. } => true,
+            Self::NotPaired | Self::Closed { .. } | Self::Version { .. } => true,
             Self::OwnIdentity
             | Self::Malformed(..)
             | Self::CommitmentMismatch

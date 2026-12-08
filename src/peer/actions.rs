@@ -94,8 +94,8 @@
 //! # The memory is durable, per peer and bounded
 //!
 //! Remembered identifiers live under `actions/` in the storage root, private to the account the
-//! product runs as, versioned and additive in the same way as everything else on that root,
-//! written atomically and shared safely by every handle and every process on the root. They are
+//! product runs as, versioned and exact in the same way as everything else on that root, written
+//! atomically and shared safely by every handle and every process on the root. They are
 //! kept per peer, so one peer's flood cannot push another peer's identifiers out, and for
 //! `ACTION_MEMORY_RETENTION` — after it a repeat of an old identifier may execute a second
 //! time, which is the honest cost of remembering rather than the alternative. Expired entries
@@ -171,7 +171,7 @@ use crate::peer::window::Windows;
 
 /// The most bytes one action's body may have.
 ///
-/// The action frame's own cap, versioned with the frame. It is deliberately not the message
+/// The action frame's own cap, carried by the frame's form. It is deliberately not the message
 /// layer's number: the two are separate formats, so a change to one bound never moves the
 /// other.
 pub const MAX_ACTION_BODY_BYTES: usize = 4096;
@@ -237,7 +237,7 @@ pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
 /// slow execution arrives only if the dial and the stream open left `EXECUTION_BUDGET` of the
 /// budget; when they did not, the sender stops waiting first and marks the action unknown
 /// itself, which is the same answer.
-pub const ACTION_BUDGET: Duration = Duration::from_secs(145);
+pub const ACTION_BUDGET: Duration = Duration::from_secs(185);
 // The published total is the two halves: a stage added to either without re-arguing the total
 // fails the build here rather than quietly making a caller wait longer than the number it was
 // given.
@@ -261,9 +261,8 @@ pub(crate) const MAX_ACTION_FRAME_BYTES: usize = MAX_ACTION_BODY_BYTES + 256;
 
 /// How many bytes of an answer this build reads.
 ///
-/// An answer is a magic, a version, a status and at most a result of [`MAX_RESULT_BYTES`] or a
-/// four-byte delay. The set grows by appending, so the cap leaves room for a field a newer
-/// build adds; an answer longer than this is not read whole, which is no answer at all.
+/// An answer is a magic, its form byte, a status and at most a result of [`MAX_RESULT_BYTES`] or a
+/// four-byte delay. An answer longer than this is not read whole, which is no answer at all.
 pub(crate) const ACTION_ANSWER_BYTES: usize = MAX_RESULT_BYTES + 256;
 
 /// The name of an operation: [`ACTION_ID_BYTES`] bytes, named once by the caller.
@@ -313,8 +312,8 @@ impl fmt::Debug for ActionId {
 /// What an action asks for, as a closed list.
 ///
 /// [`Self::COMMAND`] and [`Self::TOOL`] are the kinds this build knows. A value outside the list
-/// exists only in an action a newer build wrote: the receiver answers it as
-/// [`ActionAnswer::Unsupported`] rather than run it as a command. Screen input is not built here:
+/// is one this build never writes: the receiver answers it as [`ActionAnswer::Unsupported`] rather
+/// than run it as a command. Screen input is not built here:
 /// a picture of a screen is the screen layer's, and a click or a key is separate work.
 ///
 /// Crate-internal: a product names an action by its verb — [`Machine::request`] for a command,
@@ -1374,7 +1373,8 @@ pub enum ActionMalformed {
         /// How many bytes the file has.
         bytes: u64,
     },
-    /// A fault the file shares with a frame: the framing's own vocabulary, written once.
+    /// A fault of the bytes themselves: the framing's own vocabulary, written once in
+    /// `crate::peer::tlv`.
     Framing(FramingFault),
 }
 
@@ -1406,8 +1406,8 @@ pub enum ActionError {
         path: PathBuf,
         reason: crate::identity::access::Insecurity,
     },
-    /// The bytes of a file in `actions/` are not a memory: its own faults, plus the framing's
-    /// for what a file shares with a frame.
+    /// The bytes of a file in `actions/` are not a memory: its own faults, plus the framing's for
+    /// the bytes themselves.
     Malformed {
         path: PathBuf,
         reason: ActionMalformed,
@@ -1429,9 +1429,9 @@ pub enum ActionError {
     /// is returned instead. This layer keeps no mark for the request, and the same call is worth
     /// making again.
     NotSent { peer: Fingerprint },
-    /// No connection to the pair was ready to carry the action within `ACTION_BUDGET`: a kept
-    /// connection's binding exchange did not finish, or the dial kept landing on connections that
-    /// did not stay live. The request was not offered, and nothing was held.
+    /// No connection to the pair was ready to carry the action within `ACTION_BUDGET`: the dial
+    /// kept landing on connections that did not stay live. The request was not offered, and
+    /// nothing was held.
     Unprepared { peer: Fingerprint },
     /// Another writer holds this peer's memory this instant: a second process on the root, or a
     /// second [`Actions`] over it. Nothing was changed, and the same call is worth making again.
@@ -1463,7 +1463,9 @@ pub enum ActionError {
     Audit(AuditError),
     /// The decision refused, in the decision's own words.
     Rights(RightsError),
-    /// The bytes are not a frame this layer writes, naming which part of the framing is wrong.
+    /// The bytes are not a frame this layer writes, naming which part of the framing is wrong. A
+    /// frame's refusal carries no path, produces no version fault, and is nobody's to mend but the
+    /// peer's, which is why it answers [`Self::person_can_help`] false.
     Frame {
         /// The framing's own fault.
         reason: FramingFault,
@@ -1630,8 +1632,8 @@ impl ActionError {
     /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry; an action this
     /// machine could not send, prepare or trace, an executor that failed, a root the host mistyped,
     /// a body the host composed past the cap and a tool name the host declared are the host's or
-    /// this machine's, not an act the product offers a person. Everything else is a person's to
-    /// repair.
+    /// this machine's, not an act the product offers a person, and a frame this build cannot read is
+    /// the peer's build's rather than a person's. Everything else is a person's to repair.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
@@ -1641,9 +1643,9 @@ impl ActionError {
             Self::Rights(error) => error.person_can_help(),
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
-            Self::Frame { reason } => reason.person_can_help(),
             Self::ToolName(reason) => reason.person_can_help(),
-            Self::NotSent { .. }
+            Self::Frame { .. }
+            | Self::NotSent { .. }
             | Self::Unprepared { .. }
             | Self::Untraced { .. }
             | Self::Execution { .. }
@@ -1657,13 +1659,11 @@ impl ActionError {
 impl ActionMalformed {
     /// Whether a person's act can change this: the one question every failure answers the same way.
     ///
-    /// A file this layer cannot read at all is a person's to clear; a fault in its framing is the
-    /// framing's own answer, which is no person's.
+    /// Every fault of a memory's bytes is a person's, whichever it is, for
+    /// [`crate::peer::RecordMalformed::person_can_help`]'s reason: the file is this machine's own
+    /// state.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
-        match self {
-            Self::Framing(reason) => reason.person_can_help(),
-            _ => true,
-        }
+        true
     }
 }

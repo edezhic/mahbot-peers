@@ -2,7 +2,7 @@
 //!
 //! # The bytes
 //!
-//! Both are `magic`, one version byte, then `[tag][len u16 big-endian][body]` fields, the same
+//! Both are `magic`, one form byte, then `[tag][len u16 big-endian][body]` fields, the same
 //! framing the record, the log, the binding and the message frames use.
 //!
 //! An action is `mahbot-peer-action`: `0x01` the operation's identifier (exactly 16 bytes),
@@ -20,20 +20,17 @@
 //! reader clamps it between [`MIN_THROTTLE_WAIT`] and `ACTION_WINDOW`, the window the receiver
 //! counts the sender's actions in; a delay this machine writes is already inside both. A
 //! refusal carries no text: the step is the answer, and the receiver's words stay on the
-//! receiver. The set grows by appending, and a value's meaning never changes: a peer's answer
-//! must read as this build wrote it. A reader takes an answer whole or not at
+//! receiver. The set is closed: a status, a step or a field this build does not write is refused,
+//! and nothing is tolerated inside a form. A reader takes an answer whole or not at
 //! all, and reads up to a cap well above this frame.
 //!
-//! # What a version means
-//!
-//! Version 1 is what this build writes. A version of zero is not a frame and is refused. A
-//! version above this build's is read as this version's prefix: its fields are read and its
-//! unknown tags are ignored. A missing required field is a refusal, and so is a body or a
-//! result longer than its cap — a frame is read whole or not at all. A known field that appears
-//! twice is read with the last occurrence winning, as the binding's fact is.
+//! A missing required field is a refusal, and so is a body or a result longer than its cap — a frame
+//! is read whole or not at all. A known field that appears twice is read with the last occurrence
+//! winning, as the binding's fact is.
 
 use std::time::Duration;
 
+use crate::peer::FORM;
 use crate::peer::FramingFault;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::actions::{
@@ -50,10 +47,7 @@ pub(super) const ACTION_MAGIC: &[u8] = b"mahbot-peer-action";
 /// The bytes an answer opens with.
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-action-answer";
 
-/// The frame version this build writes. A higher version is read as this version's prefix.
-const VERSION: u8 = 1;
-
-/// An action's field tags. Unknown tags are ignored.
+/// An action's field tags. A tag this build does not write is refused.
 mod action_tag {
     pub const ID: u8 = 0x01;
     pub const KIND: u8 = 0x02;
@@ -61,7 +55,7 @@ mod action_tag {
     pub const TOOL: u8 = 0x04;
 }
 
-/// An answer's field tags. Unknown tags are ignored.
+/// An answer's field tags. A tag this build does not write is refused.
 mod answer_tag {
     pub const STATUS: u8 = 0x01;
     pub const STEP: u8 = 0x02;
@@ -74,7 +68,7 @@ pub(super) fn encode_action(action: &Action) -> Vec<u8> {
     let body = action.body();
     let mut bytes = Vec::with_capacity(32 + body.len());
     bytes.extend_from_slice(ACTION_MAGIC);
-    bytes.push(VERSION);
+    bytes.push(FORM);
     tlv::put_short(&mut bytes, action_tag::ID, action.id().as_bytes());
     tlv::put_short(&mut bytes, action_tag::KIND, &[action.kind().as_byte()]);
     tlv::put_short(&mut bytes, action_tag::BODY, body);
@@ -89,11 +83,11 @@ pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
     let rest = bytes
         .strip_prefix(ACTION_MAGIC)
         .ok_or_else(|| frame(FramingFault::Magic))?;
-    let (&version, rest) = rest
+    let (&form, rest) = rest
         .split_first()
         .ok_or_else(|| frame(FramingFault::Truncated))?;
-    if version == 0 {
-        return Err(frame(FramingFault::Version { found: version }));
+    if form != FORM {
+        return Err(frame(FramingFault::Magic));
     }
     let mut id = None;
     let mut kind = None;
@@ -120,7 +114,7 @@ pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
                 body = Some(field.to_vec());
             }
             action_tag::TOOL => tool = Some(field.to_vec()),
-            _ => {}
+            _ => return Err(field_fault(tag, "is not a field this build reads")),
         }
     }
     let id = id.ok_or_else(|| field_fault(action_tag::ID, "is missing"))?;
@@ -155,7 +149,7 @@ pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
 pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(32);
     bytes.extend_from_slice(ANSWER_MAGIC);
-    bytes.push(VERSION);
+    bytes.push(FORM);
     let (status, step, result, delay) = match answer {
         ActionAnswer::Ran { result } => (1, None, Some(result.as_slice()), None),
         ActionAnswer::RanNotCarried => (2, None, None, None),
@@ -193,11 +187,11 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
     let rest = bytes
         .strip_prefix(ANSWER_MAGIC)
         .ok_or_else(|| frame(FramingFault::Magic))?;
-    let (&version, rest) = rest
+    let (&form, rest) = rest
         .split_first()
         .ok_or_else(|| frame(FramingFault::Truncated))?;
-    if version == 0 {
-        return Err(frame(FramingFault::Version { found: version }));
+    if form != FORM {
+        return Err(frame(FramingFault::Magic));
     }
     let mut status = None;
     let mut step = None;
@@ -233,7 +227,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
                     .map_err(|_| field_fault(tag, "is not four bytes"))?;
                 retry_after = Some(Duration::from_secs(u64::from(u32::from_be_bytes(seconds))));
             }
-            _ => {}
+            _ => return Err(field_fault(tag, "is not a field this build reads")),
         }
     }
     match status.ok_or_else(|| field_fault(answer_tag::STATUS, "is missing"))? {

@@ -31,8 +31,9 @@ use crate::identity::{
 /// The protocol version every frame carries. The ALPN does not carry it: a change
 /// to the message set bumps this number only, so a peer that speaks another version
 /// still completes the handshake and is then named in a refusal naming both versions,
-/// instead of failing TLS with a generic transport error. Any other value is refused
-/// with [`BeaconError::VersionMismatch`].
+/// instead of failing TLS with a generic transport error. There is one version and no
+/// negotiation, so a frame under any other value is refused with
+/// [`BeaconError::VersionMismatch`] rather than read as a prefix of this one.
 pub const PROTOCOL_VERSION: u8 = 1;
 
 /// The largest frame this protocol reads or writes, header included. A peer that
@@ -139,7 +140,7 @@ impl Frame {
         } else {
             Err(BeaconError::VersionMismatch {
                 beacon: self.version,
-                client: PROTOCOL_VERSION,
+                spoken: PROTOCOL_VERSION,
             })
         }
     }

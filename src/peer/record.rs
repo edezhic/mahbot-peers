@@ -24,20 +24,15 @@
 //! remembered address last answered where the record knows one (a count, then an address
 //! and 8 seconds per entry), `0x0d` the addresses a handshake disproved (a count and
 //! that many addresses, newest first), and `0x0e` the peer's public key (1334 bytes, the digest
-//! of which is `0x01`). A field this build does not know is
-//! kept and written back, after the fields it knows: a rewrite may move it, which changes no
-//! meaning. A right naming a capability this build does not know is kept the same way
-//! and satisfies nothing. The file is named by the 64 lowercase hex characters of the
-//! name.
+//! of which is `0x01`). The file is named by the 64 lowercase hex characters of the name.
 //!
-//! # The format is additive and versioned
+//! # The format is versioned, and exact
 //!
-//! A change to the format would silently un-pair every machine, so it is versioned and
-//! **additive** within a version: a reader ignores fields it does not know and writes them
-//! back untouched, so a record written by a higher version is read by this one and survives
-//! being rewritten by it — a version above this build's is read as this version's prefix. A
-//! version below it — that is, zero — is refused. The other refusals are a record that cannot
-//! be parsed and a record reachable by accounts other than the product's.
+//! A change to the format would silently un-pair every machine, so it is versioned: the version
+//! this build writes is the only one it reads, and any other is refused, naming the file and both
+//! versions. A field tag this build does not know is refused the same way: there is no additivity
+//! and no forward compatibility, and the file is never rewritten. The other refusals are a record
+//! that cannot be parsed and a record reachable by accounts other than the product's.
 //!
 //! # What it guarantees
 //!
@@ -70,8 +65,8 @@
 //!   not happen, which is the one direction the design accepts, and only a real fault after the
 //!   entry can produce it.
 //! - **A write never produces a file this build cannot read.** A record that would
-//!   grow past `MAX_RECORD_BYTES` is refused before anything is written, so an additive
-//!   rewrite of a record left near the cap cannot turn into a file the next open refuses.
+//!   grow past `MAX_RECORD_BYTES` is refused before anything is written, so a rewrite of a
+//!   record left near the cap cannot turn into a file the next open refuses.
 //!   The cap is not part of the format, so a build that raises it reads what a lower cap
 //!   wrote, but not the reverse: a record that grew past the lower cap is a record that
 //!   build refuses, and with it the store. A restored or copied root, and the two processes a
@@ -80,8 +75,8 @@
 //! - **A ceremony with a stranger leaves nothing behind.** An unfinished attempt is
 //!   recorded on the peer's record so it can expire; when the attempt ends and the
 //!   record holds nothing else — no pairing, no failure, no remembered address (a
-//!   disproved one alone is nothing to keep), no field a higher version wrote — the file
-//!   is removed, and nothing named by that peer is left in `peers/`: the directory's
+//!   disproved one alone is nothing to keep) — the file is removed, and nothing named by
+//!   that peer is left in `peers/`: the directory's
 //!   lock is one file for all records. The machine runner drops expired attempts with
 //!   [`RecordStore::prune_expired`] at start-up and on its cadence, which removes a record left
 //!   holding nothing: a machine with a beacon session can therefore start many ceremonies but
@@ -168,7 +163,9 @@ use std::time::Duration;
 use crate::hex;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
-use crate::peer::access::{Binding, Capability, Claim, Fact, Label, Pair, Right, Standing};
+use crate::peer::access::{
+    Binding, Capability, Claim, Fact, FactError, Label, Pair, Right, Standing,
+};
 use crate::peer::address;
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
@@ -191,7 +188,8 @@ const MAGIC: &[u8] = b"mahbot-peer-record";
 /// The record format this build writes.
 ///
 /// A name is a digest rather than a key, and the peer's public key is a fact of its own (tag
-/// `0x0e`). A higher version is read as this version's prefix; version zero is refused.
+/// `0x0e`). The version this build writes is the only one it reads; any other is refused, naming
+/// the file and both versions.
 const VERSION: u8 = 1;
 
 /// The most addresses the peer record keeps for one peer; newest first.
@@ -199,9 +197,9 @@ const VERSION: u8 = 1;
 /// Bounded so a peer that moves cannot grow the file without limit.
 ///
 /// This is a permanent format bound, like the shape of a right's body: a reader refuses a count
-/// above it as malformed, which stops the pair, so a later build that needs more addresses adds a
-/// new tag rather than raising it. Raising it would write records every other build treats as
-/// unreadable — an un-pairing by format change, which the format never does.
+/// above it as malformed, which stops the pair. A later build that needs more addresses raises the
+/// format's version and ships the migration with it, because a record of another version is refused
+/// outright; raising the bound inside this version would write records this build itself refuses.
 pub const MAX_REMEMBERED_ADDRESSES: usize = 4;
 
 /// The list's count is one byte on the wire, and every write path cuts the list here: a bound
@@ -236,7 +234,7 @@ struct AddressFact {
     /// When the fact was learned.
     at: Timestamp,
     /// A completed handshake proved the address when this is set; a dial met another machine's key
-    /// there when it is clear.
+    /// or another build of this one there when it is clear.
     proved: bool,
 }
 
@@ -275,7 +273,8 @@ mod tag {
     pub const ADDRESSES: u8 = 0x0b;
     /// The moment each remembered address last answered, in the address list's order.
     pub const ADDRESS_MOMENTS: u8 = 0x0c;
-    /// The addresses a handshake proved another machine's key at, newest first.
+    /// The addresses a handshake proved another machine's key at, or that answered with another
+    /// build, newest first.
     pub const DISPROVED: u8 = 0x0d;
     /// The peer's public key: the 1334 bytes its name is the digest of.
     ///
@@ -472,9 +471,6 @@ pub(crate) enum Untrusted {
 pub struct PeerRecord {
     name: PeerId,
     public: Option<PublicKey>,
-    /// The version the file was written under. A rewrite keeps it, so a record a higher version
-    /// wrote is still that version's after this build rewrites it.
-    version: u8,
     paired_at: Option<Timestamp>,
     /// The addresses this machine remembers for the peer, newest first. See
     /// [`Self::addresses`] for what may be written here and what leaves the list. An address in
@@ -486,9 +482,9 @@ pub struct PeerRecord {
     /// list is dropped on read, so a record without a moment degrades the age to unknown rather
     /// than lying.
     learned: BTreeMap<SocketAddr, Timestamp>,
-    /// Addresses this machine was told were the peer's and which answered with another
-    /// machine's key, newest first. The record does not offer them to a dial; see
-    /// [`Self::disproved`].
+    /// Addresses this machine was told were the peer's and which answered with another machine's
+    /// key, or with the peer's key and another build, newest first. The record does not offer them
+    /// to a dial; see [`Self::disproved`].
     disproved: Vec<SocketAddr>,
     failures: u8,
     attempt: Option<Attempt>,
@@ -506,8 +502,7 @@ pub struct PeerRecord {
     /// The connection level this machine decided: which account on which instance,
     /// and to which assistant.
     binding: Option<Binding>,
-    /// The other side's fact as it arrived, kept byte for byte so a higher version's
-    /// fact survives this build's rewrite. Decoded by [`Self::claim`].
+    /// The other side's fact as it arrived, kept byte for byte. Decoded by [`Self::claim`].
     claim: Option<Vec<u8>>,
     /// The pairs the default has acted for, with the moment it did, keyed by what this machine
     /// knows of the pair. The marker is what makes "the default never acts again" structural: a
@@ -520,9 +515,6 @@ pub struct PeerRecord {
     /// One right per pair and capability, the pair being the record's name and the
     /// right's assistant.
     rights: Vec<Right>,
-    /// Fields this build does not know, kept in file order and written back
-    /// untouched. This is what makes the format additive in both directions.
-    unknown: Vec<(u8, Vec<u8>)>,
 }
 
 impl PeerRecord {
@@ -531,7 +523,6 @@ impl PeerRecord {
         Self {
             name,
             public: None,
-            version: VERSION,
             paired_at: None,
             addresses: Vec::new(),
             learned: BTreeMap::new(),
@@ -544,7 +535,6 @@ impl PeerRecord {
             claim: None,
             defaults: Vec::new(),
             rights: Vec::new(),
-            unknown: Vec::new(),
         }
     }
 
@@ -602,10 +592,11 @@ impl PeerRecord {
     /// not a candidate a peer named, and not the address the beacon observed. And it is never this
     /// machine's own appearance, which says where this machine is and nothing about the peer.
     ///
-    /// An address leaves the list when a handshake at it proves a key which is not the peer's:
-    /// the claim above is then disproved, so the address is dropped and the record does not offer
-    /// it to a dial again. A fresh statement from the beacon, from the caller or from the peer is
-    /// new knowledge and is tried once more, and a handshake there brings the address back.
+    /// An address leaves the list when a handshake at it proves a key which is not the peer's, or
+    /// when it answers with the peer's key and another build of this one: the claim above is then
+    /// disproved, so the address is dropped and the record does not offer it to a dial again. A
+    /// fresh statement from the beacon, from the caller or from the peer is new knowledge and is
+    /// tried once more, and a handshake there brings the address back.
     ///
     /// The order is the order the proofs were written in — with one clock that is newest first —
     /// and it is the order the addresses are reported in and the order they are evicted in, the
@@ -628,7 +619,7 @@ impl PeerRecord {
     }
 
     /// The addresses this machine was told were the peer's and which answered with another
-    /// machine's key, newest first.
+    /// machine's key or another build of this one, newest first.
     ///
     /// The record does not offer them to a dial: they are out of [`Self::addresses`], so no dial
     /// reads them from memory again. A fresh statement from the beacon, from the caller or from the
@@ -806,7 +797,11 @@ impl PeerRecord {
     #[must_use]
     pub fn claim(&self) -> Option<Claim> {
         let bytes = self.claim.as_deref()?;
-        Fact::decode(bytes).ok().map(|fact| fact.claim(self.name))
+        let fact = Fact::decode(bytes).expect(
+            "a claim is decoded before it is stored: the record's read refuses bytes that are not \
+             a fact, naming the path, and record_claim refuses them naming the peer",
+        );
+        Some(fact.claim(self.name))
     }
 
     /// The pair this record names: its own binding when it has one, and the other side's
@@ -907,7 +902,6 @@ impl PeerRecord {
             && self.claim.is_none()
             && self.defaults.is_empty()
             && self.rights.is_empty()
-            && self.unknown.is_empty()
     }
 }
 
@@ -1198,10 +1192,10 @@ impl RecordStore {
     }
 
     /// Stop remembering `address` for `peer`, because a handshake at it proved another machine's
-    /// key, and remember that it was disproved. `at` is the moment the dial met that key: a
-    /// disproof is not applied to an address a completed handshake proved strictly after it,
-    /// whether that proof is already in the file, is held in memory, or lands before this one is
-    /// published.
+    /// key or the peer's key with another build, and remember that it was disproved. `at` is the
+    /// moment the dial met that fact: a disproof is not applied to an address a completed handshake
+    /// proved strictly after it, whether that proof is already in the file, is held in memory, or
+    /// lands before this one is published.
     ///
     /// Nothing else about the pair changes: an address only saves a beacon trip, the peer is still
     /// paired, and the next completed handshake writes wherever the peer answers from. The
@@ -1421,8 +1415,7 @@ impl RecordStore {
     /// Keep the other side's fact, as it arrived.
     ///
     /// This is the storage step of a received claim: the bytes are decoded first and then kept
-    /// verbatim, so a fact a newer build wrote survives this build's rewrite, this build's decoder
-    /// reads its known fields, and a claim on file always reads. It grants nothing: a claim names
+    /// verbatim, so a claim on file always reads. It grants nothing: a claim names
     /// the pair the record falls back to when this machine has no binding, and every decision on
     /// that pair is this machine's own. A fact older than the one already kept is ignored: the
     /// claim is the far side's latest decision, and a re-delivered stale one does not undo it.
@@ -1440,17 +1433,16 @@ impl RecordStore {
             return Ok(());
         }
         let decided_at = Fact::decode(fact)
-            .map_err(|error| RecordError::Claim {
+            .map_err(|reason| RecordError::Claim {
                 peer: *peer,
-                detail: error.to_string(),
+                reason,
             })?
             .decided_at();
         self.update(peer, Locking::Try, |record, _| {
-            let stored = record
-                .claim
-                .as_deref()
-                .and_then(|bytes| Fact::decode(bytes).ok())
-                .map(|fact| fact.decided_at());
+            // The stored claim is decoded by the record's one reader of it, so a claim on file is
+            // held to exactly the rule a claim that arrives is: the record's own read refuses one
+            // that does not decode, and nothing here tolerates a second shape.
+            let stored = record.claim().map(|claim| claim.decided_at());
             if stored.is_some_and(|stored| stored > decided_at) {
                 return Ok(Change::Nothing);
             }
@@ -1603,8 +1595,8 @@ impl RecordStore {
     ///
     /// Re-reading the file is what keeps a writer from overwriting a pairing another process
     /// completed. The merge is conservative: `change` only ever sees the record the file holds
-    /// now, so a pairing, a failure count and an unknown field cannot be dropped by a writer that
-    /// did not touch them. `create` decides whether a missing file becomes an empty record. `None`
+    /// now, so a pairing and a failure count cannot be dropped by a writer that did not touch
+    /// them. `create` decides whether a missing file becomes an empty record. `None`
     /// is a peer with no file and nothing written: the caller asked for nothing to be written
     /// about a peer it remembers nothing about. The lock and the guard are [`Self::locked`]'s.
     fn write<F>(
@@ -1872,9 +1864,7 @@ impl Locked<'_> {
     ///
     /// A right a person withdrew stays on file, because its presence is what stops the default
     /// re-creating it; a *withdrawal of trust* removes the rows, which is what lets a return issue
-    /// the default again — the plan's one exception. A right a newer build wrote for a capability
-    /// this build does not know is kept as an opaque field and is removed too, or a newer build
-    /// would resurrect what the person withdrew.
+    /// the default again — the plan's one exception.
     ///
     /// The latest withdrawal's moment is kept: a repeated one only finishes a removal an older
     /// build left undone. Answers whether there was a record to withdraw: `false` is a peer whose
@@ -1882,12 +1872,10 @@ impl Locked<'_> {
     /// nothing.
     pub(crate) fn withdraw_trust(&mut self, at: Timestamp) -> Result<bool, RecordError> {
         let record = self.change(false, |record, _| {
-            let unknown_right = record.unknown.iter().any(|(tag, _)| *tag == tag::RIGHT);
             let last = record.last_withdrawn_at.map_or(at, |old| old.max(at));
             if record.withdrawn_at.is_some()
                 && record.rights.is_empty()
                 && record.defaults.is_empty()
-                && !unknown_right
                 && record.last_withdrawn_at == Some(last)
             {
                 return Ok(Change::Nothing);
@@ -1896,7 +1884,6 @@ impl Locked<'_> {
             record.last_withdrawn_at = Some(last);
             record.rights.clear();
             record.defaults.clear();
-            record.unknown.retain(|(tag, _)| *tag != tag::RIGHT);
             Ok(kept(record))
         })?;
         Ok(record.is_some())
@@ -2032,9 +2019,13 @@ pub enum RecordError {
     /// Failed comparisons have closed the pair on this machine. A person must
     /// clear it here; a restart does not.
     Closed { peer: Fingerprint },
-    /// The other side's connection fact cannot be read. The peer's bytes are the
-    /// fault, not this machine's record, and the refusal's detail says so.
-    Claim { peer: Fingerprint, detail: String },
+    /// The other side's connection fact cannot be read, in the fact's own words. The peer's bytes
+    /// are the fault, not this machine's record, so the refusal names the peer and answers
+    /// [`FactError::person_can_help`] for what is wrong with them.
+    Claim {
+        peer: Fingerprint,
+        reason: FactError,
+    },
     /// The connection level this machine holds could not be written: a fact field is
     /// longer than a record field can name. A value this machine produced, so it is
     /// not [`Self::Malformed`], which is about a file that is there and cannot be read.
@@ -2051,8 +2042,8 @@ pub enum RecordMalformed {
     TooLarge { bytes: u64 },
     /// The file does not open with the record magic.
     Magic,
-    /// The version is below this build's — that is, zero, which is not a record. A higher
-    /// version is read as this version's prefix: see the module docs.
+    /// The version byte is not the one this build writes. A record of another version is refused,
+    /// naming the file and both versions, and never rewritten.
     Version { found: u8 },
     /// A known field has the wrong shape or length.
     Field { tag: u8, detail: String },
@@ -2165,9 +2156,9 @@ impl fmt::Display for RecordError {
                 f,
                 "the pair with {peer} is closed on this machine until a person clears it"
             ),
-            Self::Claim { peer, detail } => write!(
+            Self::Claim { peer, reason } => write!(
                 f,
-                "the connection fact {peer} sent cannot be read: {detail}"
+                "the connection fact {peer} sent cannot be read: {reason}"
             ),
             Self::Binding { detail } => write!(
                 f,
@@ -2181,6 +2172,7 @@ impl std::error::Error for RecordError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Unreadable { source, .. } | Self::Io { source, .. } => Some(source),
+            Self::Claim { reason, .. } => Some(reason),
             Self::RootMissing { .. }
             | Self::Gone { .. }
             | Self::Busy { .. }
@@ -2189,7 +2181,6 @@ impl std::error::Error for RecordError {
             | Self::TooLarge { .. }
             | Self::AttemptInProgress { .. }
             | Self::Closed { .. }
-            | Self::Claim { .. }
             | Self::Binding { .. } => None,
         }
     }
@@ -2207,7 +2198,10 @@ impl fmt::Display for RecordMalformed {
             }
             Self::Magic => f.write_str("the file does not open with the record magic"),
             Self::Version { found } => {
-                write!(f, "the version byte is {found}, which is not a record")
+                write!(
+                    f,
+                    "the version byte is {found}; this build writes {VERSION}"
+                )
             }
             Self::Field { tag, detail } => write!(f, "field {tag:#04x} {detail}"),
             Self::Duplicate { tag } => write!(f, "field {tag:#04x} appears twice"),
@@ -2455,7 +2449,7 @@ fn encode_addresses(
 fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
     let mut bytes = Vec::with_capacity(128);
     bytes.extend_from_slice(MAGIC);
-    bytes.push(record.version);
+    bytes.push(VERSION);
     field(&mut bytes, tag::NAME, record.name.as_bytes(), path)?;
     if let Some(public) = &record.public {
         field(&mut bytes, tag::PUBLIC_KEY, public.as_bytes(), path)?;
@@ -2519,9 +2513,6 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
     for right in &record.rights {
         field(&mut bytes, tag::RIGHT, &right.encode_body(), path)?;
     }
-    for (tag, body) in &record.unknown {
-        field(&mut bytes, *tag, body, path)?;
-    }
     Ok(bytes)
 }
 
@@ -2536,16 +2527,15 @@ fn field(bytes: &mut Vec<u8>, tag: u8, body: &[u8], path: &Path) -> Result<(), R
     })
 }
 
-/// Read a record from its bytes. A version above [`VERSION`] is read as this
-/// version's prefix; its unknown fields are preserved in `unknown`.
+/// Read a record from its bytes. The version must be exactly [`VERSION`]; any other is refused,
+/// as is a field tag this build does not know.
 fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed> {
     let rest = bytes.strip_prefix(MAGIC).ok_or(RecordMalformed::Magic)?;
     let (&version, rest) = rest.split_first().ok_or(RecordMalformed::Magic)?;
-    if version < VERSION {
+    if version != VERSION {
         return Err(RecordMalformed::Version { found: version });
     }
     let mut record = PeerRecord::empty(*expected);
-    record.version = version;
     let mut seen = Vec::new();
     // The address list is composed after the whole field list is read, so the order its tags
     // arrive in cannot change the answer.
@@ -2622,7 +2612,7 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
             }
             tag::DEFAULT => read_default(&mut record, tag, body)?,
             tag::RIGHT => read_right(&mut record, tag, body)?,
-            other => record.unknown.push((other, body.to_vec())),
+            _ => return Err(malformed(tag, "is not a field this build reads")),
         }
     }
     compose(record, &seen, expected, listed)
@@ -2662,9 +2652,9 @@ fn compose(
     }
     record.addresses = address::distinct(listed, MAX_REMEMBERED_ADDRESSES);
     // The two lists are disjoint where they are read, whatever a writer did: an address that
-    // answered with another machine's key is not offered to a dial again, and a hand edit that
-    // placed one in both must not re-seat it in the list a dial reads. Filtering here is the one
-    // place both lists are known, so no reader has to remember the rule.
+    // answered with another machine's key or another build is not offered to a dial again, and a
+    // hand edit that placed one in both must not re-seat it in the list a dial reads. Filtering here
+    // is the one place both lists are known, so no reader has to remember the rule.
     record
         .addresses
         .retain(|address| !record.disproved.contains(address));
@@ -2805,10 +2795,7 @@ fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Rec
 
 /// Read one `RIGHT` field.
 fn read_right(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), RecordMalformed> {
-    let Some(right) = Right::decode_body(body).map_err(|detail| malformed(tag, detail))? else {
-        record.unknown.push((tag, body.to_vec()));
-        return Ok(());
-    };
+    let right = Right::decode_body(body).map_err(|detail| malformed(tag, detail))?;
     if record.rights.iter().any(|stored| {
         stored.assistant() == right.assistant() && stored.capability() == right.capability()
     }) {
@@ -2836,16 +2823,19 @@ impl RecordError {
     /// Whether a person's act can change this: the one question every failure answers the same
     /// way.
     ///
-    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry, and the peer's
-    /// claim bytes, this machine's own binding value and a root the host mistyped are no person's
-    /// to repair either. Everything else is a person's: a record another account can reach, bytes
-    /// this build cannot read, one over the cap, a locked attempt and a closed pair are cleared or
-    /// repaired on the machine the person runs.
+    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry, and this machine's
+    /// own binding value and a root the host mistyped are no person's to repair either. A claim is
+    /// answered by what is wrong with the bytes the peer sent — a fact of another version is a
+    /// person's to mend by running the build that wrote it, as any other version fault is — and
+    /// everything else is a person's: a record another account can reach, bytes this build cannot
+    /// read, one over the cap, a locked attempt and a closed pair are cleared or repaired on the
+    /// machine the person runs.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Insecure { reason, .. } => reason.person_can_help(),
-            Self::Claim { .. } | Self::Binding { .. } | Self::RootMissing { .. } => false,
+            Self::Claim { reason, .. } => reason.person_can_help(),
+            Self::Binding { .. } | Self::RootMissing { .. } => false,
             other => !other.deferrable(),
         }
     }
@@ -2853,6 +2843,10 @@ impl RecordError {
 
 impl RecordMalformed {
     /// Whether a person's act can change this: the one question every failure answers the same way.
+    ///
+    /// Every fault of a record's bytes is a person's, whichever it is: the file is this machine's own
+    /// state about one peer, so it is cleared or repaired on the machine the person runs. The other
+    /// stored formats answer the same way for the same reason, and their docs point here.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         true

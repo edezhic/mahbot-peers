@@ -2,7 +2,7 @@
 //!
 //! # The bytes
 //!
-//! Every frame is `magic`, one version byte, then a four-byte big-endian body length, then a body
+//! Every frame is `magic`, one form byte, then a four-byte big-endian body length, then a body
 //! of `[tag][len u16 big-endian][body]` fields — the framing a transfer's offer and answer use, and
 //! for the same reason: a frame of picture follows the answer on the same stream, so a reader must
 //! know where a frame ends. The one body that is not fields is a frame of picture: it is the
@@ -37,25 +37,21 @@
 //! Only the request opens a stream. The answer, the frames of picture and the end travel on the
 //! stream the request opened, so a stream that began with one of those magics is not a stream this
 //! build has anything to say on. The answer's magic and the end's begin with the request's, so the
-//! request reader reads them as a request and refuses them on the version byte that follows; a
+//! request reader reads them as a request and refuses them on the form byte that follows; a
 //! frame's opening does not share the request's and reaches the message layer, which answers as
 //! much. What keeps that safe is not the magics but the side of the view that reads them: a reader
 //! reads the magics its own side receives and treats everything else as unreadable, so the magic
 //! alone never decides.
 //!
-//! # What a version means
-//!
-//! Version 1 is what this build writes, and the only one it reads: a header of any other version
-//! is not a frame, so the stream is one this build does not speak. Reading a version this build
-//! does not know as if it were its own would guess at a layout nobody promised.
-//! Within version 1 a field this build does not know is ignored, so a later field is added
-//! without a new version. A missing required field is a frame this build cannot read, and so is
-//! a body longer than the frame's cap, and so is a stream that ends before the body its header
-//! states. A status or a reason this build does not know is not a guess: the viewer reports the
-//! frame as unreadable, and the watched machine answers a request it cannot read as unreadable.
+//! A field tag this build does not write is refused with the frame, so nothing is tolerated inside
+//! a form either. A missing required field is a frame this build cannot read, and so is a body
+//! longer than the frame's cap, and so is a stream that ends before the body its header states. A
+//! status or a reason this build does not know is not a guess: the viewer reports the frame as
+//! unreadable, and the watched machine answers a request it cannot read as unreadable.
 
 use std::time::Duration;
 
+use crate::peer::FORM;
 use crate::peer::record::Timestamp;
 use crate::peer::{MIN_THROTTLE_WAIT, Step, tlv};
 
@@ -80,11 +76,11 @@ pub(super) const FRAME_CAP: usize = 128;
 
 /// The longest magic a viewer reads before it knows which frame the watched machine sent.
 ///
-/// A frame of picture states its version and length inside them, and the end's magic fills them
+/// A frame of picture states its form and length inside them, and the end's magic fills them
 /// exactly.
 pub(super) const MAGIC_BYTES: usize = END_MAGIC.len();
 
-/// The bytes a header adds to its magic: one version byte and the body's length.
+/// The bytes a header adds to its magic: one form byte and the body's length.
 pub(super) const HEADER_BYTES: usize = 1 + 4;
 
 /// The most bytes a frame's body may have, as the wire can state it.
@@ -96,12 +92,9 @@ const MAX_BODY: usize = super::MAX_FRAME_BYTES;
 const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
 // A reader of a view's stream reads `MAGIC_BYTES` before it knows which frame it has, so a frame
-// of picture must state its version and length inside them: a longer magic would make every frame
+// of picture must state its form and length inside them: a longer magic would make every frame
 // read as a stream this build does not speak.
 const _: () = assert!(FRAME_MAGIC.len() + HEADER_BYTES <= MAGIC_BYTES);
-
-/// The version this build writes.
-const VERSION: u8 = 1;
 
 /// The request's field tags.
 mod request_tag {
@@ -229,7 +222,7 @@ pub(super) fn decode_request(body: &[u8]) -> Option<Want> {
         match tag {
             request_tag::BYTES => bytes_asked = u32_of(value),
             request_tag::EVERY => every = u32_of(value),
-            _ => {}
+            _ => return None,
         }
     }
     Some(Want::new(
@@ -282,7 +275,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
             answer_tag::EVERY => every = u32_of(value),
             answer_tag::RETRY => retry = u32_of(value),
             answer_tag::STEP => step = Step::from_byte(one_byte(value)?),
-            _ => {}
+            _ => return None,
         }
     }
     Some(match status? {
@@ -340,7 +333,7 @@ pub(super) fn decode_end(body: &[u8]) -> Option<End> {
         match tag {
             end_tag::REASON => reason = one_byte(value),
             end_tag::AT => at = Some(Timestamp::from_unix_seconds(tlv::u64_of(tag, value).ok()?)),
-            _ => {}
+            _ => return None,
         }
     }
     Some(match reason? {
@@ -373,8 +366,8 @@ pub(super) fn body_length(header: &[u8], magic: &[u8]) -> Option<usize> {
         return None;
     }
     let rest = header.get(magic.len()..)?;
-    let (&version, length) = rest.split_first()?;
-    if version != VERSION {
+    let (&form, length) = rest.split_first()?;
+    if form != FORM {
         return None;
     }
     let length = u32::from_be_bytes(<[u8; 4]>::try_from(length.get(..4)?).ok()?);
@@ -382,7 +375,7 @@ pub(super) fn body_length(header: &[u8], magic: &[u8]) -> Option<usize> {
     (length <= MAX_BODY).then_some(length)
 }
 
-/// One whole frame: `magic`, the version and the body's length, then `body`.
+/// One whole frame: `magic`, the form and the body's length, then `body`.
 fn frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
     let mut bytes = header(magic, body.len());
     bytes.extend_from_slice(body);
@@ -393,7 +386,7 @@ fn frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
 fn header(magic: &[u8], length: usize) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(magic.len() + HEADER_BYTES);
     bytes.extend_from_slice(magic);
-    bytes.push(VERSION);
+    bytes.push(FORM);
     bytes.extend_from_slice(
         &u32::try_from(length)
             .expect("a frame's body is shorter than a u32")

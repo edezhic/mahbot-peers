@@ -10,10 +10,10 @@ use mahbot_peers::identity::{Fingerprint, PeerId};
 use mahbot_peers::internals::beacon::{BeaconError, Refusal as BeaconRefusal};
 use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access};
 use mahbot_peers::peer::{
-    ActionError, ActionMalformed, AuditError, Capability, FramingFault, Label, LabelError,
-    MessageError, MessageMalformed, Pair, RecordError, RecordMalformed, Refusal, RefusedReason,
-    RightsError, SinkError, Timestamp, ToolNameError, TransferError, TransferNameError,
-    ViewOutcome, WriteRefusal,
+    ActionError, ActionMalformed, AuditError, Capability, FactError, FramingFault, Label,
+    LabelError, MessageError, MessageMalformed, Pair, RecordError, RecordMalformed, Refusal,
+    RefusedReason, RightsError, SinkError, Timestamp, ToolNameError, TransferError,
+    TransferNameError, ViewOutcome, WriteRefusal,
 };
 
 /// The moment the errors this case builds are dated at.
@@ -90,7 +90,7 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             RecordError::Closed { peer: id },
             RecordError::Claim {
                 peer: id,
-                detail: "not a claim".to_owned(),
+                reason: FactError::Magic,
             },
             RecordError::Binding {
                 detail: "not a binding".to_owned(),

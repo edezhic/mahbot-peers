@@ -43,7 +43,7 @@ use crate::machine::Machine;
 use crate::messages::wait_for;
 use crate::sim::{Sim, within};
 
-use super::actions::{ACTION_MAGIC, ACTION_VERSION, LONG, id, offer_bytes, ran_with};
+use super::actions::{ACTION_FORM, ACTION_MAGIC, LONG, id, offer_bytes, ran_with};
 use super::rights::{label, person};
 use super::support::{
     Ready, connected, field, holds_bytes, io_error, offer_frame, pair, ready_with_catalogue,
@@ -1049,8 +1049,8 @@ pub(crate) fn a_catalogue_answer_is_the_pairs_traffic() -> Result<(), String> {
     })
 }
 
-/// A request the receiver cannot read is answered nothing: a frame whose version byte is not a
-/// version this build writes ends the stream with no answer, so nothing runs and nothing is
+/// A request the receiver cannot read is answered nothing: a frame whose form byte is not the
+/// one this layer writes ends the stream with no answer, so nothing runs and nothing is
 /// recorded. What the caller's own read makes of an answer that never came is
 /// [`a_listing_whose_answer_never_comes_answers_not_reached`]'s.
 pub(crate) fn a_malformed_listing_request_is_answered_nothing() -> Result<(), String> {
@@ -1071,7 +1071,7 @@ pub(crate) fn a_malformed_listing_request_is_answered_nothing() -> Result<(), St
             &ready.main.fingerprint(),
         )
         .await?;
-        // The request magic with a version byte of zero, which is not a frame this build reads.
+        // The request magic with a form byte of zero, which is not a frame this layer writes.
         let mut request = b"mahbot-peer-tools".to_vec();
         request.push(0);
         let answer = within(&sim, LONG, offer_frame(&connection, &request, ANSWER_BYTES)).await??;
@@ -1404,7 +1404,7 @@ pub(crate) fn a_tool_call_without_a_name_is_unreadable() -> Result<(), String> {
         .await?;
         // The identifier, the tool kind and a body, and no `0x04` field naming the tool.
         let mut frame = ACTION_MAGIC.to_vec();
-        frame.push(ACTION_VERSION);
+        frame.push(ACTION_FORM);
         frame.extend_from_slice(&field(0x01, id(1).as_bytes()));
         frame.extend_from_slice(&field(0x02, &[2]));
         frame.extend_from_slice(&field(0x03, b"body"));

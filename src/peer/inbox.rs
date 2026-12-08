@@ -3,9 +3,9 @@
 //!
 //! A pair's connection carries one bidirectional stream per message offer, one per action
 //! request, one per listing of this machine's tools, one per file transfer, one per view of
-//! either machine's screen, and the binding exchange's first stream. A message is therefore
-//! never taken for an action, nor an action for a message, nor either for a listing, a transfer
-//! or a view, in either direction, and no service can starve or misread another.
+//! either machine's screen. A message is therefore never taken for an action, nor an action for a
+//! message, nor either for a listing, a transfer or a view, in either direction, and no service
+//! can starve or misread another.
 //!
 //! The same task also runs the message layer's offer loop, so one service per peer answers for
 //! every layer it was opened with, and a decision that ends it reaches whoever started it. A
@@ -25,11 +25,10 @@
 //! # Why one reader
 //!
 //! QUIC hands each incoming stream to one `accept_bi` caller, and two callers race: a stream
-//! could be accepted by the wrong service. The binding exchange owns the first stream a kept
-//! connection carries — the inbox waits for [`Traffic::exchange_done`] before accepting — and
-//! this module owns every stream after it. The source invariants `peer.one_stream_acceptor` and
-//! `peer.one_acceptor_per_file` keep a third caller, and a second one in either file, from
-//! appearing.
+//! could be accepted by the wrong service. The binding exchange's stream is read and written
+//! before the connection is adopted, so the inbox owns every stream the connection carries. The
+//! source invariants `peer.one_stream_acceptor` and `peer.one_acceptor_per_file` keep a second
+//! caller, and a second one in either file, from appearing.
 //!
 //! # What a stream's first bytes decide
 //!
@@ -294,12 +293,6 @@ impl Inbox {
                 sleep(&*self.runtime, INBOX_POLL).await;
                 continue;
             };
-            // The binding exchange owns the first stream a kept connection carries: a reader
-            // that started before it would take the exchange's stream for a message.
-            if !traffic.exchange_done() {
-                sleep(&*self.runtime, INBOX_POLL).await;
-                continue;
-            }
             if !watched.as_ref().is_some_and(|seen| seen.same(&traffic)) {
                 *watched = Some(traffic.clone());
                 self.runtime.spawn(Box::pin(reader(
