@@ -676,8 +676,9 @@ can still take every carried place, and what the share stops is one machine doin
 one key it has. A tunnel that reaches the quota ends like a beacon that went away, with the limit
 named in `Refusal::TunnelLost`'s cause, and the pair is not stopped.
 
-Whichever end of a tunnel goes first closes the other: the beacon going away closes the pair's
-connection at once rather than at the transport's idle timeout, and the pair's connection ending
+Whichever end of a tunnel goes first closes the other: a beacon that is stopped closes the pair's
+connection at once rather than at the transport's idle timeout (one that dies without a close
+leaves the pair its own bound), and the pair's connection ending
 closes the beacon's, so the beacon frees the pair's slot instead of holding it until its own
 keep-alive stops. Only the beacon's own failure is named as one: a pair that closes its own
 connection sees what happened to that connection, and a machine that goes away takes its tunnels
@@ -836,7 +837,10 @@ not a step it must remember.
 ## The beacon server
 
 `beacon/` is the server library (`mahbot-beacon`, `publish = false`) and `beacon-server/` its
-process entry point (`mahbot-beacon-server`). Neither is published; the owner runs:
+process entry point (`mahbot-beacon-server`). Neither is published. The entry point is a service
+for the owner's Unix host: it is built there and nowhere else — the crate refuses to compile for a
+target that is not unix — while the library under it keeps the cross-platform promise. The owner
+runs:
 
 ```sh
 cargo build -p mahbot-beacon-server
@@ -855,16 +859,42 @@ new machine. Keep the directory out of the checkout: `.gitignore` covers `*.key`
 of defence.
 
 The server also carries tunnels. Its state stays in memory: one map of registrations, one of tunnel
-requests waiting for their peer, one of the tunnels it carries, and — beside the registry rather than
-in it — the streams of the requests still waiting, which are the server's and not a fact about a
-pair. The bounds on those — the consent
-window, the carried and waiting caps, the hold a carried place is charged for, and the per-direction
-rate and quota — are `beacon/src/core.rs`'s and `beacon/src/server.rs`'s to state. It never holds
-the bytes it forwards: it copies one direction each way, paced, and frees a pair's slot when either
-machine's connection to it ends, when a direction passes its quota, or when the tunnel carries
-nothing for the hold. The beacon's protocol version is its own and travels in every frame: a client
-that speaks another one is answered with that fact, and never reads a body it does not know. An
-introduction push carries the sender's 1334-byte public key beside a 2420-byte signature.
+requests waiting for their peer, one of the tunnels it carries, and — beside the registry rather
+than in it — the streams of the requests still waiting, which are the server's and not a fact
+about a pair. The bounds on those — the consent window, the carried and waiting caps, the hold a
+carried place is charged for, and the per-direction rate and quota — are `beacon/src/core.rs`'s
+and `beacon/src/server.rs`'s to state. It never holds the bytes it forwards: it copies one
+direction each way, paced, and frees a pair's slot when either machine's connection to it ends,
+when a direction passes its quota, or when the tunnel carries nothing for the hold. The beacon's
+protocol version is its own and travels in every frame: a client that speaks another one is
+answered with that fact, and never reads a body it does not know. An introduction push carries
+the sender's 1334-byte public key beside a 2420-byte signature.
+
+A restart is announced, so what it costs is the far side's next attempt rather than its next timer.
+Its memory is the process, so a restart loses every registration and every tunnel — that is the
+design, and nothing here keeps them. Asked to stop (`SIGTERM`, `SIGINT`, Ctrl-C), the server closes
+every connection and waits, at most `SHUTDOWN_BOUND`, for the transport to finish with them.
+
+What follows is the library's existing recovery. A registered machine that was connected learns of
+the stop at once: the close ends its session wait, and the next round dials rather than using a
+connection that has gone, so the first dial is made immediately and its failure — one request
+bound later — is what names the beacon gone, where the refresh a third of the lifetime away would
+have taken far longer. A registration comes back at the end of whatever gap the return falls in:
+within a couple of seconds if it lands in the first, up to sixteen after a run of failures, and at
+the slow re-check of about a minute once the episode is spent.
+
+A pair carried through the beacon loses the tunnel with that close and is carried again by its
+keeper's next dial, which spends the direct stages before the fallback — the punch's five-second
+candidate dial is most of it — so within six seconds of the beacon's return rather than the minute
+the slow re-check would take. A direct pair is untouched, because the beacon is not in its path. A
+machine that was not connected when the beacon went away is told nothing and behaves exactly as it
+always has, learning at its next refresh or its next dial, and an outage longer than one recovery
+episode is re-checked on the existing cadence rather than at once.
+
+A second stop signal ends the process without waiting for the transport: a shutdown that will not
+finish must not become one the service manager has to kill. The exit status carries the outcome —
+zero when the transport drained within the bound, non-zero when the drain was abandoned or a second
+signal forced the exit — so a service manager can tell an orderly stop from a cut-short one.
 
 ## Building and testing
 
@@ -949,6 +979,13 @@ The standard run needs no external host and no service. A case never waits for w
 the rig's time is a value a case moves, and the only real time the harness spends is
 the runner's bound on a case that does not answer. The run keeps no process-global state, so it
 runs in parallel.
+
+The beacon's stop signal is the one thing no case reaches — the suite starts no process and sends no
+signal — so the handler itself is the operator's check: `library.beacon.stop_signal` in
+`harness/src/inventory.rs` is that procedure, on the same two hosts as the direct/tunnel one, with
+the beacon stopped by SIGTERM and started again. What a stop does to a client is not left to that:
+the close and the bounded wait are `library.beacon.orderly_shutdown`, and the presence, the
+re-registration after the return and the carried pair each have a recorded case.
 
 ## Dependencies
 

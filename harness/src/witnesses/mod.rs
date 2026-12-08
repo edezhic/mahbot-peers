@@ -578,6 +578,11 @@ const WITNESSES: &[Witness] = &[
         beacon::beacon_restart_forgets_and_recovers
     ),
     witness!(
+        "an_orderly_stop_reports_the_drain",
+        ["library.beacon.orderly_shutdown"],
+        beacon::an_orderly_stop_reports_the_drain
+    ),
+    witness!(
         "registration_is_bound_to_the_caller_key",
         ["library.beacon.register_identity"],
         beacon::registration_is_bound_to_the_caller_key
@@ -1113,6 +1118,11 @@ const WITNESSES: &[Witness] = &[
         peer::pairing_failure_leaves_no_attempt
     ),
     witness!(
+        "a_pairing_interrupted_by_the_beacon_is_refunded",
+        ["library.peer.pairing.beacon_departure_refunded"],
+        peer::a_pairing_interrupted_by_the_beacon_is_refunded
+    ),
+    witness!(
         "pairing_payload_never_carries_the_string",
         ["library.peer.pairing.string_not_carried"],
         peer::pairing_payload_never_carries_the_string
@@ -1369,6 +1379,14 @@ const WITNESSES: &[Witness] = &[
         "presence_returns_after_the_beacon_restarts",
         ["library.peer.presence.rearms"],
         connection::presence_returns_after_the_beacon_restarts
+    ),
+    witness!(
+        "a_stop_is_learned_at_once_and_rearms_after_the_return",
+        [
+            "library.peer.presence.departure_notice",
+            "library.peer.presence.rearms"
+        ],
+        connection::a_stop_is_learned_at_once_and_rearms_after_the_return
     ),
     witness!(
         "a_vanished_peer_is_noticed_within_the_bound",
@@ -3294,6 +3312,11 @@ const WITNESSES: &[Witness] = &[
         "tunnel_teardown",
         ["library.peer.tunnel.teardown"],
         tunnel::tunnel_teardown
+    ),
+    witness!(
+        "a_carried_pair_learns_the_beacon_is_going_away",
+        ["library.peer.connect.tunnel_lost_on_departure"],
+        tunnel::a_carried_pair_learns_the_beacon_is_going_away
     ),
     witness!(
         "a_tunnel_of_another_build_is_refused",

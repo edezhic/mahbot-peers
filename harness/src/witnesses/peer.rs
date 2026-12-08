@@ -3030,7 +3030,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let right_store = right.records();
         // A machine registered with a beacon that then stops answering.
         let dead_presence = keep_findable(&sim, &dead, &left).await?;
-        dead.stop();
+        dead.close();
         let failed = within(
             &sim,
             Duration::from_secs(60),
@@ -3081,6 +3081,93 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             return Err(format!(
                 "the retry after a beacon failure was blocked: {left_outcome:?} / {right_outcome:?}"
             ));
+        }
+        Ok(())
+    })
+}
+
+/// A ceremony the beacon's departure interrupts is refunded: no failed comparison is booked
+/// against the peer and no unfinished attempt is left behind, so the retry a person makes is not
+/// refused for an attempt's lifetime.
+pub(crate) fn a_pairing_interrupted_by_the_beacon_is_refunded() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_store = left.records();
+        let right_store = right.records();
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let left_shown = Shown::taking(&sim.clock().clone(), Duration::from_secs(5));
+        let ceremony = pair_together(
+            &sim,
+            Pairing {
+                left: &left,
+                right: &right,
+                left_presence: &left_presence,
+                right_presence: &right_presence,
+                left_opens: Opening::Initiate(right.fingerprint()),
+                right_opens: Opening::Respond,
+                left_person: left_shown.clone(),
+                right_person: Shown::accepting(),
+                left_store: &left_store,
+                right_store: &right_store,
+            },
+        );
+        tokio::pin!(ceremony);
+        // Wait until the left person has the comparison in hand: the ceremony is held by a human
+        // then, and the beacon is stopped underneath it.
+        within(&sim, Duration::from_secs(60), async {
+            loop {
+                if !left_shown.seen().is_empty() {
+                    return Ok::<(), String>(());
+                }
+                tokio::select! {
+                    outcome = &mut ceremony => {
+                        return Err(format!(
+                            "the ceremony ended before the beacon went away: {outcome:?}"
+                        ));
+                    }
+                    () = tokio::task::yield_now() => {}
+                }
+            }
+        })
+        .await??;
+        beacon.close();
+        let (left_outcome, right_outcome) = ceremony.await?;
+        if paired(&left_outcome) || paired(&right_outcome) {
+            return Err(format!(
+                "a ceremony the beacon's departure interrupted paired: {left_outcome:?} / \
+                 {right_outcome:?}"
+            ));
+        }
+        // The side that tried to send after the comparison meets the closed connection, so it
+        // names the beacon. The side waiting for that confirmation saw only that no flight
+        // arrived, and a flight timeout is the honest answer it can give.
+        if !matches!(&left_outcome, Err(error) if error.contains("beacon"))
+            && !matches!(&right_outcome, Err(error) if error.contains("beacon"))
+        {
+            return Err(format!(
+                "neither side named the beacon that went away: {left_outcome:?} / \
+                 {right_outcome:?}"
+            ));
+        }
+        // Nothing is booked against the peer: no failed comparison and no unfinished attempt, so
+        // the retry is not refused for an attempt's lifetime.
+        for (who, store, other) in [
+            ("left", &left_store, right.fingerprint()),
+            ("right", &right_store, left.fingerprint()),
+        ] {
+            if store
+                .get(&other)
+                .is_some_and(|record| record.failures() > 0 || record.attempt().is_some())
+            {
+                return Err(format!(
+                    "the {who} side kept a failure or an unfinished attempt after the beacon \
+                     interrupted the ceremony"
+                ));
+            }
         }
         Ok(())
     })

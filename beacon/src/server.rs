@@ -86,6 +86,19 @@ pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
 /// capped rather than left to whatever arrives.
 pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 
+/// How long an orderly shutdown waits, after [`close`], for the endpoint to be finished with its
+/// connections — quinn's `wait_idle`, the good-faith effort its own documentation asks for before
+/// a process exits, so the closes are sent rather than cut off with the runtime.
+///
+/// It is bounded because a process that will not exit is one a service manager kills, which is
+/// the wait this removes: a close still in flight at the bound is abandoned, and the client that
+/// missed it waits its own bound as it does today.
+pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
+
+/// What every connection is closed with when the beacon is going away; the code beside it is zero,
+/// as every close this crate sends is.
+const SHUTDOWN_REASON: &[u8] = b"the beacon is shutting down";
+
 /// How many bytes one tunnel may carry in one direction per second.
 ///
 /// A tunnel is the beacon's bandwidth, and the beacon is one machine on one link, so
@@ -244,12 +257,13 @@ impl BeaconServer {
         self
     }
 
-    /// Accept and serve until the endpoint closes.
+    /// Accept and serve until the endpoint closes, then wait, at most [`SHUTDOWN_BOUND`], for the
+    /// endpoint to go idle. Answers whether it went idle within the bound.
     ///
     /// Each incoming connection is handed to its own task before its handshake is
     /// awaited, so a peer that stalls mid-handshake cannot delay the next one; the
     /// handshake itself is bounded, so it cannot hold its slot either.
-    pub async fn run(self) {
+    pub async fn run(self) -> bool {
         let shared = self.shared;
         let serving = Arc::new(AtomicUsize::new(0));
         let mut next = 0u64;
@@ -289,7 +303,15 @@ impl BeaconServer {
                 serve(&shared, connection, caller, id).await;
             }));
         }
+        timeout(&*shared.runtime, SHUTDOWN_BOUND, self.endpoint.wait_idle())
+            .await
+            .is_some()
     }
+}
+
+/// Tell every connection the beacon is going away and stop accepting: what a stop signal runs.
+pub fn close(endpoint: &Endpoint) {
+    endpoint.close(0u32.into(), SHUTDOWN_REASON);
 }
 
 /// Hold one connection's place in the cap until its task ends, whatever ended it.

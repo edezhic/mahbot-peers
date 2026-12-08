@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::beacon::Beacon;
+use mahbot_peers::internals::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError};
 use mahbot_peers::internals::net::TransportError;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
@@ -453,7 +453,7 @@ pub(crate) fn failures_are_distinct() -> Result<(), String> {
             &left.transport,
         )
         .map_err(|error| error.to_string())?;
-        dead_beacon.stop();
+        dead_beacon.close();
         let unreachable = within(
             &sim,
             Duration::from_secs(60),
@@ -5009,7 +5009,7 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
                 .map_err(|error| error.to_string())?;
         }
         // The beacon goes away, and both sides lose the connection they held.
-        beacon.stop();
+        beacon.close();
         managed_left.connections.disconnect(&right.fingerprint());
         managed_right.connections.disconnect(&left.fingerprint());
         // Neither side can reach the other and neither can reach the beacon: the state names
@@ -5297,6 +5297,85 @@ pub(crate) fn presence_returns_after_the_beacon_restarts() -> Result<(), String>
                 Err("the beacon still holds the registration of a dropped presence".to_owned())
             } else {
                 Ok(())
+            }
+        })
+        .await?;
+        Ok(())
+    })
+}
+
+/// A beacon that is asked to stop tells every connection it is going away, so a client learns it
+/// at once: a request on the session it held answers `Unavailable` on the spot rather than after
+/// its own request bound, and the machine's registration reads `Unreachable` after one failed
+/// dial rather than after a refresh interval. Once the beacon returns, the registration is held
+/// again within one recovery gap — the dial pacing, not the refresh a third of the lifetime away
+/// and not the slow re-check an episode that was used up would wait. A dial already in flight
+/// when the beacon returns can be the one that lands, so the gap is what is pinned, not which
+/// dial.
+pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let mut beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let presence = keep_findable(&sim, &beacon, &machine).await?;
+        // A second session on the machine's own endpoint, registered on nothing: the close the
+        // beacon sends on its way down reaches it just the same.
+        let session = within(&sim, BUDGET, beacon.client(&machine)?.connect())
+            .await?
+            .map_err(|error| error.to_string())?;
+        // The orderly stop a service manager's signal produces: every connection is told the
+        // beacon is going away.
+        beacon.close();
+        // A client that is told does not wait out its own request bound: the close is what the
+        // request meets, so it comes back `Unavailable` at once rather than after
+        // `BEACON_REQUEST_TIMEOUT`.
+        let answered = within(
+            &sim,
+            Duration::from_secs(1),
+            session.lookup(&machine.fingerprint()),
+        )
+        .await?;
+        match answered {
+            Err(BeaconError::Unavailable) => {}
+            other => {
+                return Err(format!(
+                    "a request on a session whose beacon closed answered {other:?}, not the \
+                     beacon being unavailable"
+                ));
+            }
+        }
+        // The close ends the registration's wait at once, so the first dial is made now; its
+        // failure, one request bound later, is the one that names the beacon gone, where the
+        // refresh a third of the lifetime away would have taken far longer.
+        drive_until(
+            &sim,
+            BEACON_REQUEST_TIMEOUT + Duration::from_secs(1),
+            || match presence.state() {
+                Registration::Unreachable { dials: 1, .. } => Ok(()),
+                state => Err(format!(
+                    "the machine one dial after a beacon's close reads `{state}`, not one failed \
+                     dial"
+                )),
+            },
+        )
+        .await?;
+        beacon.restart().await?;
+        // Within one recovery gap of the return the registration is held again.
+        drive_until(&sim, RECOVERY_FIRST_GAP + Duration::from_secs(1), || {
+            let held = beacon
+                .registry()
+                .lock()
+                .expect("the beacon registry is not poisoned")
+                .snapshot();
+            let registered = held
+                .iter()
+                .any(|(id, address)| *id == machine.fingerprint() && *address == machine.addr());
+            match presence.state() {
+                Registration::Registered if registered => Ok(()),
+                state => Err(format!(
+                    "the registration did not come back within a gap of the beacon's return: \
+                     the machine reads `{state}`"
+                )),
             }
         })
         .await?;

@@ -3,8 +3,12 @@
 //! There is no stand-in for the protocol here. The server is `mahbot-beacon`'s,
 //! served over the harness's abstract socket and driven by the harness's clock;
 //! the clients are the library's. A test can start it, stop it, kill it and
-//! restart it, and a stopped one answers nothing — the "beacon is down" case is
-//! expressible without a network.
+//! restart it. A stop is the orderly one a stop signal produces: [`TestBeacon::close`]
+//! tells every connection the beacon is going away, and [`TestBeacon::stop_and_drain`]
+//! is the wait the binary makes before it exits. A kill is a process death, where
+//! nothing is told and the client learns only from its own bound. Either way a stopped
+//! beacon serves no request, so the "beacon is down" case is expressible without a
+//! network.
 //!
 //! The server's whole memory is exposed as a [`Registry`] so a case can assert what
 //! the beacon does *not* hold: there is no mailbox and no payload in it, and the
@@ -18,7 +22,7 @@ use std::time::Duration;
 
 use mahbot_beacon::config::server_config;
 use mahbot_beacon::core::{Action, ConnectionId, Registry};
-use mahbot_beacon::server::{BeaconServer, DEFAULT_MAX_CONNECTIONS};
+use mahbot_beacon::server::{self, BeaconServer, DEFAULT_MAX_CONNECTIONS};
 use mahbot_peers::identity::{Fingerprint, Identity, PublicKey};
 use mahbot_peers::internals::beacon::{Beacon, Request};
 use mahbot_peers::internals::identity::SIGNATURE_LEN;
@@ -90,7 +94,7 @@ pub struct TestBeacon {
     /// prove the pacing or the limit cheaply: bytes per second, then bytes in one direction.
     tunnel: Option<(u64, u64)>,
     endpoint: Mutex<Option<Endpoint>>,
-    task: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    task: Mutex<Option<tokio::task::JoinHandle<bool>>>,
     registry: Mutex<Option<Arc<Mutex<Registry>>>>,
 }
 
@@ -200,9 +204,29 @@ impl TestBeacon {
         ))
     }
 
-    /// Stop answering: the endpoint closes and every connection on it goes.
-    pub fn stop(&self) {
-        self.teardown(true);
+    /// Close the endpoint as a stop signal's first half does: every connection is told the beacon
+    /// is going away and the endpoint closes. The server's task is aborted rather than awaited;
+    /// [`Self::stop_and_drain`] is the binary's whole stop, wait included.
+    pub fn close(&self) {
+        self.halt(true);
+    }
+
+    /// Stop as the binary does: close, then wait for the server to finish with its connections.
+    /// Answers whether the transport drained within the beacon's shutdown bound — the same answer
+    /// the binary's exit status carries.
+    ///
+    /// # Errors
+    ///
+    /// When the beacon is not running — a plain [`Self::close`] takes its task — or when its
+    /// server task panicked.
+    pub async fn stop_and_drain(&self) -> Result<bool, String> {
+        let task = self
+            .teardown(true)
+            .ok_or_else(|| "the beacon is not running".to_owned())?;
+        // A caller that gives up on the wait — a case's bound firing — aborts the server with the
+        // handle rather than leaving it running.
+        let _abort = AbortOnDrop(task.abort_handle());
+        task.await.map_err(|error| error.to_string())
     }
 
     /// Stop as a killed process does: nothing is delivered to it any more and its
@@ -214,19 +238,20 @@ impl TestBeacon {
     /// a restart has to wait that out before it can take the socket back.
     pub fn kill(&self) {
         self.link.silence(self.address());
-        self.teardown(false);
+        self.halt(false);
     }
 
     /// Stop and start again at the same address with the same key, as a process
     /// restart does. Everything registered is gone: there is no disk and no
-    /// recovery.
+    /// recovery, and the stop is the close [`Self::close`] makes, so a client sees
+    /// what a real restart produces.
     ///
     /// # Errors
     ///
     /// When the stopped endpoint will not release its socket, so the restart
     /// cannot be honest.
     pub async fn restart(&mut self) -> Result<(), String> {
-        self.stop();
+        self.close();
         // The wait covers a killed beacon too: its connection tasks and transport
         // state go only when the idle timeout expires.
         let steps = mahbot_peers::internals::beacon::BEACON_IDLE_TIMEOUT.as_secs() / 5 + 2;
@@ -271,20 +296,26 @@ impl TestBeacon {
         Ok(())
     }
 
-    fn teardown(&self, close: bool) {
+    /// Take the endpoint and the task, telling every connection the beacon is going away when
+    /// `notify` is set, and abort the task without waiting for it.
+    fn halt(&self, notify: bool) {
+        if let Some(task) = self.teardown(notify) {
+            task.abort();
+        }
+    }
+
+    /// Take the endpoint and the task, telling every connection the beacon is going away when
+    /// `notify` is set. Answers the task so the caller decides whether to abort it or wait for it.
+    fn teardown(&self, notify: bool) -> Option<tokio::task::JoinHandle<bool>> {
         // A poisoned slot means an earlier panic is already unwinding; a second
         // panic here would abort the process and hide it.
         if let Ok(mut slot) = self.endpoint.lock()
             && let Some(endpoint) = slot.take()
-            && close
+            && notify
         {
-            endpoint.close(0u32.into(), b"beacon stopped");
+            server::close(&endpoint);
         }
-        if let Ok(mut slot) = self.task.lock()
-            && let Some(task) = slot.take()
-        {
-            task.abort();
-        }
+        self.task.lock().ok().and_then(|mut slot| slot.take())
     }
 
     fn endpoint(&self) -> MutexGuard<'_, Option<Endpoint>> {
@@ -293,13 +324,23 @@ impl TestBeacon {
             .expect("beacon endpoint slot is not poisoned")
     }
 
-    fn task(&self) -> MutexGuard<'_, Option<tokio::task::JoinHandle<()>>> {
+    fn task(&self) -> MutexGuard<'_, Option<tokio::task::JoinHandle<bool>>> {
         self.task.lock().expect("beacon task slot is not poisoned")
+    }
+}
+
+/// Aborts the task it holds when dropped, so a caller that gives up on the wait does not leave the
+/// server running.
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
 impl Drop for TestBeacon {
     fn drop(&mut self) {
-        self.teardown(true);
+        self.halt(true);
     }
 }

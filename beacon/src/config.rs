@@ -22,19 +22,19 @@ usage: mahbot-beacon-server --listen ADDRESS --root DIR
 
   --listen ADDRESS   the UDP address to bind, e.g. 0.0.0.0:4433
   --root DIR         the directory holding the beacon's key: `identity.key`,
-                     created if absent, private by the rule a machine's key
-                     file follows: mode 0600 on unix; on Windows a protected
-                     access list naming the account the process runs as,
-                     SYSTEM and Administrators, with that account as the
-                     file's owner. The directory must already exist, and no
-                     account but its owner may create, remove or rename what
-                     is inside it — nor inside the directory that holds it.
-                     A root another account can write is refused before the
-                     key is read or created, as is a root that belongs to
-                     another account
+                     created if absent, private to the account the process
+                     runs as — mode 0600. The directory must already exist,
+                     and no account but its owner may create, remove or
+                     rename what is inside it — nor inside the directory that
+                     holds it. A root another account can write is refused
+                     before the key is read or created, as is a root that
+                     belongs to another account
 
 The key is the beacon's identity, not its state: clients pin it, so it must
 survive a restart. Registrations do not — they live in memory and nowhere else.
+Stop the beacon with SIGTERM or Ctrl-C: every connection is told it is going
+away before the process exits, so a connected client learns at once instead of
+waiting out its own timeout. A second signal exits without waiting.
 ";
 
 /// Where the beacon listens, and where its key lives.

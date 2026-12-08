@@ -2326,7 +2326,17 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.state_volatile",
-        "a restarted beacon remembers nothing, its old sessions answer nothing, and both clients recover on their next need by registering again",
+        "a restarted beacon remembers nothing and its old sessions answer the beacon unavailable — the memory is the process — and both clients recover by registering again; what a connected machine and a carried pair see of the close is stated by `library.peer.presence.departure_notice`, `library.peer.presence.rearms` and `library.peer.connect.tunnel_lost_on_departure`",
+    ),
+    Capability::witnessed(
+        "library.beacon.orderly_shutdown",
+        "a beacon told to stop finishes with its connections: the server's run answers only after the transport has drained, within the beacon's shutdown bound, rather than cutting the closes off with the process",
+    ),
+    Capability::unproducible(
+        "library.beacon.stop_signal",
+        "the service manager's stop signal runs that close and carries the drain's outcome in the exit status, and a second signal ends the process without waiting for the transport",
+        "the suite starts no process and sends no signal, so the delivery of the signal and the exit status have no verdict here; nor can a drain that will not finish be staged — quinn drains even a frozen peer in milliseconds — so the branch that abandons it has no case on any host; the close and the bounded wait are `library.beacon.orderly_shutdown`, and what a client does with the close is `library.beacon.state_volatile`'s to say",
+        "on two hosts, as in `library.peer.connect.real_network`: run the beacon, one installation per host registered with it, and a pair carried through it — block UDP between the hosts in both directions and pair them again — then stop the beacon with SIGTERM. Each host's log shows the registration gone after one failed dial rather than a refresh interval later, and the carried pair reports the tunnel lost at once; the beacon's own output shows the stop and then `stopped`, and its exit status is zero, without the service manager having to kill it. Start it again: both registrations are held again on the machines' next dials, within the gap the README's restart section states, and the pair is carried again within the six seconds it states there, with no person and no restart. A second SIGTERM sent straight after the first often lands while the drain is still running and ends the process at once with a non-zero status — the check shows that as well as the orderly stop — and one sent after the drain finds the process already gone",
     ),
     Capability::witnessed(
         "library.beacon.register_identity",
@@ -2583,7 +2593,11 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.pairing.failure_leaves_no_attempt",
-        "a ceremony that fails before its first flight — the beacon does not answer — leaves no attempt behind, so the retry a person makes when the beacon is back is not refused for the attempt's lifetime",
+        "a ceremony that fails before its first flight — the beacon is gone, its connection closed or nothing answering — leaves no attempt behind, so the retry a person makes when the beacon is back is not refused for the attempt's lifetime",
+    ),
+    Capability::witnessed(
+        "library.peer.pairing.beacon_departure_refunded",
+        "a ceremony interrupted by the beacon's departure is refunded: no failed comparison is booked against the peer and no unfinished attempt is left behind, so the retry a person makes is not refused for an attempt's lifetime",
     ),
     Capability::witnessed(
         "library.peer.pairing.string_not_carried",
@@ -2678,12 +2692,20 @@ const CAPABILITIES: &[Capability] = &[
         "a pair whose beacon went down recovers by itself when the beacon comes back: while it is down both sides report the beacon as unreachable rather than silence, and afterwards the pair reconnects and carries data with no person and no restart",
     ),
     Capability::witnessed(
+        "library.peer.connect.tunnel_lost_on_departure",
+        "a pair carried through the beacon loses the tunnel with the beacon's close — its own connection ends at once rather than at its liveness bound — and the keeper's next dial carries it again within the six seconds the README's restart section states, the direct stages being spent before the fallback, rather than at the slow re-check",
+    ),
+    Capability::witnessed(
         "library.peer.connect.moved_address",
         "a peer that restarted on a new port is found again through the beacon by the other machine's own re-check: the stale address is tried, the beacon answers the new one, the pair connects at it and carries data, and the accepting side records the address authenticated data arrived from",
     ),
     Capability::witnessed(
         "library.peer.presence.rearms",
-        "this machine's own registration comes back by itself when the beacon does: while the beacon is gone the state names it as unreachable with the count of failed registration dials, once it returns the registration is held again with no person and no restart, and dropping the presence closes its session so the beacon forgets the registration",
+        "this machine's own registration comes back by itself when the beacon does: while the beacon is gone the state names it as unreachable with the count of failed registration dials, once it returns the registration is held again with no person and no restart — within one recovery gap when the stop was seen, and on the slow re-check when the beacon was away for longer than a recovery episode — and dropping the presence closes its session so the beacon forgets the registration",
+    ),
+    Capability::witnessed(
+        "library.peer.presence.departure_notice",
+        "a beacon that is asked to stop tells every connection it is going away, so a client learns at once: a request on the session it held answers `Unavailable` on the spot rather than after its own request bound, and the machine's registration reaches `Unreachable` after one failed dial instead of after a whole refresh interval",
     ),
     Capability::witnessed(
         "library.peer.connect.vanish_bound",
@@ -3897,7 +3919,7 @@ const CAPABILITIES: &[Capability] = &[
         "library.peer.connect.real_network",
         "a direct path over a real network, punched where the networks translate: two machines behind ordinary home routers reach each other by dialling the address the beacon observed for the other while each sends its own candidate list inside the signed payload the beacon relays, the completed authenticated handshake being the connectivity check — no tunnel in the path when the punch works, and the beacon's tunnel only as the fallback when it does not",
         "the suite opens no socket and starts no process, so no real path exists here; the simulated link proves the topology, the translation model and the order the dials go in, not what a real router does, and the classes that do not connect are refused by construction rather than observed",
-        "on two hosts behind different home routers, with a reachable beacon: start the beacon, run one installation per host with its own storage root, pair them by the six-symbol comparison, then dial the peer once and leave a keeper running — the beacon lookup and the candidate exchange overlap, both sides dial each other's observed address in the same round trip, and `Connection::remote_address` is the peer's external address as this side's network presents it, never the beacon's; `ss -u` on either host shows no tunnel and no TURN allocation for a pair that punched; the peer's record then holds the address the punch completed from, so the next dial reaches the peer without asking the beacon again. Two machines in one local network connect the same way once the product declares each machine's own address, with the router's hairpin never asked for. The fallback is the beacon's tunnel: block UDP between the two hosts in both directions (one firewall rule each way, leaving the beacon reachable) and pair them again; both sides then report the beacon as their route, the connection's remote address is the tunnel's synthetic end rather than the peer's, `ss -u` on either host shows a flow to the beacon and none to the peer, and neither record learns an address — the beacon's own output names only its identity and its listening address, and nothing it prints ever contains a byte of the pair's traffic. A pair that punched reports a direct route, and the beacon is asked for nothing but the lookup",
+        "on two hosts behind different home routers, with a reachable beacon: start the beacon, run one installation per host with its own storage root, pair them by the six-symbol comparison, then dial the peer once and leave a keeper running — the beacon lookup and the candidate exchange overlap, both sides dial each other's observed address in the same round trip, and `Connection::remote_address` is the peer's external address as this side's network presents it, never the beacon's; `ss -u` on either host shows no tunnel and no TURN allocation for a pair that punched; the peer's record then holds the address the punch completed from, so the next dial reaches the peer without asking the beacon again. Two machines in one local network connect the same way once the product declares each machine's own address, with the router's hairpin never asked for. The fallback is the beacon's tunnel: block UDP between the two hosts in both directions (one firewall rule each way, leaving the beacon reachable) and pair them again; both sides then report the beacon as their route, the connection's remote address is the tunnel's synthetic end rather than the peer's, `ss -u` on either host shows a flow to the beacon and none to the peer, and neither record learns an address — the beacon's own output names only its identity, its listening address and the stop, and nothing it prints ever contains a byte of the pair's traffic. A pair that punched reports a direct route, and the beacon is asked for nothing but the lookup",
     ),
     Capability::unproducible(
         "library.peer.record.crash_mid_publish",
@@ -4013,7 +4035,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "harness.beacon.in_process_server",
-        "the real server runs in-process over the simulated link: it answers while running and answers nothing once stopped",
+        "the real server runs in-process over the simulated link: it answers while running and serves no request once stopped",
     ),
     Capability::witnessed(
         "server.config",

@@ -536,6 +536,82 @@ pub(crate) fn tunnel_teardown() -> Result<(), String> {
     })
 }
 
+/// A pair carried through the beacon loses the tunnel with the beacon's close: the pair's own
+/// connection ends at once rather than at its liveness bound, and the keeper's next dial carries
+/// it again within the six seconds the README's restart section states — the direct stages spent
+/// before the fallback — rather than at the slow re-check.
+pub(crate) fn a_carried_pair_learns_the_beacon_is_going_away() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let mut beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let pair = tunnelled(&sim, &beacon).await?;
+        pair.assert_tunnelled()?;
+        // The orderly stop: the beacon closes the connections it carries, so the pair's own
+        // connection ends with them. Without a close the pair would keep the connection until
+        // `VANISH_BOUND` and the keeper rounds that follow it, and the close ends it at once.
+        beacon.close();
+        let lost = sim
+            .clock()
+            .advance_until(Duration::from_secs(2), Duration::from_millis(200), || {
+                pair.left_managed
+                    .connections
+                    .route(&pair.right.fingerprint())
+                    != Some(Route::Beacon)
+                    && pair
+                        .right_managed
+                        .connections
+                        .route(&pair.left.fingerprint())
+                        != Some(Route::Beacon)
+            })
+            .await;
+        if !lost {
+            return Err(format!(
+                "the carried pair still reports the beacon after its close: left {:?}, right {:?}",
+                pair.left_managed
+                    .connections
+                    .route(&pair.right.fingerprint()),
+                pair.right_managed
+                    .connections
+                    .route(&pair.left.fingerprint())
+            ));
+        }
+        beacon.restart().await?;
+        // The keeper dials after its liveness poll and the first recovery gap, and the dial
+        // spends the punch's candidate dial — five seconds — before the fallback. Six seconds is
+        // the README's figure, and it is still far below `RECOVERY_RECHECK`, which is what a pair
+        // that waited out its episode pays.
+        let start = sim.clock().now();
+        let carried = sim
+            .clock()
+            .advance_until(Duration::from_secs(6), Duration::from_millis(200), || {
+                pair.left_managed
+                    .connections
+                    .route(&pair.right.fingerprint())
+                    == Some(Route::Beacon)
+                    && pair
+                        .right_managed
+                        .connections
+                        .route(&pair.left.fingerprint())
+                        == Some(Route::Beacon)
+            })
+            .await;
+        if !carried {
+            return Err(format!(
+                "the pair was not carried again within six seconds of the beacon's return (it \
+                 had gone {:?}): left {:?}, right {:?}",
+                sim.clock().now() - start,
+                pair.left_managed
+                    .connections
+                    .route(&pair.right.fingerprint()),
+                pair.right_managed
+                    .connections
+                    .route(&pair.left.fingerprint())
+            ));
+        }
+        Ok(())
+    })
+}
+
 /// A direct connection that arrives while a tunnel is live replaces it on both sides: a live
 /// direct connection always wins, and a pair is never carried by the beacon while a direct path
 /// works.
@@ -1225,7 +1301,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
             return Err("the third machine's pair is not direct".to_owned());
         }
         // The beacon goes, and the tunnel's link closes the pair's connection with it.
-        beacon.stop();
+        beacon.close();
         within(&sim, Duration::from_secs(120), async {
             loop {
                 if pair
@@ -1899,7 +1975,7 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
         })
         .await??;
         // The beacon goes: the pair's route is gone with it, and the state says why.
-        scaffold.beacon.stop();
+        scaffold.beacon.close();
         let state = within(&scaffold.sim, SEAM_BUDGET, async {
             loop {
                 if let Some(state) = left_runner.peer_state(&scaffold.right) {

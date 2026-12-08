@@ -1089,7 +1089,7 @@ pub(crate) fn a_request_never_dials_the_beacon() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let presence = keep_findable(&sim, &beacon, &machine).await?;
         let peer = sim.machine().map_err(io_error)?.fingerprint();
-        beacon.stop();
+        beacon.close();
         // Let the registration loop fail its dials until the episode is used up, so nothing of its
         // own is due while the request waits.
         within(&sim, Duration::from_secs(300), async {
@@ -1276,7 +1276,7 @@ pub(crate) fn a_dropped_presence_ends_the_slow_recheck() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let mut machine = sim.machine().map_err(io_error)?;
         let presence = keep_findable(&sim, &beacon, &machine).await?;
-        beacon.stop();
+        beacon.close();
         // The registration loop notices the closed session and fails its dials until the episode is
         // used up, where the wait that follows is the slow re-check.
         within(&sim, Duration::from_secs(300), async {

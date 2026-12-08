@@ -18,7 +18,7 @@ use mahbot_beacon::core::{
     Action, Carried, ConnectionId, MAX_CARRIED_PER_CALLER, MAX_PENDING_PER_CALLER,
     MAX_PENDING_TUNNELS, MAX_TUNNELS, REGISTRATION_TTL, Registry, TUNNEL_CONSENT, tunnel_key,
 };
-use mahbot_beacon::server::EXCHANGE_TIMEOUT;
+use mahbot_beacon::server::{EXCHANGE_TIMEOUT, SHUTDOWN_BOUND};
 use mahbot_peers::identity::{Identity, PeerId};
 use mahbot_peers::internals::beacon::{
     BEACON_IDLE_TIMEOUT, BEACON_KEEP_ALIVE, BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Frame,
@@ -184,7 +184,7 @@ pub(crate) fn beacon_starts_and_stops() -> Result<(), String> {
             return Err("a running beacon did not answer its own registration".to_owned());
         }
 
-        beacon.stop();
+        beacon.close();
         if within(&sim, BUDGET, session.lookup(&machine.fingerprint()))
             .await?
             .is_ok()
@@ -204,6 +204,34 @@ pub(crate) fn beacon_starts_and_stops() -> Result<(), String> {
             Err(_) => Ok(()),
             Ok(_) => Err("a stopped beacon accepted a session".to_owned()),
         }
+    })
+}
+
+/// A beacon told to stop finishes with its connections before its run answers: with a live
+/// connection holding the endpoint open, the run reports the transport drained, within the
+/// beacon's shutdown bound. The report is the library's own — the endpoint exposes nothing else
+/// to observe the wait by — and what a client makes of the close is
+/// `a_stop_is_learned_at_once_and_rearms_after_the_return`'s.
+pub(crate) fn an_orderly_stop_reports_the_drain() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        // A live session holds a connection on the endpoint, so the drain has something to wait
+        // for.
+        let _session = session(&sim, &beacon, &machine).await?;
+        let drained = within(
+            &sim,
+            SHUTDOWN_BOUND + Duration::from_secs(1),
+            beacon.stop_and_drain(),
+        )
+        .await??;
+        if !drained {
+            return Err(
+                "the beacon's run gave up on the transport instead of finishing with it".to_owned(),
+            );
+        }
+        Ok(())
     })
 }
 

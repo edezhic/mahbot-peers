@@ -7,7 +7,7 @@
 //! counter, no disk, no recovery, and never the bytes it forwards. A tunnel is a pair of
 //! streams the server copies between, carrying the pair's own end-to-end encrypted
 //! connection, which the beacon cannot read. Restarting it loses every registration and
-//! every tunnel by construction.
+//! every tunnel by construction; [`server::close`] is how a stop announces itself.
 //!
 //! The crate is split so the testable part is the whole of the behaviour. [`core`]
 //! is a plain state machine over the protocol's own types, with time passed in;
