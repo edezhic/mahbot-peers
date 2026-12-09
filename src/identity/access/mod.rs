@@ -270,8 +270,10 @@ impl Insecurity {
         }
     }
 
-    /// The repair kind, for the one caller that decides whether a root's message may name a
-    /// command: only an access-list cause has one built from the root.
+    /// The repair kind this refusal was made with: the one accessor for it, so the command built
+    /// from it and the key-file refusal that decides whether a root's message may name one cannot
+    /// disagree. That refusal's call sites are compiled per platform, so a reader that reached past
+    /// this accessor to the field would leave it unread where they are compiled out.
     pub(crate) const fn repair(&self) -> Option<Repair> {
         self.repair
     }
@@ -290,7 +292,7 @@ impl Insecurity {
     /// and passes it here; where the rule builds no command the answer is `None`.
     #[must_use]
     pub fn remedy(&self, path: &Path) -> Option<Remedy> {
-        self.repair.map(|repair| repair.command(path))
+        self.repair().map(|repair| repair.command(path))
     }
 }
 
