@@ -546,16 +546,24 @@ may be tried. Pairing grants only `write`, so a file offer is refused until the 
 grants the file right — on that machine, `grant <the other machine's fingerprint> put-files`.
 Received files land in `--receive`; an unfinished one stays in that directory's `.unfinished`
 place, because the client chose `Unfinished::Keep`, so the next offer of the same name resumes
-from where it stopped (that resume is the library's design as its sink's module states it; no run
-in this repository has interrupted a transfer to watch it). The client prints no line when a
-*received* file completes — the library's shipped directory sink reports no completion to its
-product — so a received file appears only if you ask with `peers`, while the library still holds
-the transfer; a file this client sent is reported, once, as `transfer sending … finished`.
+from where it stopped — step 6 of the two-host check records a run that interrupted a transfer and
+watched that resume. The client prints no line when a *received* file completes — the library's
+shipped directory sink reports no completion to its product — so a received file appears only if
+you ask with `peers`, while the library still holds the transfer; a file this client sent is
+reported, once, as `transfer sending … finished`.
 
 ## The two-host check
 
 This is the acceptance procedure for a pair on a real network: two machines, a beacon you can stop,
-and the client on each. It takes two people, because the pairing compares symbols by voice.
+and the client on each. It is written for two people, because the pairing compares symbols by voice;
+the pairing recorded here was confirmed by one person comparing both sides (step 4).
+
+Every step that claims what a pair does ends with its mark. **Observed on two machines** lists what was
+read on the screen, and only that: where a step says more than its mark lists, the rest was not read.
+**Not run** — in full, or in the shape the step gives where its mark says **as written** or **not
+used** — means the step was not carried out, so what it says is the design as the modules state it,
+and this check is where it would be observed. Steps 1 to 3 prepare the machines and step 12 says what
+the check cannot show; neither is a record of what a run read.
 
 1. **Prepare both machines.** Create the storage root, the receive directory and the send directory
    on each, build the client, and note the machine's own address — `--listen` needs a literal
@@ -613,11 +621,17 @@ and the client on each. It takes two people, because the pairing compares symbol
    and `three mismatches have closed this pair here; run clear <64 hex> to allow another attempt`.
    Each side so closed runs `clear <the other machine's fingerprint>` and pairs again.
 
+   **Not run as written:** the ceremony was confirmed by one person comparing both sides, not by two
+   operators comparing the symbols by voice.
+
 5. **Messages.** `send <B's fingerprint> hello` on A; B prints `message from <A's fingerprint>:
    hello`. To see a refusal: on B `withdraw <A's fingerprint> write`, then send again from A — B's
    log line `audit … refused write to me for <A>: …` and A's `audit … dropped message … to <B>:
    the receiver refused the message` are what a refused message looks like, and `grant <A's
    fingerprint> write` on B restores it.
+
+   **Observed on two machines:** messages travelled in both directions, as step 8's reading below
+   shows.
 
 6. **Files.** From A: `offer <B's fingerprint> notes.txt` (the file must be in A's `--send`
    directory). It is refused until B grants the file right: on B `grant <A's fingerprint>
@@ -628,16 +642,24 @@ and the client on each. It takes two people, because the pairing compares symbol
    megabytes over a LAN, anything over a slow link); a small file can finish between ticks. When a
    transfer A started ends, A prints one `transfer sending … finished, <bytes> bytes` line.
 
+   **Observed on two machines:** a ninety-six mebibyte transfer whose sender was killed before it
+   finished left an unfinished file of 39 028 764 bytes; after a restart, a new offer of the same
+   name continued from that point, and the final digest matched. Alongside it: without restarting
+   the sender, the same transfer resumed by itself once connectivity returned, and three separate
+   files arrived with digests that matched.
+
 7. **Watch the route.** `route direct` means the connection is straight between the machines;
    `route via the beacon` means the beacon carries it. A direct path needs a topology where the
    punch can work; where it cannot, the pair is carried, and that is not a failure.
 
+   **Observed on two machines:** the pair was carried, as step 8's reading below shows.
+
 8. **Force the carried route — block by port, not by host.** Block what the client sends from its
-   own peer port to everything but the beacon's port: the beacon stays reachable, every direct dial
-   the pair makes is dropped, and the pair falls back to the beacon. A host-to-host block would kill
-   the beacon too, and the carried route could never be shown. The rule names the client's port and
-   no address, because the pair dials whatever address the beacon observed, which on two home
-   networks is a router's translation rather than either machine's own.
+   own peer port to everything but the beacon's port: the beacon stays reachable, and every direct
+   dial the pair makes is dropped. A host-to-host block would kill the beacon too, and the carried
+   route could never be shown. The rule names the client's port and no address, because the pair
+   dials whatever address the beacon observed, which on two home networks is a router's translation
+   rather than either machine's own.
 
    Linux, on each machine:
 
@@ -659,10 +681,14 @@ and the client on each. It takes two people, because the pairing compares symbol
    same for the accept rule, or `sudo pfctl -f /etc/pf.conf` (`pfctl -d` turns the filter off again
    if it was off before).
 
+   **Not used:** the macOS recipe was not used in the runs this section records.
+
    Then type `reconnect` on either client: it ends the live connection at once and dials again.
-   The block then settles on `route via the beacon` — the direct path is blocked, the beacon's port
-   is not, so the pair is carried. It is reprinted only when it changes, so `route none` or a
-   `dialling` line may or may not be seen on the way. Messages still flow over it.
+
+   **Observed on two machines:** with the block in place on the far host's client port, both sides
+   read the pair as carried by the beacon and connected, and messages travelled in both directions.
+   When the connection had to be made again, the `peer` line read `route none`, `dialling, dial 1`
+   and `queued 1`, and the queued message did not arrive.
 
 9. **Stop the beacon and watch it recover.** Stop it with SIGTERM (`kill -TERM <pid>`; Ctrl-C sends
    SIGINT and is handled the same way). It prints `stopping: telling every connection the beacon
@@ -672,11 +698,18 @@ and the client on each. It takes two people, because the pairing compares symbol
    both registrations come back, the pair is carried again, and the queued messages are offered
    and delivered. Nothing is restarted and no client is restarted.
 
+   **Not run:** the beacon was not stopped and started again with a queue behind it.
+
 10. **Lift the block.** Restore the machines' rules as step 8 says. The pair keeps working, still
     carried: a carried connection is not converted into a direct one while it lives. To see the
     direct route again the connection has to end and be dialled again — type `reconnect` on either
     client. Where the punch works on this topology the next dial punches through and the block
     reads `route direct`; where it cannot, the pair comes back carried, which is not a failure.
+
+    **Observed on two machines:** after the block was lifted, the pair read as carried and connected
+    again, and the queued message was delivered. Separately, a carried connection did not become a
+    direct one on its own: the act that ends and re-establishes the connection returned a direct
+    route.
 
 11. **Confirming the published document** — a separate, shorter check. On a machine with internet
     access run the client with no `--beacon`/`--pin`; before it starts it prints `beacon <address>
@@ -686,13 +719,12 @@ and the client on each. It takes two people, because the pairing compares symbol
     that the deploy has not run; a host that does not answer is reported the same way after twenty
     seconds.
 
+    **Not run:** the published document was not read from the client.
+
 12. **What this does not claim.** The library carries beacon traffic and peer traffic on one
     socket, so a per-socket view — an `ss` or `netstat` listing — proves nothing about which route
     is in use. The route the client prints is the library's own report, and that is the method;
-    nothing here measures a real router's behaviour beyond what the block shows. Steps 8 to 10
-    have not been run in this repository, whose suite opens no socket: what they say about the
-    carried route and its recovery is the library's design as its own modules state it, and this
-    check is where it is observed.
+    nothing here measures a real router's behaviour beyond what the block shows.
 
 ## The peer record and the pair
 
@@ -1675,9 +1707,10 @@ runs in parallel.
 The beacon's stop signal is the one thing no case reaches — the suite starts no process and sends no
 signal — so the handler itself is the operator's check: `library.beacon.stop_signal` in
 `harness/src/inventory.rs` is that procedure, on the same two hosts as the direct/tunnel one, with
-the beacon stopped by SIGTERM and started again. What a stop does to a client is not left to that:
-the close and the bounded wait are `library.beacon.orderly_shutdown`, and the presence, the
-re-registration after the return and the carried pair each have a recorded case.
+the beacon stopped by SIGTERM and started again — step 9 of `## The two-host check`, which has not
+been run. What a stop does to a client is not left to that: the close and the bounded wait are
+`library.beacon.orderly_shutdown`, and the presence, the re-registration after the return and the
+carried pair each have a recorded case.
 
 ## Dependencies
 
@@ -1723,11 +1756,12 @@ for almost every case and prove nothing. What proves the closure instead is the 
 is the build the published crate has. The check also refuses a procedure that names a non-public
 item, so an operator's steps stay things a consumer can call.
 
-Nothing here was measured on a real network: the suite opens no socket and starts no process, so
-the topology, the translation model and the dial order are simulated and what a real router does
-is not observed. The steps are `## The two-host check` above, and the recorded procedure is
-`library.peer.connect.real_network` in `harness/src/inventory.rs`. The route is read from
-`PeerState.route` as the client prints it: a per-socket listing proves nothing, because the library
-carries both kinds of traffic — the beacon's and the pair's — on one socket. Because the tunnel is
-the last stage of a dial, a pair that can meet directly never uses it; a pair that cannot shows the
-tunnel instead.
+Nothing in the suite was measured on a real network: it opens no socket and starts no process, so
+the topology, the translation model and the dial order are simulated there and what a real router
+does is not observed. The real-network procedure is `## The two-host check` above, whose steps say
+which of them were run on two machines; `library.peer.connect.real_network` in
+`harness/src/inventory.rs` is its recorded statement, and the inventory still declares it
+unproducible. The route is read from `PeerState.route` as the client prints it: a per-socket listing
+proves nothing, because the library carries both kinds of traffic — the beacon's and the pair's — on
+one socket. Because the tunnel is the last stage of a dial, a pair that can meet directly never uses
+it; a pair that cannot shows the tunnel instead.
