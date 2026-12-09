@@ -233,7 +233,7 @@ impl TunnelReason {
     }
 }
 
-/// One step of the plan's order.
+/// One step of the decision's order.
 ///
 /// A future step is added without breaking a consumer's match.
 #[non_exhaustive]

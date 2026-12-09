@@ -3,8 +3,8 @@
 //!
 //! # The one question
 //!
-//! Everything the peer layer records exists to answer `Rights::decide`, in the
-//! plan's order and no other: authenticate, right, the floor. The answer
+//! Everything the peer layer records exists to answer `Rights::decide`, in one
+//! order and no other: authenticate, right, the floor. The answer
 //! names either the right that allowed it or the step and the reason that refused,
 //! and a reason is one of these: not authenticated, the machine is not trusted, no
 //! right for this pair, the right was withdrawn, the right ended, the machine has no
@@ -96,7 +96,7 @@ use crate::peer::moment::Moment;
 use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::store::Locking;
 
-/// One step of the plan's order.
+/// One step of the decision's order.
 pub use crate::peer::refusal::Step;
 
 /// Why the answer is no.
@@ -454,7 +454,7 @@ impl Rights {
         &self.records
     }
 
-    /// Decide the one question, in the plan's order.
+    /// Decide the one question, in the order a decision takes.
     ///
     /// A refusal is appended to the log before it is returned; an entry the log refuses for its
     /// size is answered without one, because nothing changed and the answer does not depend on the
@@ -530,8 +530,8 @@ impl Rights {
 
     /// The receiver's question: may an action from `peer` be run now?
     ///
-    /// The same order and the same record as [`Self::may_take_message`], with the right the
-    /// plan gives a command: "work on me". The capability is fixed here and never comes from
+    /// The same order and the same record as [`Self::may_take_message`], with the right that
+    /// grants a command: "work on me". The capability is fixed here and never comes from
     /// the action's body or its kind; the action layer names no capability at all, which is
     /// what the `actions.no_capability_from_a_body` invariant scans for. A second kind of
     /// action would extend this mapping where the right belongs, not in the layer that carries
@@ -573,8 +573,8 @@ impl Rights {
 
     /// The receiver's question: may a file from `peer` land on this machine now?
     ///
-    /// The same order and the same record as [`Self::may_take_message`], with the right
-    /// the plan gives a file: "put files on me". It is never the default, so a pair
+    /// The same order and the same record as [`Self::may_take_message`], with the right that
+    /// grants a file: "put files on me". It is never the default, so a pair
     /// that holds only the default is refused at the right step and learns nothing
     /// about what this machine holds. The capability is fixed here and never comes
     /// from the transfer's name or its bytes, which is what the

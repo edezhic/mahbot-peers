@@ -14,7 +14,7 @@
 //!
 //! # The direction of every fact
 //!
-//! The right lives on the watched machine and this layer makes the decision there, in the plan's
+//! The right lives on the watched machine and this layer makes the decision there, in one
 //! order: authenticate, right, the floor. The viewer's product asks no local rights
 //! question and cannot answer one for the far side: it starts a view, and the answer — allowed or
 //! refused, and why — is the outcome. There is no separate "ask" call on either side.

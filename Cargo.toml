@@ -13,15 +13,13 @@ categories = ["network-programming"]
 rust-version = "1.99.1"
 # Not part of the package the registry builds: the test harness, the beacon
 # library and its server, the Windows type-check crate, the executable example,
-# this checkout's toolchain file, its ignore list, the plan kept beside it, and the
-# two directories that belong to this checkout rather than to the crate — the
-# workflow that runs the gates and the deploy that ships the beacon. The member
-# paths are anchored: an unanchored `beacon` would also match the library's own
-# `src/beacon/`.
+# this checkout's toolchain file, its ignore list, and the two directories that
+# belong to this checkout rather than to the crate — the workflow that runs the
+# gates and the deploy that ships the beacon. The member paths are anchored: an
+# unanchored `beacon` would also match the library's own `src/beacon/`.
 exclude = [
     ".DS_Store",
     ".gitignore",
-    "PLAN.md",
     "/.github",
     "/beacon",
     "/beacon-server",

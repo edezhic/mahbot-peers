@@ -30,9 +30,9 @@
 //! An action runs on the live connection and nowhere else. There is no sender-side
 //! queue, no retention and no store-and-forward, because holding an action until a connection
 //! appears is a retry wearing another name. If the pair is not connected when a person asks,
-//! [`Machine::request`](crate::peer::Machine::request) dials — the plan allows exactly that — and
-//! if the dial fails the caller is told the failure it already knows, with the action held
-//! nowhere. A request this machine could not get onto the wire whole — no stream could be opened,
+//! [`Machine::request`](crate::peer::Machine::request) dials, and if the dial fails the caller is
+//! told the failure it already knows, with the action held nowhere. A request this machine could
+//! not get onto the wire whole — no stream could be opened,
 //! or the write did not finish — never runs: a frame cut short is a prefix, and no receiver runs
 //! one. It is [`ActionError::NotSent`] unless the receiver answered the opening it saw before the
 //! stream broke — a slow-down, or an over-cap frame's unreadable answer — in which case that
@@ -322,7 +322,7 @@ impl fmt::Debug for ActionId {
 pub(crate) struct ActionKind(u8);
 
 impl ActionKind {
-    /// Run a command: the plan's "work on me".
+    /// Run a command: "work on me".
     pub const COMMAND: Self = Self(1);
 
     /// Run one of this machine's declared tools: a tool call names its tool beside its body.

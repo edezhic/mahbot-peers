@@ -2941,7 +2941,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.rights.guest_widened",
-        "the default is one right for every assistant — the plan's guest floor, so a guest is never defaulted `work to me` or `see the screen` — and a person may widen it with a right the log records as issued by that person; the crate stores the assistant's name and not the product's guest declaration, which changes no decision it makes",
+        "the default is one right for every assistant — the guest floor, so a guest is never defaulted `work on me` or `see the screen` — and a person may widen it with a right the log records as issued by that person; the crate stores the assistant's name and not the product's guest declaration, which changes no decision it makes",
     ),
     Capability::witnessed(
         "library.peer.rights.withdrawn",
@@ -3627,7 +3627,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.actions.right",
-        "an action is decided by the pair's work-on-me right and the host's floor, in the plan's order, and a refusal names the step that refused it",
+        "an action is decided by the pair's work-on-me right and the host's floor, in the order a decision takes, and a refusal names the step that refused it",
     ),
     Capability::witnessed(
         "library.peer.actions.refusal_not_remembered",

@@ -18,6 +18,21 @@ protocol and client are not a surface a product programs against. Every public n
 one public path — there are no root re-exports — so `Transport`, `TransportError`,
 `AsyncUdpSocket`, `Runtime` and `TlsError` are `mahbot_peers::peer`'s.
 
+## What the product can rely on
+
+These rules are about the product that takes this crate, outside this workspace; this checkout
+depends on its own members by path and builds the beacon server and the example itself, and that
+breaks none of them.
+
+- The product takes this crate as a published, versioned release — never a path dependency and
+  never a git reference — because the product itself is published.
+- Cryptography comes from the crate's existing provider, named in "Dependencies" below, and is
+  never hand-rolled here.
+- The crate adds no new system dependency, no external binary in the product's dependency tree,
+  and no C toolchain beyond the one its crypto provider already needs.
+- A `cargo audit` of the whole graph runs by hand before every tag and release of this crate and on
+  any change to the lock file, and its result goes into the release notes.
+
 ## What you supply, and what the crate does not do
 
 The library reads no ambient state, with two exceptions: the shipped file sink resolves the
@@ -645,7 +660,7 @@ The machine runner owns the machine's one registration at the beacon: it registe
 starts, stays registered while the run lasts, takes the beacon up again after an outage, and is the
 one reader of what the beacon pushes. When the run ends the registration is stopped, and the state
 reads `Idle` — not registered — so a machine nothing is accepting for is not shown as findable.
-The product does not build or hold one. `MachineState.registration` is what a person is
+The product does not build or hold a registration. `MachineState.registration` is what a person is
 shown: `Idle`, `Registered`, `Renewing`, `Unreachable { after, dials, last }`,
 `VersionMismatch { after, beacon, spoken }` — a beacon that answered that it speaks another
 version of its protocol, which a person fixes by updating the beacon rather than the network —
@@ -660,7 +675,8 @@ the pair's own encrypted connection; the client half is crate-internal and its w
 It sees the candidate list a punch relays, private local addresses included, and the sender's public
 key, because an introduction is signed and not encrypted. What it cannot do is forge or alter one:
 the signature covers the key, the addressee's name and the payload, and the receiving machine checks
-all of them from what the beacon relays. The product pins its address and key in a
+all of them from what the beacon relays. The beacon is the owner's service, not the product's: the
+product neither builds, ships nor runs it, and pins only its address and identity in a
 `BeaconConfig` — `BeaconConfig::new(address, pinned)`, with no field to set;
 without one `machine.pair` answers `PairError::NoBeacon` and no tunnel is possible. The library in
 `beacon/` is the server half.
@@ -882,15 +898,16 @@ the clamp, the one-frame gate that keeps a view from starving the pair, every re
 class, the audit entry, and the five-second round within which a withdrawal, an expiry or a rebind
 ends a view — a frame already in flight may still arrive after it, and the product discards it.
 
-The right is the watched machine's and the library decides it there, in the plan's order; the
-viewer asks no local rights question and cannot answer one for the far side. The right is
-`Capability::SEE_SCREEN`, whose own doc states what it covers and that this build serves
-watching only; a machine with no capture supply cannot grant it, in the same way a machine with no
-file sink cannot grant "put files on me" — the grant is refused, and a row granted earlier is
-refused at use with a recorded `Refusal::NotSupplied`, which the viewer reads as a refusal at the
-floor step. A watched machine with no screen tells the viewer so in its answer, which is a status
-and not a refusal of the viewer's right; the answer's statuses are a closed numbered set, and the
-number that once named a machine not serving the screen went with that state and is never reused.
+The right is the watched machine's and the library decides it there, in the order every decision
+takes — authenticate, right, the floor — and the viewer asks no local rights question and cannot
+answer one for the far side. The right is `Capability::SEE_SCREEN`, whose own doc states what it covers
+and that this build serves watching only; a machine with no capture supply cannot grant it, in the
+same way a machine with no file sink cannot grant "put files on me" — the grant is refused, and a
+row granted earlier is refused at use with a recorded `Refusal::NotSupplied`, which the viewer reads
+as a refusal at the floor step. A watched machine with no screen tells the viewer so in its answer,
+which is a status and not a refusal of the viewer's right; the answer's statuses are a closed
+numbered set, and the number that once named a machine not serving the screen went with that state
+and is never reused.
 
 ## Two processes on one root
 

@@ -23,7 +23,7 @@
 //! then that machine's own record of the pair, not authority over the far side;
 //! [`crate::peer::MachineConfig::binding`] states what a machine without one does.
 //!
-//! The plan's guest rule is the default's own shape: one capability, "write to me",
+//! The guest rule is the default's own shape: one capability, "write to me",
 //! for every assistant, so a guest is never defaulted "work on me", "see the
 //! screen" or "put files on me". Which assistant the product calls a guest therefore
 //! changes no decision here, and the crate keeps the assistant's name without the
@@ -59,7 +59,7 @@
 //!
 //! # What is not here
 //!
-//! The plan's scope field. No capability yet names a resource it would narrow —
+//! The scope field a right could carry. No capability yet names a resource it would narrow —
 //! "put files on me" included: it grants an undirected push into a place the product
 //! chooses, so there is no resource the crate could name in a right — and
 //! an invented vocabulary would fix a permanent format on a guess. The record reads exactly the
@@ -372,7 +372,7 @@ impl Capability {
     /// different right.
     pub const PUT_FILES: Self = Self(Kind::PutFiles);
 
-    /// Every capability this build knows, in the order the plan lists them.
+    /// Every capability this build knows, in the order they are numbered.
     pub const ALL: [Self; 5] = [
         Self::WRITE,
         Self::TAKE_FILES,
@@ -464,7 +464,7 @@ struct Term {
 /// One right: a capability, the pair it belongs to, its term, who issued it, and
 /// the two ways it stops.
 ///
-/// The plan's row also names a scope; see the module docs on why it waits.
+/// A scope belongs with a right; see the module docs on why it waits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Right {
     assistant: Label,
@@ -782,7 +782,7 @@ impl Claim {
 /// The guest declaration the product makes about an assistant is not in it: who is a
 /// guest is a property of the assistant on the machine that decided, and no peer may
 /// state it. It changes no decision either — the default issues one capability, "write
-/// to me", for every assistant, which is the plan's guest floor, and a person may widen
+/// to me", for every assistant, which is the guest floor, and a person may widen
 /// it explicitly. Storing a declaration nothing reads would freeze it in a permanent
 /// body; the format is versioned, so it arrives when a decision depends on it.
 #[derive(Clone, PartialEq, Eq)]

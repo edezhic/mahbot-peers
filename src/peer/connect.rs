@@ -3743,7 +3743,7 @@ impl Connections {
     /// The peer's runner calls this when it ends — a decision, the machine going away, or the
     /// product dropping the runner's future — so the far side sees the connection go and dials
     /// again instead of talking into a service that is gone. A binding changed while a
-    /// connection is up takes effect at the next one — the plan's reconnection, not a new
+    /// connection is up takes effect at the next one — the pair's reconnection, not a new
     /// acquaintance. Answers whether there was a live connection to close.
     ///
     /// The connection stays in the manager's map as the last one it adopted, closed, so

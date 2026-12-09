@@ -608,7 +608,7 @@ pub mod peer {
         use crate::peer::rights::decision::{Decision, Question};
         use crate::peer::rights::{Rights, Supplies};
 
-        /// Decide one question, in the plan's order.
+        /// Decide one question, in the order a decision takes.
         ///
         /// The product asks no question itself; the rig drives the decision to witness it.
         ///

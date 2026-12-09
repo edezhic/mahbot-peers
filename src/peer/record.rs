@@ -1944,7 +1944,7 @@ impl Locked<'_> {
     ///
     /// A right a person withdrew stays on file, because its presence is what stops the default
     /// re-creating it; a *withdrawal of trust* removes the rows, which is what lets a return issue
-    /// the default again — the plan's one exception.
+    /// the default again — the one exception.
     ///
     /// The latest withdrawal's moment is kept, so a repeated one records the later moment and
     /// changes nothing else. A record that is gone, or that has no pairing moment, is refused
