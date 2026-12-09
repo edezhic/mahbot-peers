@@ -1,7 +1,8 @@
 # The gates `README.md` lists under "Building and testing", on a push to `main` and on
-# every pull request, and the beacon deployed when a push changes what it is built from.
-# Actions are pinned by commit rather than by tag: a tag is a mutable pointer, and the
-# deploy job below holds a key that can install a root-owned unit on the owner's host.
+# every pull request, and the beacon deployed when a push changes what it is built from or
+# the deploy that installs it. Actions are pinned by commit rather than by tag: a tag is a
+# mutable pointer, and the deploy job below holds a key that can install a root-owned unit on
+# the owner's host.
 name: gates
 
 on:
@@ -144,8 +145,8 @@ jobs:
 
   # Whether this push can have changed the beacon, decided from the push itself: its
   # own code, the library it is built from, the manifests and the compiler pin that
-  # choose either, or the unit that runs it. Anything else — a document, a test case,
-  # this workflow, the deploy script, which every deploy ships again anyway — runs the
+  # choose either, the unit that runs it, or the deploy that installs it and publishes
+  # its address. Anything else — a document, a test case, this workflow — runs the
   # gates and deploys nothing, because a restart drops every registration and every
   # carried tunnel.
   changes:
@@ -166,7 +167,7 @@ jobs:
             exit 0
           fi
           if git diff --name-only "$base" '${{ github.sha }}' \
-            | grep -E '^(src/|beacon/|beacon-server/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|deploy/mahbot-beacon\.service$)' >/dev/null; then
+            | grep -E '^(src/|beacon/|beacon-server/|Cargo\.toml$|Cargo\.lock$|rust-toolchain\.toml$|deploy/mahbot-beacon\.service$|deploy/beacon-deploy\.sh$)' >/dev/null; then
             echo "beacon=true" >> "$GITHUB_OUTPUT"
           else
             echo "beacon=false" >> "$GITHUB_OUTPUT"

@@ -17,8 +17,9 @@ Group=mahbot-beacon
 # is absent, and never removes it.
 StateDirectory=mahbot-beacon
 StateDirectoryMode=0700
-# UDP 4433, never 443: "The beacon's host" in the README says why.
-ExecStart=/opt/mahbot-beacon/bin/mahbot-beacon-server --listen 0.0.0.0:4433 --root /var/lib/mahbot-beacon
+# UDP 4433, never 443: "The beacon's host" in the README says why. The literal address is the
+# one the deploy publishes, so a client dials exactly what the service was started with.
+ExecStart=/opt/mahbot-beacon/bin/mahbot-beacon-server --listen 178.62.30.96:4433 --root /var/lib/mahbot-beacon
 StandardOutput=journal
 StandardError=journal
 # Restart on a failure; a person's `systemctl stop` is not one.

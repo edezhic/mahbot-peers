@@ -1011,9 +1011,10 @@ signal forced the exit — so a service manager can tell an orderly stop from a 
 
 The beacon runs on the host that serves the owner's landing site: Ubuntu 24.04 on x86-64, one
 virtual core, half a gigabyte of memory, address 178.62.30.96. The landing site is a second,
-independent service on it, and the two services share no directory, no account and no port: the
-beacon binds UDP 4433 and never 443, because the landing's Caddy very likely holds UDP 443 for
-HTTP/3.
+independent service on it, and the two share one directory — `/var/lib/mahbot-peers`, which holds
+the beacon's published address and identity and which the site only reads — and nothing else: no
+account and no port. The beacon binds UDP 4433 and never 443, because the landing's Caddy very
+likely holds UDP 443 for HTTP/3.
 
 Two files in `deploy/` describe the host, and both are the repository's rather than whoever typed
 them last: `mahbot-beacon.service`, the systemd unit, and `beacon-deploy.sh`, the script that
@@ -1028,11 +1029,12 @@ holding:
 /opt/mahbot-beacon/mahbot-beacon.service.previous      # the unit before that one
 /etc/systemd/system/mahbot-beacon.service              # what root runs, installed by the deploy
 /var/lib/mahbot-beacon/identity.key                    # the key, the service account's
+/var/lib/mahbot-peers/beacon.json                      # the published address and identity, read by the site
 ```
 
 The key root is outside the deployed directory and belongs to `mahbot-beacon`, the account the
-service runs as, mode 0700. The deploy script only checks the key root and its parent and never
-writes it, so the script itself cannot replace the key; a restart against a keyless root mints a
+service runs as, mode 0700. The deploy script checks the key root and its parent but never writes
+either, so the script itself cannot replace the key; a restart against a keyless root mints a
 new key and breaks the pin. The deploy key is not so limited — "What the admin does" below states
 what it can do.
 
@@ -1049,9 +1051,9 @@ systemctl start mahbot-beacon
 ```
 
 Read the `identity` line the beacon printed at its last start with the command under "Reading the
-fingerprint", and pin that fingerprint in the product. Once the journal holds it, re-run the failed
-deploy as step 8 says: the deploy compares against the new line and succeeds, and a push is not
-part of the recovery.
+fingerprint". Once the journal holds it, re-run the failed deploy as step 8 says: the deploy
+compares against the new line, succeeds, and publishes that identity in the document. A push is
+not part of the recovery.
 
 The unit runs as `mahbot-beacon` and never as a dynamic user, whose uid is chosen per start and could
 not own a key root the admin creates beforehand; the admin enables it, and that is what makes it
@@ -1063,21 +1065,21 @@ operator may pass is `--memory`, for a host held below its machine's total. Hard
 process little writable beyond the key root and a private `/tmp`.
 
 A push to `main` runs the gates, and the deploy runs only when they all pass and the push changed
-one of the paths the workflow watches — `src/`, `beacon/`, `beacon-server/`, the root
-`Cargo.toml` and `Cargo.lock`, the compiler pin, or the unit that runs it. A deploy is not free: it
-drops every registration and every carried tunnel, because the beacon's state is its process and it
-comes back without them. A push whose `before` commit cannot be resolved — the first push of a
-branch, say — counts as having changed the beacon, because there is nothing to compare against.
-The commit that introduced this workflow changed `beacon-server/` and `Cargo.toml` too, so it was
-such a push and its deploy ran as soon as the gates passed. The workflow is read from the commit
-being pushed, so a change to it takes effect at once; the script is shipped by every deploy, so a
-change to it takes effect at the next deploy. A change to either alone causes no deploy, since
-neither is, by itself, one of those paths. The deploy says what it installs and what it sees, and
-names the fact it observed when it stops; the message is the one to read.
+one of the paths the workflow watches — `src/`, `beacon/`, `beacon-server/`, the root `Cargo.toml`
+and `Cargo.lock`, the compiler pin, the unit that runs it, or the deploy script that installs it
+and publishes the document. A deploy is not free: it drops every registration and every carried
+tunnel, because the beacon's state is its process and it comes back without them. A push whose
+`before` commit cannot be resolved — the first push of a branch, say — counts as having changed the
+beacon, because there is nothing to compare against. The commit that introduced this workflow
+changed `beacon-server/` and `Cargo.toml` too, so it was such a push and its deploy ran as soon as
+the gates passed. The workflow is read from the commit being pushed, so a change to it takes
+effect at once; the script is shipped by every deploy, and a change to the script alone is itself
+one of those paths, so it deploys. The deploy says what it installs, what it sees and what it
+publishes, and names the fact it observed when it stops; the message is the one to read.
 
-Reading the fingerprint — the one the product pins. The deploy prints it too, as
-`the beacon is up on UDP 4433: identity <fp>`. A refusal for want of an identity line has a named
-fix: restart the unit, which prints one, and deploy again. The line to read is:
+Reading the fingerprint — the one the product pins. The document carries it; the deploy prints it
+too, as `the beacon is up on UDP 4433: identity <fp>`. A refusal for want of an identity line has a
+named fix: restart the unit, which prints one, and deploy again. The line to read is:
 
 ```sh
 journalctl -u mahbot-beacon -o cat | grep '^identity ' | tail -n 1
@@ -1108,20 +1110,56 @@ interactive shell does, and the block's status is the rollback's own:
 ```
 
 One previous binary is kept, and a `--rollback` with none says so and touches nothing. Roll back
-only while no deploy is running — a person and the pipeline write the same two files, and nothing on
+only while no deploy is running — a person and the pipeline write the same files, and nothing on
 the host serialises them.
+
+### The document the site serves
+
+A client that wants to reach the beacon needs two facts: where it is and which key it presents.
+The host publishes them in a small document the landing site hands out, so a client learns them
+without being rebuilt. It lives at `/var/lib/mahbot-peers/beacon.json` and holds exactly two
+fields and nothing else:
+
+```json
+{"address":"178.62.30.96:4433","fingerprint":"<64 lowercase hex>"}
+```
+
+`address` is the literal IPv4 address and port the unit starts the beacon on, taken from that one
+`--listen` argument, and `fingerprint` is the identity the deploy read back from the beacon's own
+`identity` line after the restart. The deploy writes it only after that proof, as the deploy
+account, into the directory the admin created for it: a complete file beside the destination and
+one rename, so a reader never sees a half-written document. The file is mode 0644 and the
+directory 0755, so any account on the host can read it and no one else can write it. It is not
+the key root: `/var/lib/mahbot-beacon` is the service account's and 0700. It carries no version
+field, unlike the crate's own durable formats: it is a hand-out read by the site and the client,
+not a file this repository reads back. A deploy that fails, rolls back, or stops the service
+leaves the document exactly as it was.
+
+The address changes only when the beacon moves: the unit's `--listen` is the one place the
+published address is written, and editing that line means editing the site at the same time — the
+deploy publishes what it says, so a successful deploy cannot leave a document naming an address the
+running service was not started with. A key that is deliberately re-created is published on the
+next deploy, never by itself; until then the document holds the identity the last verified deploy
+proved. Removing the beacon is a person's act: delete `/var/lib/mahbot-peers` and the site serves
+nothing rather than a stale address, and a publishing deploy then refuses, naming the path, until
+the admin creates it again. A rollback writes nothing and works without the directory.
+
+The document is a claim, not a proof of reachability: the deploy proves the port is bound on the
+host and that the beacon came back as that identity, not that the address answers from outside.
+Reachability is step 7's firewall and the person's check.
 
 ### What the admin does, and what the workflow reads
 
-The repository installs the unit and the binary and nothing else: it creates no account, and the
-one directory it makes on the host is the staging one the workflow removes when the deploy ends.
-The key root is the admin's, and `StateDirectory=` is what keeps it writable under the unit's
-hardening. The credential the repository holds is the deploy key, and it is not a narrow one: the
-account it acts as owns the binary the unit starts as `mahbot-beacon` and the unit file the sudo
-rule installs as root, so it can run code as `mahbot-beacon` or as root, and the journal group it
-is in reads every service's journal, the landing's included. It is a root-equivalent credential on
-that host and has to be held as one; the two services' separation is not a boundary around the
-deploy.
+The repository installs the unit and the binary and, on a deploy that proved the beacon came up,
+writes the document. The deploy script creates no account and no directory: the staging directory
+the workflow makes is removed when the deploy ends, and the document's directory is the admin's,
+created in step 5. The key root is the admin's, and `StateDirectory=` is what keeps it writable
+under the unit's hardening. The credential the repository holds is the deploy key, and it is not a
+narrow one: the account it acts as owns the binary the unit starts as `mahbot-beacon` and the unit
+file the sudo rule installs as root, so it can run code as `mahbot-beacon` or as root, and the
+journal group it is in reads every service's journal, the landing's included. It is a
+root-equivalent credential on that host and has to be held as one; the two services' separation is
+not a boundary around the deploy.
 
 A missing account, directory, sudo rule, journal group or key root is named before anything is
 installed, and so is a journal this account cannot read. A closed UDP port is the one thing it
@@ -1163,18 +1201,21 @@ afterwards finishes the acts and re-runs that deploy (step 8).
    have chosen — and it matches the unit's `StateDirectoryMode=0700`.
 
 5. **Create the deploy account and its directories.** `beacon-deploy` has a home and a shell,
-   because `ssh` and `scp` need both, and owns `/opt/mahbot-beacon` and nothing else outside its
-   home:
+   because `ssh` and `scp` need both, and owns `/opt/mahbot-beacon` and `/var/lib/mahbot-peers`,
+   and nothing else outside its home:
 
    ```sh
    useradd --create-home --user-group --shell /bin/sh beacon-deploy
    install -d -o beacon-deploy -g beacon-deploy -m 0755 /opt/mahbot-beacon /opt/mahbot-beacon/bin
+   install -d -o beacon-deploy -g beacon-deploy -m 0755 /var/lib/mahbot-peers
    usermod -aG systemd-journal beacon-deploy
    ```
 
-   The 0755 is what lets `mahbot-beacon`, a different account, search the directory and run the
-   binary in it. `usermod` puts the account in `systemd-journal`, which is what lets the deploy read
-   the journal.
+   The 0755 is what lets `mahbot-beacon`, a different account, search `/opt/mahbot-beacon` and run
+   the binary in it, and what lets the site read the document in `/var/lib/mahbot-peers`. The deploy
+   refuses, naming the path, when that directory is absent, not writable by `beacon-deploy`, writable
+   by anyone else, or closed to others. `usermod` puts the account in `systemd-journal`, which is
+   what lets the deploy read the journal.
 
    Its home is 0750 — `useradd` sets that on Ubuntu 24.04 — and sshd's `StrictModes` accepts it
    because it is not writable by group or others. Its `~/.ssh` must be 0700 and `authorized_keys`
@@ -1233,17 +1274,17 @@ afterwards finishes the acts and re-runs that deploy (step 8).
 
 8. **Let the first deploy run, then enable the unit.** The unit file is installed by that deploy,
    and only the admin can make it start at boot: `systemctl enable mahbot-beacon`. The first start
-   mints the key; read the `identity` line with the command under "Reading the fingerprint" — that
-   fingerprint is the one to pin in the product, and every later deploy is verified against the
-   identity the journal holds.
+   mints the key, and that deploy publishes its address and identity in
+   `/var/lib/mahbot-peers/beacon.json` — the fingerprint a client pins is learned from there, or
+   from the `identity` line under "Reading the fingerprint" — and every later deploy is verified
+   against the identity the journal holds.
 
    A first deploy that failed — the host was not ready, or the unit could not start — is retried by
    re-running the failed jobs of that run, which reuses the change detection already computed and
    deploys again. A fresh push is not the retry: a push that touches no beacon input computes
-   `beacon=false` and deploys nothing. A fix to `deploy/beacon-deploy.sh` alone is the same — the
-   script is shipped by every deploy, but changing it is not a beacon input — so it must ride with
-   a change to one. A first deploy has no previous binary, so `--rollback` is not the way back from
-   it; the retry is the re-run.
+   `beacon=false` and deploys nothing. A fix to `deploy/beacon-deploy.sh` alone is a deploy of its
+   own, since the script is one of the watched paths. A first deploy has no previous binary, so
+   `--rollback` is not the way back from it; the retry is the re-run.
 
 ## Building and testing
 
@@ -1261,7 +1302,7 @@ RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 cargo package --offline -p mahbot-peers   # needs a committed tree
 cargo build -p mahbot-beacon-server
 cargo build -p mahbot-peers-example
-bash deploy/beacon-deploy.test.sh   # the deploy's failure paths, against stubs of the host's tools
+bash deploy/beacon-deploy.test.sh   # the deploy's paths that decide what the host holds, against stubs of its tools
 ```
 
 `.github/workflows/gates.yml` runs that list and the gates below it on a push to `main` and on
