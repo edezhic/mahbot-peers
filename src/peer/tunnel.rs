@@ -109,13 +109,18 @@ const MAX_DATAGRAM_BYTES: usize = 4 * 1024;
 
 /// Why a tunnel could not be established.
 ///
-/// Four answers, which a product shows differently: the beacon could not be asked, it is another
-/// build, it refused the pair, or it already carries it.
+/// Five answers, which a product shows differently: the beacon could not be asked, it has no room
+/// for another connection, it is another build, it refused the pair, or it already carries it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unavailable {
     /// The beacon could not be asked, or stopped answering.
     Beacon(String),
+    /// The beacon answered that it has no room for another connection.
+    ///
+    /// Not [`Self::Beacon`]: the service answered. A place can come free, and a person gives the
+    /// beacon a machine with more memory.
+    Full(String),
     /// The beacon speaks another version of the beacon protocol.
     ///
     /// Not [`Self::Beacon`]: the service answered, and what it answered is that the two sides are
@@ -155,8 +160,9 @@ pub struct Tunnelled {
 ///
 /// # Errors
 ///
-/// `Unavailable` says which of its four facts: the beacon could not be reached or answered, it
-/// speaks another version of its protocol, it declined to carry the pair, or it already carries it.
+/// `Unavailable` says which of its five facts: the beacon could not be reached or answered, it has
+/// no room for another connection, it speaks another version of its protocol, it declined to carry
+/// the pair, or it already carries it.
 pub async fn open(
     beacon: &Beacon,
     peer: &Fingerprint,
@@ -167,6 +173,7 @@ pub async fn open(
 ) -> Result<Tunnelled, Unavailable> {
     let session = match timeout(runtime.as_ref(), DEFAULT_CONNECT_BUDGET, beacon.connect()).await {
         Some(Ok(session)) => session,
+        Some(Err(error @ BeaconError::Full)) => return Err(Unavailable::Full(error.to_string())),
         Some(Err(error)) => return Err(Unavailable::Beacon(error.to_string())),
         None => return Err(Unavailable::Beacon("the beacon did not answer".to_owned())),
     };
@@ -234,6 +241,7 @@ async fn tunnelled(
             Err(BeaconError::VersionMismatch { beacon, spoken }) => {
                 return Err(Unavailable::BeaconVersion { beacon, spoken });
             }
+            Err(error @ BeaconError::Full) => return Err(Unavailable::Full(error.to_string())),
             Err(error) => return Err(Unavailable::Beacon(error.to_string())),
         }
     };

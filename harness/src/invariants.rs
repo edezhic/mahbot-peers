@@ -545,6 +545,7 @@ pub const INVARIANTS: &[Invariant] = &[
             "src/beacon/client.rs",
             "src/beacon/time.rs",
             "src/beacon/wire.rs",
+            "beacon/src/capacity.rs",
             "beacon/src/clock.rs",
             "beacon/src/config.rs",
             "beacon/src/core.rs",
@@ -553,6 +554,25 @@ pub const INVARIANTS: &[Invariant] = &[
         ],
         control: "std::fs::write(path, bytes)?;",
         check: no_persistent_state,
+    },
+    Invariant {
+        id: "beacon.server_send_window_is_the_connection_window",
+        claim: "the beacon's server bounds its send side to `CONNECTION_WINDOW` — the same figure the transport advertises as its receive window, and one of the two windows the capacity charges a connection — in exactly one call site, so no connection can make the beacon hold about nine times what the books say; the transport exposes setters and no getters, so the source is what proves it",
+        scope: &["beacon/src/config.rs"],
+        control: "transport.send_window(quinn::VarInt::from_u32(1 << 20));",
+        check: server_send_window_is_the_connection_window,
+    },
+    Invariant {
+        id: "beacon.no_other_send_window",
+        claim: "no beacon source but `beacon/src/config.rs` sets a send window: the library's client keeps the transport's own send bound, because what a peer machine holds is not the beacon's, so the server's one call is the whole of what the beacon holds against a connection",
+        scope: &[
+            "src/beacon/",
+            "src/beacon.rs",
+            "beacon/src/",
+            "beacon-server/src/",
+        ],
+        control: "transport.send_window(quinn::VarInt::from_u32(1 << 20));",
+        check: only_the_server_bounds_a_send_window,
     },
     Invariant {
         id: "messages.no_capability_from_a_body",
@@ -1146,6 +1166,51 @@ fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
 
 fn no_persistent_state(source: &Source) -> Vec<Finding> {
     forbidden(source, &["std::fs", "OpenOptions", "File::"])
+}
+
+/// The server's send window is the one figure the books charge, set once.
+///
+/// `quinn` exposes the transport setters and no getters, so what the server configured cannot be
+/// read back from a connection; the source is what proves it. The transport's own default is about
+/// nine times this figure, so a missing call would let one connection retain about nine times the
+/// send side the books charge, and a second call would be a second answer to what one connection
+/// costs.
+fn server_send_window_is_the_connection_window(source: &Source) -> Vec<Finding> {
+    let (mut first, mut calls, mut exact) = (None, 0, 0);
+    for (line, text) in code_lines(&source.text) {
+        if !text.contains("send_window(") {
+            continue;
+        }
+        first.get_or_insert(line);
+        calls += 1;
+        exact += usize::from(text.contains("send_window(CONNECTION_WINDOW)"));
+    }
+    if calls == 1 && exact == 1 {
+        return Vec::new();
+    }
+    vec![Finding {
+        path: source.path.clone(),
+        line: first.unwrap_or(1),
+        detail: format!(
+            "the server sets the send window {calls} time(s), {exact} of them to CONNECTION_WINDOW; \
+             it must set it once, to that figure"
+        ),
+    }]
+}
+
+/// The beacon's server configuration: the one beacon source that bounds a send side.
+const SERVER_CONFIG_FILE: &str = "beacon/src/config.rs";
+
+/// No beacon source but the server's configuration bounds its own send side.
+///
+/// The library's client keeps the transport's default, because what a peer machine holds is not the
+/// beacon's; a second call anywhere in the beacon would be a second answer to what one connection
+/// costs it.
+fn only_the_server_bounds_a_send_window(source: &Source) -> Vec<Finding> {
+    if source.path == SERVER_CONFIG_FILE {
+        return Vec::new();
+    }
+    forbidden(source, &["send_window("])
 }
 
 /// A machine's beacon registration is made and read in one file: the presence.

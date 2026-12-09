@@ -1028,6 +1028,14 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
                              reason"
                         ));
                     }
+                    // Only the beacon's capacity is a person's to enlarge.
+                    if refusal.person_can_help() != (reason == TunnelReason::AtCapacity) {
+                        return Err(format!(
+                            "{answer:?} answers {} about a person's act, and only the beacon's \
+                             capacity is a person's to enlarge",
+                            refusal.person_can_help()
+                        ));
+                    }
                 }
                 // A status, not a refusal: see `ConnectFailure::Carried`.
                 None => {

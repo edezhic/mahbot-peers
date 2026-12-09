@@ -1548,8 +1548,9 @@ impl Connections {
     /// peer's own dial may have connected the pair while this one was still trying, and a caller
     /// that asked to reach the peer is answered with the peer reached. That is true for every
     /// caller of [`Self::connect`], not only for a dial the tie-break dropped, and for every
-    /// answer that names a network state: a beacon that could not be reached, no direct path, the
-    /// beacon's own refusal of the tunnel, and its answer that it already carries the pair.
+    /// answer that names a network state: a beacon that could not be reached, a beacon with no room
+    /// for another connection, no direct path, the beacon's own refusal of the tunnel, and its
+    /// answer that it already carries the pair.
     /// [`ConnectFailure::WrongPeer`] is the exception: an address that proved a key
     /// which is not the peer's is a security fact, and the pair's own connection does not disprove
     /// it, so it is answered as itself even when the pair came up while this dial was still
@@ -1609,6 +1610,7 @@ impl Connections {
                 let reached = match failure {
                     ConnectFailure::WrongPeer { .. }
                     | ConnectFailure::BeaconUnreachable { .. }
+                    | ConnectFailure::BeaconFull { .. }
                     | ConnectFailure::NoDirectPath { .. }
                     | ConnectFailure::TunnelRefused { .. }
                     | ConnectFailure::Carried
@@ -1642,6 +1644,7 @@ impl Connections {
                     // dial reached, and the peer's own connection is the peer at this build's
                     // version.
                     ConnectFailure::BeaconUnreachable { .. }
+                    | ConnectFailure::BeaconFull { .. }
                     | ConnectFailure::NoDirectPath { .. }
                     | ConnectFailure::TunnelRefused { .. }
                     | ConnectFailure::Carried
@@ -2063,6 +2066,10 @@ impl Connections {
             // The addresses the direct attempt tried are named before the beacon's own words,
             // as every other beacon failure names them: a reader acts on where the peer was not.
             Err(tunnel::Unavailable::Beacon(detail)) => Err(ConnectFailure::BeaconUnreachable {
+                peer: *peer,
+                cause: cause(&attempt.tried, &detail),
+            }),
+            Err(tunnel::Unavailable::Full(detail)) => Err(ConnectFailure::BeaconFull {
                 peer: *peer,
                 cause: cause(&attempt.tried, &detail),
             }),
@@ -4487,8 +4494,9 @@ fn cause(tried: &[(SocketAddr, AddressError)], detail: &str) -> String {
 ///
 /// A beacon that speaks another version of its protocol is that fact and not an unreachable
 /// service: the network is not what failed, and a person updates the beacon rather than the
-/// network. Every other answer is [`ConnectFailure::BeaconUnreachable`] with the addresses tried
-/// before it.
+/// network. A beacon that answered that it has no room is a capacity fact of its own for the same
+/// reason — it answered — and every other answer is [`ConnectFailure::BeaconUnreachable`] with the
+/// addresses tried before it.
 fn beacon_failure(
     peer: Fingerprint,
     tried: &[(SocketAddr, AddressError)],
@@ -4499,6 +4507,10 @@ fn beacon_failure(
             peer,
             spoken: *spoken,
             theirs: *beacon,
+        },
+        BeaconError::Full => ConnectFailure::BeaconFull {
+            peer,
+            cause: cause(tried, &error.to_string()),
         },
         _ => ConnectFailure::BeaconUnreachable {
             peer,

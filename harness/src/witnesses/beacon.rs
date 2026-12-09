@@ -1018,11 +1018,9 @@ pub(crate) fn a_stalled_handshake_gives_its_place_back() -> Result<(), String> {
             .drive(Duration::from_millis(1), std::future::pending::<()>())
             .await;
         // The control: the place really was taken, so the recovery below is not a
-        // case that never had a handshake to recover from.
-        match within(&sim, BUDGET, beacon.client(&later)?.connect()).await? {
-            Err(_) => {}
-            Ok(_) => return Err("a stalled handshake did not hold the place".to_owned()),
-        }
+        // case that never had a handshake to recover from. A full beacon admits the
+        // handshake and closes it, so the answer is the capacity refusal either way.
+        super::server::turned_away(&sim, &beacon, &later).await?;
         // The deadline itself, with nothing delivered back to the stalled client
         // in between.
         sim.clock()
@@ -1943,6 +1941,78 @@ pub(crate) fn tunnel_pending_cap() -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+/// At a memory-derived served count the per-identity shares are proportions of it, never below
+/// one: a beacon serving 62 connections gives one identity one carried place and three waiting
+/// requests — a sixty-fourth and a sixteenth, rounded down and never below one — and a second
+/// identity gets the same of its own, so a small host is never one machine's.
+pub(crate) fn a_small_beacon_shares_what_it_serves() -> Result<(), String> {
+    let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
+    let now = Duration::ZERO;
+    let mut registry = Registry::new();
+    registry.serve(62);
+
+    for caller_index in 0..2u64 {
+        let caller = detached_identity().map_err(io_error)?;
+        // One carried place: the caller is a side of one pair, and its second pair is refused.
+        for pair in 0..2u64 {
+            let peer = detached_identity().map_err(io_error)?;
+            let first = Request::Tunnel {
+                to: caller.fingerprint(),
+                signature: tunnel_signature(&peer, caller.fingerprint()),
+            };
+            match registry.handle(
+                peer.public_key(),
+                ConnectionId(1000 + caller_index * 100 + pair * 2),
+                observed,
+                now,
+                first,
+            ) {
+                Action::Wait { .. } => {}
+                other => {
+                    return Err(format!(
+                        "caller {caller_index}'s peer of pair {pair} was answered {other:?}, not \
+                         held"
+                    ));
+                }
+            }
+            let second = Request::Tunnel {
+                to: peer.fingerprint(),
+                signature: tunnel_signature(&caller, peer.fingerprint()),
+            };
+            let answer = registry.handle(
+                caller.public_key(),
+                ConnectionId(1001 + caller_index * 100 + pair * 2),
+                observed,
+                now,
+                second,
+            );
+            match (pair, answer) {
+                (0, Action::Pair { .. }) => {}
+                (1, Action::Reply(Response::Refused(Refusal::TunnelFull))) => {}
+                (pair, other) => {
+                    return Err(format!(
+                        "caller {caller_index}'s pair {pair} was answered {other:?}, not its one \
+                         carried place"
+                    ));
+                }
+            }
+        }
+        // Three waiting requests, and the fourth is refused.
+        for asked in 0..3 {
+            held(ask(&mut registry, &caller, asked, observed, now)?, asked)?;
+        }
+        match ask(&mut registry, &caller, 3, observed, now)? {
+            Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
+            other => {
+                return Err(format!(
+                    "caller {caller_index}'s fourth waiting request was answered {other:?}, not full"
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Ask `registry` for one of `caller`'s invented peers, under the `asked`-th connection.

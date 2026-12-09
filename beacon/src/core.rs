@@ -8,15 +8,21 @@
 //! in the same step, so the beacon never holds the bytes it relays. A tunnel is a pair of
 //! streams the server copies between; the bytes are the pair's own, encrypted end to end,
 //! and the beacon reads none of them. At most [`MAX_TUNNELS`] are carried at once, at most
-//! [`MAX_PENDING_TUNNELS`] requests may wait, one identity may hold at most
-//! [`MAX_PENDING_PER_CALLER`] of those waiting and be one side of at most
-//! [`MAX_CARRIED_PER_CALLER`] carried ones; past any of those a request is refused.
+//! [`MAX_PENDING_TUNNELS`] requests may wait, one identity may hold one in [`PENDING_SHARE`] of the
+//! served connections as waiting requests and be one side of one in [`CARRIED_SHARE`] of them as
+//! carried ones — [`MAX_PENDING_PER_CALLER`] and [`MAX_CARRIED_PER_CALLER`] at the fixed ceiling;
+//! past any of those a request is refused. Those fixed figures are ceilings on a machine with
+//! enough memory: the beacon serves at most [`crate::capacity::MAX_CONNECTIONS`] connections, and a
+//! carried tunnel holds two of them and a waiting request one, so a host with less memory serves
+//! fewer tunnels and less waiting room — see [`Registry::serve`], which is how the count the beacon
+//! decided on reaches the shares below.
 //!
 //! The shares are per identity, not per machine: the beacon counts the keys that ask, and a
 //! party that mints enough identities can still take every carried place. What the shares stop is
 //! one machine taking them with the one key it has, which is the cheap version — a single keeper
 //! asking for the same peers over and over. No stateless beacon can do better, because two keys
-//! on one machine are two keys to it.
+//! on one machine are two keys to it. Each share is a proportion of what the beacon serves, so a
+//! small host does not let one machine take half of it.
 //!
 //! The streams of a waiting request are the one thing the beacon holds that is not in this
 //! registry: `server.rs`'s `Shared::pending` owns them, because a stream is the server's and not a
@@ -41,6 +47,8 @@ use std::time::Duration;
 use mahbot_peers::identity::{PeerId, PublicKey};
 use mahbot_peers::internals::beacon::{Push, Refusal, Request, Response, tunnel_consent};
 
+use crate::capacity::MAX_CONNECTIONS;
+
 /// How long a registration lasts without a refresh. It is housekeeping, not an
 /// attempt limit: it never gates an acquaintance and says nothing about trust.
 pub const REGISTRATION_TTL: Duration = Duration::from_secs(120);
@@ -51,39 +59,49 @@ pub const REGISTRATION_TTL: Duration = Duration::from_secs(120);
 pub const TUNNEL_CONSENT: Duration = Duration::from_secs(5);
 
 /// How many tunnels the beacon carries at once. Past it a request is refused.
+///
+/// It is the ceiling on a machine with enough memory: a carried tunnel holds two connections, so a
+/// beacon serving fewer than 256 connections carries fewer than this, and one serving fewer than
+/// two carries none.
 pub const MAX_TUNNELS: usize = 128;
 
-/// How many carried tunnels one identity may be a side of.
+/// One identity's share of the carried places: one part in this of what the beacon serves.
 ///
 /// [`MAX_TUNNELS`] alone lets one identity hold every carried place, because a place costs
 /// nothing to keep: a machine whose keepers keep asking for the same peers fills the beacon with
-/// pairs of its own and denies the fallback to everyone else. An eighth of [`MAX_TUNNELS`] is well
-/// above what one honest machine's keepers need at once and well below the whole. It is charged
-/// where the place is taken, to both identities the place joins — the one that asked first as
-/// much as the one that asked second — so a machine cannot escape its share by always asking
-/// first. A request that would put either side past its share is answered as the beacon having
-/// no room, which is the answer [`MAX_TUNNELS`] gives and the one a pair reads as the fallback
-/// being full.
+/// pairs of its own and denies the fallback to everyone else. A sixty-fourth of what the beacon
+/// serves is well above what one honest machine's keepers need at once and well below the whole.
+/// It is charged where the place is taken, to both identities the place joins — the one that
+/// asked first as much as the one that asked second — so a machine cannot escape its share by
+/// always asking first. A request that would put either side past its share is answered as the
+/// beacon having no room, which is the answer [`MAX_TUNNELS`] gives and the one a pair reads as
+/// the fallback being full.
 ///
 /// The honest residual is that this is a share of identities, not of machines. A party that mints
 /// enough identities can still take every carried place: two minted keys that ask for each other
 /// are a carried pair, and the beacon cannot tell them from two machines. The share is what stops
 /// one machine from doing it alone, with the one key it has — which is the cheap version, and the
 /// one a single keeper left running would do by itself.
-pub const MAX_CARRIED_PER_CALLER: usize = MAX_TUNNELS / 8;
+pub const CARRIED_SHARE: usize = 64;
+
+/// One identity's share of the carried places at the fixed ceiling.
+pub const MAX_CARRIED_PER_CALLER: usize = MAX_CONNECTIONS / CARRIED_SHARE;
 
 /// How many tunnel requests may wait for their peer at once.
 pub const MAX_PENDING_TUNNELS: usize = 512;
 
-/// How many tunnel requests one identity may have waiting at once.
+/// One identity's share of the waiting room: one part in this of what the beacon serves.
 ///
 /// The global bound alone lets one identity hold every waiting place with requests for peers it
 /// invented, which would deny the fallback to every other pair for as long as it keeps asking. A
 /// machine's keepers dial their pairs independently, so a busy one has several outstanding at once
-/// and this is well above that; it is an eighth of [`MAX_PENDING_TUNNELS`], so one identity can
+/// and this is well above that; it is a sixteenth of what the beacon serves, so one identity can
 /// never take more than its share of the waiting room. Waiting is not carrying: a request that
-/// pairs takes a carried place, and those have their own share in [`MAX_CARRIED_PER_CALLER`].
-pub const MAX_PENDING_PER_CALLER: usize = MAX_PENDING_TUNNELS / 8;
+/// pairs takes a carried place, and those have their own share in [`CARRIED_SHARE`].
+pub const PENDING_SHARE: usize = 16;
+
+/// One identity's share of the waiting room at the fixed ceiling.
+pub const MAX_PENDING_PER_CALLER: usize = MAX_CONNECTIONS / PENDING_SHARE;
 
 /// One live connection to the beacon, as the server numbers it. The core never
 /// sees a socket, so it names connections by number and the server resolves them.
@@ -154,17 +172,60 @@ pub enum Action {
 
 /// What the beacon remembers about the peers it serves; the streams of a waiting request are the
 /// server's and live beside it — see the module note.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct Registry {
     entries: HashMap<PeerId, Entry>,
     waiting: HashMap<(PeerId, PeerId), Waiting>,
     carried: HashMap<(PeerId, PeerId), Carried>,
+    /// How many connections the beacon decided it can serve: every share below is a proportion of
+    /// it. A registry no server has been handed to yet serves the fixed ceiling, which is what a
+    /// case that reads one without a server sees.
+    served: usize,
+}
+
+impl Default for Registry {
+    fn default() -> Self {
+        Self {
+            entries: HashMap::new(),
+            waiting: HashMap::new(),
+            carried: HashMap::new(),
+            served: MAX_CONNECTIONS,
+        }
+    }
 }
 
 impl Registry {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Tell the registry how many connections the beacon serves, so the shares it hands one
+    /// identity are proportions of what the host's memory really allows rather than of the
+    /// ceiling.
+    pub fn serve(&mut self, connections: usize) {
+        self.served = connections;
+    }
+
+    /// The most tunnels the beacon carries at once: the ceiling, and no more than one per two
+    /// connections it serves.
+    fn carried_limit(&self) -> usize {
+        MAX_TUNNELS.min(self.served / 2)
+    }
+
+    /// The most requests that may wait at once: the ceiling, and no more than one per connection.
+    fn pending_limit(&self) -> usize {
+        MAX_PENDING_TUNNELS.min(self.served)
+    }
+
+    /// One identity's share of the carried places, never less than one.
+    fn carried_share(&self) -> usize {
+        (self.served / CARRIED_SHARE).max(1)
+    }
+
+    /// One identity's share of the waiting room, never less than one.
+    fn pending_share(&self) -> usize {
+        (self.served / PENDING_SHARE).max(1)
     }
 
     /// Answer one request from `caller`, whose connection is `connection` and
@@ -241,9 +302,9 @@ impl Registry {
                         // otherwise fill the beacon with pairs of its own. Both sides are
                         // charged — the one that asked first as much as the one that asked
                         // second — so asking first is not a way around the share.
-                        if self.carried.len() >= MAX_TUNNELS
-                            || self.carrying(caller_id) >= MAX_CARRIED_PER_CALLER
-                            || self.carrying(waiting.peer) >= MAX_CARRIED_PER_CALLER
+                        if self.carried.len() >= self.carried_limit()
+                            || self.carrying(caller_id) >= self.carried_share()
+                            || self.carrying(waiting.peer) >= self.carried_share()
                         {
                             return Action::Reply(Response::Refused(Refusal::TunnelFull));
                         }
@@ -264,8 +325,8 @@ impl Registry {
                     None if self.carried.contains_key(&key) => {
                         Action::Reply(Response::Refused(Refusal::TunnelCarried))
                     }
-                    None if self.waiting.len() >= MAX_PENDING_TUNNELS
-                        || self.asking(caller_id) >= MAX_PENDING_PER_CALLER =>
+                    None if self.waiting.len() >= self.pending_limit()
+                        || self.asking(caller_id) >= self.pending_share() =>
                     {
                         Action::Reply(Response::Refused(Refusal::TunnelFull))
                     }
@@ -389,6 +450,9 @@ impl Registry {
             entries,
             waiting,
             carried,
+            // The one field that is a setting rather than something held about a pair: it is
+            // named here so a field added to the registry still stops this from compiling.
+            served: _,
         } = self;
         let mut registrations: Vec<(&PeerId, &Entry)> = entries.iter().collect();
         registrations.sort_by_key(|(id, _)| **id);

@@ -73,6 +73,18 @@ pub const TUNNEL_PEER_GONE_CODE: u32 = 2;
 /// reset — so nothing negotiates it, and both halves name this one value.
 pub const TUNNEL_EXPIRED_CODE: u32 = 3;
 
+/// The QUIC application error a connection is closed with when the beacon has no room for it.
+///
+/// The transport's own refusal, `CONNECTION_REFUSED`, cannot say this: a beacon that is stopping
+/// and a host with nothing listening send it too. So a full beacon takes the handshake and closes
+/// the connection with this code and [`FULL_REASON`], which is the one thing that tells a peer the
+/// beacon answered and said no rather than being gone. It rides the transport's close and is not
+/// part of any frame.
+pub const FULL_CODE: u32 = 4;
+
+/// The words a full beacon closes a connection with, beside [`FULL_CODE`].
+pub const FULL_REASON: &[u8] = b"the beacon has no room for another machine";
+
 /// The kind byte of every message in the closed set. Requests, answers and
 /// server-initiated pushes occupy separate ranges, so a message sent the wrong
 /// way is an unknown kind rather than a plausible request.
@@ -574,8 +586,8 @@ pub enum Refusal {
     /// The peer named in a tunnel request is not asking for this machine at this
     /// moment: the beacon holds a request only while both sides want the pair.
     TunnelNotAsked,
-    /// The beacon is carrying as many tunnels as it allows, or holding as many
-    /// requests as it will.
+    /// The beacon has no room: it serves as many connections, carries as many tunnels or holds
+    /// as many waiting requests as its share of the host's memory allows.
     TunnelFull,
     /// The beacon already carries a tunnel for this pair: a second request for it has
     /// nothing to pair with.

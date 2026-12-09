@@ -122,6 +122,15 @@ pub enum Refusal {
         /// The beacon's or the transport's own words.
         cause: String,
     },
+    /// The beacon has no room for another connection: it serves as many machines as its share of
+    /// the host's memory allows, and it refused this one rather than grow past that share.
+    ///
+    /// Not [`Self::BeaconUnreachable`]: the beacon answered. A place can come free, so a later
+    /// attempt may pass, and a person's act is a beacon on a machine with more memory.
+    BeaconFull {
+        /// The beacon's own words.
+        cause: String,
+    },
     /// A connection the pair held ended before the pair used it.
     Lost {
         /// The address the connection was at.
@@ -139,6 +148,9 @@ pub enum Refusal {
         cause: String,
     },
     /// The beacon would not carry the pair.
+    ///
+    /// A beacon with no room is the capacity fact [`Self::BeaconFull`] names, one step later; the
+    /// other reasons are the beacon's or the peer's own and no person's act changes them.
     Tunnel {
         /// Why it would not carry the pair.
         reason: TunnelReason,
@@ -183,8 +195,9 @@ pub enum TunnelReason {
     /// The peer was not asking for this machine at the same moment. The tunnel needs both
     /// machines, so a peer whose runner is not dialling cannot be reached this way.
     NotAsked,
-    /// The beacon was carrying as many pairs as it allows, or holding as many requests as it
-    /// allows — in all, or, for its waiting requests, from this machine alone.
+    /// The beacon had no room: as many connections, carried tunnels or waiting requests as its
+    /// share of the host's memory allows — in all, or, for the places one machine may take, from
+    /// this machine alone.
     AtCapacity,
     /// The beacon would not accept this machine's consent for the pair.
     Refused,
@@ -199,8 +212,8 @@ impl fmt::Display for TunnelReason {
         match self {
             Self::NotAsked => f.write_str("the peer was not asking for this machine"),
             Self::AtCapacity => f.write_str(
-                "the beacon has no room: as many tunnels carried, or as many requests held — in \
-                 all, or from this machine alone — as it allows",
+                "the beacon has no room: as many connections, tunnels carried or requests held — \
+                 in all, or from this machine alone — as its share of the host's memory allows",
             ),
             Self::Refused => f.write_str("the beacon refused this machine's consent"),
             Self::WrongPeer => f.write_str("the beacon paired this machine with another machine"),
@@ -211,11 +224,12 @@ impl fmt::Display for TunnelReason {
 impl TunnelReason {
     /// Whether a person's act can change this: the one question every failure answers the same way.
     ///
-    /// Each reason is the beacon's own state or the peer's own asking — its capacity, its consent,
-    /// the key it paired with, the moment the peer asked — so no person's act changes it.
+    /// True for the beacon's capacity alone, which a person enlarges exactly as for
+    /// [`Refusal::BeaconFull`]. The peer's asking, the beacon's consent and the key it paired with
+    /// are the moment's and the machines' own.
     #[must_use]
     pub const fn person_can_help(self) -> bool {
-        false
+        matches!(self, Self::AtCapacity)
     }
 }
 
@@ -302,9 +316,9 @@ impl Refusal {
     /// Whether a person's act can change this answer.
     ///
     /// True for everything a person decides or repairs — a pairing, a trust, a right, a record
-    /// this machine will not use, a layer decision — and false for everything the network, the
-    /// beacon, a moment, this machine's own supplies, a configuration the host passed or the
-    /// host's floor decide.
+    /// this machine will not use, a layer decision, a beacon with no room — and false for
+    /// everything the network, a beacon that cannot be reached, a moment, this machine's own
+    /// supplies, a configuration the host passed or the host's floor decide.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
         match self {
@@ -314,16 +328,17 @@ impl Refusal {
             | Self::RecordUnusable { .. }
             | Self::Version { .. }
             | Self::BeaconVersion { .. }
+            | Self::BeaconFull { .. }
             | Self::RightWithdrawn { .. }
             | Self::RightEnded { .. }
             | Self::NoRight { .. }
             | Self::Layer { .. } => true,
+            Self::Tunnel { reason } => reason.person_can_help(),
             Self::NotAuthenticated
             | Self::NoPath { .. }
             | Self::BeaconUnreachable { .. }
             | Self::Lost { .. }
             | Self::TunnelLost { .. }
-            | Self::Tunnel { .. }
             | Self::WrongKey { .. }
             | Self::Momentary { .. }
             | Self::Floor { .. }
@@ -407,6 +422,9 @@ impl fmt::Display for Refusal {
             Self::BeaconUnreachable { cause } => {
                 write!(f, "the beacon could not be asked: {cause}")
             }
+            Self::BeaconFull { cause } => {
+                write!(f, "the beacon has no room for another machine: {cause}")
+            }
             Self::Lost { address, cause } => {
                 write!(
                     f,
@@ -444,6 +462,7 @@ pub(crate) fn from_connect(failure: crate::peer::recovery::ConnectFailure) -> Re
     use crate::peer::recovery::ConnectFailure;
     match failure {
         ConnectFailure::BeaconUnreachable { cause, .. } => Refusal::BeaconUnreachable { cause },
+        ConnectFailure::BeaconFull { cause, .. } => Refusal::BeaconFull { cause },
         ConnectFailure::Version { spoken, theirs, .. } => Refusal::Version { spoken, theirs },
         ConnectFailure::BeaconVersion { spoken, theirs, .. } => {
             Refusal::BeaconVersion { spoken, theirs }
@@ -637,7 +656,8 @@ impl From<crate::peer::record::RecordError> for Refusal {
 }
 
 /// The beacon's own error, read into the one vocabulary: a beacon that could not be asked is the
-/// fact that says so, one that speaks another version of its protocol is that fact and not an
+/// fact that says so, one that answered that it has no room for another connection is its own
+/// capacity fact, one that speaks another version of its protocol is that fact and not an
 /// unreachable service, a reason it gives for not carrying a pair is [`Refusal::Tunnel`]'s own, the
 /// status that it already carries the pair and an exchange that did not finish in its bound are
 /// both [`Refusal::Momentary`], and every other answer is a fault no person's act changes, whose
@@ -648,6 +668,9 @@ impl From<crate::beacon::BeaconError> for Refusal {
         use crate::beacon::wire::Refusal as BeaconRefusal;
         match &error {
             BeaconError::Unavailable | BeaconError::Transport(_) => Self::BeaconUnreachable {
+                cause: error.to_string(),
+            },
+            BeaconError::Full => Self::BeaconFull {
                 cause: error.to_string(),
             },
             BeaconError::VersionMismatch { beacon, spoken } => Self::BeaconVersion {

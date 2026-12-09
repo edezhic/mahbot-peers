@@ -7,6 +7,10 @@
 /// The beacon's wire set, client and server halves.
 pub mod beacon {
     pub use crate::beacon::*;
+
+    /// The beacon's answer when it closed a connection instead of serving it, read from the
+    /// transport's error: the fact a case can pin without a live close.
+    pub use crate::beacon::client::closed_for_full;
 }
 /// The identity the published crate closes, and the measures a rig case needs beside it.
 pub mod identity {
@@ -227,10 +231,12 @@ pub mod peer {
     /// The tunnel's synthetic far end, which a case asserts is never dialled and never written to a
     /// record, the three causes a tunnel closes the pair's connection with, which a case compares
     /// against to prove the pair blames the beacon only for what the beacon did, and the stage
-    /// itself, which a case drives from the peer's own end to answer a version of its choosing.
+    /// itself, which a case drives from the peer's own end to answer a version of its choosing and
+    /// to prove that a beacon with no room reaches the product as a capacity fact.
     pub mod tunnel {
         pub use crate::peer::tunnel::{
-            TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER, open,
+            TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER, Unavailable,
+            open,
         };
     }
 

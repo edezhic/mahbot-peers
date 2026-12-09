@@ -234,6 +234,7 @@ dependencies = [
 name = "mahbot-beacon-server"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "mahbot-beacon",
  "mahbot-peers",
  "quinn",

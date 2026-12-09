@@ -47,7 +47,7 @@ use crate::identity::{
 };
 use crate::tls::{self, PeerPolicy};
 
-pub mod client;
+pub(crate) mod client;
 mod time;
 pub mod wire;
 
@@ -55,8 +55,8 @@ pub use client::{Beacon, Session, Tunnel};
 pub use time::{sleep, timeout};
 #[cfg_attr(not(feature = "internals"), allow(unused_imports))]
 pub use wire::{
-    Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response,
-    TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE,
+    FULL_CODE, FULL_REASON, Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request,
+    Response, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE,
 };
 
 /// The beacon's own protocol, distinct from the peer layer's: a connection
@@ -120,6 +120,16 @@ pub const MAX_CONCURRENT_STREAMS: u32 = 16;
 /// beside a tunnel that is using all of its window.
 pub const TUNNEL_STREAM_WINDOW: u64 = 1024 * 1024;
 
+/// What one connection's receive window is: [`TUNNEL_STREAM_WINDOW`] plus one
+/// [`MAX_FRAME_BYTES`], so one control frame fits beside a tunnel using all of its stream
+/// window.
+///
+/// It is also the send window the beacon's server bounds itself to, so one connection can make
+/// it hold one window in each direction and no more: the beacon derives how many connections it
+/// serves from two of these. The client keeps the transport's own send bound — what a peer
+/// machine holds is not the beacon's — so this is a server figure and not a protocol one.
+pub const CONNECTION_WINDOW: u64 = TUNNEL_STREAM_WINDOW + MAX_FRAME_BYTES as u64;
+
 /// The domain separator of an introduction's signature: the sender's key, the addressee's name
 /// and the payload.
 const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v1";
@@ -163,6 +173,14 @@ fn tunnel_transcript(from: &PeerId, to: &PeerId) -> Vec<u8> {
 pub enum BeaconError {
     /// The service is not running, or the connection to it is gone.
     Unavailable,
+    /// The beacon has no room for another connection: it is serving as many machines as its
+    /// share of the host's memory allows, and it refused this one rather than grow past that
+    /// share. Nothing was registered: the beacon closes the connection instead of answering on
+    /// it, so the fact arrives with the handshake or with the first request that meets the close.
+    ///
+    /// It is not [`Self::Unavailable`]: the beacon answered. A place can come free, so a later
+    /// attempt may pass, and a person gives the beacon a machine with more memory.
+    Full,
     /// The beacon did not hand the payload to the addressee: it holds no registration for it, or
     /// its live connection could not take the frame within the server's exchange bound. Either
     /// way nothing was stored for a later attempt. This is the beacon's answer about one
@@ -205,6 +223,9 @@ impl fmt::Display for BeaconError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => f.write_str("the beacon is unavailable"),
+            Self::Full => f.write_str(
+                "the beacon serves as many machines as its share of the host's memory allows",
+            ),
             Self::UnknownPeer(id) => write!(f, "the beacon did not hand the payload to {id}"),
             Self::PayloadTooLarge(len) => write!(
                 f,
@@ -426,14 +447,14 @@ pub fn client_config(
 ///
 /// The receive window is not one frame per stream: a tunnel's stream carries the pair's
 /// own traffic, and [`TUNNEL_STREAM_WINDOW`] is what keeps the beacon's flow control from
-/// capping it below the rate the contract advertises. The connection's window is that
-/// window plus one frame, so one control frame fits beside a tunnel using all of its window.
-/// Nothing else here advertises or buffers a channel the protocol would not drain: no
-/// QUIC datagram is offered, and the largest control frame is [`MAX_FRAME_BYTES`]. Every
-/// connection advertises the window, so what the beacon can be made to buffer is its
-/// connection cap times one window — a bound the server states, because the cap is its own.
-/// The server differs in one respect — it accepts no unidirectional stream — and says so
-/// where its own configuration is built.
+/// capping it below the rate the contract advertises. The connection's window is
+/// [`CONNECTION_WINDOW`] — that window plus one frame, so one control frame fits beside a tunnel
+/// using all of its window. Nothing else here advertises or buffers a channel the protocol would
+/// not drain: no QUIC datagram is offered, and the largest control frame is [`MAX_FRAME_BYTES`].
+/// Every connection advertises the window, so what the beacon can be made to hold is its
+/// connection cap times one window in each direction: this one, and the send window its server
+/// bounds itself to. The server differs in two respects — it accepts no unidirectional stream and
+/// it bounds its send side — and says so where its own configuration is built.
 ///
 /// # Errors
 ///
@@ -448,10 +469,11 @@ pub fn transport_config() -> Result<quinn::TransportConfig, BeaconError> {
     transport.keep_alive_interval(Some(BEACON_KEEP_ALIVE));
     transport.max_concurrent_bidi_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_STREAMS));
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(MAX_CONCURRENT_STREAMS));
-    let frame = u32::try_from(MAX_FRAME_BYTES).expect("a frame fits a u32");
     let window = u32::try_from(TUNNEL_STREAM_WINDOW).expect("a window fits a u32");
     transport.stream_receive_window(window.into());
-    transport.receive_window((window + frame).into());
+    transport.receive_window(
+        quinn::VarInt::from_u64(CONNECTION_WINDOW).expect("a connection window fits a VarInt"),
+    );
     // Disabled, not merely unused: a buffer for a channel the protocol never
     // reads is memory a peer could pin, and `None` is what stops quinn from
     // advertising DATAGRAM support at all.

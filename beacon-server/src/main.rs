@@ -23,7 +23,11 @@
 //!
 //! The beacon is the owner's service on the owner's Unix host: this crate is built for that host
 //! and runs there and nowhere else, and the `compile_error!` below is what says so. The library's
-//! cross-platform promise is `mahbot-beacon`'s, not this binary's.
+//! cross-platform promise is `mahbot-beacon`'s, not this binary's. The machine's memory is read
+//! here too — from `/proc/meminfo` on Linux and `hw.memsize` on macOS — because the beacon sizes
+//! itself to the host and its library reads no machine of its own: the figure is supplied to it
+//! like the socket and the runtime, and `--memory` is how an operator whose host is held below its
+//! machine's total supplies the limit it is actually held to.
 
 #![warn(clippy::pedantic)]
 #![allow(
@@ -43,6 +47,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use mahbot_beacon::capacity::{CONNECTION_CHARGE, Capacity, share_of};
 use mahbot_beacon::clock::Clock;
 use mahbot_beacon::config::{self, Invocation, USAGE};
 use mahbot_beacon::core::Registry;
@@ -50,6 +55,11 @@ use mahbot_beacon::server::{self, BeaconServer};
 use mahbot_peers::internals::keyfile;
 use quinn::{Endpoint, EndpointConfig};
 use tokio::signal::unix::{Signal, SignalKind, signal};
+
+/// The memory the beacon assumes when the kernel will not say: the small shared host this service
+/// is written for. A larger machine whose kernel answers is sized from that answer instead, and an
+/// operator whose host is held below its machine's total passes `--memory`.
+const DEFAULT_MEMORY: u64 = 512 * 1024 * 1024;
 
 fn main() -> ExitCode {
     match run() {
@@ -69,6 +79,29 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             return Ok(());
         }
     };
+    // What the beacon may hold is a quarter of the memory it is told the machine has. The figure
+    // is the host's to supply — the library reads no machine of its own — and the command line
+    // wins, because a host held below the machine's total by a container or a service manager's
+    // limit is honest only about the limit it is held to, not about the machine it runs on. It is
+    // settled before the key, so a host that cannot serve one connection creates no key file.
+    let (memory, source) = match config.memory {
+        Some(memory) => (memory, "from --memory"),
+        None => match machine_memory() {
+            Some(memory) => (memory, "from the kernel"),
+            None => (DEFAULT_MEMORY, "the default: the kernel did not say"),
+        },
+    };
+    println!("memory {memory} bytes ({source})");
+    let share = share_of(memory);
+    let Some(capacity) = Capacity::of(memory) else {
+        return Err(format!(
+            "a quarter of {memory} bytes is {share} bytes, and one connection needs \
+             {CONNECTION_CHARGE}: refusing to start a beacon that can serve nobody"
+        )
+        .into());
+    };
+    println!("share {share} bytes");
+    println!("serving {} connections", capacity.connections());
     // The key is configuration, not state: the protocol never writes it, and a
     // restart must keep the same identity or every client's pin breaks. The rules
     // are the library's — the root and the directory that holds it judged before
@@ -114,9 +147,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             std::process::exit(1);
         });
-        let drained = BeaconServer::new(endpoint, runtime, Arc::new(SystemClock::new()), registry)
-            .run()
-            .await;
+        let drained =
+            BeaconServer::new(endpoint, runtime, Arc::new(SystemClock::new()), registry, capacity)
+                .run()
+                .await;
         // Exit rather than return: the stop task is still waiting for a second signal, and the
         // status must be the drain's.
         if drained {
@@ -129,6 +163,45 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
         );
         std::process::exit(1);
     })
+}
+
+/// The machine's total memory, read from the kernel; `None` when this host will not say.
+///
+/// The beacon's library reads no machine of its own, so this is the one place the figure comes
+/// from: the program supplies it the way it supplies the socket, the runtime and the clock.
+#[cfg(target_os = "linux")]
+fn machine_memory() -> Option<u64> {
+    let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
+    let total = meminfo
+        .lines()
+        .find_map(|line| line.strip_prefix("MemTotal:"))?;
+    let kibibytes: u64 = total.split_whitespace().next()?.parse().ok()?;
+    kibibytes.checked_mul(1024)
+}
+
+/// The machine's total memory, read from the kernel; `None` when this host will not say.
+#[cfg(target_os = "macos")]
+fn machine_memory() -> Option<u64> {
+    let mut bytes: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `hw.memsize` is a `u64` and `size` is its length, so the kernel writes exactly the
+    // bytes the value has room for.
+    let read = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            std::ptr::addr_of_mut!(bytes).cast(),
+            &raw mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (read == 0).then_some(bytes)
+}
+
+/// A host whose kernel this build cannot ask is sized from [`DEFAULT_MEMORY`], and says so.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn machine_memory() -> Option<u64> {
+    None
 }
 
 /// The signals a service manager stops this process with: `SIGTERM` and `SIGINT`.

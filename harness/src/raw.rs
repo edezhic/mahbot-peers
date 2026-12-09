@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use mahbot_peers::identity::Identity;
-use mahbot_peers::internals::beacon::Frame;
+use mahbot_peers::internals::beacon::{FULL_CODE, FULL_REASON, Frame};
 use quinn::{Connection, Endpoint};
 
 use crate::beacon::TestBeacon;
@@ -131,6 +131,10 @@ pub enum Rogue {
     /// other, whatever ids they named — the compromised beacon the tunnel's own key check
     /// defends against.
     MisPair,
+    /// Complete the handshake, wait for the first request stream and then close the connection as
+    /// a beacon with no room does. The close lands after the client's `connect` has returned, so
+    /// the request the client makes is what meets it.
+    CloseFull,
 }
 
 /// A beacon at the real one's address and key that behaves as a case tells it to.
@@ -199,6 +203,14 @@ impl Rogue {
                         break;
                     }
                 }
+            }
+            Self::CloseFull => {
+                // The client's `connect` resolves on the handshake, so waiting for its first
+                // request stream is what proves it holds a session; the close is then what the
+                // request meets.
+                let _ = connection.accept_bi().await;
+                connection.close(FULL_CODE.into(), FULL_REASON);
+                let _ = connection.closed().await;
             }
             Self::MisPair => {
                 while let Ok((mut send, mut recv)) = connection.accept_bi().await {

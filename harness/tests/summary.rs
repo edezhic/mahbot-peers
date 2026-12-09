@@ -27,7 +27,10 @@ use mahbot_peers_harness::inventory::{
 use mahbot_peers_harness::witnesses;
 
 /// The most cases the standard run may hold.
-const STANDARD_CEILING: usize = 600;
+///
+/// A budget guard, not a target: the run has a two-minute budget, and a case that pushes past this
+/// figure is a deliberate decision about that budget rather than a number to bump.
+const STANDARD_CEILING: usize = 610;
 
 /// The most cases the slow run may hold.
 const SLOW_CEILING: usize = 130;

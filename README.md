@@ -75,18 +75,19 @@ and a runtime that is not in context raises the way the transport library's own 
 
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
 vocabulary for a pair that is not working, and `Refusal::person_can_help` says whether a person's
-act can change it: a pairing, a trust, a right, a record this machine will not use and a layer
-decision are a person's to repair; the network, the beacon, a moment, another machine's bytes, a
-configuration the host passed, this machine's own supplies and the host's floor are not. Every
-public failure type answers that same question, and the answer a layer gives is the answer the
-`Refusal` it converts to gives — a fault of the moment is the machine's to retry, not a person's to
-mend. The one type that does not is `FramingFault`, the vocabulary a message or action frame and
-the files those layers keep are worded in: who mends one is its carrier's question, so a frame's
-refusal answers false, because only the peer's build changes bytes that arrived, and a file's
-answers true, because a person clears or repairs a file on the machine they run. A step-only answer
-— a view or a transfer refused on the wire, a listing, an action — answers it from its step: the
-coarsest answer that holds for every refusal the step carries, so a host is never told a person
-cannot help when a person can.
+act can change it: a pairing, a trust, a right, a record this machine will not use, a layer
+decision and a beacon with no room are a person's to repair; the network, a beacon that cannot be
+reached, a moment, another machine's bytes, a configuration the host passed, this machine's own
+supplies and the host's floor are not. Every public failure type answers that same question, and
+the answer a layer gives is the answer the `Refusal` it converts to gives — a fault of the moment
+is the machine's to retry, not a person's to mend. The one type that does not is `FramingFault`,
+the vocabulary a message or action frame and the files those layers keep are worded in: who mends
+one is its carrier's question, so a frame's refusal answers false, because only the peer's build
+changes bytes that arrived, and a file's answers true, because a person clears or repairs a file on
+the machine they run. A step-only answer — a view or a transfer refused on the wire, a listing, an
+action — answers it from its step: the coarsest answer that holds for every refusal the step
+carries, so a host is never told a person cannot help when a person can.
+
 Every public enum is `#[non_exhaustive]`, so a host's match always needs a wildcard and the compiler
 never silently misses a future variant. A status is not a refusal: a view already running and a
 transfer already under the same name are answers, not failures. `Refusal::Floor` prints "the floor
@@ -296,7 +297,8 @@ everything from it. No public call takes a moment — `machine.send(peer, body)`
 `machine.rights().grant(pair, capability, person, term)` and every other act read the machine's
 clock — and no public shape carries an instant from the runtime: `Recovery::Waiting { after, .. }`
 and `Recovery::Exhausted { after, .. }` carry a `Duration` to wait, and so do
-`Registration::Unreachable { after, .. }` and `Registration::VersionMismatch { after, .. }`.
+`Registration::Unreachable { after, .. }`, `Registration::VersionMismatch { after, .. }` and
+`Registration::Full { after, .. }`.
 `Binding::new(account, instance, assistant)` takes no
 moment either: the machine stamps the decision when it records the binding.
 
@@ -344,8 +346,9 @@ ended is dialled again only when the product runs it again; restarting is the pr
 
 `machine.state()` gives an optional `Registration` (`Idle` — not registered, whether because the
 runner is not running or because no dial has answered yet — `Registered`, `Renewing`,
-`Unreachable { after, dials, last }`, or `VersionMismatch { after, beacon, spoken }` when the
-beacon answered that it is another build), `Vec<PairedPeer>` and two faults of its own, `trouble`
+`Unreachable { after, dials, last }`, `Full { after, dials }` when the beacon answered that it has no
+room, or `VersionMismatch { after, beacon, spoken }` when the beacon answered that it is another
+build), `Vec<PairedPeer>` and two faults of its own, `trouble`
 and `unread`. Each `PairedPeer` carries the peer, the assistant it is bound to when this machine
 has bound one, and its own `trouble` — why this machine could not read that peer's record — so one
 unreadable record is shown beside the peer it belongs to instead of hiding the rest. The machine's
@@ -617,9 +620,9 @@ them, and a coordination payload from the peer brings the next dial forward.
 `Refusal::Momentary` is the one answer the runner retries inside itself. A beacon that already
 carries the pair answers it too, but that answer is a status: the recovery policy paces it and
 counts nothing against the pair, as it does for a fault on this machine. Every other dial outcome —
-`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `BeaconVersion`, `TunnelLost`, `Tunnel` — is
-retried by the recovery policy and does not end the runner either; the product shows it as the last
-refusal.
+`WrongKey`, `NoPath`, `Lost`, `BeaconUnreachable`, `BeaconFull`, `BeaconVersion`, `TunnelLost`,
+`Tunnel` — is retried by the recovery policy and does not end the runner either; the product shows it
+as the last refusal.
 
 A version disagreement (`Version`) ends the episode rather than being paced a dial at a time: the
 repair is a person's — running the same version on both sides — so the pair waits the re-check, and
@@ -643,10 +646,12 @@ starts, stays registered while the run lasts, takes the beacon up again after an
 one reader of what the beacon pushes. When the run ends the registration is stopped, and the state
 reads `Idle` — not registered — so a machine nothing is accepting for is not shown as findable.
 The product does not build or hold one. `MachineState.registration` is what a person is
-shown: `Idle`, `Registered`, `Renewing`, `Unreachable { after, dials, last }`, or
+shown: `Idle`, `Registered`, `Renewing`, `Unreachable { after, dials, last }`,
 `VersionMismatch { after, beacon, spoken }` — a beacon that answered that it speaks another
 version of its protocol, which a person fixes by updating the beacon rather than the network —
-where `after` is a `Duration` to the next try.
+or `Full { after, dials }`, a beacon that answered that it has no room for another machine, which
+a person fixes by giving it a machine with more memory and which the pacing keeps retrying — where
+`after` is a `Duration` to the next try.
 `machine.network_changed()` tells the machine runner the network changed; the runner re-registers
 and reports `Renewing` until the beacon answers.
 
@@ -697,15 +702,16 @@ all.
 
 `Refusal::Tunnel { reason }` is the beacon's answer when it will not carry the pair, and
 `TunnelReason` says why: `NotAsked` (the peer was not asking at the same moment), `AtCapacity` (the
-beacon was carrying or holding as many as it allows — in all, or, for its waiting requests and its
-carried places, from this machine alone), `Refused` (it would not accept this machine's consent) or
-`WrongPeer` (the beacon paired this machine with another machine, and the tunnel's own handshake
-proved a key that is not the peer's — the same check a direct address gets).
+beacon had no room — as many connections, carried tunnels or waiting requests as its share of the
+host's memory allows, in all or from this machine alone), `Refused` (it would not accept this
+machine's consent) or `WrongPeer` (the beacon paired this machine with another machine, and the
+tunnel's own handshake proved a key that is not the peer's — the same check a direct address gets).
 A beacon that already carries this pair's tunnel is not one of these: nothing was refused and no
 place was missing, so the attempt had nothing to pair with and the answer is `Refusal::Momentary`,
 whose words name the fact.
-`Refusal::person_can_help` is false for every tunnel refusal: a person's act does not make the
-beacon reachable, make the peer ask, or enlarge the beacon's capacity.
+`Refusal::person_can_help` is false for every tunnel refusal but the capacity one: a person's act
+does not make the peer ask, make the beacon accept this machine's consent or make it pair the right
+machine, while a beacon with no room is a person's to enlarge, exactly as `Refusal::BeaconFull` is.
 
 The beacon paces each tunnel at a rate per direction and ends it at a quota per direction. The quota
 is several maximal transfers — four times the largest file the transfer layer allows — so a 1 GiB
@@ -723,14 +729,15 @@ moving less than a chunk per hold, below about 218 bytes a second — does spend
 that loses its place sees the tunnel lost and is dialled again by the recovery it already has, and a
 transfer resumes from the offset the receiving machine states, so what it loses is time rather than
 bytes.
-Waiting requests are bounded in all and per asking machine, and carried places at
-sixteen for each identity a place joins — the side that asked first as much as
-the one that asked second — so one machine cannot take the fallback from everyone; a
-request whose machine has gone is dropped rather than paired, so a peer is never handed streams
-nobody will answer. The share is per identity, not per machine: a party that mints enough identities
-can still take every carried place, and what the share stops is one machine doing it alone with the
-one key it has. A tunnel that reaches the quota ends like a beacon that went away, with the limit
-named in `Refusal::TunnelLost`'s cause, and the pair is not stopped.
+Waiting requests are bounded in all and per asking machine, and carried places at a sixty-fourth of
+the connections the beacon serves, never less than one and at most sixteen, for each identity a
+place joins — the side that asked first as much as the one that asked second — so one machine
+cannot take the fallback from everyone; a request whose machine has gone is dropped rather than
+paired, so a peer is never handed streams nobody will answer. The share is per identity, not per
+machine: a party that mints enough identities can still take every carried place, and what the
+share stops is one machine doing it alone with the one key it has. A tunnel that reaches the quota
+ends like a beacon that went away, with the limit named in `Refusal::TunnelLost`'s cause, and the
+pair is not stopped.
 
 Whichever end of a tunnel goes first closes the other: a beacon that is stopped closes the pair's
 connection at once rather than at the transport's idle timeout (one that dies without a close
@@ -920,24 +927,41 @@ out of the checkout: `.gitignore` covers `*.key` as a second line of defence.
 The server also carries tunnels. Its state stays in memory: one map of registrations, one of tunnel
 requests waiting for their peer, one of the tunnels it carries, and — beside the registry rather
 than in it — the streams of the requests still waiting, which are the server's and not a fact
-about a pair. The bounds on those — the consent window, the carried and waiting caps, the hold a
-carried place is charged for, and the per-direction rate and quota — are `beacon/src/core.rs`'s
-and `beacon/src/server.rs`'s to state. It never holds the bytes it forwards: it copies one
-direction each way, paced, and frees a pair's slot when either machine's connection to it ends,
-when a direction passes its quota, or when the tunnel carries nothing for the hold. The beacon's
-protocol version is its own and travels in every frame: a client that speaks another one is
-answered with that fact, and never reads a body it does not know. An introduction push carries
-the sender's 1334-byte public key beside a 2420-byte signature.
+about a pair. The bounds on those — the consent window, the caps on carried tunnels and on waiting
+requests (a tunnel takes two connections, a request one), the hold a carried place is charged for,
+and the per-direction rate and quota — are `beacon/src/core.rs`'s and `beacon/src/server.rs`'s to
+state, and the count they sit inside is `beacon/src/capacity.rs`'s. It never holds the bytes it
+forwards: it copies one direction each way, paced, and frees a pair's slot when either machine's
+connection to it ends, when a direction passes its quota, or when the tunnel carries nothing for
+the hold. The beacon's protocol version is its own and travels in every frame: a client that
+speaks another one is answered with that fact, and never reads a body it does not know. An
+introduction push carries the sender's 1334-byte public key beside a 2420-byte signature.
 
-What it costs in memory is those caps times a window: every connection may hold a full receive
-window — about a mebibyte — and a carried tunnel is two connections plus the copy in each
-direction, so the worst case is the connection cap times one window, and a full set of carried
-tunnels is a few hundred mebibytes before the waiting pairing requests are counted. That bound is
-a promise about what the beacon can serve, not a description of any host: the beacon sizes itself
-to the machine it runs on, refusing new work rather than growing, so the unit that starts it sets
-no memory ceiling and an operator sets none. A host that shares its memory with something else is
-a host for a fleet of a handful of machines; a fleet of hundreds needs one with more memory than
-that.
+What it costs in memory is a rule about the machine rather than a number: the library reads no
+machine of its own, so the program that hosts the beacon tells it the machine's total, and the
+beacon keeps a quarter of that (`beacon/src/capacity.rs`), leaving the rest to the operating system
+and whatever else runs on the host. Each admitted connection is charged one window in each
+direction — the receive window it advertises and the send window its server bounds itself to, so
+the transport's own send default cannot make one connection hold more than the books say — and
+each carried tunnel adds its two copy buffers. The fixed ceiling survives as a ceiling: the smaller
+of the memory-derived figure and an explicitly set limit wins, and on a half-gigabyte host the share
+is 128 MiB and the beacon serves 62 connections. Waiting tunnel requests and carried tunnels are
+limited by the connections they consume rather than by a second counter, and the per-identity
+shares are proportions of the served count, never less than one, so one machine cannot take half of
+a small host.
+
+When the next admission would go past the share the beacon refuses it and keeps everything already
+admitted: the connection is closed saying so — past a small bound of simultaneous refusals the
+transport refuses it outright, which a peer can only read as gone — and a machine reads the close as
+`peer::Registration::Full` in its registration state and as `peer::Refusal::BeaconFull` in a dial
+that needed the beacon, while waiting and tunnel requests keep their `TunnelReason::AtCapacity`.
+Because a place can come free the pacing keeps retrying, and a person's act is a beacon on a
+machine with more memory; a share too small to hold one connection is a refusal to start. No frame
+carries any of this: a peer that is turned away learns it from the transport's close, which is not
+part of any frame. How the figure is read — the kernel, the stated default, `--memory` for a host
+held below its machine's total — is `beacon-server/src/main.rs`'s, which prints the memory, the
+share and the count it serves. A host that shares its memory with something else is a host for a
+fleet of a handful of machines; a fleet of hundreds needs one with more memory than that.
 
 A restart is announced, so what it costs is the far side's next attempt rather than its next timer.
 Its memory is the process, so a restart loses every registration and every tunnel — that is the
@@ -1003,9 +1027,10 @@ The unit runs as `mahbot-beacon` and never as a dynamic user, whose uid is chose
 not own a key root the admin creates beforehand; the admin enables it, and that is what makes it
 start at boot; it restarts the beacon when it exits in failure and gives up rather than looping, so a
 binary that cannot start leaves a failed unit rather than a restart loop; and it sends both streams
-to the journal, so the identity printed at start is readable long after. No memory setting belongs in
-it or in an operator's hands — the beacon sizes itself, as "The beacon server" above says. Hardening
-leaves the process nothing writable but the key root and a private `/tmp`.
+to the journal, so the identity printed at start is readable long after. No memory limit belongs
+in it — the beacon sizes itself, as "The beacon server" above says — and the one figure an
+operator may pass is `--memory`, for a host held below its machine's total. Hardening leaves the
+process nothing writable but the key root and a private `/tmp`.
 
 A push to `main` runs the gates, and the deploy runs only when they all pass and the push changed
 what the beacon is built from — `src/`, `beacon/`, `beacon-server/`, `Cargo.toml` and `Cargo.lock`,
@@ -1269,8 +1294,9 @@ on that crate for the implementation, not to name the types. No runtime feature 
 in the library, the harness or the beacon library: the library is handed a runtime and a socket by
 its caller, so it adds no executor, socket or timer driver to a consumer's graph. Only the beacon
 server's binary and the executable example enable `quinn/runtime-tokio`. (`quinn` still depends on
-`tokio` for synchronization; what is absent is the runtime.) Four dependencies are the private
-files': `tempfile`, `zeroize`, `libc` on unix and `windows-sys` on Windows. `zeroize` wipes this
+`tokio` for synchronization; what is absent is the runtime.) In this crate, four dependencies are
+the private files': `tempfile`, `zeroize`, `libc` on unix and `windows-sys` on Windows — the beacon
+server's entry point adds `libc` on macOS for the machine's memory figure. `zeroize` wipes this
 crate's own copies of key material — the identity's seed, the key file's read and encode buffers
 and the PKCS-8 copy handed to the TLS provider — and is already in the graph through
 `rustls-pki-types`, so it names a version that is there rather than adding a crate. The identity's

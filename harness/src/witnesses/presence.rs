@@ -23,7 +23,7 @@ use crate::raw::{RawClient, Rogue, RogueBeacon};
 use crate::sim::{Sim, within};
 
 use super::peer::{NOW, Pairing, Shown, pair_together, pair_with_delay, paired};
-use super::support::{Woken, io_error, keep_findable, poll_once, signed_introduction};
+use super::support::{BUDGET, Woken, io_error, keep_findable, poll_once, signed_introduction};
 
 /// Push one opaque introduction from `sender` to `target` over `beacon`.
 async fn push(
@@ -1259,6 +1259,64 @@ pub(crate) fn a_beacon_of_another_version_is_not_unreachable() -> Result<(), Str
                 }
                 tokio::task::yield_now().await;
             }
+        })
+        .await??;
+        Ok(())
+    })
+}
+
+/// A beacon that answered that it has no room is that fact and not an unreachable service.
+///
+/// The machine holding the one place a small host has keeps it: the refused machine is turned
+/// away without anything already admitted being dropped. The refused machine reads
+/// [`Registration::Full`] rather than [`Registration::Unreachable`], and registers as soon as the
+/// place comes free, because the pacing it already has is the right one for a capacity that can
+/// change.
+pub(crate) fn a_full_beacon_is_not_unreachable() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        // A share that holds exactly one connection.
+        let beacon = TestBeacon::start_with_connections(&sim, 1).map_err(io_error)?;
+        let holder = sim.machine().map_err(io_error)?;
+        let held = within(&sim, BUDGET, beacon.client(&holder)?.connect())
+            .await?
+            .map_err(|error| error.to_string())?;
+
+        let machine = sim.machine().map_err(io_error)?;
+        let presence = open_presence(beacon.client(&machine)?);
+        within(&sim, Duration::from_secs(120), async {
+            loop {
+                match presence.state() {
+                    Registration::Full { dials, .. } if dials >= 1 => return Ok::<(), String>(()),
+                    Registration::Unreachable { last, .. } => {
+                        return Err(format!("a full beacon was reported unreachable: {last}"));
+                    }
+                    Registration::Registered => {
+                        return Err(
+                            "a beacon with one place registered a second machine".to_owned()
+                        );
+                    }
+                    _ => {}
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+
+        // The place the holder had is still its own.
+        within(&sim, BUDGET, held.lookup(&holder.fingerprint()))
+            .await?
+            .map_err(|error| {
+                format!("the machine admitted before the refusal lost its connection: {error}")
+            })?;
+
+        // A place that comes free is taken by the next dial of the pacing already running.
+        drop(held);
+        within(&sim, Duration::from_secs(120), async {
+            while presence.state() != Registration::Registered {
+                tokio::task::yield_now().await;
+            }
+            Ok::<(), String>(())
         })
         .await??;
         Ok(())

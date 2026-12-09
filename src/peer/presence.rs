@@ -155,17 +155,17 @@ pub const MAX_PENDING: usize = 4;
 ///
 /// Not durable: a restart registers again, which is the same answer a stored state would give and
 /// one fewer thing that can be wrong on disk. [`Display`](fmt::Display) says what the state is
-/// rather than when; [`Self::Unreachable`] and [`Self::VersionMismatch`] name how long until the
-/// next try as a duration from the read, never a runtime instant. The state is the attempt in
-/// progress's own answer, so it is true at the instant it is read, a renewal in flight included:
-/// nothing of an attempt that has been superseded can be written over it.
+/// rather than when; [`Self::Unreachable`], [`Self::VersionMismatch`] and [`Self::Full`] name how
+/// long until the next try as a duration from the read, never a runtime instant. The state is the
+/// attempt in progress's own answer, so it is true at the instant it is read, a renewal in flight
+/// included: nothing of an attempt that has been superseded can be written over it.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Registration {
     /// Nothing is registered: the presence is not running, or it has not finished its first
     /// connect-and-register. A runner that ended leaves it here, so a machine nothing is
     /// accepting for is not shown as registered. It leaves this state for [`Self::Registered`],
-    /// [`Self::Unreachable`] or [`Self::VersionMismatch`] when a dial answers.
+    /// [`Self::Unreachable`], [`Self::VersionMismatch`] or [`Self::Full`] when a dial answers.
     Idle,
     /// The attempt in progress registered on a session that was open then, and the registration
     /// loop refreshes it before the beacon forgets it — it starts the next round at a third of the
@@ -206,6 +206,18 @@ pub enum Registration {
         /// The version this machine speaks.
         spoken: u8,
     },
+    /// The beacon answered that it has no room for another connection: it serves as many machines
+    /// as its share of the host's memory allows, so nothing was registered.
+    ///
+    /// Not [`Self::Unreachable`]: the beacon answered, and calling it unreachable would be a lie
+    /// about what happened. The registration keeps trying at the same pacing, because a place can
+    /// come free, and a person's act is a beacon on a machine with more memory.
+    Full {
+        /// How long until the next try is due. Zero while a try is in flight.
+        after: Duration,
+        /// How many dials this episode has made, at most `RECOVERY_DIALS`.
+        dials: u32,
+    },
 }
 
 impl fmt::Display for Registration {
@@ -216,20 +228,30 @@ impl fmt::Display for Registration {
             Self::Renewing => f.write_str("registering again after this machine's network changed"),
             Self::Unreachable { dials, last, .. } => {
                 write!(f, "the beacon is not reachable ({last})")?;
-                if *dials >= RECOVERY_DIALS {
-                    write!(f, "; this episode's {RECOVERY_DIALS} dials are used up")
-                } else {
-                    write!(
-                        f,
-                        "; {dials} of this episode's {RECOVERY_DIALS} dials have failed"
-                    )
-                }
+                episode(f, *dials)
             }
             Self::VersionMismatch { beacon, spoken, .. } => {
                 f.write_str("the beacon speaks ")?;
                 crate::beacon::version_disagreement(f, *spoken, *beacon)
             }
+            Self::Full { dials, .. } => {
+                f.write_str("the beacon is full: it has no room for another machine")?;
+                episode(f, *dials)
+            }
         }
+    }
+}
+
+/// How far the episode of dials behind an answered failure has got: the tail the states that
+/// name one share, so the two cannot word it differently.
+fn episode(f: &mut fmt::Formatter<'_>, dials: u32) -> fmt::Result {
+    if dials >= RECOVERY_DIALS {
+        write!(f, "; this episode's {RECOVERY_DIALS} dials are used up")
+    } else {
+        write!(
+            f,
+            "; {dials} of this episode's {RECOVERY_DIALS} dials have failed"
+        )
     }
 }
 
@@ -251,6 +273,10 @@ enum Status {
         retry_at: Instant,
         beacon: u8,
         spoken: u8,
+    },
+    Full {
+        retry_at: Instant,
+        dials: u32,
     },
 }
 
@@ -278,6 +304,10 @@ impl Status {
                 after: retry_at.saturating_duration_since(now),
                 beacon: *beacon,
                 spoken: *spoken,
+            },
+            Self::Full { retry_at, dials } => Registration::Full {
+                after: retry_at.saturating_duration_since(now),
+                dials: *dials,
             },
         }
     }
@@ -380,7 +410,8 @@ impl Presence {
     /// # Errors
     ///
     /// [`BeaconError::Unavailable`] when no session with the beacon could be had within
-    /// [`BEACON_REQUEST_TIMEOUT`], or the beacon's refusal.
+    /// [`BEACON_REQUEST_TIMEOUT`], [`BeaconError::Full`] when the beacon answered that it has no
+    /// room for this machine, or the beacon's refusal.
     pub async fn lookup(&self, id: &PeerId) -> Result<Option<SocketAddr>, BeaconError> {
         self.session().await?.lookup(id).await
     }
@@ -390,7 +421,8 @@ impl Presence {
     /// # Errors
     ///
     /// [`BeaconError::Unavailable`] when no session with the beacon could be had within
-    /// [`BEACON_REQUEST_TIMEOUT`], or the beacon's refusal.
+    /// [`BEACON_REQUEST_TIMEOUT`], [`BeaconError::Full`] when the beacon answered that it has no
+    /// room for this machine, or the beacon's refusal.
     pub async fn observed_address(&self) -> Result<SocketAddr, BeaconError> {
         self.session().await?.observed_address().await
     }
@@ -425,9 +457,9 @@ impl Presence {
     /// it — a dial in flight produces a session this call's successor refuses to install and
     /// closes, a registration round in flight writes nothing, and an address observed on the
     /// closed session is not put back — so nothing of the old attempt survives the change. An
-    /// outage the fresh attempt then meets is reported as [`Registration::Unreachable`], and a
-    /// beacon of another build as [`Registration::VersionMismatch`]; both name the moment of the
-    /// next try.
+    /// outage the fresh attempt then meets is reported as [`Registration::Unreachable`], a beacon
+    /// with no room as [`Registration::Full`], and a beacon of another build as
+    /// [`Registration::VersionMismatch`]; each names the moment of the next try.
     pub fn renew(&self) {
         self.inner.renew();
     }
@@ -442,7 +474,8 @@ impl Presence {
     ///
     /// [`BeaconError::UnknownPeer`], [`BeaconError::PayloadTooLarge`],
     /// [`BeaconError::Unavailable`] when no session with the beacon could be had within
-    /// [`BEACON_REQUEST_TIMEOUT`], or the beacon's refusal.
+    /// [`BEACON_REQUEST_TIMEOUT`], [`BeaconError::Full`] when the beacon answered that it has no
+    /// room for this machine, or the beacon's refusal.
     pub async fn introduce(&self, to: PeerId, payload: &[u8]) -> Result<(), BeaconError> {
         self.session().await?.introduce(to, payload).await
     }
@@ -481,6 +514,10 @@ impl Presence {
 
     /// The machine's live session, or a wait for one until [`BEACON_REQUEST_TIMEOUT`]: a request
     /// rides the machine's registration and never dials a second.
+    ///
+    /// When the wait runs out, the answer is the last fact the presence recorded and not a fresh
+    /// probe: `Full` if the last dial was answered with no room, `Unavailable` otherwise. A beacon
+    /// that went away since is reported by the next dial, not by this read.
     async fn session(&self) -> Result<Session, BeaconError> {
         timeout(&**self.runtime(), BEACON_REQUEST_TIMEOUT, async {
             loop {
@@ -494,7 +531,12 @@ impl Presence {
             }
         })
         .await
-        .ok_or(BeaconError::Unavailable)
+        .ok_or_else(|| match self.inner.state() {
+            // The last dial was answered with no room: that is the fact, and calling it a silence
+            // would report the beacon gone when it is not.
+            Status::Full { .. } => BeaconError::Full,
+            _ => BeaconError::Unavailable,
+        })
     }
 
     /// The candidates last heard from `peer`, and the generation they arrived at.
@@ -1282,7 +1324,7 @@ async fn read(inner: Arc<Inner>, run: u64) {
             Ok(Some(introduction)) => inner.route(introduction),
             // The session could not answer: it closed, or a frame did not arrive in time. Waiting
             // out an idle period ends at once when the registration loop replaces the session, so
-            // neither case spins the reader nor stalls it past one period.
+            // the reader neither spins nor stalls past one period.
             Err(BeaconError::Unavailable) => inner.pause(seen).await,
             // Nothing was pushed, or a frame this build refused took its stream with it: the next
             // accept makes progress either way, so the reader does not wait.
@@ -1295,9 +1337,10 @@ impl Inner {
     /// Wait out the gap after one failed dial of the beacon and record why it failed.
     ///
     /// A beacon that answered under another protocol version is recorded as
-    /// [`Registration::VersionMismatch`], and everything else as [`Registration::Unreachable`]:
-    /// the two are different facts for the product, but the same pacing, because a beacon can be
-    /// updated under the loop as it runs.
+    /// [`Registration::VersionMismatch`], one that answered that it has no room as
+    /// [`Registration::Full`], and everything else as [`Registration::Unreachable`]: they are
+    /// different facts for the product, but the same pacing, because a beacon can be updated under
+    /// the loop as it runs and a place in a full one can come free.
     ///
     /// The failure is recorded only for the attempt that is current: a task whose attempt has been
     /// superseded returns at its next check instead of waiting out a gap for a presence that has
@@ -1311,6 +1354,10 @@ impl Inner {
                 retry_at,
                 beacon: *beacon,
                 spoken: *spoken,
+            },
+            BeaconError::Full => Status::Full {
+                retry_at,
+                dials: *dials,
             },
             _ => Status::Unreachable {
                 retry_at,

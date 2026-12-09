@@ -533,6 +533,21 @@ const WITNESSES: &[Witness] = &[
         refusal::a_failure_answers_as_the_refusal_it_converts_to
     ),
     witness!(
+        "a_full_beacon_is_a_capacity_fact",
+        ["library.beacon.full_fact"],
+        refusal::a_full_beacon_is_a_capacity_fact
+    ),
+    witness!(
+        "a_tunnel_dial_meets_a_full_beacon",
+        ["library.beacon.full_fact"],
+        server::a_tunnel_dial_meets_a_full_beacon
+    ),
+    witness!(
+        "a_session_closed_for_capacity_answers_full",
+        ["library.beacon.full_fact"],
+        server::a_session_closed_for_capacity_answers_full
+    ),
+    witness!(
         "identity_fingerprint_is_the_digest",
         ["library.identity.digest_fingerprint"],
         identity::identity_fingerprint_is_the_digest
@@ -662,6 +677,14 @@ const WITNESSES: &[Witness] = &[
         beacon::tunnel_pending_cap
     ),
     witness!(
+        "a_small_beacon_shares_what_it_serves",
+        [
+            "library.beacon.tunnel_caller_share",
+            "library.beacon.tunnel_pending"
+        ],
+        beacon::a_small_beacon_shares_what_it_serves
+    ),
+    witness!(
         "tunnel_limits",
         ["library.beacon.tunnel_limits"],
         beacon::tunnel_limits
@@ -740,6 +763,21 @@ const WITNESSES: &[Witness] = &[
         "server_connection_cap",
         ["server.connection_cap"],
         server::connection_cap
+    ),
+    witness!(
+        "capacity_from_memory",
+        ["server.capacity"],
+        server::capacity_from_memory
+    ),
+    witness!(
+        "a_small_beacon_serves_what_its_memory_allows",
+        ["server.memory_capacity"],
+        server::a_small_beacon_serves_what_its_memory_allows
+    ),
+    witness!(
+        "a_full_beacon_is_not_unreachable",
+        ["server.full_is_a_fact"],
+        presence::a_full_beacon_is_not_unreachable
     ),
     witness!(
         "endpoint_from_injected_seams",

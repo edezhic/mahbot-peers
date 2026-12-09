@@ -9,6 +9,7 @@ use std::path::PathBuf;
 use mahbot_peers::identity::{Fingerprint, PeerId};
 use mahbot_peers::internals::beacon::{BeaconError, Refusal as BeaconRefusal};
 use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access};
+use mahbot_peers::internals::peer::ConnectFailure;
 use mahbot_peers::peer::{
     ActionError, ActionMalformed, AuditError, Capability, FactError, FramingFault, Label,
     LabelError, MessageError, MessageMalformed, Pair, RecordError, RecordMalformed, Refusal,
@@ -319,6 +320,37 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             "a view ended by a right's term answers otherwise than the refusal that names it"
                 .to_owned(),
         );
+    }
+    Ok(())
+}
+
+/// The beacon's answer that it has no room reaches the product as a capacity fact of its own, not
+/// as an unreachable service.
+///
+/// A beacon error and a dial that met one are the same fact, and neither is answered as the beacon
+/// being gone: a person's act is a beacon on a machine with more memory, and a retry may find a
+/// place free, so the fact names capacity and not the network.
+pub(crate) fn a_full_beacon_is_a_capacity_fact() -> Result<(), String> {
+    let peer = Fingerprint::from_hex(&"0".repeat(64)).ok_or("a fingerprint is 64 hex digits")?;
+    let refused = [
+        Refusal::from(BeaconError::Full),
+        mahbot_peers::internals::peer::refusal::from_connect(ConnectFailure::BeaconFull {
+            peer,
+            cause: "no room".to_owned(),
+        }),
+    ];
+    for refusal in &refused {
+        if !matches!(refusal, Refusal::BeaconFull { .. }) {
+            return Err(format!(
+                "a beacon with no room was read as `{refusal}`, not as the beacon being full"
+            ));
+        }
+        if !refusal.person_can_help() {
+            return Err(format!(
+                "a beacon with no room answers `{refusal}` as nobody's to mend, and a person can \
+                 give it a machine with more memory"
+            ));
+        }
     }
     Ok(())
 }

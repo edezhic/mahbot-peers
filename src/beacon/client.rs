@@ -23,15 +23,15 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use quinn::{Connection, Endpoint, RecvStream, Runtime};
+use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 
 use crate::identity::{Fingerprint, Identity, PeerId};
 
 use super::time::timeout;
 use super::wire::write_open;
 use super::{
-    BEACON_REQUEST_TIMEOUT, BeaconError, Frame, Introduction, Push, Request, Response, SERVER_NAME,
-    client_config,
+    BEACON_REQUEST_TIMEOUT, BeaconError, FULL_CODE, Frame, Introduction, Push, Request, Response,
+    SERVER_NAME, client_config,
 };
 
 /// A beacon this machine is configured to use: where it is, which key it must
@@ -86,9 +86,11 @@ impl Beacon {
     ///
     /// # Errors
     ///
-    /// [`BeaconError::Transport`] when the connection cannot be made or the
-    /// handshake fails — an impostor at the address does not hold the pinned key,
-    /// so it cannot complete one — and [`BeaconError::Unavailable`] when the
+    /// [`BeaconError::Full`] when the beacon answered that it has no room for another
+    /// connection — it closes the connection it will not serve, so the fact may arrive with the
+    /// first request on the session rather than here — [`BeaconError::Transport`] when the
+    /// connection cannot be made or the handshake fails — an impostor at the address does not hold
+    /// the pinned key, so it cannot complete one — and [`BeaconError::Unavailable`] when the
     /// handshake does not complete within [`BEACON_REQUEST_TIMEOUT`].
     pub async fn connect(&self) -> Result<Session, BeaconError> {
         let config = client_config(&self.me, self.key)?;
@@ -98,9 +100,21 @@ impl Beacon {
             .map_err(|error| BeaconError::Transport(error.to_string()))?;
         let connection = match timeout(&*self.runtime, BEACON_REQUEST_TIMEOUT, connecting).await {
             Some(Ok(connection)) => connection,
-            Some(Err(error)) => return Err(BeaconError::Transport(error.to_string())),
+            // A close that arrives while the handshake completes is the beacon answering, not the
+            // transport failing: it is read here rather than reported as an unreachable service.
+            Some(Err(error)) => {
+                return Err(
+                    closed_for_full(&error).unwrap_or(BeaconError::Transport(error.to_string()))
+                );
+            }
             None => return Err(BeaconError::Unavailable),
         };
+        // A beacon with no room closes the connection it just admitted instead of serving it; a
+        // close that has already arrived is answered here, and one that arrives later is answered
+        // by the request that meets it.
+        if let Some(refusal) = close_refusal(&connection) {
+            return Err(refusal);
+        }
         Ok(Session {
             connection,
             runtime: Arc::clone(&self.runtime),
@@ -262,16 +276,46 @@ impl Session {
     /// # Errors
     ///
     /// [`BeaconError::Unavailable`] when the session is closed or the beacon did not
-    /// answer, [`BeaconError::Refused`] when it declined, or
+    /// answer, [`BeaconError::Full`] when the session was opened on a beacon that had no room,
+    /// [`BeaconError::Refused`] when it declined, or
     /// [`BeaconError::Unexpected`] for an answer this request does not expect.
     pub async fn tunnel_within(
         &self,
         to: PeerId,
         after: Duration,
     ) -> Result<Option<Tunnel>, BeaconError> {
-        if self.connection.close_reason().is_some() {
-            return Err(BeaconError::Unavailable);
+        if let Some(error) = self.unusable() {
+            return Err(error);
         }
+        // Only the transport half is read that way: an answer the beacon did send — a refusal, a
+        // version disagreement — stands as itself even if the connection closes in the same
+        // instant.
+        let Some((frame, send, recv)) = self
+            .tunnel_on(to, after)
+            .await
+            .map_err(|error| self.unusable().unwrap_or(error))?
+        else {
+            return Ok(None);
+        };
+        frame.require_version()?;
+        match Response::decode(&frame)? {
+            Response::Tunneled => Ok(Some(Tunnel {
+                connection: self.connection.clone(),
+                send,
+                recv,
+            })),
+            Response::Refused(refusal) => Err(BeaconError::Refused(refusal)),
+            other => Err(unexpected(&other)),
+        }
+    }
+
+    /// The request and the streams it opens, saying nothing about why the session may be unusable:
+    /// the caller reads that once, from the error this answers.
+    async fn tunnel_on(
+        &self,
+        to: PeerId,
+        after: Duration,
+    ) -> Result<Option<(Frame, SendStream, RecvStream)>, BeaconError> {
         let deadline = self.runtime.now() + after;
         let left = || deadline.saturating_duration_since(self.runtime.now());
         // Opening the stream is inside the bound too: a connection at its stream limit makes this
@@ -302,20 +346,10 @@ impl Session {
         if left().is_zero() {
             return Ok(None);
         }
-        let frame = match timeout(&*self.runtime, left(), Frame::read_open(&mut recv)).await {
-            Some(Ok(frame)) => frame,
-            Some(Err(error)) => return Err(error),
-            None => return Ok(None),
-        };
-        frame.require_version()?;
-        match Response::decode(&frame)? {
-            Response::Tunneled => Ok(Some(Tunnel {
-                connection: self.connection.clone(),
-                send,
-                recv,
-            })),
-            Response::Refused(refusal) => Err(BeaconError::Refused(refusal)),
-            other => Err(unexpected(&other)),
+        match timeout(&*self.runtime, left(), Frame::read_open(&mut recv)).await {
+            Some(Ok(frame)) => Ok(Some((frame, send, recv))),
+            Some(Err(error)) => Err(error),
+            None => Ok(None),
         }
     }
 
@@ -389,24 +423,44 @@ impl Session {
         }
     }
 
+    /// Why this session cannot be used, if it cannot: the beacon's "full" when that is what it
+    /// said, and the transport's own silence otherwise.
+    fn unusable(&self) -> Option<BeaconError> {
+        self.is_closed()
+            .then(|| close_refusal(&self.connection).unwrap_or(BeaconError::Unavailable))
+    }
+
     async fn exchange(&self, request: Request) -> Result<Response, BeaconError> {
-        // A connection the transport has already declared dead answers nothing;
-        // saying so at once is better than opening a stream on it.
-        if self.connection.close_reason().is_some() {
-            return Err(BeaconError::Unavailable);
+        // A connection the beacon closed because it had no room answers `Full` and not the
+        // transport's own words, and a connection the transport has already declared dead answers
+        // nothing: saying so at once is better than opening a stream on it.
+        if let Some(error) = self.unusable() {
+            return Err(error);
         }
+        // Only the transport half of the exchange is read that way: an answer the beacon did send —
+        // a refusal, a version disagreement — stands as itself even if the connection closes in the
+        // same instant.
+        let frame = self
+            .exchange_on(&request)
+            .await
+            .map_err(|error| self.unusable().unwrap_or(error))?;
+        frame.require_version()?;
+        match Response::decode(&frame)? {
+            Response::Refused(refusal) => Err(BeaconError::Refused(refusal)),
+            response => Ok(response),
+        }
+    }
+
+    /// The one stream and its one frame, saying nothing about why the session may be unusable: the
+    /// caller reads that once, from the error this answers.
+    async fn exchange_on(&self, request: &Request) -> Result<Frame, BeaconError> {
         let (mut send, mut recv) = self
             .connection
             .open_bi()
             .await
             .map_err(|_| BeaconError::Unavailable)?;
         super::wire::write(&mut send, &request.encode()).await?;
-        let frame = Frame::read(&mut recv).await?;
-        frame.require_version()?;
-        match Response::decode(&frame)? {
-            Response::Refused(refusal) => Err(BeaconError::Refused(refusal)),
-            response => Ok(response),
-        }
+        Frame::read(&mut recv).await
     }
 }
 
@@ -423,4 +477,26 @@ impl fmt::Debug for Session {
 /// a refusal the beacon named.
 fn unexpected(response: &Response) -> BeaconError {
     BeaconError::Unexpected(response.name())
+}
+
+/// The beacon's answer when a connection failed because it closed it instead of serving it.
+///
+/// A full beacon takes the handshake and closes the connection with [`FULL_CODE`] rather than
+/// answering on it, so a connection that failed while carrying that close is the beacon having no
+/// room — not the transport failing, and not the beacon being gone. The close arrives either while
+/// the handshake completes or on the first request, so both read it here.
+pub fn closed_for_full(error: &quinn::ConnectionError) -> Option<BeaconError> {
+    match error {
+        quinn::ConnectionError::ApplicationClosed(close)
+            if close.error_code == quinn::VarInt::from_u32(FULL_CODE) =>
+        {
+            Some(BeaconError::Full)
+        }
+        _ => None,
+    }
+}
+
+/// The same fact, read from a connection whose close may already have arrived.
+fn close_refusal(connection: &quinn::Connection) -> Option<BeaconError> {
+    connection.close_reason().as_ref().and_then(closed_for_full)
 }

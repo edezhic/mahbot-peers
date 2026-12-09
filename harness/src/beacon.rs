@@ -14,15 +14,20 @@
 //! the beacon does *not* hold: there is no mailbox and no payload in it, and the
 //! tunnel requests and carried tunnels it does hold name a pair and a connection
 //! and never a byte.
+//!
+//! The memory the beacon is told the machine has is the case's to move, because that figure is
+//! the host's and not the library's: [`PLENTY`] is the default, and a case about the capacity rule
+//! starts its beacon with [`TestBeacon::start_with_connections`].
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use mahbot_beacon::capacity::{CONNECTION_CHARGE, Capacity, MAX_CONNECTIONS, SHARE};
 use mahbot_beacon::config::server_config;
 use mahbot_beacon::core::{Action, ConnectionId, Registry};
-use mahbot_beacon::server::{self, BeaconServer, DEFAULT_MAX_CONNECTIONS};
+use mahbot_beacon::server::{self, BeaconServer};
 use mahbot_peers::identity::{Fingerprint, Identity, PublicKey};
 use mahbot_peers::internals::beacon::{Beacon, Request};
 use mahbot_peers::internals::identity::SIGNATURE_LEN;
@@ -34,6 +39,11 @@ use crate::connect::TrustSet;
 use crate::link::{Link, LinkedSocket};
 use crate::machine::Machine;
 use crate::sim::Sim;
+
+/// The memory a case's beacon is told the machine has unless it says otherwise: enough that the
+/// fixed ceiling, and not the memory, is what bounds it. A case that is about the memory rule
+/// passes its own figure.
+pub const PLENTY: u64 = 16 * 1024 * 1024 * 1024;
 
 /// An endpoint over the link's socket, carrying the server's TLS configuration.
 pub(crate) fn endpoint(
@@ -90,6 +100,8 @@ pub struct TestBeacon {
     clock: MockClock,
     runtime: Arc<dyn quinn::Runtime>,
     max_connections: usize,
+    /// The memory the beacon is told the machine has: the figure its capacity is derived from.
+    memory: u64,
     /// What the server paces and bounds one tunnel's direction by, when a case moves it to
     /// prove the pacing or the limit cheaply: bytes per second, then bytes in one direction.
     tunnel: Option<(u64, u64)>,
@@ -101,22 +113,33 @@ pub struct TestBeacon {
 impl TestBeacon {
     /// Start a beacon with a fresh identity at the next free address.
     pub fn start(sim: &Sim) -> io::Result<Self> {
-        Self::start_with_limit(sim, DEFAULT_MAX_CONNECTIONS)
+        Self::build(sim, MAX_CONNECTIONS, PLENTY, None)
     }
 
     /// Start a beacon that paces each tunnel at `rate` bytes per second per direction and
     /// ends it after `quota` bytes in one direction. A case moves both so the pacing and the
     /// limit are provable without moving a gigabyte.
     pub fn start_with_tunnel(sim: &Sim, rate: u64, quota: u64) -> io::Result<Self> {
-        Self::build(sim, DEFAULT_MAX_CONNECTIONS, Some((rate, quota)))
+        Self::build(sim, MAX_CONNECTIONS, PLENTY, Some((rate, quota)))
     }
 
     /// Start a beacon that serves at most `max` connections at once.
     pub fn start_with_limit(sim: &Sim, max: usize) -> io::Result<Self> {
-        Self::build(sim, max, None)
+        Self::build(sim, max, PLENTY, None)
     }
 
-    fn build(sim: &Sim, max: usize, tunnel: Option<(u64, u64)>) -> io::Result<Self> {
+    /// Start a beacon whose share holds exactly `connections` connections at the charge the
+    /// capacity derives: the memory a host would have to supply for that many.
+    pub fn start_with_connections(sim: &Sim, connections: u64) -> io::Result<Self> {
+        Self::build(
+            sim,
+            MAX_CONNECTIONS,
+            SHARE * CONNECTION_CHARGE * connections,
+            None,
+        )
+    }
+
+    fn build(sim: &Sim, max: usize, memory: u64, tunnel: Option<(u64, u64)>) -> io::Result<Self> {
         let beacon = Self {
             identity: crate::root::detached_identity()?,
             socket: sim.link().attach_next(),
@@ -124,6 +147,7 @@ impl TestBeacon {
             clock: sim.clock().clone(),
             runtime: sim.clock().runtime(),
             max_connections: max,
+            memory,
             tunnel,
             endpoint: Mutex::new(None),
             task: Mutex::new(None),
@@ -276,11 +300,18 @@ impl TestBeacon {
         let config = server_config(&self.identity).map_err(io::Error::other)?;
         let endpoint = endpoint(&self.socket, config, Arc::clone(&self.runtime))?;
         let registry = Arc::new(Mutex::new(Registry::new()));
+        let capacity = Capacity::of(self.memory).ok_or_else(|| {
+            io::Error::other(format!(
+                "a case's memory of {} bytes cannot hold one connection",
+                self.memory
+            ))
+        })?;
         let server = BeaconServer::new(
             endpoint.clone(),
             Arc::clone(&self.runtime),
             Arc::new(self.clock.clone()),
             Arc::clone(&registry),
+            capacity,
         )
         .with_max_connections(self.max_connections);
         let server = match self.tunnel {

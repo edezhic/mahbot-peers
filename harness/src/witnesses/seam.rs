@@ -1622,6 +1622,14 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::Layer {
             detail: "a layer decision a person repairs".to_owned(),
         },
+        // A beacon with no room is a capacity fact: a person gives it a machine with more memory,
+        // and it is the same fact `Refusal::BeaconFull` names, one step later.
+        Refusal::BeaconFull {
+            cause: "no room".to_owned(),
+        },
+        Refusal::Tunnel {
+            reason: TunnelReason::AtCapacity,
+        },
     ];
     for reason in &decided_by_a_person {
         if !reason.person_can_help() {
@@ -1655,8 +1663,8 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::Failed {
             detail: "a queue this build cannot read".to_owned(),
         },
-        // The beacon is the network's: it may be unreachable, full, or paired with the wrong
-        // machine, and no act of a person's changes that.
+        // The beacon is the network's: it may be unreachable or pair the wrong machine, and no act
+        // of a person's changes that. A beacon with no room is the exception above.
         Refusal::Tunnel {
             reason: TunnelReason::NotAsked,
         },

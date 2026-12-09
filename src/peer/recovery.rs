@@ -72,20 +72,21 @@
 //!
 //! # What is retried and what is not
 //!
-//! Beacon unreachable, no direct path, the beacon's refusal to carry the pair, a connection the
-//! beacon ended, a key that is not the peer's, and a connection that ended before the pair used it
-//! are retried: each of them is a state that can pass, and a machine that has been switched off, a
-//! beacon that was down, a peer that was not dialling at that moment and a path that changed all
-//! look like one of them for a while. "No direct path" is still reported as itself — being retried
-//! does not make it a different failure, it makes it one that may stop being true — and it carries
-//! the honest advice that another network may work only where the network is what failed: silence
-//! from every address it tried and no usable beacon. A handshake that completed and lost the
-//! tie-break is not a network failure, and it carries no advice to change networks. A wrong key is
-//! retried for the same reason and never decides trust: the address that answered that way may be
-//! a stale mapping the peer's network has since given to another machine, the peer may be somewhere
-//! else entirely, and the peer's own key is still the only one this machine accepts. A tunnel the
-//! beacon ended is retried on the same footing: its quota is per tunnel and not per pair, so the
-//! next attempt opens a fresh one, and a beacon that went away may come back.
+//! Beacon unreachable, the beacon's answer that it has no room, no direct path, the beacon's
+//! refusal to carry the pair, a connection the beacon ended, a key that is not the peer's, and a
+//! connection that ended before the pair used it are retried: each of them is a state that can
+//! pass, and a machine that has been switched off, a beacon that was down or full, a peer that was
+//! not dialling at that moment and a path that changed all look like one of them for a while. "No
+//! direct path" is still reported as itself — being retried does not make it a different failure,
+//! it makes it one that may stop being true — and it carries the honest advice that another
+//! network may work only where the network is what failed: silence from every address it tried and
+//! no usable beacon. A handshake that completed and lost the tie-break is not a network failure,
+//! and it carries no advice to change networks. A wrong key is retried for the same reason and
+//! never decides trust: the address that answered that way may be a stale mapping the peer's
+//! network has since given to another machine, the peer may be somewhere else entirely, and the
+//! peer's own key is still the only one this machine accepts. A tunnel the beacon ended is
+//! retried on the same footing: its quota is per tunnel and not per pair, so the next attempt
+//! opens a fresh one, and a beacon that went away may come back.
 //!
 //! The beacon's answer that it already carries the pair is retried too, and it is not a failure at
 //! all: see the module's *A status is not a failed dial* note.
@@ -168,6 +169,17 @@ pub enum ConnectFailure {
         spoken: u8,
         /// The version the beacon speaks.
         theirs: u8,
+    },
+    /// The beacon has no room for another connection: it serves as many machines as its share of
+    /// the host's memory allows, and this dial was refused rather than let in.
+    ///
+    /// A fact about the service and not about the pair: the beacon answered, so this is not an
+    /// unreachable service; a place can come free; and a direct path to the peer may still exist.
+    /// A person's act is a beacon on a machine with more memory.
+    BeaconFull {
+        peer: Fingerprint,
+        /// The beacon's own words.
+        cause: String,
     },
     /// The peer's address is known and no connection could be made — or a dial's
     /// handshake completed but the tie-break dropped it while the pair held nothing.
@@ -309,6 +321,9 @@ impl fmt::Display for ConnectFailure {
             } => {
                 write!(f, "the beacon a dial for {peer} reached speaks ")?;
                 crate::beacon::version_disagreement(f, *spoken, *theirs)
+            }
+            Self::BeaconFull { peer, cause } => {
+                write!(f, "the beacon has no room for a dial for {peer}: {cause}")
             }
             Self::NoDirectPath {
                 peer,

@@ -12,13 +12,13 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::internals::beacon::{ALPN, BeaconError, transport_config};
+use mahbot_peers::internals::beacon::{ALPN, BeaconError, CONNECTION_WINDOW, transport_config};
 use mahbot_peers::internals::identity::Identity;
 use mahbot_peers::internals::tls::{self, PeerPolicy};
 
 /// What the binary tells its operator, verbatim.
 pub const USAGE: &str = "\
-usage: mahbot-beacon-server --listen ADDRESS --root DIR
+usage: mahbot-beacon-server --listen ADDRESS --root DIR [--memory BYTES]
 
   --listen ADDRESS   the UDP address to bind, e.g. 0.0.0.0:4433
   --root DIR         the directory holding the beacon's key: `identity.key`,
@@ -29,19 +29,31 @@ usage: mahbot-beacon-server --listen ADDRESS --root DIR
                      holds it. A root another account can write is refused
                      before the key is read or created, as is a root that
                      belongs to another account
+  --memory BYTES     the memory the beacon should size itself to, when the host
+                     is held below the machine's total — a container or a
+                     service manager's limit, for one. The default is the
+                     machine's own total, read from the kernel; a kernel that
+                     will not say is answered with a small stated figure,
+                     printed at start
 
 The key is the beacon's identity, not its state: clients pin it, so it must
 survive a restart. Registrations do not — they live in memory and nowhere else.
+The beacon sizes itself to the memory it is given: it prints the figure it used,
+the share it took and the number of machines it serves, and it refuses to start
+when the share cannot hold one.
 Stop the beacon with SIGTERM or Ctrl-C: every connection is told it is going
 away before the process exits, so a connected client learns at once instead of
 waiting out its own timeout. A second signal exits without waiting.
 ";
 
-/// Where the beacon listens, and where its key lives.
+/// Where the beacon listens, where its key lives, and what memory it sizes itself to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub listen: SocketAddr,
     pub root: PathBuf,
+    /// The memory to size itself to, when an operator says which; `None` is the machine's own
+    /// total, read by the process entry point.
+    pub memory: Option<u64>,
 }
 
 /// What one command line asked for.
@@ -60,6 +72,7 @@ impl Invocation {
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut listen = None;
         let mut root = None;
+        let mut memory = None;
         let mut args = args.into_iter();
         while let Some(argument) = args.next() {
             match argument.as_str() {
@@ -75,12 +88,24 @@ impl Invocation {
                     let value = args.next().ok_or("--root needs a directory")?;
                     root = Some(PathBuf::from(value));
                 }
+                "--memory" => {
+                    let value = args.next().ok_or("--memory needs a byte count")?;
+                    memory = Some(
+                        value
+                            .parse()
+                            .map_err(|_| format!("`{value}` is not a byte count"))?,
+                    );
+                }
                 "--help" | "-h" => return Ok(Self::Help),
                 other => return Err(format!("unknown argument `{other}`\n\n{USAGE}")),
             }
         }
         match (listen, root) {
-            (Some(listen), Some(root)) => Ok(Self::Serve(Config { listen, root })),
+            (Some(listen), Some(root)) => Ok(Self::Serve(Config {
+                listen,
+                root,
+                memory,
+            })),
             _ => Err(USAGE.to_owned()),
         }
     }
@@ -106,6 +131,11 @@ pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig, BeaconError> 
     // ones and nothing else, so advertising credit for a stream it would not read
     // is receive window a peer could pin on the only internet-facing process.
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
+    // The send side is bounded to the same window the receive side advertises, instead of the
+    // transport's own nine times it: one connection makes the beacon hold one window in each
+    // direction, which is what its capacity is derived from. The client keeps its own send bound,
+    // because what a peer machine holds is not the beacon's.
+    transport.send_window(CONNECTION_WINDOW);
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     Ok(config)

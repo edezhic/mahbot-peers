@@ -2416,7 +2416,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.tunnel_capacity",
-        "one identity may be a side of at most `MAX_CARRIED_PER_CALLER` carried tunnels, whichever side it asked from: the pairing past its share is answered as the beacon having no room while the other side's request stays waiting, another caller still gets a place, and a party that mints enough identities can still take every carried place — the share stops one machine with the one key it has, which is the honest residual",
+        "one identity may be a side of at most its share of the carried tunnels — a sixty-fourth of what the beacon serves, which is `MAX_CARRIED_PER_CALLER` at the fixed ceiling — whichever side it asked from: the pairing past its share is answered as the beacon having no room while the other side's request stays waiting, another caller still gets a place, and a party that mints enough identities can still take every carried place — the share stops one machine with the one key it has, which is the honest residual",
     ),
     Capability::witnessed(
         "library.beacon.tunnel_caller_share",
@@ -2432,7 +2432,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.beacon.tunnel_pending",
-        "`MAX_PENDING_PER_CALLER` requests from one machine may wait at once: each is held, the next from that machine is refused as full, and the refusal leaves exactly its share waiting — the global `MAX_PENDING_TUNNELS` is reached only by many machines, and the one after it is refused the same way, so one machine cannot fill the beacon by itself",
+        "a machine may have its share of the waiting requests at once — a sixteenth of what the beacon serves, which is `MAX_PENDING_PER_CALLER` at the fixed ceiling: each is held, the next from that machine is refused as full, and the refusal leaves exactly its share waiting — the global `MAX_PENDING_TUNNELS` is reached only by many machines, and the one after it is refused the same way, so one machine cannot fill the beacon by itself",
     ),
     Capability::witnessed(
         "library.beacon.tunnel_limits",
@@ -2449,6 +2449,10 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed(
         "library.beacon.tunnel_nothing_stored",
         "when a tunnel ends the beacon holds nothing about it: no carried entry, no waiting request and no registration — the registry is back to empty, and the waiting streams that live beside it rather than in it go with the connections that own them",
+    ),
+    Capability::witnessed(
+        "library.beacon.full_fact",
+        "the beacon's answer that it has no room reaches the product as a capacity fact of its own: the beacon's error and a dial that met one both read `Refusal::BeaconFull`, a person's act is a beacon on a machine with more memory, and neither is shown as the beacon being unreachable; a tunnel stage that opens a session of its own, and any request made on a session the beacon closed for capacity, reads the same fact rather than reporting the beacon as unaskable",
     ),
     Capability::witnessed(
         "server.transport_advertisement",
@@ -4047,7 +4051,19 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "server.connection_cap",
-        "a server at its connection limit refuses a further connection instead of accepting it",
+        "a server at its connection limit refuses a further connection instead of accepting it, and the refusal is the beacon being full rather than a silence",
+    ),
+    Capability::witnessed(
+        "server.capacity",
+        "the beacon's capacity is a quarter of the memory it is told the machine has, at one connection's charge, capped by the fixed ceiling — a machine with enough memory still serves every connection the ceiling allows, a half-gigabyte host serves 62 — and a share that cannot hold one connection is no capacity at all, while an explicit limit caps the derived figure rather than replacing it",
+    ),
+    Capability::witnessed(
+        "server.memory_capacity",
+        "a beacon told the machine has little memory admits the connections its share allows, refuses the next as full, and keeps both connections it already serves answering — nothing admitted is dropped to make room",
+    ),
+    Capability::witnessed(
+        "server.full_is_a_fact",
+        "a machine turned away by a full beacon reads `Registration::Full`, never `Unreachable`, keeps the place of the machine already admitted, and registers as soon as a place comes free on the pacing it already had",
     ),
     Capability::witnessed(
         "harness.sim.no_shared_state",
@@ -4711,7 +4727,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::witnessed(
         "library.peer.tunnel.reasons",
-        "the beacon's answers to a tunnel request reach the product as their own facts with their own words: `NotAsked`, `AtCapacity` and `Refused` are three refusals, each named by `TunnelReason`, and the beacon's answer that it already carries the pair is the status `ConnectFailure::Carried` describes, which reaches the product as a moment and not as a refusal; no two of the four answers read the same",
+        "the beacon's answers to a tunnel request reach the product as their own facts with their own words: `NotAsked`, `AtCapacity` and `Refused` are three refusals, each named by `TunnelReason`, and the beacon's answer that it already carries the pair is the status `ConnectFailure::Carried` describes, which reaches the product as a moment and not as a refusal; no two of the four answers read the same, and the capacity reason answers a person's to enlarge while the other two answer nobody's",
     ),
     Capability::witnessed(
         "library.peer.tunnel.carried_no_dial",

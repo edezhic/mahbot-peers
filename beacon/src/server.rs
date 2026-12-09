@@ -40,18 +40,32 @@
 //! drops, its recovery dials again, and it resumes from the offset the receiving machine states, so
 //! what it loses is time and not bytes.
 //!
-//! The cap on carried tunnels is [`crate::core::MAX_TUNNELS`], on waiting requests in
-//! all [`crate::core::MAX_PENDING_TUNNELS`] and per asking identity
-//! [`crate::core::MAX_PENDING_PER_CALLER`], and on the carried places one identity may be
-//! a side of [`crate::core::MAX_CARRIED_PER_CALLER`]; a request waits at most
+//! The cap on carried tunnels is [`crate::core::MAX_TUNNELS`] and on waiting requests in all
+//! [`crate::core::MAX_PENDING_TUNNELS`], both ceilings on a machine with enough memory. One asking
+//! identity may be a side of one in [`crate::core::CARRIED_SHARE`] of the connections the beacon
+//! serves as carried tunnels and hold one in [`crate::core::PENDING_SHARE`] of them as waiting
+//! requests — [`crate::core::MAX_CARRIED_PER_CALLER`] and
+//! [`crate::core::MAX_PENDING_PER_CALLER`] at the fixed ceiling — and a request waits at most
 //! [`crate::core::TUNNEL_CONSENT`] for its peer, and ends sooner when the machine that asked has
 //! gone. A carried tunnel keeps its place while the pair's connection lives, while it carries
 //! less than its quota and while it keeps carrying bytes — so the cap is a cap on pairs carried
 //! at once, and a place is not held for ever by a pair that has stopped using it. The two tunnel
-//! caps sit inside [`DEFAULT_MAX_CONNECTIONS`]: a waiting request is one machine's connection and
-//! a carried tunnel is two, so both caps at once come to 768 connections — 512 requests and 128
-//! pairs — which the beacon's 1024 serves, leaving room for the machines that are only
-//! registered.
+//! caps sit inside [`crate::capacity::MAX_CONNECTIONS`] on a machine with enough memory: a waiting
+//! request is one machine's connection and a carried tunnel is two, so both caps at once come to
+//! 768 connections — 512 requests and 128 pairs — which the beacon's 1024 serves, leaving room for
+//! the machines that are only registered. A machine with less memory serves fewer connections,
+//! and every cap it serves follows from that: the global tunnel and waiting caps are bounded by the
+//! connections they consume, the shares one identity may take are proportions of the count, and the
+//! count itself comes from [`crate::capacity::Capacity`], a quarter of the machine's memory at one
+//! window in each direction per connection.
+//!
+//! The count is a hard cap: a connection past it is closed with [`FULL_CODE`], which a client
+//! reads as the beacon being full, and only a bounded number are taken at a time to say it,
+//! because the transport's own refusal is what a beacon that is stopping sends too. Past that bound
+//! the endpoint refuses the connection with QUIC's `CONNECTION_REFUSED`, which says no more than
+//! that it was refused. Everything already admitted keeps running, and the beacon does not grow
+//! past its share of the memory — the transport's own per-connection overhead and the operating
+//! system's socket buffers are small, bounded, and not counted.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -64,12 +78,13 @@ use mahbot_peers::identity::{PeerId, PublicKey};
 use mahbot_peers::internals::beacon::timeout;
 use mahbot_peers::internals::beacon::wire;
 use mahbot_peers::internals::beacon::{
-    BeaconError, Frame, Refusal, Request, Response, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE,
-    TUNNEL_PEER_GONE_CODE, TUNNEL_STREAM_WINDOW, sleep,
+    BeaconError, FULL_CODE, FULL_REASON, Frame, Refusal, Request, Response, TUNNEL_EXPIRED_CODE,
+    TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, TUNNEL_STREAM_WINDOW, sleep,
 };
 use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 use rustls::pki_types::CertificateDer;
 
+use crate::capacity::{Capacity, TUNNEL_COPY_BYTES};
 use crate::clock::Clock;
 use crate::core::{Action, Carried, ConnectionId, Registry, TUNNEL_CONSENT};
 
@@ -81,10 +96,14 @@ use crate::core::{Action, Carried, ConnectionId, Registry, TUNNEL_CONSENT};
 /// harness's recorded case `deadlines_are_ordered` pins the ordering.
 pub const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The most connections the beacon serves at once, handshakes in flight included.
-/// The beacon is the only internet-facing piece of the design, so what it keeps is
-/// capped rather than left to whatever arrives.
-pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
+/// The most connections the beacon takes just to tell a peer it is full.
+///
+/// Saying "full" needs the handshake: the transport's own refusal is what a beacon that is
+/// stopping sends too, so it cannot say it. That is work a refusal exists to avoid, so only this
+/// many are taken at once; past it the endpoint refuses cheaply and a peer learns no more than
+/// that it was refused. The bound is what keeps an attacker from making the beacon do the
+/// handshake it would otherwise spend on a machine it serves.
+const REFUSALS_IN_FLIGHT: usize = 16;
 
 /// How long an orderly shutdown waits, after [`close`], for the endpoint to be finished with its
 /// connections — quinn's `wait_idle`, the good-faith effort its own documentation asks for before
@@ -96,7 +115,7 @@ pub const DEFAULT_MAX_CONNECTIONS: usize = 1024;
 pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
 
 /// What every connection is closed with when the beacon is going away; the code beside it is zero,
-/// as every close this crate sends is.
+/// the transport's ordinary close rather than [`FULL_CODE`]'s answer that the beacon is full.
 const SHUTDOWN_REASON: &[u8] = b"the beacon is shutting down";
 
 /// How many bytes one tunnel may carry in one direction per second.
@@ -187,7 +206,7 @@ const _: () = assert!(
 pub struct BeaconServer {
     endpoint: Endpoint,
     shared: Arc<Shared>,
-    max_connections: usize,
+    capacity: Capacity,
 }
 
 /// One side of a tunnel request waiting for its peer: the connection it came in on, and the
@@ -212,34 +231,40 @@ struct Shared {
 
 impl BeaconServer {
     /// Serve on an endpoint the caller built, over a registry the caller can
-    /// inspect. The endpoint carries the beacon's TLS configuration, so its key
-    /// is the key clients pin; the runtime is where every task is spawned.
+    /// inspect, as many connections as `capacity` allows. The endpoint carries the beacon's TLS
+    /// configuration, so its key is the key clients pin; the runtime is where every task is
+    /// spawned. `capacity` is the host's memory rule, derived by [`Capacity::of`] from the figure
+    /// the program that runs the beacon supplies.
     #[must_use]
     pub fn new(
         endpoint: Endpoint,
         runtime: Arc<dyn Runtime>,
         clock: Arc<dyn Clock>,
         registry: Arc<Mutex<Registry>>,
+        capacity: Capacity,
     ) -> Self {
+        let shared = Arc::new(Shared {
+            runtime,
+            clock,
+            registry,
+            connections: Arc::new(Mutex::new(HashMap::new())),
+            tunnel_rate: AtomicU64::new(TUNNEL_RATE),
+            tunnel_quota: AtomicU64::new(TUNNEL_QUOTA),
+            pending: Mutex::new(HashMap::new()),
+        });
         Self {
             endpoint,
-            shared: Arc::new(Shared {
-                runtime,
-                clock,
-                registry,
-                connections: Arc::new(Mutex::new(HashMap::new())),
-                tunnel_rate: AtomicU64::new(TUNNEL_RATE),
-                tunnel_quota: AtomicU64::new(TUNNEL_QUOTA),
-                pending: Mutex::new(HashMap::new()),
-            }),
-            max_connections: DEFAULT_MAX_CONNECTIONS,
+            shared,
+            capacity,
         }
     }
 
-    /// Serve at most `max` connections at once; a further one is refused.
+    /// Serve at most `max` connections at once; a further one is refused. An explicit limit means
+    /// what it says, and the capacity's own figure caps it rather than replacing it: the smaller of
+    /// the two is what the beacon serves.
     #[must_use]
     pub fn with_max_connections(mut self, max: usize) -> Self {
-        self.max_connections = max;
+        self.capacity = self.capacity.capped(max);
         self
     }
 
@@ -262,14 +287,43 @@ impl BeaconServer {
     ///
     /// Each incoming connection is handed to its own task before its handshake is
     /// awaited, so a peer that stalls mid-handshake cannot delay the next one; the
-    /// handshake itself is bounded, so it cannot hold its slot either.
+    /// handshake itself is bounded, so it cannot hold its slot either. A connection past the
+    /// capacity is told so: a bounded number are taken at a time and closed with [`FULL_CODE`], and
+    /// past that the endpoint refuses them with QUIC's `CONNECTION_REFUSED`. Nothing already
+    /// admitted is disturbed to make room for one.
     pub async fn run(self) -> bool {
+        // The registry's per-identity shares are proportions of what the beacon serves, so it
+        // learns the count once, before the first admission.
+        lock(&self.shared.registry).serve(self.capacity.connections());
         let shared = self.shared;
         let serving = Arc::new(AtomicUsize::new(0));
+        let refusals = Arc::new(AtomicUsize::new(0));
         let mut next = 0u64;
         while let Some(incoming) = self.endpoint.accept().await {
-            if serving.load(Ordering::Relaxed) >= self.max_connections {
-                incoming.refuse();
+            if serving.load(Ordering::Relaxed) >= self.capacity.connections() {
+                // The endpoint's own refusal is what a beacon that is stopping sends too, so it
+                // cannot say "full"; the close below can. Taking the handshake to say it is work a
+                // refusal exists to avoid, so it is bounded.
+                if refusals.fetch_add(1, Ordering::Relaxed) >= REFUSALS_IN_FLIGHT {
+                    refusals.fetch_sub(1, Ordering::Relaxed);
+                    incoming.refuse();
+                    continue;
+                }
+                let slot = Slot(Arc::clone(&refusals));
+                let shared = Arc::clone(&shared);
+                let runtime = Arc::clone(&shared.runtime);
+                runtime.spawn(Box::pin(async move {
+                    let _slot = slot;
+                    let Some(Ok(connection)) =
+                        timeout(&*shared.runtime, EXCHANGE_TIMEOUT, async move {
+                            incoming.accept()?.await
+                        })
+                        .await
+                    else {
+                        return;
+                    };
+                    connection.close(FULL_CODE.into(), FULL_REASON);
+                }));
                 continue;
             }
             serving.fetch_add(1, Ordering::Relaxed);
@@ -314,7 +368,8 @@ pub fn close(endpoint: &Endpoint) {
     endpoint.close(0u32.into(), SHUTDOWN_REASON);
 }
 
-/// Hold one connection's place in the cap until its task ends, whatever ended it.
+/// Keep one count raised until the task that raised it ends, whatever ended it: an admitted
+/// connection's place, or one of the bounded refusal handshakes.
 struct Slot(Arc<AtomicUsize>);
 
 impl Drop for Slot {
@@ -703,7 +758,8 @@ async fn copy(
     hold: &Mutex<Hold>,
 ) {
     let rate = rate.max(1);
-    let mut buffer = vec![0u8; 16 * 1024];
+    let mut buffer =
+        vec![0u8; usize::try_from(TUNNEL_COPY_BYTES).expect("a copy buffer fits a usize")];
     loop {
         let left = lock(hold).remaining(runtime.now());
         // A read that is ready in the instant the hold runs out would copy its bytes and keep the
