@@ -14,4 +14,4 @@ mahbot-peers = { path = "..", version = "0.1.0", features = ["internals"] }
 # spawns its tasks on that runtime. Enabling it would also give the harness's
 # tokio a `time` feature, which the harness deliberately does without.
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls.workspace = true

@@ -1,0 +1,33 @@
+[package]
+name = "mahbot-peers-client"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.99.1"
+publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/edezhic/mahbot-peers"
+description = "The client an operator runs on two machines to exercise mahbot-peers against a real beacon: pairing, messages, files, rights, and the direct and beacon-carried routes."
+
+# This crate is the operator's tool, not part of the library. Like the beacon server it enables
+# quinn's tokio runtime, so it is deliberately outside `default-members`: building it in the same
+# invocation would give the harness's tokio a `time` feature it does without.
+[dependencies]
+mahbot-peers = { path = "..", version = "0.1.0" }
+quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time"] }
+# The HTTPS stack the published document is fetched with. `rustls-no-provider` keeps it off
+# rustls's `ring` feature, so the client's build has the one crypto provider the library already
+# has, and the provider is named explicitly in `main.rs` rather than installed as a process
+# default. `rustls` itself is the workspace's single declaration, so it cannot drift from the
+# library's.
+ureq = { version = "3.5.1", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+rustls.workspace = true
+# The published document is one small JSON object, and a JSON parser is not code this crate
+# should own: two keys, read strictly, with every unknown key refused.
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# The digest of a file this client offers: the receiver verifies it, and the library never hashes
+# a transferred file.
+aws-lc-rs.workspace = true
+# The socket's send and receive buffers, which `std` cannot set and a real path needs sized.
+socket2 = "0.6"

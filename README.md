@@ -21,7 +21,7 @@ one public path — there are no root re-exports — so `Transport`, `TransportE
 ## What the product can rely on
 
 These rules are about the product that takes this crate, outside this workspace; this checkout
-depends on its own members by path and builds the beacon server and the example itself, and that
+depends on its own members by path and builds the beacon server and the client itself, and that
 breaks none of them.
 
 - The product takes this crate as a published, versioned release — never a path dependency and
@@ -393,21 +393,306 @@ The layer handles (`Messages`, `Actions`, `Transfers`, `Views`, `Rights` and `Au
 are public and obtained from the machine. Their constructors are crate-internal, so the seam is
 the only way in.
 
-## The example
+## The client
 
-The workspace carries one executable minimal example, the member `example`
-(`mahbot-peers-example`), and it is the shortest host path this crate has:
+The workspace carries one client program, the member `client` (`mahbot-peers-client`): the program
+an operator runs on two machines to reach a working pair over a real network. Together with the
+beacon server's binary it is everything here that runs — nothing else in this repository is a
+program. It is not a product — it hosts no assistant of its own, shows no screen, declares no tools
+and runs no actions — and it is macOS and Linux only; Windows is not supported, and the crate
+refuses to compile there.
 
 ```sh
-cargo run -p mahbot-peers-example -- <storage-root> [PEER-FINGERPRINT]
+cargo build -p mahbot-peers-client   # add --release for a real path
 ```
 
-It takes a root that already exists and is private to the account, wraps the runtime's UDP socket,
-opens a machine with its own clock and `NoFloor`, and runs it. With a peer fingerprint it also runs
-that peer's loop; without one it says that no peer is paired yet rather than pretending to run a
-loop for one. It is compiled by the gates, not run by them, and it is not in the published package:
-a full runtime in the root build would take away the rig's guarantee that a timer in tested code
-does not compile.
+A clean machine needs Rust 1.99.1 (`rustup` installs it from `rust-toolchain.toml`), a C compiler
+and CMake: `aws-lc-rs` builds AWS-LC from source, and the client's HTTPS stack adds nothing else.
+On macOS the Xcode command line tools provide the compiler and `brew install cmake` the rest; on
+Debian/Ubuntu `sudo apt install build-essential cmake`; on Fedora `sudo dnf install gcc make cmake`.
+
+```sh
+mahbot-peers-client --root DIR --receive DIR --send DIR --assistant LABEL --listen ADDR:PORT
+                    [--beacon ADDR:PORT --pin FINGERPRINT]
+```
+
+- `--root DIR` is the machine's storage root: it must already exist, be owned by the account that
+  runs the client, and not be writable by group or others — `0700` and `0755` both pass, `0777` is
+  refused. The client creates none of the three directories and says which one is missing; a root
+  that exists but another account may write is the library's own refusal at `Machine::open`.
+- `--receive DIR` is where received files land and `--send DIR` is where the files it offers are
+  read from; both must already exist, and the receive directory is held to the root's rule — the
+  library's sink refuses one that group or others may write, when the client opens it before the
+  machine does.
+- `--assistant LABEL` is the assistant label that names the pair. Both machines must be given the
+  same label: each side shows its own, it is not echoed from the far side, so two different labels
+  leave the two operators reading different assistant names for the same pair. The label names the
+  pair — the name the record keeps for it — and no program on either machine is that assistant.
+- `--listen ADDR:PORT` is the address and port the client binds and declares to peers; a port of
+  zero asks the system for one, and the client prints and declares the port it got. A wildcard
+  address (`0.0.0.0`, `::`) is refused: it declares nothing. Declaring is what lets a peer's
+  private candidate be dialled at all — the candidate filter refuses one unless this machine
+  declared its own address in the same block — and it is how a pair in one local network connects
+  without asking a router for the hairpin.
+- `--beacon ADDR:PORT` with `--pin FINGERPRINT` is a beacon given on the command line, for one the
+  operator runs himself or one with no site in front of it. Both or neither. A wildcard address
+  and port zero are refused here too: neither is a dial target.
+- With neither, the client fetches `https://mahbot.com/beacon.json` over HTTPS and takes the
+  address and the pinned fingerprint from it; that URL is the only constant it carries, and a
+  redirect is followed only while it stays on HTTPS.
+
+The three directories are the operator's to create, and the client only says what to create: a
+missing one is reported as a fact and the process exits 1, e.g. `the storage root /tmp/a does not
+exist; create it with: install -d -m 700 /tmp/a`. A tool that created one silently would hide the
+refusal from the person who has to act on it. In the default mode a document the host has not
+published is reported the same way rather than waited out: `the host publishes no beacon document
+yet: https://mahbot.com/beacon.json answered 404, so the deploy has not published it`; another
+status, an unreadable response, a document this client cannot read and a host that does not answer
+within twenty seconds (`… did not answer within 20s: the host or this machine's network is not
+answering`) each get their own sentence. A document naming a wildcard address or port zero is
+refused too: it would pin a dial target that goes nowhere. The client binds its socket and opens
+the receive directory before that fetch, so a mistake the operator can mend without the network — a
+port the machine cannot bind, a receive directory group or others may write in — is reported at once
+instead of after the wait.
+
+At start it prints:
+
+```
+this machine is <64 hex>
+beacon <ADDR:PORT> pinned to <64 hex>, from https://mahbot.com/beacon.json
+listening on <ADDR:PORT> and declaring it to peers
+storage root <DIR>, receiving into <DIR>, offering from <DIR>
+the pair's assistant label is "<LABEL>"
+type `help` for the commands
+```
+
+In the second mode the second line ends `, from the command line` in place of the URL. While it
+runs, every two seconds, it prints a status block when the block has changed:
+
+```
+beacon   registered with the beacon
+peer     <64 hex>  assistant "work"  route direct  connected  queued 0  rights write to me, put files on me
+transfer sending <name>  <moved> of <total> bytes
+transfer receiving <name>  <moved> of <total> bytes
+trouble  <wording>
+last     <64 hex>: <the last refusal's wording>
+```
+
+`beacon` is `peer::Registration`'s own wording — `not registered with the beacon`, `registered with
+the beacon`, `registering again after this machine's network changed`, `the beacon is not reachable
+(<cause>)`, `the beacon speaks …`, `the beacon is full: it has no room for another machine` — and
+the two that count dials append `; N of this episode's 6 dials have failed` or `; this episode's 6
+dials are used up`. `route` is `direct`, `via the beacon` or `none`; the recovery words are `no loop
+running`, `connected`, `dialling, dial N`, `waiting Ns, dial N`, `episode used up, one dial in Ns`
+and `stopped: <cause>`. `rights` lists the live capabilities, or `none`; `queued` is how many
+messages wait for that peer; `last` is `PeerState.last`; `trouble` is a fault this machine could
+not read or do. The live connection's remote address is deliberately not shown: the library
+exposes none.
+
+It also prints `message from <64 hex>: <text>` for every message a peer delivers as it arrives; the
+audit log's own rows, read every ten seconds — on the first read the tail of what the log already
+holds (its last twenty entries), then every row written since — as `audit <moment> refused
+<capability> for <64 hex>: <wording>`, `audit <moment> withdrew <capability> for <64 hex>, by
+<person>` and `audit <moment> dropped message <count> to <64 hex>: <reason>` — a right withdrawn or
+never granted, and a message the receiver refused, so a refusal that exists only in the log is
+visible rather than silent; and `peer <64 hex>: loop started`, `peer <64 hex>: loop ended:
+<refusal>`, and `transfer sending <name>  finished, <bytes> bytes` (or `failed: <failure>`,
+`stopped`, `already running on the other machine`) when a transfer this client started ends. Every
+word a far side can write — a message body, a refusal's wording, the beacon's own words in a
+`beacon` line, an audit row's refusal — is escaped before it is printed, so nothing a peer wrote can
+forge a line or move the cursor.
+
+A ceremony holds the prompt while it runs. `pair` waits up to thirty seconds for each flight, and
+your answer is then awaited against what is left of the attempt — fifteen minutes from its start;
+`wait` puts its five minutes around the whole ceremony, the answer included, so answer inside
+them. While the symbols are being compared the next line typed is the answer to `do they match?
+[y/N]`, not a command: `y` or `yes` accepts, anything else refuses. Ctrl-C leaves at any time. A
+line the terminal delivers that is not valid text is reported as that and ends the client with a
+failure status; it is not read as a quit.
+
+The commands are `help`, `pair`, `wait`, `send`, `offer`, `grant`, `withdraw`, `clear`,
+`reconnect`, `peers` and `quit`, over the capabilities `write`, `take-files`, `work`, `see-screen`
+and `put-files`; `help` prints the exact list and each argument.
+
+`pair` shows six symbols to compare with the other operator and asks `do they match? [y/N]`; a
+mismatch answers `the symbols for <64 hex> did not match, so nothing was paired` (or, when the far
+side said no, `the other operator said the symbols for <64 hex> did not match, so nothing was
+paired`), and the third one closes the pair on that machine: the mismatch line is all that third
+answer prints, and a later `pair` with that machine is refused with `the pair with <64 hex> is
+closed on this machine until a person clears it` and `three mismatches have closed this pair here;
+run clear <64 hex> to allow another attempt`, which is the operator's cue. `wait` answers a pairing
+another machine starts, for five minutes, and the confirming side is shown the six symbols and
+nothing else: it does not learn who is asking before it answers, and learns it when the ceremony
+ends. A `wait` whose attempt lock is closed never starts a ceremony, so it waits out its five
+minutes and ends with `no pairing completed within five minutes`; one cut off after the symbols
+were shown leaves an unfinished acquaintance recorded for that peer, which refuses the next
+ceremony with it — `an unfinished acquaintance with <64 hex> is recorded until <moment>` — until it
+expires or a person runs `clear <the other machine's fingerprint>`. `send` answers `queued <32 hex>,
+message <count> for <64 hex>`, `offer` answers `offering <name> (<bytes> bytes) to <64 hex>`, and
+`grant` and `withdraw` answer `granted <capability> to <64 hex>` and `withdrew <capability> from
+<64 hex>`, or the library's own refusal — `the machine has no supply for work on me: a person's act
+cannot change it` for `work` and `see-screen`, which the client does not serve. `peers` prints, for
+each pair, the same `peer` line the status block shows and then one `right <standing>: <capability>`
+row per right, the last refusal and any trouble; then every transfer this client started that is
+still running — a finished one is reported once, when it ends — and every incoming transfer the
+library still holds. The whole listing is one write, so the periodic block never lands inside it.
+
+The client starts a peer's loop by itself as soon as a pair exists and its recovery reads `no loop
+running`, and it never restarts a loop that ended on a decision: such a pair reads `stopped:
+<cause>` until the library itself finds the cause gone — a person re-pairing is one way — and only
+then does the client start the loop again. `clear` is not that act: it clears the pairing attempt
+lock — the three mismatches, or the unfinished acquaintance a cut `wait` leaves — so a new ceremony
+may be tried. Pairing grants only `write`, so a file offer is refused until the receiving machine
+grants the file right — on that machine, `grant <the other machine's fingerprint> put-files`.
+Received files land in `--receive`; an unfinished one stays in that directory's `.unfinished`
+place, because the client chose `Unfinished::Keep`, so the next offer of the same name resumes
+from where it stopped (that resume is the library's design as its sink's module states it; no run
+in this repository has interrupted a transfer to watch it). The client prints no line when a
+*received* file completes — the library's shipped directory sink reports no completion to its
+product — so a received file appears only if you ask with `peers`, while the library still holds
+the transfer; a file this client sent is reported, once, as `transfer sending … finished`.
+
+## The two-host check
+
+This is the acceptance procedure for a pair on a real network: two machines, a beacon you can stop,
+and the client on each. It takes two people, because the pairing compares symbols by voice.
+
+1. **Prepare both machines.** Create the storage root, the receive directory and the send directory
+   on each, build the client, and note the machine's own address — `--listen` needs a literal
+   address, and `ipconfig getifaddr en0` on macOS or `ip -4 addr show` (or `hostname -I`) on Linux
+   prints it:
+
+   ```sh
+   install -d -m 700 /tmp/a-root /tmp/a-files /tmp/a-send
+   cargo build --release -p mahbot-peers-client
+   ipconfig getifaddr en0        # macOS; on Linux: ip -4 addr show, or hostname -I
+   ```
+
+   If the address changes — a new network, a new lease — the client must be restarted with the new
+   one: it binds and declares exactly what it was given.
+
+2. **Start a beacon you can stop.** From this repository on one of the two machines (or a third
+   host):
+
+   ```sh
+   cargo build --release -p mahbot-beacon-server
+   install -d -m 700 /tmp/beacon-root
+   ./target/release/mahbot-beacon-server --listen 0.0.0.0:4433 --root /tmp/beacon-root
+   ```
+
+   It prints `memory …`, `share …`, `serving N connections`, `identity <64 hex>` and `listening on
+   <addr>`; the `identity` line is the fingerprint both clients pin. The production beacon is not
+   the operator's to stop, which is why this run uses one started from the repository.
+
+3. **Start the client on each machine**, with a beacon you started yourself. On A, whose address is
+   192.168.1.20 and whose peer port is 4434:
+
+   ```sh
+   ./target/release/mahbot-peers-client --root /tmp/a-root --receive /tmp/a-files --send /tmp/a-send \
+       --assistant work --listen 192.168.1.20:4434 --beacon 192.168.1.20:4433 --pin <identity>
+   ```
+
+   and on B with its own root, directories, address and port (4435) and the same `--assistant
+   work`. Each prints `this machine is <64 hex>`; each operator reads the other's fingerprint out
+   loud or over the wire.
+
+4. **Pair.** On B type `wait`; on A type `pair <B's fingerprint>`. Both show six symbols; compare
+   them by voice, then answer `y` on both. The confirming side learns who asked only when the
+   ceremony ends, so compare the symbols first and then check the fingerprint the other operator
+   reads out against the one in the pairing line. Both blocks then show `assistant "work"`, `route
+   direct` (or `route via the beacon` where the punch cannot work) and `rights write to me`.
+
+   A mismatch is one of three allowed failures and can be retried: answer `n` on one side, and the
+   line names the fingerprint — `the symbols for <64 hex> did not match, so nothing was paired`.
+   The side whose person said no counts the failure; the other counts nothing and reads `the other
+   operator said the symbols for <64 hex> did not match, so nothing was paired`, and can start
+   again at once. A genuine mismatch is one both operators see — the six symbols are the same on
+   both machines — so if both answer `n` three times, both records count three failures and both
+   close. The third mismatch prints only the mismatch line; a `pair` with a closed machine is
+   refused at once with `the pair with <64 hex> is closed on this machine until a person clears it`
+   and `three mismatches have closed this pair here; run clear <64 hex> to allow another attempt`.
+   Each side so closed runs `clear <the other machine's fingerprint>` and pairs again.
+
+5. **Messages.** `send <B's fingerprint> hello` on A; B prints `message from <A's fingerprint>:
+   hello`. To see a refusal: on B `withdraw <A's fingerprint> write`, then send again from A — B's
+   log line `audit … refused write to me for <A>: …` and A's `audit … dropped message … to <B>:
+   the receiver refused the message` are what a refused message looks like, and `grant <A's
+   fingerprint> write` on B restores it.
+
+6. **Files.** From A: `offer <B's fingerprint> notes.txt` (the file must be in A's `--send`
+   directory). It is refused until B grants the file right: on B `grant <A's fingerprint>
+   put-files`, then offer again. The file appears in B's `--receive` directory, and the digest the
+   receiver verifies is the one A computed over the file. While bytes move, both blocks carry
+   `transfer sending` and `transfer receiving` with the byte count — the block is reprinted every
+   two seconds, so use a file big enough to still be moving when it is next printed (a few hundred
+   megabytes over a LAN, anything over a slow link); a small file can finish between ticks. When a
+   transfer A started ends, A prints one `transfer sending … finished, <bytes> bytes` line.
+
+7. **Watch the route.** `route direct` means the connection is straight between the machines;
+   `route via the beacon` means the beacon carries it. A direct path needs a topology where the
+   punch can work; where it cannot, the pair is carried, and that is not a failure.
+
+8. **Force the carried route — block by port, not by host.** Block what the client sends from its
+   own peer port to everything but the beacon's port: the beacon stays reachable, every direct dial
+   the pair makes is dropped, and the pair falls back to the beacon. A host-to-host block would kill
+   the beacon too, and the carried route could never be shown. The rule names the client's port and
+   no address, because the pair dials whatever address the beacon observed, which on two home
+   networks is a router's translation rather than either machine's own.
+
+   Linux, on each machine:
+
+   ```sh
+   sudo iptables -I OUTPUT 1 -p udp --sport 4434 -j DROP
+   sudo iptables -I OUTPUT 1 -p udp --sport 4434 --dport 4433 -j ACCEPT
+   ```
+
+   macOS, on each machine — write a rule file, enable the packet filter if it is off, and load it:
+
+   ```sh
+   sudo sh -c 'printf "pass out quick proto udp from any port 4434 to any port 4433\nblock drop out quick proto udp from any port 4434\n" > /tmp/mahbot-block.pf'
+   sudo pfctl -e
+   sudo pfctl -f /tmp/mahbot-block.pf
+   ```
+
+   with the client's peer port in place of `4434` and the beacon's in place of `4433`. Restore the
+   machine's own rules afterwards — `sudo iptables -D OUTPUT -p udp --sport 4434 -j DROP` and the
+   same for the accept rule, or `sudo pfctl -f /etc/pf.conf` (`pfctl -d` turns the filter off again
+   if it was off before).
+
+   Then type `reconnect` on either client: it ends the live connection at once and dials again.
+   The block then settles on `route via the beacon` — the direct path is blocked, the beacon's port
+   is not, so the pair is carried. It is reprinted only when it changes, so `route none` or a
+   `dialling` line may or may not be seen on the way. Messages still flow over it.
+
+9. **Stop the beacon and watch it recover.** Stop it with SIGTERM (`kill -TERM <pid>`; Ctrl-C sends
+   SIGINT and is handled the same way). It prints `stopping: telling every connection the beacon
+   is going away` and then `stopped`, and exits zero. Both clients show the registration gone
+   (`the beacon is not reachable (…)`) and the carried pair loses its connection at once (`route
+   none`); messages sent now queue (`queued 1`). Start the beacon again with the same command:
+   both registrations come back, the pair is carried again, and the queued messages are offered
+   and delivered. Nothing is restarted and no client is restarted.
+
+10. **Lift the block.** Restore the machines' rules as step 8 says. The pair keeps working, still
+    carried: a carried connection is not converted into a direct one while it lives. To see the
+    direct route again the connection has to end and be dialled again — type `reconnect` on either
+    client. Where the punch works on this topology the next dial punches through and the block
+    reads `route direct`; where it cannot, the pair comes back carried, which is not a failure.
+
+11. **Confirming the published document** — a separate, shorter check. On a machine with internet
+    access run the client with no `--beacon`/`--pin`; before it starts it prints `beacon <address>
+    pinned to <fingerprint>, from https://mahbot.com/beacon.json`. Compare that address and
+    fingerprint with what the beacon host's deploy published. While the host has published
+    nothing, the client exits with the 404 sentence above instead of hanging — that is the check
+    that the deploy has not run; a host that does not answer is reported the same way after twenty
+    seconds.
+
+12. **What this does not claim.** The library carries beacon traffic and peer traffic on one
+    socket, so a per-socket view — an `ss` or `netstat` listing — proves nothing about which route
+    is in use. The route the client prints is the library's own report, and that is the method;
+    nothing here measures a real router's behaviour beyond what the block shows. Steps 8 to 10
+    have not been run in this repository, whose suite opens no socket: what they say about the
+    carried route and its recovery is the library's design as its own modules state it, and this
+    check is where it is observed.
 
 ## The peer record and the pair
 
@@ -1117,8 +1402,9 @@ the host serialises them.
 
 A client that wants to reach the beacon needs two facts: where it is and which key it presents.
 The host publishes them in a small document the landing site hands out, so a client learns them
-without being rebuilt. It lives at `/var/lib/mahbot-peers/beacon.json` and holds exactly two
-fields and nothing else:
+without being rebuilt. The site serves it at `https://mahbot.com/beacon.json`, with no caching,
+and answers 404 until it exists; the client reads that one URL and nothing else. It lives at
+`/var/lib/mahbot-peers/beacon.json` and holds exactly two fields and nothing else:
 
 ```json
 {"address":"178.62.30.96:4433","fingerprint":"<64 lowercase hex>"}
@@ -1131,8 +1417,9 @@ account, into the directory the admin created for it: a complete file beside the
 one rename, so a reader never sees a half-written document. The file is mode 0644 and the
 directory 0755, so any account on the host can read it and no one else can write it. It is not
 the key root: `/var/lib/mahbot-beacon` is the service account's and 0700. It carries no version
-field, unlike the crate's own durable formats: it is a hand-out read by the site and the client,
-not a file this repository reads back. A deploy that fails, rolls back, or stops the service
+field, unlike the crate's own durable formats, because it is a hand-out read by the site and by
+the client — which fetches it over HTTPS and pins what it names — and is not one of the formats
+the library reads or writes. A deploy that fails, rolls back, or stops the service
 leaves the document exactly as it was.
 
 The address changes only when the beacon moves: the unit's `--listen` is the one place the
@@ -1291,7 +1578,7 @@ afterwards finishes the acts and re-runs that deploy (step 8).
 The crate declares 1.99.1 as its minimum Rust version (`rust-version` in its manifest). This
 repository pins the same compiler in `rust-toolchain.toml` for every build in this checkout.
 The workspace is the published library, the harness, the beacon library, the beacon server's binary,
-the executable example and a Windows type-check crate. The workspace gates are:
+the client and a Windows type-check crate. The workspace gates are:
 
 ```sh
 cargo fmt --all -- --check
@@ -1301,7 +1588,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --workspace
 cargo package --offline -p mahbot-peers   # needs a committed tree
 cargo build -p mahbot-beacon-server
-cargo build -p mahbot-peers-example
+cargo build -p mahbot-peers-client
 bash deploy/beacon-deploy.test.sh   # the deploy's paths that decide what the host holds, against stubs of its tools
 ```
 
@@ -1356,8 +1643,10 @@ flush-paying cases the standard run holds.
 
 `harness`, `beacon` and `beacon-server` enable `mahbot-peers/internals`, and `harness` and `beacon`
 are default workspace members, so `cargo test`, `cargo clippy --workspace` and `cargo doc
---workspace` compile and document the rig's view, not a consumer's. The consumer-view gate is its
-own invocation, beside them:
+--workspace` compile and document the rig's view, not a consumer's. The beacon server and the
+client are deliberately not default members: each enables quinn's tokio runtime, and building one
+in the same invocation would give the harness's tokio a `time` feature it is written without. The
+consumer-view gate is its own invocation, beside them:
 
 ```sh
 cargo check -p mahbot-peers
@@ -1402,7 +1691,7 @@ needs a runtime implementation — `quinn`'s tokio runtime, for one — and ther
 on that crate for the implementation, not to name the types. No runtime feature is enabled on `quinn`
 in the library, the harness or the beacon library: the library is handed a runtime and a socket by
 its caller, so it adds no executor, socket or timer driver to a consumer's graph. Only the beacon
-server's binary and the executable example enable `quinn/runtime-tokio`. (`quinn` still depends on
+server's binary and the client enable `quinn/runtime-tokio`. (`quinn` still depends on
 `tokio` for synchronization; what is absent is the runtime.) In this crate, four dependencies are
 the private files': `tempfile`, `zeroize`, `libc` on unix and `windows-sys` on Windows — the beacon
 server's entry point adds `libc` on macOS for the machine's memory figure. `zeroize` wipes this
@@ -1412,7 +1701,10 @@ and the PKCS-8 copy handed to the TLS provider — and is already in the graph t
 scheme, the digests that name a machine and the randomness a key, a nonce and a message id come
 from are all `aws-lc-rs`, so one C crypto library is in a consumer's graph. The tunnel adds no
 dependency: it is the same `quinn` endpoint running over a stream the beacon paired, on the same
-`quinn`/`rustls` line.
+`quinn`/`rustls` line. The client is the only crate here that carries an HTTPS stack — its `ureq`
+with `rustls-no-provider` and the library's own `aws-lc-rs` provider, so no second crypto provider
+enters the build, plus `serde_json` for the one small document it reads — and it is not in the
+published crate's dependency tree.
 
 ## How this repository proves itself
 
@@ -1433,12 +1725,9 @@ item, so an operator's steps stay things a consumer can call.
 
 Nothing here was measured on a real network: the suite opens no socket and starts no process, so
 the topology, the translation model and the dial order are simulated and what a real router does
-is not observed. The two-host procedure is `library.peer.connect.real_network` in
-`harness/src/inventory.rs`: two hosts behind different home routers, one root each, a reachable
-beacon, a six-symbol pairing, one dial and a keeper left running. On a direct pair, `ss -u` on each
-host shows a UDP flow to the other host's address — beside the flow to the beacon that keeps the
-registration alive — and the record then holds the punched address. A tunnelled pair shows no flow
-between the two hosts at all: each side's only flow is to the beacon, which forwards the pair's own
-connection, `PeerState.route` reads `Some(Route::Beacon)`, and the record learns no address from it.
-Because the tunnel is the last stage of a dial, a pair that can meet directly never uses it; a pair
-that cannot shows the tunnel instead.
+is not observed. The steps are `## The two-host check` above, and the recorded procedure is
+`library.peer.connect.real_network` in `harness/src/inventory.rs`. The route is read from
+`PeerState.route` as the client prints it: a per-socket listing proves nothing, because the library
+carries both kinds of traffic — the beacon's and the pair's — on one socket. Because the tunnel is
+the last stage of a dial, a pair that can meet directly never uses it; a pair that cannot shows the
+tunnel instead.

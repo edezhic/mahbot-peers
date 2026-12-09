@@ -130,10 +130,10 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - *cache
-      # Each on its own: both enable `quinn/runtime-tokio`, which would give the
-      # harness's tokio a `time` feature it deliberately does without.
+      # Each on its own: both the beacon server and the client enable `quinn/runtime-tokio`,
+      # which would give the harness's tokio a `time` feature it deliberately does without.
       - run: cargo build -p mahbot-beacon-server
-      - run: cargo build -p mahbot-peers-example
+      - run: cargo build -p mahbot-peers-client
 
   deploy-check:
     runs-on: ubuntu-24.04

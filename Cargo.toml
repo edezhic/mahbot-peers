@@ -12,7 +12,7 @@ keywords = ["p2p", "quic", "agent"]
 categories = ["network-programming"]
 rust-version = "1.99.1"
 # Not part of the package the registry builds: the test harness, the beacon
-# library and its server, the Windows type-check crate, the executable example,
+# library and its server, the Windows type-check crate, the client,
 # this checkout's toolchain file, its ignore list, and the two directories that
 # belong to this checkout rather than to the crate — the workflow that runs the
 # gates and the deploy that ships the beacon. The member paths are anchored: an
@@ -23,18 +23,18 @@ exclude = [
     "/.github",
     "/beacon",
     "/beacon-server",
+    "/client",
     "/deploy",
-    "/example",
     "/harness",
     "/windows-check",
     "rust-toolchain.toml",
 ]
 
 [workspace]
-members = ["harness", "beacon", "beacon-server", "windows-check", "example"]
+members = ["harness", "beacon", "beacon-server", "windows-check", "client"]
 # A workspace root that is also a package defaults to itself alone, which would
 # leave `cargo test` at the root running the library and skipping the harness.
-# The beacon server's binary and the executable example are left out on purpose: each is a
+# The beacon server's binary and the client are left out on purpose: each is a
 # package that enables quinn's tokio runtime, and building one in the same invocation would
 # give the harness's tokio a `time` feature it deliberately does without.
 default-members = [".", "harness", "beacon"]
@@ -61,6 +61,9 @@ windows-sys = { version = "0.61", features = [
 ] }
 # The crypto provider: the library and the rig must ask for one version.
 aws-lc-rs = "1.19"
+# TLS 1.3 with raw public keys: the library's transport, the beacon, the rig and the client's
+# HTTPS stack all build on this one, so it is declared once and none of them can drift.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 
 [dependencies]
 # QUIC over rustls with raw public keys (RFC 7250). No runtime feature: the
@@ -74,7 +77,7 @@ quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws
 # it. Default features are off so the pin does not turn on the `bloom`/`log` set
 # that `quinn` deliberately leaves off.
 quinn-proto = { version = "0.11.19", default-features = false }
-rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
+rustls.workspace = true
 # The identity's signature scheme, the digests that name a machine, and the randomness
 # the key file, a pairing nonce and a message id come from: one provider, which
 # `rustls` and `quinn` build on too, so the crate has one C crypto library in a

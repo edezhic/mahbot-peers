@@ -16,7 +16,7 @@
 //! witness table, which the run executes like any other.
 
 use mahbot_peers_harness::invariants::{
-    ACCEPTOR_FILES, BINDING_FILE, ENTRY_FILE, EXAMPLE_FILE, EXEMPT, INBOX_FILE, INVARIANTS,
+    ACCEPTOR_FILES, BINDING_FILE, CLIENT_FILE, ENTRY_FILE, EXEMPT, INBOX_FILE, INVARIANTS,
     SHIPPED_SCOPE, Source, UNIX_ACCESS_FILE, UNSHIPPED_SCOPE, check as check_invariants, find,
     workspace_sources,
 };
@@ -106,10 +106,10 @@ fn invariants_hold_over_every_source() {
 #[test]
 fn every_exemption_is_exactly_the_invariants_the_file_trips() {
     // The exempted files, and how many invariants each is excused from, are a hand-kept list,
-    // so a new entry has to be argued for here rather than added quietly. The entry point
-    // answers to the wall clock, the socket and the environment; the two acceptor files answer
-    // for the one stream reader each has; the unix creator answers for the writable handle a
-    // `create_new` needs.
+    // so a new entry has to be argued for here rather than added quietly. The two process entry
+    // points answer to the wall clock, the socket and the environment; the two acceptor files
+    // answer for the one stream reader each has; the unix creator answers for the writable
+    // handle a `create_new` needs.
     let mut exempted: Vec<(&str, usize)> = EXEMPT
         .iter()
         .map(|exemption| (exemption.path, exemption.exempt_from.len()))
@@ -117,7 +117,7 @@ fn every_exemption_is_exactly_the_invariants_the_file_trips() {
     exempted.sort_unstable();
     let mut expected = vec![
         (ENTRY_FILE, 3),
-        (EXAMPLE_FILE, 3),
+        (CLIENT_FILE, 3),
         (BINDING_FILE, 1),
         (INBOX_FILE, 1),
         (UNIX_ACCESS_FILE, 1),

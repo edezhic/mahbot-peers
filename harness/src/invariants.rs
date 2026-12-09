@@ -12,17 +12,15 @@
 //! what it is: it contains the forbidden constructs as data, and a checker's own
 //! pattern list is not evidence.
 //!
-//! Five source files beyond this one are exempt from some invariants, and the
-//! exemption is data too: the beacon server's process entry point and the executable
-//! example each bind a real socket, read the environment and read the wall clock, because
-//! that is what a host's entry point is for; the binding exchange and the inbox are the two
-//! places the pair's connection is accepted, each with one `accept_bi` call site; and the
-//! unix creator opens a writable handle to create a file that is not there.
-//! [`EXEMPT`] names every one of them, the invariants it does not answer to, and
-//! why; every other invariant judges them like any other source, so the entry
-//! point's key handling is scanned. The summary check proves the list is exactly
-//! these files and these many invariants each, that each exemption is needed, and
-//! that nothing else about them is excused.
+//! Five source files beyond this one are exempt from some invariants, and the exemption is data
+//! too: the beacon server's process entry point and the client each bind a real socket, read the
+//! environment and read the wall clock, because that is what a host's entry point is for; the
+//! binding exchange and the inbox are the two places the pair's connection is accepted, each with
+//! one `accept_bi` call site; and the unix creator opens a writable handle to create a file that
+//! is not there. [`EXEMPT`] names every one of them, the invariants it does not answer to, and
+//! why; every other invariant judges them like any other source, so the entry point's key
+//! handling is scanned. The summary check proves the list is exactly these files and these many
+//! invariants each, that each exemption is needed, and that nothing else about them is excused.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -262,9 +260,10 @@ pub const TABLE_FILE: &str = "harness/src/invariants.rs";
 /// real sockets and the wall clock.
 pub const ENTRY_FILE: &str = "beacon-server/src/main.rs";
 
-/// The executable example's entry point: the other file exempt from ambient reads, real sockets
-/// and the wall clock. It is a host, not the library, so it is scanned for everything else.
-pub const EXAMPLE_FILE: &str = "example/src/main.rs";
+/// The client's process entry point: the other file exempt from ambient reads, real sockets
+/// and the wall clock. It is the operator's tool, not the library, so it is scanned for
+/// everything else.
+pub const CLIENT_FILE: &str = "client/src/main.rs";
 
 /// The binding exchange: it takes the first stream a connection carries, on the side that
 /// accepted the connection.
@@ -319,13 +318,13 @@ pub const EXEMPT: &[Exemption] = &[
         reason: "the process entry point: it binds the UDP socket, reads the listening address and the directory holding its key from the command line, owns the executor and the wall clock. Everything else is scanned here like anywhere: how the command line is read, what it means and how the server is configured are pure functions in `mahbot-beacon`, and the key file is the peer library's `identity.key`, reached only through `keyfile::load_or_create` — so it stays under `identity.key_is_never_replaced`, `identity.key_file_name_is_one_place` and `identity.key_is_minted_in_one_place`, as a machine's identity is.",
     },
     Exemption {
-        path: EXAMPLE_FILE,
+        path: CLIENT_FILE,
         exempt_from: &[
             "workspace.no_ambient_configuration",
             "workspace.no_real_sockets",
             "workspace.single_source_of_time",
         ],
-        reason: "the executable example: a host's process entry point, which binds a loopback socket, reads the storage root and an optional peer fingerprint from the command line and owns the wall clock. It is the one runnable illustration of the seam, not the library: every other invariant scans it, so it cannot keep process-global state or spawn a process, and it reaches the key only through the library's `Machine::open`, which mints `identity.key` when the root has none — so it is not a second mint site.",
+        reason: "the client's process entry point: the operator's tool, which binds the UDP socket it declares, reads the storage root, the receive and send directories and the assistant label from the command line, owns the wall clock and the display's pacing, and fetches the published document over HTTPS — the one HTTP connection the client makes, issued from this file through the HTTP client. It is not the library and not a product: every other invariant scans it, so it keeps no process-global state and spawns no process, and it reaches the key only through `Machine::open`, which mints `identity.key` when the root has none — so it is not a second mint site.",
     },
     Exemption {
         path: BINDING_FILE,
@@ -379,11 +378,11 @@ pub const IDENTITY_SCOPE: &[&str] = &["src/identity.rs", "src/identity/"];
 pub const SHIPPED_SCOPE: &[&str] = &["src/", "beacon/", "beacon-server/"];
 
 /// The scanned trees that are not shipped library code: the test rig, the Windows type-check
-/// crate, the executable example, and the root package's dev targets and build script.
+/// crate, the client, and the root package's dev targets and build script.
 pub const UNSHIPPED_SCOPE: &[&str] = &[
     "harness/",
     "windows-check/",
-    "example/",
+    "client/",
     "tests/",
     "benches/",
     "build.rs",
