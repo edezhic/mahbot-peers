@@ -1,12 +1,8 @@
 //! The seam as a product runs it: one machine runner and one runner per paired peer.
 //!
-//! Every case here builds a machine exactly as a product does and calls what the published crate
-//! exposes. The rig's fixtures it builds them with — the machine handle, the test beacon, the
-//! store — are the workspace's own, built on the one `internals` mechanism, so a case may reach a
-//! closed item through them; what this file never does is name the mechanism itself. The presence,
-//! the accept loop, a keeper, a reader, the start-up prune, the cadence, the default a finished
-//! ceremony owes a machine that has a binding, the claim a machine that has none reads and the
-//! connection a withdrawal closes are inside these two runners.
+//! This is the one product-only case file: every case builds a machine as a product does and calls
+//! only what the published crate exposes. Its text must not name `mahbot_peers::internals` as code,
+//! though the rig's fixtures are built on it.
 
 use std::sync::Arc;
 #[cfg(unix)]
@@ -39,7 +35,6 @@ use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
 use super::support::{TRANSFER_WAIT, right_standing};
 
-/// Two machines a person pairs through the seam, each with its machine runner.
 struct SeamPair {
     sim: Sim,
     _beacon: TestBeacon,
@@ -48,8 +43,6 @@ struct SeamPair {
     left_runner: Arc<Runner>,
     right_runner: Arc<Runner>,
     executions: Arc<Executions>,
-    /// The right machine's delivery sink. A case that needs a machine taking no message makes the
-    /// left one sinkless instead: its refusal is the floor's.
     right_deliveries: Arc<Collected>,
 }
 
@@ -64,12 +57,10 @@ impl SeamPair {
         .await
     }
 
-    /// The same, with the catalogues the two machines declare.
     async fn start_with_tools(left: Catalogue, right: Catalogue) -> Result<Self, String> {
         Self::start_catalogued(None, None, left, right).await
     }
 
-    /// Two machines registered, paired and running, each serving the catalogue it declares.
     async fn start_catalogued(
         source: Option<Arc<dyn mahbot_peers::peer::Source>>,
         sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
@@ -92,8 +83,6 @@ impl SeamPair {
         Ok(this)
     }
 
-    /// Two machines a person pairs, with a runner only for the left one: a case that needs the
-    /// pair's own side to stop or to be unreachable without the other side dialling it back.
     async fn start_left_only() -> Result<Self, String> {
         let this = Self::registered().await?;
         this.ceremony().await?;
@@ -101,7 +90,6 @@ impl SeamPair {
         Ok(this)
     }
 
-    /// Run the comparison on both machines and require both to accept it.
     async fn ceremony(&self) -> Result<(), String> {
         pairing::ceremony(
             &self.sim,
@@ -114,14 +102,10 @@ impl SeamPair {
         .await
     }
 
-    /// Two machines with their runners, registered with the beacon, and no ceremony run: the
-    /// state a person's comparison has not happened in yet.
     async fn registered() -> Result<Self, String> {
         Self::registered_with_tools(Supplies::default(), None, Catalogue::new(Vec::new())).await
     }
 
-    /// The same, with the left machine bound and taking no message: its own binding names the
-    /// pair, and its floor is what refuses a message.
     async fn registered_bound_sinkless() -> Result<Self, String> {
         Self::registered_with_tools(
             Supplies {
@@ -134,8 +118,6 @@ impl SeamPair {
         .await
     }
 
-    /// Two machines with their runners and no ceremony: the left one built from `left`, the right
-    /// one serving `sink` and `right_tools` and taking messages into the sink this fixture keeps.
     async fn registered_with_tools(
         left: Supplies,
         sink: Option<Arc<dyn mahbot_peers::peer::Sink>>,
@@ -151,8 +133,6 @@ impl SeamPair {
         .await
     }
 
-    /// The same, with the left machine hosting no assistant: the state a machine that hosts no
-    /// assistant pairs in.
     async fn registered_unbound(left: Supplies) -> Result<Self, String> {
         Self::assemble(
             None,
@@ -163,9 +143,6 @@ impl SeamPair {
         )
         .await
     }
-    /// Two machines registered with the beacon, the right one bound to `right_binding`, serving
-    /// `right_sink` and `right_tools` and taking messages into the sink this fixture keeps; the left
-    /// one bound to `left_binding` and built from `left`.
     async fn assemble(
         left_binding: Option<Binding>,
         left: Supplies,
@@ -196,8 +173,7 @@ impl SeamPair {
         })
     }
 
-    /// The left machine's claim about the right one, waited for: a claim arrives with the pair's
-    /// connection, and the default follows it.
+    /// A claim arrives with the pair's connection, and the default follows it.
     async fn claim(&self) -> Result<mahbot_peers::peer::Claim, String> {
         within(&self.sim, SEAM_BUDGET, async {
             loop {
@@ -215,8 +191,6 @@ impl SeamPair {
         .await?
     }
 
-    /// The same, with the default this machine's own policy issues for the pair the claim names: a
-    /// case that reads either first waits here.
     async fn claimed(&self) -> Result<mahbot_peers::peer::Claim, String> {
         let claim = self.claim().await?;
         within(&self.sim, SEAM_BUDGET, async {
@@ -239,7 +213,6 @@ impl SeamPair {
         .await?
     }
 
-    /// `sink`, once it holds the one message `sender` sent with `body`.
     async fn receives(
         &self,
         sink: &Collected,
@@ -270,7 +243,6 @@ impl SeamPair {
         .await?
     }
 
-    /// `runner`'s queue for `peer`, once it is empty: the offer loop took the message or dropped it.
     async fn drained(&self, runner: &Runner, peer: &Machine) -> Result<(), String> {
         within(&self.sim, SEAM_BUDGET, async {
             loop {
@@ -288,8 +260,6 @@ impl SeamPair {
         .await?
     }
 
-    /// Both sides' record of one refusal: the sender dropped `envelope` once, and the receiver
-    /// recorded one refusal of "write to me" that `expected` accepts.
     fn refused_once(
         &self,
         envelope: &Envelope,
@@ -345,8 +315,6 @@ impl SeamPair {
         }
     }
 
-    /// Five seconds of virtual time with both services running: an offer that was going to act on
-    /// the queue has every round it needs.
     async fn rounds(&self) {
         self.sim
             .clock()
@@ -354,10 +322,8 @@ impl SeamPair {
             .await;
     }
 
-    /// The pair the far side's claim alone names, with no default issued for it: the log is a
-    /// directory when the pair first connects, so the claim lands and the default's own entry
-    /// cannot. The log is back with the connection still up, so nothing issues the default until
-    /// the next connection, and the pair stays named and rightless while the caller drives it.
+    /// The claim lands and the default's own entry cannot while the log is a directory, so the pair
+    /// stays named and rightless until the next connection.
     async fn named_by_claim_alone(&self) -> Result<(), String> {
         let log = self.left.storage().read_audit().map_err(io_error)?;
         self.left
@@ -392,8 +358,6 @@ impl SeamPair {
         .await
     }
 
-    /// The pair the receiving machine's rights are for: the sender and the receiver's own
-    /// assistant.
     fn receiving_pair(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.left.fingerprint(),
@@ -401,7 +365,6 @@ impl SeamPair {
         ))
     }
 
-    /// The pair the sending machine's rights are for.
     fn sending_pair(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.right.fingerprint(),
@@ -414,8 +377,6 @@ pub(super) fn person_name(name: &str) -> Result<PersonName, String> {
     PersonName::new(name).map_err(|error| error.to_string())
 }
 
-/// The machine runner and the peer runner do the whole job: pair, connect, and carry a
-/// message with no keeper, reader or presence the case started.
 pub(crate) fn a_machine_runner_pairs_and_speaks() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -431,19 +392,8 @@ pub(crate) fn a_machine_runner_pairs_and_speaks() -> Result<(), String> {
     })
 }
 
-/// A finished ceremony leaves a pair that can speak, including when the records directory cannot
-/// be read at the instant the ceremony completes.
-///
-/// The first half runs the whole ceremony and then sends a message: the ceremony bound each machine
-/// to its own assistant and issued the default, so the pair speaks with no second call.
-///
-/// The second half hides the left machine's records directory after both people have answered —
-/// while the last flight is in the air and the ceremony's own record write is still ahead — and
-/// restores it while that write is still retrying: the ceremony answers `Paired` and the finished
-/// pair speaks. A record write reads the same file a record read does, so this is the earliest
-/// instant a records directory can be out of reach while a ceremony finishes; a later read cannot
-/// meet the hidden directory, because it follows a write that had to succeed first, so the case
-/// proves the property and does not claim to tell one read from another.
+/// A record write reads the same file a read does, so the earliest a records directory can be
+/// unreachable mid-ceremony is after the last flight, with its write still retrying.
 #[cfg(unix)]
 pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
     block_on(async {
@@ -486,8 +436,6 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
                         tokio::task::yield_now().await;
                     }
                     let hidden = pair.left.storage().hide_records_dir().map_err(io_error)?;
-                    // Three halves of a record-write pause, with the write tried three times: the
-                    // first try meets the hidden directory and the last lands after the restore.
                     let until = pair.sim.clock().elapsed() + PAIR_RECORD_PAUSE * 3 / 2;
                     while pair.sim.clock().elapsed() < until {
                         tokio::task::yield_now().await;
@@ -519,8 +467,6 @@ pub(crate) fn the_ceremony_leaves_a_working_pair() -> Result<(), String> {
     })
 }
 
-/// A person who answers at once and counts the answers, so a case can hide the records directory
-/// once both people have compared and the last flight is in the air.
 #[cfg(unix)]
 struct Answering(Arc<AtomicUsize>);
 
@@ -532,16 +478,8 @@ impl Person for Answering {
     }
 }
 
-/// A machine that hosts no assistant pairs without inventing one, reads the far side's claim, and
-/// speaks under the default that claim names.
-///
-/// The left machine starts with no binding and the right one is bound to its assistant. The
-/// ceremony pairs both, and on the unbound machine the pair is listed with no assistant and holds
-/// no right yet: nothing has named it. The pair's own connection then carries the right machine's
-/// fact, and the claim reads as the assistant that machine bound this one to, while the pair still
-/// reports what is bound locally — `None`. The default this machine's own policy issues for the
-/// claim's pair is the one it holds, and messages travel both ways under it: the unbound machine
-/// offers, and it takes what the bound one sends.
+/// An unbound machine lists the pair with no assistant and holds no right until the far side's fact
+/// arrives; the claim then names the assistant that machine bound this one to.
 pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<(), String> {
     block_on(async {
         let left_mail = Collected::new();
@@ -575,7 +513,6 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
         {
             return Err("the ceremony bound a machine that has no binding".to_owned());
         }
-        // No connection has carried a fact yet, so there is no claim to read.
         if pair
             .left_runner
             .machine
@@ -588,8 +525,8 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
-        // The claim is one write and the default it selects is the next, so both are waited for:
-        // a read between them would see a pair with a name and no right.
+        // The claim is one write and the default it selects the next, so a read between them sees a
+        // pair with a name and no right.
         let claim = pair.claimed().await?;
         let claimed = Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?;
         if claim.fact().assistant() != &claimed {
@@ -598,7 +535,6 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
                 claim.fact().assistant()
             ));
         }
-        // The pair still reports what is bound locally: the claim is a separate read.
         let listed = pair.left_runner.state().peers;
         if listed.len() != 1 || listed[0].assistant.is_some() {
             return Err("the claim was merged into the pair this machine reports".to_owned());
@@ -610,8 +546,6 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
-        // And the other way: the bound machine offers, and the unbound one takes it under the
-        // default its own policy issued for the claim's pair.
         let reply = b"and it takes what the bound one sends";
         pair.right_runner
             .machine
@@ -622,14 +556,7 @@ pub(crate) fn an_unbound_machine_pairs_reads_the_claim_and_speaks() -> Result<()
     })
 }
 
-/// A product that started unbound binds itself to the assistant the claim names, with no second
-/// ceremony, and holds the pair under that assistant.
-///
-/// The bind is the product's own act: the account and the instance it supplies are its own, and
-/// only the assistant comes from the claim. The pair is then bound locally, a person's grant
-/// beyond the default is held for it, and a message still reaches the far side. The claim and the
-/// binding are both durable: a store opened afresh over the same root — the crate keeps no
-/// process-global state, so that is what a restart is — reads them.
+/// The claim and the binding are durable: a store opened afresh over the same root reads them.
 pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_unbound(Supplies::default()).await?;
@@ -662,9 +589,6 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
                 bound.assistant()
             ));
         }
-        // The claim, and the binding it led to, are durable like any other record fact: a store
-        // opened afresh over the same root — what a restart is — reads both, and the binding
-        // records the account and instance this machine supplied rather than the far side's.
         let reopened = pair.left.reopen_records()?;
         let record = reopened
             .get(&peer)
@@ -727,13 +651,8 @@ pub(crate) fn a_product_binds_from_the_claim_without_a_second_ceremony() -> Resu
     })
 }
 
-/// A bound machine that takes no message refuses one once, and the far side drops it.
-///
-/// The receiving machine has a binding and no delivery sink: its own binding names the pair, and
-/// its own policy issues no default for it, because a machine with nowhere to put a message issues
-/// nothing and does not spend its one act. The refusal is the machine's own inability —
-/// [`Refusal::NotSupplied`], asked before any row's standing — which no person can mend. The sender
-/// drops its copy and records the drop, and the receiver records the refusal, once.
+/// A machine with a binding and no sink issues no default and spends no act; the refusal is
+/// [`Refusal::NotSupplied`], asked before any row's standing.
 pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_bound_sinkless().await?;
@@ -754,17 +673,7 @@ pub(crate) fn a_bound_machine_with_no_delivery_sink_refuses_a_message_once() -> 
     })
 }
 
-/// A row granted earlier on a machine that had the supply is refused at use on one that has
-/// none, recorded at the floor step and reported on file but not live — and the same machine
-/// still sends its own message, because the supply governs what it can take and never what it may
-/// send.
-///
-/// The receiving machine has a binding and no delivery sink. Its runner refuses to grant the
-/// capability, so the row is granted through a handle that still has one, over the same record:
-/// that is the row a machine that had the supply then leaves behind. At use the decision refuses
-/// it as [`Refusal::NotSupplied`], which no person can mend, and the state lists the row on file
-/// and not among the live ones; the sender's gate is its trust and its pair, so the message it
-/// composes is delivered.
+/// The supply governs what a machine can take and never what it may send.
 pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_bound_sinkless().await?;
@@ -773,8 +682,6 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
-        // A machine with no delivery sink and no row of its own still speaks: taking is what the
-        // supply governs, so its own sending asks for no right it cannot grant.
         let early = b"no row, and it still speaks";
         pair.left_runner
             .machine
@@ -783,20 +690,14 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         pair.drained(&pair.left_runner, &pair.right).await?;
         pair.receives(&pair.right_deliveries, &pair.left, early)
             .await?;
-        // The sink is emptied so the later assertion is about the message sent then; `receives`
-        // above has already checked this one.
         if pair.right_deliveries.take().len() != 1 {
             return Err("the sink did not hold the message the sinkless machine sent".to_owned());
         }
-        // The row a machine that had a delivery sink granted earlier, through a handle that has
-        // one: the runner's own handle has none, and both read the same record.
         let owner = PersonName::new("owner").map_err(|error| error.to_string())?;
         pair.left
             .rights()?
             .grant(&left_pair, Capability::WRITE, owner, None)
             .map_err(|error| error.to_string())?;
-        // A message from the pair is refused at use: the row is on file, and this machine has
-        // nowhere to put a message.
         let envelope = pair
             .right_runner
             .machine
@@ -807,7 +708,6 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
         pair.refused_once(&envelope, |refusal| {
             matches!(refusal, Refusal::NotSupplied { capability } if *capability == Capability::WRITE)
         })?;
-        // The record still carries what the person granted; the live view does not report it.
         let on_file = pair
             .left
             .rights()?
@@ -829,7 +729,6 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
                 state.live_rights.len()
             ));
         }
-        // The same machine still sends: taking is what the supply governs.
         let body = b"a machine that takes no message still speaks";
         pair.left_runner
             .machine
@@ -841,11 +740,8 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
     })
 }
 
-/// A claim read over a record this machine cannot read is that read's fault, not "no claim".
-///
-/// The record's file is replaced by a directory, which the record refuses as not a regular file: the
-/// answer is the record's own refusal in the one vocabulary, so a product never reads a fault as a
-/// pair nothing has named yet.
+/// A record this machine cannot read is that read's fault, not "no claim": the answer is the
+/// record's own refusal.
 pub(crate) fn a_claim_read_over_an_unreadable_record_is_the_reads_fault() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -871,12 +767,8 @@ pub(crate) fn a_claim_read_over_an_unreadable_record_is_the_reads_fault() -> Res
     })
 }
 
-/// A claim whose write met another writer's lock is carried again by the pair's next connection.
-///
-/// The left machine's record is held by another writer — this case, through the lock every record
-/// write takes — while the pair connects, so the claim write is refused and the read answers
-/// `None`. Once the lock is released and the pair reconnects, the far side sends its fact again and
-/// the claim names the pair.
+/// The fact is carried by a connection and not retried on a live one; the next connection carries
+/// it again.
 pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
 -> Result<(), String> {
     block_on(async {
@@ -894,9 +786,6 @@ pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
         let peer = pair.right.fingerprint();
-        // Five seconds of virtual time with both services running: the exchange has run on the
-        // live connection, so its one attempt to keep the fact has been made — and the lock this
-        // case holds is what refused it.
         pair.rounds().await;
         if pair
             .left_runner
@@ -908,9 +797,6 @@ pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
             return Err("a claim was written while another writer held the record".to_owned());
         }
         drop(lock);
-        // The fact is carried by a connection and not retried on a live one: with the lock gone the
-        // claim stays absent, which is what makes the assertion above evidence of a refused write
-        // rather than of an exchange that had not run yet.
         pair.rounds().await;
         if pair
             .left_runner
@@ -921,7 +807,6 @@ pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
         {
             return Err("a claim appeared on a connection that had already exchanged".to_owned());
         }
-        // The next connection carries the fact again, and the default follows the claim.
         pair.left_runner.cancel_peer();
         pair.left_runner.run_peer(&pair.right)?;
         let claim = pair.claimed().await?;
@@ -937,12 +822,8 @@ pub(crate) fn a_claim_a_held_record_kept_out_is_carried_by_the_next_connection()
     })
 }
 
-/// A pair the far side's claim names, before this machine issued its default, refuses a message
-/// once: the sender drops its copy and records the drop instead of the message waiting for a
-/// default that may never come.
-///
-/// [`SeamPair::named_by_claim_alone`] leaves the pair named and rightless with a working log: a
-/// message offered then is refused with no right, and both sides record it.
+/// A pair named by the far side's claim before this machine issued its default refuses a message
+/// once, rather than waiting for a default that may never come.
 pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered_unbound(Supplies::default()).await?;
@@ -961,8 +842,8 @@ pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> R
     })
 }
 
-/// A person's withdrawal stops the pair on its own: the peer runner ends naming the
-/// withdrawal, and the far side sees the connection go.
+/// A person's withdrawal ends the peer runner naming the withdrawal, and the far side sees the
+/// connection go.
 pub(crate) fn withdrawal_stops_the_peer_runner() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -997,16 +878,12 @@ pub(crate) fn withdrawal_stops_the_peer_runner() -> Result<(), String> {
     })
 }
 
-/// A peer runner asked to run after its machine has been dropped answers `None`: there is no
-/// decision to report about a machine that is gone.
 pub(crate) fn a_peer_runner_without_a_machine_answers_nothing() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered().await?;
         pair.ceremony().await?;
         let peer = pair.left_runner.peer(&pair.right)?;
         let running = tokio::spawn(Arc::clone(&peer).run());
-        // The runner is dropped before the spawned future is polled, so the machine is gone
-        // when it first looks for one.
         let SeamPair {
             sim, left_runner, ..
         } = pair;
@@ -1019,7 +896,6 @@ pub(crate) fn a_peer_runner_without_a_machine_answers_nothing() -> Result<(), St
                 "a runner without its machine answered {answer:?}, not nothing"
             ));
         }
-        // The state read says the same: there is no machine left to describe.
         if peer.state().is_some() {
             return Err("a peer whose machine is gone still answers a state".to_owned());
         }
@@ -1027,8 +903,7 @@ pub(crate) fn a_peer_runner_without_a_machine_answers_nothing() -> Result<(), St
     })
 }
 
-/// A second run for the same peer answers `None` and starts no second reader: the one runner
-/// keeps carrying messages, which is what proves there is still exactly one reader.
+/// A second run for the same peer answers `None` and starts no second reader.
 pub(crate) fn a_second_peer_runner_starts_nothing() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -1051,8 +926,7 @@ pub(crate) fn a_second_peer_runner_starts_nothing() -> Result<(), String> {
     })
 }
 
-/// A runner that ended on a decision starts again once the person has acted: the same runner
-/// answers a fresh run and the pair carries a message.
+/// A runner that ended on a decision starts again once the person has acted.
 pub(crate) fn a_runner_restarts_after_a_decision() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -1070,7 +944,6 @@ pub(crate) fn a_runner_restarts_after_a_decision() -> Result<(), String> {
                 "the peer runner ended as {reason}, not the withdrawal"
             ));
         }
-        // The person returns the peer to trust, and the product restarts the runner it holds.
         pair.left_runner
             .machine
             .rights()
@@ -1089,8 +962,7 @@ pub(crate) fn a_runner_restarts_after_a_decision() -> Result<(), String> {
     })
 }
 
-/// A runner stopped by a withdrawal reads `Idle` once the trust is restored, before any
-/// restart: the stop's cause has gone, so the state is no longer a decision that holds.
+/// A runner stopped by a withdrawal reads `Idle` once the trust is restored, before any restart.
 pub(crate) fn a_restored_pair_is_idle_before_restart() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start_left_only().await?;
@@ -1132,7 +1004,6 @@ pub(crate) fn a_restored_pair_is_idle_before_restart() -> Result<(), String> {
     })
 }
 
-/// The machine's own identity and its state are both true when read.
 pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -1153,7 +1024,6 @@ pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
         {
             return Err("the state does not name the paired peer".to_owned());
         }
-        // The assistant this machine bound the peer to: the ceremony's own act, shown per peer.
         let bound = state
             .peers
             .iter()
@@ -1168,11 +1038,8 @@ pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
     })
 }
 
-/// The one vocabulary says for each reason whether a person's act can help, answers a send
-/// through the seam with the reason the pair is not working, and one key type is the machine's
-/// one name.
+/// The one vocabulary says for each reason whether a person's act can help.
 pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
-    // What a person decides or repairs, and what the network, the beacon or a moment decides.
     let decided_by_a_person = [
         Refusal::NotPaired,
         Refusal::TrustWithdrawn,
@@ -1188,8 +1055,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         Refusal::Layer {
             detail: "a layer decision a person repairs".to_owned(),
         },
-        // A beacon with no room is a capacity fact: a person gives it a machine with more memory,
-        // and it is the same fact `Refusal::BeaconFull` names, one step later.
         Refusal::BeaconFull {
             cause: "no room".to_owned(),
         },
@@ -1217,28 +1082,21 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             address: std::net::SocketAddr::from(([127, 0, 0, 1], 9)),
             cause: "the connection ended".to_owned(),
         },
-        // Another machine answered at that address: the policy retries it, so a person is not
-        // asked to act.
         Refusal::WrongKey {
             answered: Vec::new(),
         },
         Refusal::Momentary {
             detail: "a lock".to_owned(),
         },
-        // A queue this build cannot read is no decision of a person's: it is a fault.
         Refusal::Failed {
             detail: "a queue this build cannot read".to_owned(),
         },
-        // The beacon is the network's: it may be unreachable or pair the wrong machine, and no act
-        // of a person's changes that. A beacon with no room is the exception above.
         Refusal::Tunnel {
             reason: TunnelReason::NotAsked,
         },
         Refusal::TunnelLost {
             cause: "the beacon went away".to_owned(),
         },
-        // The floor and this machine's own supplies are the host's configuration, not a person's
-        // act: the product changes them, and no person gives the machine a different one.
         Refusal::Floor {
             reason: "the host's own policy".to_owned(),
         },
@@ -1246,7 +1104,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             capability: Capability::WORK,
         },
         Refusal::FloorBroken,
-        // No beacon configured is a configuration the host passed, not a person's act.
         Refusal::Nowhere,
     ];
     for reason in &decided_by_the_world {
@@ -1258,8 +1115,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
         }
     }
     block_on(async {
-        // A send to a peer no person paired this machine with, and to a pair whose comparisons
-        // closed it, are answered in the same vocabulary the runner ends with.
         let unpaired = SeamPair::registered().await?;
         expect_refusal(
             unpaired
@@ -1269,8 +1124,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             Refusal::NotPaired,
             "a peer this machine has no record of",
         )?;
-        // Three comparisons a person said no to close the pair; the fourth send is the one
-        // vocabulary's closed reason, not a message queued for a pair nobody will speak to.
         for ceremony in 0..3 {
             let (left_outcome, right_outcome) = within(&unpaired.sim, SEAM_BUDGET, async {
                 tokio::join!(
@@ -1304,7 +1157,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
             Refusal::Closed,
             "a pair three rejected comparisons closed",
         )?;
-        // A withdrawal is the same answer on a pair that had been working.
         let paired = SeamPair::start().await?;
         paired
             .left_runner
@@ -1340,10 +1192,6 @@ pub(crate) fn one_vocabulary_one_key() -> Result<(), String> {
     Ok(())
 }
 
-/// Assert that a send through the seam answered one exact refusal, and name what was attempted.
-///
-/// The reason is printed with the sentence a person reads, so a wrong one is reported in the
-/// vocabulary's own words rather than as a debug dump.
 fn expect_refusal<T>(
     answer: Result<T, MessageError>,
     expected: Refusal,
@@ -1442,8 +1290,6 @@ pub(crate) fn paths_name_a_backup() -> Result<(), String> {
         "action lock",
         ".lock",
     )?;
-    // A root that cannot be opened is still nameable: the calls open nothing and create
-    // nothing, which is what lets a backup name a file on a root it cannot read.
     let absent = root.join("absent-root");
     let _ = mahbot_peers::peer::paths::records(&absent);
     let _ = mahbot_peers::peer::paths::audit(&absent);
@@ -1483,8 +1329,6 @@ async fn reject_every_comparison(pair: &SeamPair) -> Result<(), String> {
     Ok(())
 }
 
-/// A person's grant, withdrawal, return and clear work through the seam, and the audit
-/// records them.
 pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -1528,7 +1372,6 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         {
             return Err("the withdrawal is not in the state".to_owned());
         }
-        // Choose another assistant: a new pair, and the default for it.
         pair.right_runner
             .machine
             .rights()
@@ -1562,9 +1405,7 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         if entries.is_empty() {
             return Err("the audit holds nothing after the acts".to_owned());
         }
-        // A pair three rejected comparisons closed is a locked attempt a person can clear. A send
-        // answers the lock before the clear and the unpaired fact after it, so the act is visible
-        // in the seam's next answer rather than being a call that changed nothing.
+        // A send answers the lock before the clear and the unpaired fact after it.
         let locked = SeamPair::registered().await?;
         reject_every_comparison(&locked).await?;
         expect_refusal(
@@ -1593,7 +1434,6 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
     })
 }
 
-/// An action runs through the seam.
 pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -1628,9 +1468,8 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
     })
 }
 
-/// A machine with no action executor serves no "work on me": a person's grant is refused as
-/// [`RightsError::NotSupplied`], and a peer's listing or tool call is refused at use at the floor
-/// step.
+/// A machine with no executor serves no "work on me": the grant is refused as
+/// [`RightsError::NotSupplied`], a listing or tool call at use at the floor step.
 pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -> Result<(), String>
 {
     block_on(async {
@@ -1700,8 +1539,6 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
                 .list_tools(&scaffold.right.fingerprint()),
         )
         .await?;
-        // The listing answers the failure question too, and with the answer the refusal it came
-        // from gives: an absent executor is not a person's to give the machine.
         match &listing {
             Ok(Listing::Refused { step: Step::Floor }) => {
                 let refusal = Refusal::NotSupplied {
@@ -1757,8 +1594,6 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
     })
 }
 
-/// A product invokes a declared tool through the seam, and a repeat of the identifier is
-/// answered already executed.
 pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() -> Result<(), String>
 {
     block_on(async {
@@ -1824,7 +1659,6 @@ pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() 
     })
 }
 
-/// A whole file moves through the seam.
 pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
     block_on(async {
         let source = Generated::new("seam-file", 4096);
@@ -1878,21 +1712,11 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
     })
 }
 
-/// A transfer whose pair never comes back is ended by the machine's own cadence: no product call.
-///
-/// Nothing here asks the receiving machine for its view and nothing stops the transfer, so the only
-/// thing that can end it is the expiry the machine runner runs every cadence round. The sending
-/// side moves a byte, then the receiving machine's connection goes away and neither address
-/// answers, so the transfer is one waiting for a pair — which no stall bound touches, because its
-/// connection is gone rather than stuck — and its sink is told `unfinished` and its name released
-/// with nobody looking. This is the slow run's: ten minutes of virtual time is a walk the standard
-/// run does not pay for.
+/// A transfer whose pair never comes back is ended by the machine's own cadence: no stall bound
+/// touches a connection gone rather than stuck.
 pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<(), String> {
     block_on_slow(async {
         let source = Generated::new("cadence-file", 4 * 64 * 1024);
-        // One chunk a second, so the transfer is still crossing — and the receiving machine's
-        // task is waiting on the next one — when the pair goes away, rather than racing the case
-        // to the file's end.
         source.stall_every(1);
         let sink = Store::hashing();
         let pair = SeamPair::start_catalogued(
@@ -1942,10 +1766,6 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
         })
         .await??;
         let quiet = pair.sim.clock().elapsed();
-        // The receiving machine's own connection goes away — the product's news that its network
-        // changed closes what is live — and both addresses stop answering, so no keeper can bring
-        // the pair back: the transfer is left waiting for a pair, which no stall bound touches,
-        // because its connection is gone rather than stuck.
         pair.right_runner.machine.network_changed();
         pair.sim.link().silence(pair.right.addr());
         pair.sim.link().silence(pair.left.addr());
@@ -1971,8 +1791,6 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
                  `unfinished`"
             ));
         }
-        // A transfer the stall bound ended would have been told inside a minute; the wait bound is
-        // the only thing that takes this long.
         let took = pair.sim.clock().elapsed() - quiet;
         if took < TRANSFER_WAIT {
             return Err(format!(
@@ -1990,7 +1808,6 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
     })
 }
 
-/// A right lapses on time with the machine's own cadence: no product call.
 pub(crate) fn a_right_lapses_on_time() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -2025,10 +1842,6 @@ pub(crate) fn a_right_lapses_on_time() -> Result<(), String> {
 }
 
 /// A pair that lost its connection comes back by itself through the peer runner's keeper.
-///
-/// The link drops every datagram until the connection is declared dead, and the case requires a
-/// side to read `Down` before it lets anything through again — so the `Up` that follows is a
-/// reconnection and not a link that never moved.
 pub(crate) fn a_pair_comes_back_by_itself() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -2040,7 +1853,6 @@ pub(crate) fn a_pair_comes_back_by_itself() -> Result<(), String> {
                 ..Rates::default()
             },
         });
-        // Past the transport's idle timeout, so both sides declare the connection dead.
         pair.sim.clock().advance(Duration::from_secs(31)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -2073,7 +1885,6 @@ pub(crate) fn a_pair_comes_back_by_itself() -> Result<(), String> {
     })
 }
 
-/// A momentary fault — the records directory gone — does not end the peer runner.
 #[cfg(unix)]
 pub(crate) fn a_momentary_fault_does_not_end_the_runner() -> Result<(), String> {
     block_on(async {
@@ -2104,7 +1915,6 @@ pub(crate) fn a_momentary_fault_does_not_end_the_runner() -> Result<(), String> 
     })
 }
 
-/// A record that went away ends the runner, naming what it found.
 pub(crate) fn a_record_that_went_away_ends_the_runner() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
@@ -2123,7 +1933,6 @@ pub(crate) fn a_record_that_went_away_ends_the_runner() -> Result<(), String> {
     })
 }
 
-/// Dropping the machine runner stops its registration.
 pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2158,8 +1967,8 @@ pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
     })
 }
 
-/// Stopping the machine runner's future, with the handle still held, stops the registration too:
-/// a machine nothing is accepting for is not left findable, and a later run registers again.
+/// Stopping the runner's future with the handle held stops the registration too: a machine nothing
+/// accepts for is not findable.
 pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2175,8 +1984,6 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
         )?;
         runner.run();
         wait_registered(&sim, &runner).await?;
-        // The product stops the runner but keeps the handle: nothing accepts any more, so the
-        // machine must not stay findable at the beacon.
         runner.abort_machine();
         for _ in 0..20 {
             sim.clock().advance(Duration::from_millis(500)).await;
@@ -2192,14 +1999,12 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
         if held {
             return Err("the beacon still holds a stopped machine's registration".to_owned());
         }
-        // A later run is a runner again: it registers on a fresh session.
         runner.run();
         wait_registered(&sim, &runner).await
     })
 }
 
-/// A stop that lands while the beacon is being dialled still wins: the task that outlived its
-/// presence does not go on to report an outage for a machine whose runner has ended.
+/// A stop that lands while the beacon is being dialled still wins.
 pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2213,7 +2018,6 @@ pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
             Executions::new(sim.clock().runtime()),
             Some(binding(LEFT_ASSISTANT)?),
         )?;
-        // A beacon that answers nothing keeps the first dial out for its whole bound.
         sim.link().silence(beacon.address());
         runner.run();
         for _ in 0..4 {
@@ -2223,13 +2027,10 @@ pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
         if runner.state().registration != Some(Registration::Idle) {
             return Err("the dial did not stay in flight".to_owned());
         }
-        // The product stops the runner while that dial is still out.
         runner.abort_machine();
         for _ in 0..8 {
             tokio::task::yield_now().await;
         }
-        // The dial times out after the stop. A task that outlived its presence must not report
-        // that outage for it: the machine is not registered, and nothing is trying.
         sim.clock().advance(Duration::from_secs(60)).await;
         match runner.state().registration {
             Some(Registration::Idle) => {}
@@ -2237,8 +2038,6 @@ pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
                 return Err(format!("a stopped machine reports {other:?}, not idle"));
             }
         }
-        // The control: the same silenced beacon does make a running machine report that outage, so
-        // the idle above is the stop's doing and not a presence that never started.
         runner.run();
         for _ in 0..4 {
             tokio::task::yield_now().await;
@@ -2253,7 +2052,6 @@ pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
     })
 }
 
-/// Wait until the machine's registration is held by the beacon.
 async fn wait_registered(sim: &Sim, runner: &Runner) -> Result<(), String> {
     within(sim, SEAM_BUDGET, async {
         loop {
@@ -2266,9 +2064,7 @@ async fn wait_registered(sim: &Sim, runner: &Runner) -> Result<(), String> {
     .await?
 }
 
-/// A deferrable record fault reads as `Momentary`, not `RecordUnusable`, from the machine's state
-/// and its peer lookup: a product that retries outlasts it. A records directory that cannot be
-/// listed is that read's own answer, so the peer list is empty and says why.
+/// A deferrable record fault reads as `Momentary`, not `RecordUnusable`: a retry outlasts it.
 pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::registered().await?;
@@ -2328,8 +2124,6 @@ pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String
 pub(crate) fn a_machine_runner_starts_once() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
-        // The pair's own runner is already running; a second one must not start a second accept
-        // loop, which would keep this future pending for ever.
         within(
             &pair.sim,
             Duration::from_secs(5),
@@ -2358,7 +2152,6 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
                 Some(Duration::from_secs(1)),
             )
             .map_err(|error| error.to_string())?;
-        // The machine stops before its cadence can run, and the term passes while it is off.
         let SeamPair {
             sim,
             _beacon: beacon,
@@ -2372,7 +2165,6 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
         drop(left_runner);
         drop(right_runner);
         sim.clock().advance(Duration::from_secs(60)).await;
-        // The machine starts again over its own root: the lapsed term is ended at start-up.
         let restarted = Runner::start_with(
             &sim,
             Some(&beacon),

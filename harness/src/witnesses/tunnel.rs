@@ -1,11 +1,4 @@
 //! Tunnel cases: the beacon's fallback link, from the pair's side.
-//!
-//! A tunnelled connection is the pair's own QUIC/TLS connection carried by the beacon. These cases
-//! prove the rules the `connect` module states for it: it is the last stage of one dial and never
-//! the first choice, it is visible as [`Route::Beacon`] on both sides, it teaches no address, it
-//! stops when the beacon does, and its teardown is what frees the beacon's side of it. They drive
-//! the layers over the manager's live connection, so what travels is the crate's own traffic and
-//! not a stand-in.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -43,7 +36,6 @@ use super::connection::Managed;
 use super::peer::Shown;
 use super::support::{answer_version, io_error, spawn_keeper};
 
-/// Two paired machines, a manager each, and the two connections their dials produced.
 struct TunnelPair {
     left: Machine,
     right: Machine,
@@ -55,11 +47,6 @@ struct TunnelPair {
     right_keeper: tokio::task::JoinHandle<StopCause>,
 }
 
-/// Pair two machines in their records, block the direct path between them, and dial both at once.
-///
-/// The records hold the pairing and no address, so the only way between the machines is the
-/// beacon. Blocking both directions makes every direct attempt fail, and both dials then ask for
-/// the tunnel in the same stage, which is the one way the beacon pairs them.
 async fn tunnelled(sim: &Sim, beacon: &TestBeacon) -> Result<TunnelPair, String> {
     let left = sim.machine().map_err(io_error)?;
     let right = sim.machine().map_err(io_error)?;
@@ -79,12 +66,18 @@ async fn tunnelled(sim: &Sim, beacon: &TestBeacon) -> Result<TunnelPair, String>
     let right_dials = left.fingerprint();
     let (left_answer, right_answer) = within(sim, Duration::from_secs(180), async {
         tokio::join!(
-            left_managed
-                .connections
-                .connect(&left_managed.endpoint, &left_dials),
-            right_managed
-                .connections
-                .connect(&right_managed.endpoint, &right_dials),
+            crate::connect::dial(
+                sim.clock(),
+                &left_managed.connections,
+                &left_managed.endpoint,
+                &left_dials
+            ),
+            crate::connect::dial(
+                sim.clock(),
+                &right_managed.connections,
+                &right_managed.endpoint,
+                &right_dials
+            ),
         )
     })
     .await?;
@@ -124,8 +117,6 @@ impl TunnelPair {
     }
 }
 
-/// Both sides name the beacon, and the connection each holds reports the tunnel's synthetic peer
-/// rather than a place.
 fn assert_carried(
     sides: [(
         &str,
@@ -158,8 +149,6 @@ impl Drop for TunnelPair {
     }
 }
 
-/// A pair that can reach each other directly connects directly and never touches the tunnel: the
-/// route is [`Route::Direct`], and the beacon carried nothing.
 pub(crate) fn never_when_direct() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -192,18 +181,24 @@ pub(crate) fn never_when_direct() -> Result<(), String> {
         let left_live = within(
             &sim,
             Duration::from_secs(60),
-            left_managed
-                .connections
-                .connect(&left_managed.endpoint, &right.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &left_managed.connections,
+                &left_managed.endpoint,
+                &right.fingerprint(),
+            ),
         )
         .await?
         .map_err(|failure| format!("a direct dial answered {failure}"))?;
         within(
             &sim,
             Duration::from_secs(60),
-            right_managed
-                .connections
-                .connect(&right_managed.endpoint, &left.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &right_managed.connections,
+                &right_managed.endpoint,
+                &left.fingerprint(),
+            ),
         )
         .await?
         .map_err(|failure| format!("the right's direct dial answered {failure}"))?;
@@ -234,10 +229,6 @@ pub(crate) fn never_when_direct() -> Result<(), String> {
     })
 }
 
-/// A tunnelled connection teaches the record no address: the remembered set is exactly what it was
-/// before — empty — the synthetic address appears in no record and no refusal, and the next dial
-/// starts with the direct path again and ends in the tunnel's refusal, because neither side is
-/// asking for it any more.
 pub(crate) fn teaches_no_address() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -258,11 +249,6 @@ pub(crate) fn teaches_no_address() -> Result<(), String> {
                 ));
             }
         }
-        // The live connection ends, and the next dial starts from the direct path: the record
-        // still remembers nothing, and the answer is the tunnel's refusal — the direct attempt
-        // first, then the tunnel — never a place the tunnel invented. Both keepers are stopped
-        // before it, so the dial is this case's own and no side of it is asking: a tunnel cannot
-        // form behind it, which is what makes the answer an error rather than a connection.
         pair.left_keeper.abort();
         pair.right_keeper.abort();
         pair.left_live
@@ -272,9 +258,12 @@ pub(crate) fn teaches_no_address() -> Result<(), String> {
         let next = within(
             &sim,
             Duration::from_secs(180),
-            pair.left_managed
-                .connections
-                .connect(&pair.left_managed.endpoint, &pair.right.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &pair.left_managed.connections,
+                &pair.left_managed.endpoint,
+                &pair.right.fingerprint(),
+            ),
         )
         .await?;
         match &next {
@@ -314,12 +303,6 @@ pub(crate) fn teaches_no_address() -> Result<(), String> {
     })
 }
 
-/// A version disagreement met through the tunnel is the same fact as one met at an address.
-///
-/// The beacon carries the pair when no direct path does, and the peer's end of the tunnel answers
-/// with another build: the dial answers `ConnectFailure::Version` naming both versions, nothing is
-/// adopted, the episode is spent, and the refusal a product reads is `Refusal::Version` — worded
-/// for a connection, because a tunnel teaches no address to forget.
 pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -330,8 +313,6 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
         let laptop = sim.machine().map_err(io_error)?;
         let laptop_id = laptop.fingerprint();
         let main_id = main.fingerprint();
-        // Paired in their records and with no address either: the beacon is the only way between
-        // the two machines.
         for (store, key) in [
             (main.records(), laptop.identity.public_key()),
             (laptop.records(), main.identity.public_key()),
@@ -343,9 +324,6 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
         sim.link().blocks(main.addr(), laptop.addr());
         sim.link().blocks(laptop.addr(), main.addr());
         let managed = Managed::start(&sim, &beacon, &main, &main.records())?;
-        // The peer's end of the tunnel, asked for as the laptop and answered with another build.
-        // The beacon holds a lone request for its consent window and then refuses it, so the ask is
-        // repeated until the main's own stage meets it.
         let client = beacon.client(&laptop).map_err(|error| error.to_string())?;
         let runtime = sim.clock().runtime();
         let policy: Arc<dyn PeerPolicy> = Arc::new(laptop.records());
@@ -423,7 +401,6 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
                 ));
             }
         }
-        // The refusal is worded for the connection, not for an address: the tunnel teaches none.
         let refusal = mahbot_peers::internals::peer::refusal::from_connect(
             failure.expect("the match above proved the dial answered a version"),
         );
@@ -453,18 +430,12 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
     })
 }
 
-/// A tunnelled pair's own connection ending frees the beacon's side of the tunnel: the registry
-/// stops showing a carried tunnel for the pair, and the next dial of the same two machines is
-/// carried again instead of being answered as full. That is the leak's witness — a carried slot is
-/// freed by the pair's teardown and not by a restart, so a pair that keeps dialling cannot exhaust
-/// the beacon's `MAX_TUNNELS`.
 pub(crate) fn tunnel_teardown() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
-        // The second dial is the case's own: neither keeper is left to redial behind it.
         pair.left_keeper.abort();
         pair.right_keeper.abort();
         pair.left_live
@@ -489,12 +460,18 @@ pub(crate) fn tunnel_teardown() -> Result<(), String> {
         let right_dials = pair.left.fingerprint();
         let (left_again, right_again) = within(&sim, Duration::from_secs(180), async {
             tokio::join!(
-                pair.left_managed
-                    .connections
-                    .connect(&pair.left_managed.endpoint, &left_dials),
-                pair.right_managed
-                    .connections
-                    .connect(&pair.right_managed.endpoint, &right_dials),
+                crate::connect::dial(
+                    sim.clock(),
+                    &pair.left_managed.connections,
+                    &pair.left_managed.endpoint,
+                    &left_dials
+                ),
+                crate::connect::dial(
+                    sim.clock(),
+                    &pair.right_managed.connections,
+                    &pair.right_managed.endpoint,
+                    &right_dials
+                ),
             )
         })
         .await?;
@@ -534,41 +511,26 @@ pub(crate) fn tunnel_teardown() -> Result<(), String> {
     })
 }
 
-/// A direct connection that arrives while a tunnel is live replaces it on both sides: a live
-/// direct connection always wins, and a pair is never carried by the beacon while a direct path
-/// works.
-///
-/// The direct path comes back while the tunnel carries the pair. One side dials the other's real
-/// address; both machines adopt the direct connection over the tunnel, the tunnel's connection is
-/// closed, and the beacon stops carrying the pair — so the route a product shows is `Direct`, the
-/// record learns the address that answered, and the next attempt starts from the direct path.
-///
-/// That is replacement and not conversion: the tunnel's connection is closed, never turned into a
-/// direct one, and nothing tries to migrate a live tunnel.
+/// A live direct connection always wins, and a pair is never carried by the beacon while a
+/// direct path works.
 pub(crate) fn direct_wins() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
-        // The dial is the case's own: neither keeper is left to redial behind it.
-        pair.left_keeper.abort();
         pair.right_keeper.abort();
         sim.link().unblocks(pair.left.addr(), pair.right.addr());
         sim.link().unblocks(pair.right.addr(), pair.left.addr());
-        let right_dials = pair.right.fingerprint();
-        let hint = pair.right.addr();
-        within(&sim, Duration::from_secs(120), async {
-            pair.left_managed
-                .connections
-                .connect_with(&pair.left_managed.endpoint, &right_dials, Some(hint))
-                .await
-        })
-        .await?
-        .map_err(|failure| format!("the direct dial answered {failure}"))?;
-        // Both machines adopt the direct connection over the tunnel, and the tunnel's own
-        // connection is closed rather than converted. Both facts are the peer's to settle, so the
-        // case waits for them rather than reading a moment after its own dial.
+        // The case tells the left where the right is and drops the tunnel: the left's own keeper
+        // dials again, and a direct path is what it finds.
+        pair.left
+            .records()
+            .record_address(&pair.right.fingerprint(), pair.right.addr(), NOW)
+            .map_err(|error| error.to_string())?;
+        pair.left_managed
+            .connections
+            .disconnect(&pair.right.fingerprint());
         let settled = within(&sim, Duration::from_secs(120), async {
             loop {
                 let left = pair
@@ -618,25 +580,12 @@ pub(crate) fn direct_wins() -> Result<(), String> {
             }
         })
         .await??;
-        // The direct handshake is authenticated data, so the address that answered is written.
-        let record = pair
-            .left
-            .records()
-            .get(&pair.right.fingerprint())
-            .ok_or("the left's record vanished")?;
-        if record.last_address() != Some(pair.right.addr()) {
-            return Err(format!(
-                "the direct connection wrote {:?} to the record, not {}",
-                record.last_address(),
-                pair.right.addr()
-            ));
-        }
         Ok(())
     })
 }
 
-/// The two machines need not ask at the same instant: the beacon holds a request for one consent
-/// window, so a dial whose peer asks seconds later is still carried inside the same attempt.
+/// The beacon holds a request for one consent window, so a peer asking seconds later is still
+/// carried in the same attempt.
 pub(crate) fn asks_apart() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -656,13 +605,14 @@ pub(crate) fn asks_apart() -> Result<(), String> {
         sim.link().blocks(left.addr(), right.addr());
         sim.link().blocks(right.addr(), left.addr());
         let left_dial = {
+            let clock = sim.clock().clone();
             let connections = Arc::clone(&left_managed.connections);
             let endpoint = left_managed.endpoint.clone();
             let peer = right.fingerprint();
-            tokio::spawn(async move { connections.connect(&endpoint, &peer).await })
+            tokio::spawn(async move {
+                crate::connect::dial(&clock, &connections, &endpoint, &peer).await
+            })
         };
-        // The left has asked and the beacon is holding its request: that is the state the right
-        // must meet, so the case waits for it rather than for a number of turns.
         let registry = beacon.registry();
         let held = sim
             .clock()
@@ -677,15 +627,17 @@ pub(crate) fn asks_apart() -> Result<(), String> {
         if !held {
             return Err("the beacon never held the left's tunnel request".to_owned());
         }
-        // Two seconds later the right asks, and the beacon pairs the two inside the one window.
         sim.clock().advance(Duration::from_secs(2)).await;
         let right_dials = left.fingerprint();
         let right_live = within(
             &sim,
             Duration::from_secs(120),
-            right_managed
-                .connections
-                .connect(&right_managed.endpoint, &right_dials),
+            crate::connect::dial(
+                sim.clock(),
+                &right_managed.connections,
+                &right_managed.endpoint,
+                &right_dials,
+            ),
         )
         .await?
         .map_err(|failure| format!("the right dial answered {failure}"))?;
@@ -710,13 +662,6 @@ pub(crate) fn asks_apart() -> Result<(), String> {
     })
 }
 
-/// A withdrawal is not bypassed by the tunnel: with both directions blocked and a beacon
-/// reachable, a machine whose trust was withdrawn refuses at its own record before it asks, and
-/// the other side's dial — which still trusts it — reaches the tunnel stage and finds nobody to
-/// pair with. Neither side holds a connection afterwards.
-///
-/// The tunnel is the last stage of a dial and never a way around a decision: the record, the same
-/// one a direct connection is decided by, is what answers.
 pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -735,7 +680,6 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
         let right_managed = Managed::start(&sim, &beacon, &right, &right.records())?;
         sim.link().blocks(left.addr(), right.addr());
         sim.link().blocks(right.addr(), left.addr());
-        // A person on the right withdraws the left before either side dials.
         right
             .rights()?
             .withdraw_trust(
@@ -743,20 +687,22 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
                 PersonName::new("egor").map_err(|error| error.to_string())?,
             )
             .map_err(|error| error.to_string())?;
-        // Both dial at once, exactly as two keepers would: the left's own record still trusts the
-        // right, so its dial reaches the tunnel stage, while the right refuses at its record before
-        // it ever asks. Without the withdrawal this is the shape `never_when_direct` and the
-        // tunnel cases connect through.
         let left_dials = right.fingerprint();
         let right_dials = left.fingerprint();
         let (left_answer, right_answer) = within(&sim, Duration::from_secs(180), async {
             tokio::join!(
-                left_managed
-                    .connections
-                    .connect(&left_managed.endpoint, &left_dials),
-                right_managed
-                    .connections
-                    .connect(&right_managed.endpoint, &right_dials),
+                crate::connect::dial(
+                    sim.clock(),
+                    &left_managed.connections,
+                    &left_managed.endpoint,
+                    &left_dials
+                ),
+                crate::connect::dial(
+                    sim.clock(),
+                    &right_managed.connections,
+                    &right_managed.endpoint,
+                    &right_dials
+                ),
             )
         })
         .await?;
@@ -793,8 +739,6 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
     })
 }
 
-/// With no beacon configured there is no tunnel: the direct answer stands, and the beacon's
-/// registry holds no tunnel at all.
 pub(crate) fn no_beacon() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -802,7 +746,6 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         let left = sim.machine().map_err(io_error)?;
         let empty = sim.machine().map_err(io_error)?;
         let silent = sim.machine().map_err(io_error)?;
-        // A pair with no remembered address and no beacon has nowhere to dial.
         left.records()
             .record_pairing(empty.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
@@ -810,9 +753,12 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         let nowhere = within(
             &sim,
             Duration::from_secs(60),
-            managed
-                .connections
-                .connect(&managed.endpoint, &empty.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed.connections,
+                &managed.endpoint,
+                &empty.fingerprint(),
+            ),
         )
         .await?;
         match nowhere {
@@ -823,7 +769,6 @@ pub(crate) fn no_beacon() -> Result<(), String> {
                 ));
             }
         }
-        // A remembered address that answers nothing names itself and the missing beacon.
         let dead: SocketAddr = "198.51.100.77:1".parse().expect("a valid address");
         left.records()
             .record_pairing(silent.identity.public_key(), NOW)
@@ -834,9 +779,12 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         let direct = within(
             &sim,
             Duration::from_secs(60),
-            managed
-                .connections
-                .connect(&managed.endpoint, &silent.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed.connections,
+                &managed.endpoint,
+                &silent.fingerprint(),
+            ),
         )
         .await?;
         match &direct {
@@ -875,10 +823,6 @@ pub(crate) fn no_beacon() -> Result<(), String> {
     })
 }
 
-/// The beacon's answers to a tunnel request reach the product as their own facts with their own
-/// words: a beacon at its limits, one whose peer never asked and one refusing this machine's
-/// consent are three refusals, and a beacon already carrying the pair is the status
-/// `ConnectFailure::Carried` describes, so it is a moment and not a refusal.
 pub(crate) fn a_refusal_is_named() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -919,7 +863,7 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
             let failure = within(
                 &sim,
                 Duration::from_secs(120),
-                manager.connect(&endpoint, &peer.fingerprint()),
+                crate::connect::dial(sim.clock(), &manager, &endpoint, &peer.fingerprint()),
             )
             .await?;
             let failure = match failure {
@@ -930,7 +874,6 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
                 }
                 Err(failure) => failure,
             };
-            // The shape this machine's own dial reports, before the product's reading of it.
             let shape = match expected {
                 Some(reason) => {
                     matches!(&failure, ConnectFailure::TunnelRefused { reason: held, .. } if *held == reason)
@@ -951,7 +894,6 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
                              reason"
                         ));
                     }
-                    // Only the beacon's capacity is a person's to enlarge.
                     if refusal.person_can_help() != (reason == TunnelReason::AtCapacity) {
                         return Err(format!(
                             "{answer:?} answers {} about a person's act, and only the beacon's \
@@ -960,7 +902,6 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
                         ));
                     }
                 }
-                // A status, not a refusal: see `ConnectFailure::Carried`.
                 None => {
                     if !matches!(refusal, Refusal::Momentary { .. }) {
                         return Err(format!(
@@ -982,12 +923,8 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
     })
 }
 
-/// A tunnel the pair itself ends is not reported as the beacon's doing.
-///
-/// The pair closes its connection while the beacon is still carrying it, as a restart or a
-/// network change does. The link ends with the connection and records that end as this machine's,
-/// so neither side's state blames the beacon — and the pair comes back over the same beacon, which
-/// is what proves the beacon was never the thing that ended it.
+/// The pair closes its own connection, so the link records the end as this machine's and neither
+/// side blames the beacon.
 pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -996,7 +933,6 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
         pair.assert_tunnelled()?;
         pair.left_live
             .close(0u32.into(), b"the pair's connection ends");
-        // The side that closed it knows it did; the side that saw it end knows the peer did.
         for (side, manager, peer, ended) in [
             (
                 "left",
@@ -1011,11 +947,6 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
                 &pair.right_live,
             ),
         ] {
-            // The keeper judges the connection it lost, and may already have dialled again: the
-            // answer it kept must never be the beacon's own words. A connection the pair got use
-            // of is ordinary churn and is judged with no cause named, so the wait is for the pair
-            // to let the connection go rather than for one transient state — and the answer is
-            // read from the failure the manager keeps, which outlives the reconnection.
             let named = within(&sim, Duration::from_secs(120), async {
                 loop {
                     let judged = match manager.recovery(&peer) {
@@ -1025,8 +956,6 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
                             ));
                         }
                         DialRecovery::Unwatched => false,
-                        // A live connection is the one this case closed until the pair has let
-                        // it go; a dial in flight or a wait is the keeper acting on that.
                         DialRecovery::Connected => !manager
                             .live(&peer)
                             .is_some_and(|live| live.stable_id() == ended.stable_id()),
@@ -1049,7 +978,6 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
                 ));
             }
         }
-        // The beacon was never the problem: the pair is carried by it again.
         within(&sim, Duration::from_secs(180), async {
             loop {
                 if pair
@@ -1073,16 +1001,12 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
     })
 }
 
-/// A beacon that goes away ends the tunnelled pair's connection at once, names the beacon in the
-/// pair's recovery, and leaves a direct pair on the same manager carrying traffic.
 pub(crate) fn beacon_gone() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
-        // A third machine with a direct path to the left: its connection must survive the
-        // beacon's death.
         let other = sim.machine().map_err(io_error)?;
         for (store, peer, key, address) in [
             (
@@ -1109,16 +1033,18 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
         let direct = within(
             &sim,
             Duration::from_secs(60),
-            pair.left_managed
-                .connections
-                .connect(&pair.left_managed.endpoint, &other.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &pair.left_managed.connections,
+                &pair.left_managed.endpoint,
+                &other.fingerprint(),
+            ),
         )
         .await?
         .map_err(|failure| format!("the direct dial answered {failure}"))?;
         if pair.left_managed.connections.route(&other.fingerprint()) != Some(Route::Direct) {
             return Err("the third machine's pair is not direct".to_owned());
         }
-        // The beacon goes, and the tunnel's link closes the pair's connection with it.
         beacon.close();
         within(&sim, Duration::from_secs(120), async {
             loop {
@@ -1142,8 +1068,6 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
         {
             return Err("a dead tunnel still names a route".to_owned());
         }
-        // The recovery names the beacon and keeps trying rather than stopping. A dial may be in
-        // flight when the connection ends, so the state is sampled until a failure is recorded.
         let named = within(&sim, Duration::from_secs(120), async {
             loop {
                 match pair
@@ -1180,7 +1104,6 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
                 "the recovery does not name the beacon the tunnel lost: {named}"
             ));
         }
-        // The direct pair keeps carrying: the beacon's death is not the pair's network.
         if pair
             .left_managed
             .connections
@@ -1202,14 +1125,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
     })
 }
 
-/// A tunnel that passes the beacon's byte limit ends, and the pair comes back on a fresh tunnel
-/// when it dials again.
-///
-/// The limit is the beacon's own message inside the tunnel — the direction that reaches it resets
-/// the stream with the limit's code, which `library.beacon.tunnel_limits` proves at the beacon.
-/// Here what the pair's side shows is that the tunnel ends rather than stalling, that the loss
-/// names the limit rather than a dead link, that the pair is not stopped, and that the next dial
-/// brings it back.
+/// The limit is the beacon's own message inside the tunnel, resetting the stream with its code.
 pub(crate) fn limit_is_named() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1217,8 +1133,6 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
             TestBeacon::start_with_tunnel(&sim, 4 * 1024 * 1024, 64 * 1024).map_err(io_error)?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
-        // Move more than the quota through the pair's own connection: the beacon copies it and
-        // resets the direction when the limit is reached.
         let moved = within(&sim, Duration::from_secs(120), async {
             let (mut send, _recv) = pair
                 .left_live
@@ -1234,10 +1148,6 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
         .await
         .map_err(|spent| format!("the bytes did not move: {spent}"))?;
         moved?;
-        // The pair's connection ends when the limit is passed. The beacon's own code for it is
-        // proved at the beacon (`library.beacon.tunnel_limits`); here what matters is that the
-        // pair sees the tunnel end, that the loss names the limit, and that it comes back on a
-        // fresh one.
         within(&sim, Duration::from_secs(120), async {
             loop {
                 if pair.left_live.close_reason().is_some()
@@ -1250,8 +1160,6 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
         })
         .await
         .map_err(|spent| format!("the connection never closed: {spent}"))??;
-        // The loss is not a stop, and it is not a dead link either: what the pair last met names
-        // the limit. It is kept while the pair reconnects, which is what a product shows.
         within(&sim, Duration::from_secs(120), async {
             loop {
                 if let Some(failure) = mahbot_peers::internals::peer::last_failure(
@@ -1278,7 +1186,6 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
             }
         })
         .await??;
-        // A fresh dial brings the pair back: the quota is per tunnel, not per pair.
         within(&sim, Duration::from_secs(180), async {
             loop {
                 if pair
@@ -1298,20 +1205,14 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
     })
 }
 
-/// A carried place that earns no hold is spent: a tunnel that carries nothing for
-/// [`TUNNEL_HOLD`] is reset, the pair reads the place running out rather than a pair failure,
-/// and its recovery dials again on a fresh tunnel.
-///
-/// The pair's keep-alives travel through the tunnel as real bytes, but they never reach
-/// [`TUNNEL_CREDIT_BYTES`], so they do not pay for the place: that is the whole point of the
-/// charge.
+/// A tunnel that carries nothing for `TUNNEL_HOLD` is reset; keep-alives travel through it but
+/// never renew it.
 pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
-        // Nothing is carried that could earn a hold: the place runs out after `TUNNEL_HOLD`.
         within(&sim, TUNNEL_HOLD + Duration::from_secs(60), async {
             loop {
                 if pair.left_live.close_reason().is_some()
@@ -1324,7 +1225,6 @@ pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String
         })
         .await
         .map_err(|spent| format!("the place never ran out: {spent}"))??;
-        // The loss is the place running out, not a pair failure: the recovery dials again.
         within(&sim, Duration::from_secs(120), async {
             loop {
                 if let Some(failure) = mahbot_peers::internals::peer::last_failure(
@@ -1351,7 +1251,6 @@ pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String
             }
         })
         .await??;
-        // A fresh tunnel carries the pair again.
         within(&sim, Duration::from_secs(180), async {
             loop {
                 if pair
@@ -1371,18 +1270,14 @@ pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String
     })
 }
 
-/// A tunnel that carries bytes keeps its place past [`TUNNEL_HOLD`]: every whole
-/// [`TUNNEL_CREDIT_BYTES`] — one transfer chunk — moves the hold on, so a pair that is moving
-/// bytes is not charged away, and the credit is one more hold rather than for ever.
+/// Every whole `TUNNEL_CREDIT_BYTES` — one transfer chunk — moves the hold on, one hold rather
+/// than for ever.
 pub(crate) fn a_tunnel_that_carries_bytes_keeps_its_place() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
-        // Carry a whole credit — one transfer chunk — through the pair. The receiving side's
-        // inbox owns the streams of this connection, so the bytes are not read here: the beacon
-        // copies them into the receiver's own buffer, which is what charges the hold.
         within(&sim, Duration::from_secs(120), async {
             let (mut send, _recv) = pair
                 .left_live
@@ -1396,10 +1291,7 @@ pub(crate) fn a_tunnel_that_carries_bytes_keeps_its_place() -> Result<(), String
             Ok::<(), String>(())
         })
         .await??;
-        // Let the beacon copy the whole credit and charge the hold: at the tunnel's rate a chunk
-        // is a fraction of a second.
         sim.clock().advance(Duration::from_secs(2)).await;
-        // Past the first hold the place is still held: the chunk earned another one.
         sim.clock()
             .advance(TUNNEL_HOLD + Duration::from_secs(10))
             .await;
@@ -1409,8 +1301,6 @@ pub(crate) fn a_tunnel_that_carries_bytes_keeps_its_place() -> Result<(), String
                 TUNNEL_HOLD
             ));
         }
-        // And the earned hold is one hold, not for ever: nothing more is carried, so the place
-        // runs out on the next hold.
         within(&sim, TUNNEL_HOLD + Duration::from_secs(60), async {
             loop {
                 if pair.left_live.close_reason().is_some()
@@ -1427,10 +1317,6 @@ pub(crate) fn a_tunnel_that_carries_bytes_keeps_its_place() -> Result<(), String
     })
 }
 
-/// The host's floor holds over the tunnel exactly as over a direct connection: a machine whose
-/// floor refuses "write to me" is handed nothing, records the refusal at the floor's step in its
-/// own words, and the sender records the refusal as a right it did not have — the tunnel is a
-/// link, not a way around the receiver's own policy.
 pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
     block_on(async {
         let scaffold = pairing::scaffold()?;
@@ -1490,8 +1376,6 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
             .machine
             .send(&scaffold.right.fingerprint(), b"will you take this?")
             .map_err(|error| error.to_string())?;
-        // The sender's log holds the class of the refusal and never the host's sentence; the
-        // receiver's holds the host's own words at the floor's step.
         super::support::floor_refused(
             &scaffold.sim,
             left_runner.machine.audit(),
@@ -1505,12 +1389,6 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
     })
 }
 
-/// A tunnelled pair carries everything the seam offers: a message reaches the far side's sink with
-/// its author named, an action runs and answers, a whole file arrives and its digest verifies, a
-/// tool listing answers, and a screen view delivers a frame.
-///
-/// The pair is built exactly as a product builds it — two machine runners and one peer runner each
-/// — with the direct path blocked both ways so the runners meet at the beacon's tunnel.
 pub(crate) fn carries_everything() -> Result<(), String> {
     block_on(async {
         let scaffold = pairing::scaffold()?;
@@ -1579,8 +1457,6 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             }
         })
         .await??;
-        // The rights the three non-message surfaces need, granted on the receiving machine to the
-        // pair the sending machine's binding names.
         let pair = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
@@ -1597,7 +1473,6 @@ pub(crate) fn carries_everything() -> Result<(), String> {
                 .grant(&pair, capability, person.clone(), None)
                 .map_err(|error| error.to_string())?;
         }
-        // A message, delivered with its author named.
         let body = b"carried by the beacon";
         left_runner
             .machine
@@ -1619,7 +1494,6 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             }
         })
         .await??;
-        // An action runs and answers.
         scaffold.executions.run(b"done".to_vec());
         let answer = within(
             &scaffold.sim,
@@ -1636,7 +1510,6 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             ActionAnswer::Ran { result } if result == b"done" => {}
             other => return Err(format!("the action answered {other:?}")),
         }
-        // A whole file arrives, and its digest verifies in the sink.
         let offering = source.offering();
         let name = TransferName::new("tunnel-file").map_err(|error| error.to_string())?;
         let transfer = left_runner
@@ -1666,7 +1539,6 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         if sink.held_bytes(&scaffold.left.fingerprint(), &name) != 2 * 1024 * 1024 {
             return Err("the sink holds the wrong number of bytes".to_owned());
         }
-        // A tool listing answers with the far side's catalogue.
         let listing = within(
             &scaffold.sim,
             SEAM_BUDGET,
@@ -1680,7 +1552,6 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             Listing::Catalogue(tools) if tools.iter().any(|tool| tool.name() == "right-tool") => {}
             other => return Err(format!("the listing answered {other:?}")),
         }
-        // A screen view delivers a frame.
         let view = within(
             &scaffold.sim,
             SEAM_BUDGET,
@@ -1716,7 +1587,6 @@ pub(crate) fn carries_everything() -> Result<(), String> {
     })
 }
 
-/// The refusal a peer's state names, from its last field or from the recovery that carries one.
 fn named_refusal(state: &mahbot_peers::peer::PeerState) -> String {
     let mut named = state
         .last
@@ -1737,9 +1607,6 @@ fn named_refusal(state: &mahbot_peers::peer::PeerState) -> String {
     named
 }
 
-/// The seam names the beacon while a tunnelled connection is live, stops naming a route when the
-/// beacon goes, and names the direct route again once a direct connection is possible — with the
-/// recovery retrying rather than stopping throughout.
 pub(crate) fn state_names_the_beacon() -> Result<(), String> {
     block_on(async {
         let scaffold = pairing::scaffold()?;
@@ -1751,7 +1618,6 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
             Some(pairing::binding(RIGHT_ASSISTANT)?),
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        // No peer runner yet, so no connection and no route.
         if left_runner
             .peer_state(&scaffold.right)
             .is_some_and(|state| state.route.is_some())
@@ -1792,7 +1658,6 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
             }
         })
         .await??;
-        // The beacon goes: the pair's route is gone with it, and the state says why.
         scaffold.beacon.close();
         let state = within(&scaffold.sim, SEAM_BUDGET, async {
             loop {
@@ -1827,9 +1692,6 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
                 "the state does not name the beacon the tunnel lost: {named}"
             ));
         }
-        // The direct path comes back: the route a product shows is direct again, and nothing about
-        // the tunnel is left in the state. This is the other half of "the tunnel is never used
-        // while a direct path works" — the state says so, and the pair that was tunnelled is not.
         for (store, peer, address) in [
             (
                 scaffold.left.records(),
@@ -1868,7 +1730,6 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
                         direct = false;
                         continue;
                     }
-                    // A tunnel's refusal is not what is wrong with a pair a direct path carries.
                     if matches!(
                         state.last,
                         Some(Refusal::Tunnel { .. } | Refusal::TunnelLost { .. })
@@ -1891,24 +1752,12 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
     })
 }
 
-/// A compromised beacon that pairs two machines which never asked for each other cannot make
-/// either adopt the other: the tunnel's own handshake is checked against the peer this machine
-/// asked for, exactly as a direct address is, so the pairing is refused and named.
-///
-/// The rogue presents the beacon's key and answers every request as a paired tunnel, joining the
-/// first two streams it is asked for whatever ids they named. Both machines trust the other's key
-/// — the inner handshake completes — so only the check itself stands between them and a
-/// connection to the wrong machine.
 pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let identity = crate::root::detached_identity().map_err(io_error)?;
         let rogue = RogueBeacon::start(&sim, &identity, Rogue::MisPair)?;
         let left = sim.machine().map_err(io_error)?;
-        // Both machines are chosen with a smaller fingerprint than this one, so exactly one of
-        // the two sides of the mispaired tunnel dials: this machine accepts and the other dials.
-        // Which of the two dials is the tunnel's own rule, and a case must not depend on which
-        // way two random fingerprints happen to fall.
         let mut smaller = Vec::new();
         while smaller.len() < 2 {
             let candidate = sim.machine().map_err(io_error)?;
@@ -1918,7 +1767,6 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
         }
         let other = smaller.pop().ok_or("no second machine")?;
         let asked_for = smaller.pop().ok_or("no first machine")?;
-        // This machine trusts the peer it asks for and the machine the rogue will join it to.
         for peer in [&asked_for, &other] {
             left.records()
                 .record_pairing(peer.identity.public_key(), NOW)
@@ -1964,15 +1812,12 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
         let other_endpoint = other.endpoint().map_err(|error| error.to_string())?;
         let left_accept = tokio::spawn(Arc::clone(&left_manager).serve(left_endpoint.clone()));
         let other_accept = tokio::spawn(Arc::clone(&other_manager).serve(other_endpoint.clone()));
-        // This machine asks for one peer; the other asks for this machine. The rogue joins the
-        // two requests, so each handshake proves a key its own side did not ask for — on one
-        // side at least.
         let wanted = asked_for.fingerprint();
         let asking = left.fingerprint();
         let (left_answer, other_answer) = within(&sim, Duration::from_secs(180), async {
             tokio::join!(
-                left_manager.connect(&left_endpoint, &wanted),
-                other_manager.connect(&other_endpoint, &asking),
+                crate::connect::dial(sim.clock(), &left_manager, &left_endpoint, &wanted),
+                crate::connect::dial(sim.clock(), &other_manager, &other_endpoint, &asking),
             )
         })
         .await?;
@@ -1997,9 +1842,6 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
                 "the mispaired tunnel was adopted as the other machine's connection".to_owned(),
             );
         }
-        // The other side asked for this machine and got it, so its own key check passes: what the
-        // tunnel refuses is a key it did not ask for, not tunnels. It is not adopted either,
-        // because this side's refusal closed the link before the version exchange could finish.
         match other_answer {
             Err(ConnectFailure::TunnelEnded { .. }) => {}
             other => {

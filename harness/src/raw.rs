@@ -1,12 +1,6 @@
-//! A raw client and a rogue server: the rig's way to speak bytes the typed
-//! messages would not produce, and to play a compromised beacon.
-//!
-//! The raw client connects with the library's own pinned configuration and then
-//! writes whatever frame the case builds, so the closed message set, the version
-//! check and the authentication of an introduction are all exercised against the
-//! real server. The rogue server holds the real beacon's key — it passes the pin
-//! — and still cannot make a forged introduction pass, because the recipient
-//! checks the sender's signature.
+//! A raw client and a rogue server: the rig's way to speak bytes the typed messages would not
+//! produce, and to play a compromised beacon that holds the real key and passes the pin, yet cannot
+//! make a forged introduction pass because the recipient checks the sender's signature.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -19,13 +13,11 @@ use crate::beacon::TestBeacon;
 use crate::machine::Machine;
 use crate::sim::Sim;
 
-/// One client connection the case drives frame by frame.
 pub struct RawClient {
     connection: Connection,
 }
 
 impl RawClient {
-    /// Connect with the library's pinned configuration and `machine`'s identity.
     pub async fn connect(machine: &Machine, beacon: &TestBeacon) -> Result<Self, String> {
         let connection = Self::start(machine, beacon)?
             .await
@@ -33,8 +25,6 @@ impl RawClient {
         Ok(Self { connection })
     }
 
-    /// Connect with a configuration the case built, so a case can present no
-    /// identity at all.
     pub async fn connect_with(
         machine: &Machine,
         address: SocketAddr,
@@ -46,9 +36,7 @@ impl RawClient {
         Ok(Self { connection })
     }
 
-    /// Begin a handshake and hand it back unpolled: the Initial goes out and the
-    /// client never takes it further, which is what a peer that walked away
-    /// mid-handshake looks like from the server.
+    /// The Initial goes out and is never taken further: a peer that walked away mid-handshake.
     pub fn start(machine: &Machine, beacon: &TestBeacon) -> Result<quinn::Connecting, String> {
         let config =
             mahbot_peers::internals::beacon::client_config(&machine.identity, beacon.key())
@@ -71,7 +59,6 @@ impl RawClient {
             .map_err(|error| error.to_string())
     }
 
-    /// Write one request's bytes, end the stream, and read the one answer frame.
     pub async fn send(&self, bytes: &[u8]) -> Result<Frame, String> {
         let (mut send, mut recv) = self
             .connection
@@ -88,24 +75,16 @@ impl RawClient {
     }
 }
 
-/// One tunnel request a [`Rogue::MisPair`] holds: the connection it came in on, and the two
-/// halves of its stream.
 type Held = (usize, quinn::SendStream, quinn::RecvStream);
 
-/// What a rogue server does with every connection it accepts.
 #[derive(Clone)]
 pub enum Rogue {
-    /// Push these bytes on a server-initiated stream and keep the connection.
     Push(Vec<u8>),
-    /// Answer every request stream with these bytes, whatever the request was.
     Reply(Vec<u8>),
-    /// Answer every tunnel request with `Tunneled` and pair the first two of them with each
-    /// other, whatever ids they named — the compromised beacon the tunnel's own key check
-    /// defends against.
+    /// Pair the first two tunnel requests with each other, whatever ids they named.
     MisPair,
 }
 
-/// A beacon at the real one's address and key that behaves as a case tells it to.
 pub struct RogueBeacon {
     address: SocketAddr,
     endpoint: Endpoint,
@@ -113,8 +92,6 @@ pub struct RogueBeacon {
 }
 
 impl RogueBeacon {
-    /// Start a rogue at the next free address, presenting `identity` — the key
-    /// the client pins — so only the protocol, not the handshake, can refuse it.
     pub fn start(sim: &Sim, identity: &Identity, script: Rogue) -> Result<Self, String> {
         let socket = sim.link().attach_next();
         let address = socket.addr();
@@ -160,8 +137,6 @@ impl Rogue {
                     let _ = send.write_all(bytes).await;
                     let _ = send.finish();
                 }
-                // Keep the connection until the client closes it, so the push is
-                // readable rather than cut short by a dropped server side.
                 let _ = connection.closed().await;
             }
             Self::Reply(bytes) => {
@@ -177,9 +152,6 @@ impl Rogue {
                     let Ok(frame) = Frame::read(&mut recv).await else {
                         continue;
                     };
-                    // Only a tunnel request is paired. Everything else — a lookup, a
-                    // registration — is answered with "no address", so the punch takes its
-                    // ordinary path and the tunnel stage is what asks for a stream.
                     if !matches!(
                         mahbot_peers::internals::beacon::Request::decode(&frame),
                         Ok(mahbot_peers::internals::beacon::Request::Tunnel { .. })
@@ -190,10 +162,8 @@ impl Rogue {
                         let _ = send.finish();
                         continue;
                     }
-                    // Two machines, never one machine with itself: a retried request from the
-                    // same connection would otherwise be paired with its own first attempt, and
-                    // the case would prove nothing. The request is held, unanswered, until its
-                    // partner arrives — which is what the real beacon does too.
+                    // Two machines, never one with itself: a retried request would otherwise be
+                    // paired with its own first attempt, and the case would prove nothing.
                     let mine = connection.stable_id();
                     let partner = {
                         let mut held = waiting
@@ -223,9 +193,6 @@ impl Rogue {
                         let _ = copy(recv, their_send).await;
                     });
                 }
-                // A request whose connection has gone is not a partner for anyone: an attempt
-                // that gave up leaves its stream here, and pairing a live request with it would
-                // hand the live side a tunnel to nothing.
                 waiting
                     .lock()
                     .expect("the rogue's pair list is not poisoned")
@@ -235,7 +202,6 @@ impl Rogue {
     }
 }
 
-/// Copy one direction until either end stops.
 async fn copy(mut from: quinn::RecvStream, mut to: quinn::SendStream) -> Result<(), ()> {
     let mut buffer = vec![0u8; 16 * 1024];
     loop {

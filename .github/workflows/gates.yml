@@ -1,8 +1,5 @@
-# The gates `README.md` lists under "Building and testing", on a push to `main` and on
-# every pull request, and the beacon deployed when a push changes what it is built from or
-# the deploy that installs it. Actions are pinned by commit rather than by tag: a tag is a
-# mutable pointer, and the deploy job below holds a key that can install a root-owned unit on
-# the owner's host.
+# The gates README.md lists, plus the beacon deploy. Actions are pinned by commit, not a tag: a tag
+# is a mutable pointer, and the deploy job holds a key that installs a root-owned unit.
 name: gates
 
 on:
@@ -15,14 +12,12 @@ permissions:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  # A pull request may be cancelled by its next push; `main` may not, because a
-  # cancelled run can stop between installing a binary and verifying it.
+  # `main` may not be cancelled: a cancelled run can stop between installing a binary and
+  # verifying it. A pull request may be cancelled by its next push.
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
-  # Incremental artifacts are keyed to the build directory's path and are never worth
-  # carrying between runs: off, so a cache holds only what a build reads.
   CARGO_INCREMENTAL: 0
 
 jobs:
@@ -36,10 +31,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      # Each job restores and saves its own cache: the jobs run in parallel, and two saving
-      # the same key race over it. `cargo package --offline` needs a registry a build in the
-      # same job has warmed. The one pair that must share — `test` and `slow`, which compile
-      # the same thing — is keyed on `test` rather than on the job, below.
       - &cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -62,8 +53,6 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      # The slow job compiles the same profile over the same features, so both key on
-      # that rather than on the job, and one build serves both.
       - &test-cache
         uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
@@ -88,7 +77,6 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - *cache
-      # The published surface, `internals` off: its feature set shares no artifacts.
       - run: cargo check -p mahbot-peers
       - run: cargo clippy -p mahbot-peers --lib -- -D warnings
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mahbot-peers
@@ -112,11 +100,7 @@ jobs:
       # The build first: `--offline` needs a registry this job has already filled.
       - run: cargo build -p mahbot-peers
       - run: cargo package --offline -p mahbot-peers
-      # The tarball is the published crate and nothing else of this checkout's: `src/` is the
-      # crate's only directory, so any other one that leaks in is a directory every consumer
-      # downloads. Read from the listing rather than from the manifest's `exclude`, so a
-      # directory added tomorrow is caught without editing this too, and fail on a listing that
-      # could not be read: a check that scanned nothing has proven nothing.
+      # Read the tarball's listing, not the manifest's `exclude`: a new directory is caught too.
       - run: |
           listing=$(cargo package --list --offline -p mahbot-peers) || exit 1
           [ -n "$listing" ] || { echo "the published crate's file list is empty" >&2; exit 1; }
@@ -130,8 +114,6 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - *cache
-      # Each on its own: both the beacon server and the client enable `quinn/runtime-tokio`,
-      # which would give the harness's tokio a `time` feature it deliberately does without.
       - run: cargo build -p mahbot-beacon-server
       - run: cargo build -p mahbot-peers-client
 
@@ -139,16 +121,8 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
-      # The deploy script's own branches, against stubs of systemd, sudo and journalctl.
-      # Nothing else in this repository executes them.
       - run: bash deploy/beacon-deploy.test.sh
 
-  # Whether this push can have changed the beacon, decided from the push itself: its
-  # own code, the library it is built from, the manifests and the compiler pin that
-  # choose either, the unit that runs it, or the deploy that installs it and publishes
-  # its address. Anything else — a document, a test case, this workflow — runs the
-  # gates and deploys nothing, because a restart drops every registration and every
-  # carried tunnel.
   changes:
     if: github.event_name == 'push'
     runs-on: ubuntu-24.04
@@ -173,9 +147,7 @@ jobs:
             echo "beacon=false" >> "$GITHUB_OUTPUT"
           fi
 
-  # Nothing here runs unless every gate above passed: a failed gate never deploys. The
-  # result checks are spelled out rather than left to what `needs` implies, because this
-  # job's own condition replaces that rule.
+  # Nothing here runs unless every gate above passed: a failed gate never deploys.
   deploy:
     needs: [changes, format, lint, docs, test, slow, consumer, windows, package, binaries, deploy-check]
     if: >-
@@ -187,8 +159,6 @@ jobs:
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
       - *cache
-      # Native, on the runner whose release matches the host's: the binary links
-      # against the runner's libc, so the two must not drift apart.
       - run: cargo build --release -p mahbot-beacon-server
       - name: install the deploy key and the host's
         env:
@@ -197,8 +167,6 @@ jobs:
         run: |
           : "${KEY:?BEACON_DEPLOY_KEY is not set}" "${KNOWN_HOSTS:?BEACON_KNOWN_HOSTS is not set}"
           install -m 700 -d ~/.ssh
-          # Written with the mask already in place: the key must never exist readable by
-          # anyone else, not even for the moment a chmod would take.
           ( umask 077
             printf '%s\n' "$KEY" > ~/.ssh/id_deploy
             printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts )
@@ -210,10 +178,7 @@ jobs:
           : "${HOST:?BEACON_HOST is not set}" "${ACCOUNT:?BEACON_USER is not set}"
           ssh_opts=(-i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes
                     -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
-          # A directory of the deploy account's own, mode 0700, in its home rather than in
-          # /tmp: a staged binary under a predictable name could be swapped by another local
-          # account before it runs as the account that may install units, and /tmp is
-          # sometimes mounted noexec. The trap removes it on any exit.
+          # A directory in the account's own home, never /tmp: a predictable name could be swapped.
           staging=$(ssh "${ssh_opts[@]}" "$ACCOUNT@$HOST" 'mktemp -d "$HOME/deploy.XXXXXXXX"') || exit 1
           trap 'ssh "${ssh_opts[@]}" "$ACCOUNT@$HOST" "rm -rf $staging" >/dev/null 2>&1 || true' EXIT
           scp "${ssh_opts[@]}" target/release/mahbot-beacon-server "$ACCOUNT@$HOST:$staging/mahbot-beacon-server"

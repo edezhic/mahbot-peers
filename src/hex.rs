@@ -1,11 +1,7 @@
-//! Lowercase hex: the one spelling of a byte string in a name or a fingerprint.
-//!
-//! Uppercase is not accepted: an identity and a record file have one spelling, so
-//! two names for one value cannot exist.
+//! Lowercase hex only: a value has one spelling, so two names for it cannot exist.
 
 use std::fmt;
 
-/// One lowercase hex digit, and nothing else.
 pub(crate) fn digit(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
@@ -14,7 +10,6 @@ pub(crate) fn digit(byte: u8) -> Option<u8> {
     }
 }
 
-/// Write `bytes` as lowercase hex.
 pub(crate) fn write(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     for byte in bytes {
         write!(f, "{byte:02x}")?;
@@ -22,7 +17,6 @@ pub(crate) fn write(f: &mut fmt::Formatter<'_>, bytes: &[u8]) -> fmt::Result {
     Ok(())
 }
 
-/// `bytes` as lowercase hex.
 pub(crate) fn encode(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -32,7 +26,6 @@ pub(crate) fn encode(bytes: &[u8]) -> String {
     out
 }
 
-/// The bytes lowercase hex names, or `None` for anything else.
 pub(crate) fn decode(text: &str) -> Option<Vec<u8>> {
     if !text.len().is_multiple_of(2) {
         return None;

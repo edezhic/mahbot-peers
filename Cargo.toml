@@ -11,12 +11,7 @@ readme = "README.md"
 keywords = ["p2p", "quic", "agent"]
 categories = ["network-programming"]
 rust-version = "1.99.1"
-# Not part of the package the registry builds: the test harness, the beacon
-# library and its server, the Windows type-check crate, the client,
-# this checkout's toolchain file, its ignore list, and the two directories that
-# belong to this checkout rather than to the crate — the workflow that runs the
-# gates and the deploy that ships the beacon. The member paths are anchored: an
-# unanchored `beacon` would also match the library's own `src/beacon/`.
+# Excluded from the package; the paths are anchored, or `beacon` would match `src/beacon/`.
 exclude = [
     ".DS_Store",
     ".gitignore",
@@ -32,25 +27,18 @@ exclude = [
 
 [workspace]
 members = ["harness", "beacon", "beacon-server", "windows-check", "client"]
-# A workspace root that is also a package defaults to itself alone, which would
-# leave `cargo test` at the root running the library and skipping the harness.
-# The beacon server's binary and the client are left out on purpose: each is a
-# package that enables quinn's tokio runtime, and building one in the same invocation would
-# give the harness's tokio a `time` feature it deliberately does without.
+# The beacon server and the client are out: each enables quinn's tokio runtime, which would give
+# the harness's tokio a `time` feature. The harness stays a default member so a plain `cargo test`
+# runs its cases.
 default-members = [".", "harness", "beacon"]
 
 [features]
 default = []
-# `internals` is a non-default feature for the workspace's own unshipped crates and its rig:
-# the harness, the beacon library and the beacon server enable it, so workspace-wide gates
-# compile and document the rig's view. It is never part of a published default build, and a
-# consumer build must not enable it.
+# Non-default, never enabled by a consumer: the unshipped crates and the rig turn it on for gates.
 internals = []
 
 [workspace.dependencies]
-# The Windows access list is read and written by the key-file reader, and by the
-# `windows-check` crate that compiles that reader for both Windows targets here; one
-# declaration keeps the two from asking for different features.
+# Declared once: the key-file reader and the `windows-check` crate must ask for the same features.
 windows-sys = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Security",
@@ -61,54 +49,23 @@ windows-sys = { version = "0.61", features = [
 ] }
 # The crypto provider: the library and the rig must ask for one version.
 aws-lc-rs = "1.19"
-# TLS 1.3 with raw public keys: the library's transport, the beacon, the rig and the client's
-# HTTPS stack all build on this one, so it is declared once and none of them can drift.
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std"] }
 
 [dependencies]
-# QUIC over rustls with raw public keys (RFC 7250). No runtime feature: the
-# library is handed a `quinn::Runtime` and a socket by its caller, and must not
-# pull a runtime (or a timer driver) into a consumer's graph. The crypto provider
-# is aws-lc-rs, the one rustls ships that has both halves of what this crate needs:
-# the hybrid X25519MLKEM768 exchange and the ML-DSA signature scheme.
+# No runtime feature: the caller hands in a `quinn::Runtime` and a socket, so none may leak in.
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
-# Not an API: a floor. 0.11.19 is the lowest `quinn-proto` release with no open
-# RustSec advisory, and naming it here keeps a lock update from settling below
-# it. Default features are off so the pin does not turn on the `bloom`/`log` set
-# that `quinn` deliberately leaves off.
+# A floor, not an API: 0.11.19 is the lowest `quinn-proto` release with no open RustSec advisory.
 quinn-proto = { version = "0.11.19", default-features = false }
 rustls.workspace = true
-# The identity's signature scheme, the digests that name a machine, and the randomness
-# the key file, a pairing nonce and a message id come from: one provider, which
-# `rustls` and `quinn` build on too, so the crate has one C crypto library in a
-# consumer's graph and not two. It compiles C for its target, which is why the
-# Windows gate is a crate that does not depend on the library.
+# One C crypto library in a consumer's graph: `rustls` and `quinn` build on it, and it compiles C.
 aws-lc-rs.workspace = true
-# Creating the key file: a temporary file beside it, flushed, published by an
-# operation that fails when the name exists. `tempfile` is the crate that does
-# that portably — `renameatx_np` with `RENAME_EXCL` on macOS, `renameat2` with
-# `RENAME_NOREPLACE` on Linux where the kernel has it, `MoveFileEx` without replace
-# on Windows, or a hard link when the platform call is not usable — and it creates the
-# file with mode 0600 on unix. Writing it by hand is where the half-written key
-# would come from.
+# The key file's atomic publish: a temp file beside it, flushed, renamed without replace, mode 0600.
 tempfile = "3"
-# Wiping this crate's own copies of key material: the identity's seed, the key file's read and
-# encode buffers, and the PKCS#8 copy handed to rustls. Already in the graph through
-# `rustls-pki-types`, so this names the version that is there rather than adding one.
 zeroize = "1.9"
 
-# The account that decides who besides the owner may read the key file —
-# `geteuid`, and `getpwuid_r`/`passwd` to name a uid — plus the open flags that
-# make a link or a FIFO a refusal rather than a wait (`O_NOFOLLOW`, `O_NONBLOCK`)
-# and the error codes those checks answer with (`ELOOP` for a link; `ENOENT`,
-# `ENOTSUP` and `EOPNOTSUPP` when a macOS file has no extended list or its volume
-# has no ACLs). It declares none of the six Darwin declarations the macOS reader
-# needs — the five `sys/acl.h` calls and `mbr_uuid_to_id` from `<membership.h>` —
-# which `src/identity/access/unix.rs` declares itself.
+# The key file's access checks; libc lacks Darwin's `sys/acl.h` calls, declared in `unix.rs` here.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
-# The DACL of the key file: which accounts may read it is a Windows access list,
-# not a mode, so keeping the file private means writing and reading one.
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true

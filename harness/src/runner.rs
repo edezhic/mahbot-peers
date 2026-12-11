@@ -1,11 +1,8 @@
 //! The seam as the rig runs it: one machine runner and one runner per paired peer.
 //!
-//! The cases that prove the seam build it exactly as a product does: a storage root, the
-//! machine's socket, the beacon's address and key, the clock, the delivery sink a case supplies,
-//! the executor, the floor and the declared addresses. The rig's own machine handle is built on
-//! the one `internals` mechanism, so this file reaches it through that handle rather than through
-//! the seam alone; the seam cases it drives use only what a consumer of the published crate can
-//! call.
+//! The cases that prove the seam build it exactly as a product does. This file reaches the rig's
+//! own machine handle through the one `internals` mechanism; the cases it drives use only what a
+//! consumer can call.
 
 use std::future::Future as _;
 use std::sync::{Arc, Mutex};
@@ -24,7 +21,6 @@ use crate::machine::Machine;
 use crate::messages::{Collected, NOW, SimMoment};
 use crate::sim::Sim;
 
-/// One machine's seam and the tasks a case started.
 pub struct Runner {
     pub machine: Arc<Seam>,
     endings: Mutex<Vec<tokio::task::JoinHandle<Option<Refusal>>>>,
@@ -32,11 +28,6 @@ pub struct Runner {
 }
 
 impl Runner {
-    /// Build a machine runner over `machine`'s root and socket, with an empty sink.
-    ///
-    /// # Errors
-    ///
-    /// The seam's refusal, as text.
     pub fn start(
         sim: &Sim,
         beacon: Option<&TestBeacon>,
@@ -58,11 +49,6 @@ impl Runner {
         )
     }
 
-    /// The same, with the supplies a case names.
-    ///
-    /// # Errors
-    ///
-    /// The seam's refusal, as text.
     pub fn start_with(
         sim: &Sim,
         beacon: Option<&TestBeacon>,
@@ -74,12 +60,7 @@ impl Runner {
         Self::start_with_executor(sim, beacon, machine, supplies, Some(executor), binding)
     }
 
-    /// The same, with no action executor: a machine that carries out no work, so "work on me" is
-    /// refused at grant and at use.
-    ///
-    /// # Errors
-    ///
-    /// The seam's refusal, as text.
+    /// No executor: "work on me" is refused at grant and at use.
     pub fn start_without_executor(
         sim: &Sim,
         beacon: Option<&TestBeacon>,
@@ -121,13 +102,7 @@ impl Runner {
         }))
     }
 
-    /// The configuration a runner is built from, with the root, the limits and the transport the
-    /// caller names.
-    ///
-    /// A case that has to refuse a machine before it exists — a root another account can write, a
-    /// limit no machine can run with, a transport the endpoint cannot build — builds the
-    /// configuration here and calls `Machine::open` itself, because a refused machine has no
-    /// runner to hold.
+    /// A refused machine has no runner, so a case builds the configuration and calls `open`.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per machine fact a case has to vary, as MachineConfig has one per field"
@@ -196,24 +171,17 @@ impl Runner {
         config
     }
 
-    /// The machine's state, read now.
     #[must_use]
     pub fn state(&self) -> MachineState {
         self.machine.state()
     }
 
-    /// Ask for `peer`'s runner. The machine keeps the same one until it is dropped.
-    ///
-    /// # Errors
-    ///
-    /// The seam's refusal, as text.
     pub fn peer(&self, peer: &Machine) -> Result<Arc<Peer>, String> {
         self.machine
             .peer(&peer.fingerprint())
             .map_err(|refusal| refusal.to_string())
     }
 
-    /// This peer's state, read now, or nothing when the machine keeps no runner for it.
     #[must_use]
     pub fn peer_state(&self, peer: &Machine) -> Option<PeerState> {
         self.machine
@@ -222,10 +190,7 @@ impl Runner {
             .and_then(|peer| peer.state())
     }
 
-    /// Start the machine runner.
-    ///
-    /// The spawned future holds no strong reference to the machine, exactly as a product's
-    /// `runtime.spawn(machine.clone().run())` does: dropping the last `Arc<Machine>` stops it.
+    /// The future holds no strong reference: dropping the last `Arc<Machine>` stops it.
     pub fn run(self: &Arc<Self>) {
         let future = Arc::clone(&self.machine).run();
         *self
@@ -234,7 +199,6 @@ impl Runner {
             .expect("the machine task is not poisoned") = Some(tokio::spawn(future));
     }
 
-    /// Abort the machine runner's future, as a product stopping it would, keeping the handle.
     pub fn abort_machine(&self) {
         if let Some(task) = self
             .machine_task
@@ -246,11 +210,6 @@ impl Runner {
         }
     }
 
-    /// Start `peer`'s runner and keep the handle its reason is read from.
-    ///
-    /// # Errors
-    ///
-    /// The seam's refusal, as text.
     pub fn run_peer(self: &Arc<Self>, peer: &Machine) -> Result<(), String> {
         let runner = self.peer(peer)?;
         let handle = tokio::spawn(async move { runner.run().await });
@@ -261,7 +220,6 @@ impl Runner {
         Ok(())
     }
 
-    /// Abort the most recent peer runner, as a product dropping the future would.
     pub fn cancel_peer(&self) {
         if let Some(task) = self
             .endings
@@ -273,7 +231,6 @@ impl Runner {
         }
     }
 
-    /// Whether any peer runner this case started has ended.
     #[must_use]
     pub fn any_ended(&self) -> bool {
         self.endings
@@ -283,10 +240,7 @@ impl Runner {
             .any(tokio::task::JoinHandle::is_finished)
     }
 
-    /// Wait until any peer runner ends, and answer why.
-    ///
-    /// `None` when every runner was stopped by the machine going away, or when there is no
-    /// runner to wait for.
+    /// `None` when every runner was stopped by the machine going away, or there is none to wait on.
     pub async fn wait_end(&self) -> Option<Refusal> {
         std::future::poll_fn(|context| {
             let mut endings = self
@@ -320,12 +274,8 @@ impl Drop for Runner {
     }
 }
 
-/// What a case supplies to a machine runner: the harness's own floor, the delivery sink it may
-/// leave out, and the product surfaces the case varies.
-///
-/// A `deliveries` of `None` is a machine that takes no message: `peer::messages` states what that
-/// costs a peer. The executor and the binding are not here: they are machine facts the rig fills in
-/// when it builds a runner, so a `Supplies` can never name a machine that runs nothing.
+/// A `deliveries` of `None` is a machine that takes no message; the executor and binding are filled
+/// in by the rig.
 pub struct Supplies {
     pub floor: Arc<dyn Floor>,
     pub deliveries: Option<Arc<dyn Deliveries>>,
@@ -338,8 +288,6 @@ pub struct Supplies {
 }
 
 impl Default for Supplies {
-    /// The harness's floor and deliveries with no product surface at all: the base a case adds the
-    /// surfaces it needs to.
     fn default() -> Self {
         Self {
             floor: Arc::new(mahbot_peers::peer::NoFloor),
@@ -354,5 +302,4 @@ impl Default for Supplies {
     }
 }
 
-/// The bound a case waits for a runner's answer.
 pub const SEAM_BUDGET: Duration = Duration::from_secs(120);

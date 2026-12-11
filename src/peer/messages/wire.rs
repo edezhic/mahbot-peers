@@ -1,31 +1,9 @@
 //! The two frames the message layer speaks: one offer and one answer.
 //!
-//! # The bytes
-//!
-//! Both are `magic`, one form byte, then `[tag][len u16 big-endian][body]` fields,
-//! the same framing the record, the log and the binding use.
-//!
-//! A message is `mahbot-peer-message`: `0x01` the envelope's identifier (exactly 16
-//! bytes), `0x02` its count (8, big-endian, at least one), `0x03` the moment it was
-//! composed (8, seconds), `0x04` the body (0 to [`MAX_BODY_BYTES`]). All four are
-//! required and the body is the only variable-length field, so a message is at most
-//! [`MAX_MESSAGE_BYTES`].
-//!
-//! An answer is `mahbot-peer-answer`: `0x01` the status (one byte: 1 taken, 2 refused,
-//! 3 throttled, 4 unreadable, 5 already taken) and `0x02` the delay in whole seconds (4,
-//! big-endian, only with a throttle, read as clamped between
-//! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and
-//! `MESSAGE_WINDOW`). A refusal carries no text: the class is
-//! the answer, and the receiver's words stay on the receiver. The set is closed: a status or a
-//! field this build does not write is refused, and nothing is tolerated inside a form.
-//!
-//! A missing required field is a refusal, and so is a body longer than the cap — a frame is read
-//! whole or not at all.
-//!
-//! A known field that appears twice is read with the last occurrence winning, as the
-//! binding's fact is: the framing has one spelling and a repeat is the writer's, not a
-//! second meaning. A field frame that runs past the end is a refusal, and so is any
-//! byte after the last whole field.
+//! A message is `mahbot-peer-message`: `0x01` the identifier (16 bytes), `0x02` the count (8, at
+//! least one), `0x03` the composed moment (8, seconds), `0x04` the body. An answer is
+//! `mahbot-peer-answer`: `0x01` the status (1 taken, 2 refused, 3 throttled, 4 unreadable, 5
+//! already taken), `0x02` the delay. Fields are `[tag][len u16 big-endian][body]`, unknown refused.
 
 use std::time::Duration;
 
@@ -38,13 +16,10 @@ use crate::peer::messages::{
 use crate::peer::record::Timestamp;
 use crate::peer::tlv;
 
-/// The bytes a message opens with.
 const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
-/// The bytes an answer opens with.
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
 
-/// A message's field tags. A tag this build does not write is refused.
 mod message_tag {
     pub const ID: u8 = 0x01;
     pub const COUNT: u8 = 0x02;
@@ -52,13 +27,11 @@ mod message_tag {
     pub const BODY: u8 = 0x04;
 }
 
-/// An answer's field tags. A tag this build does not write is refused.
 mod answer_tag {
     pub const STATUS: u8 = 0x01;
     pub const RETRY_AFTER: u8 = 0x02;
 }
 
-/// A message's bytes.
 pub(super) fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
     let body = message.body();
     if body.len() > MAX_BODY_BYTES {
@@ -86,7 +59,6 @@ pub(super) fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError>
     Ok(bytes)
 }
 
-/// One message, from its bytes.
 pub(super) fn decode_message(bytes: &[u8]) -> Result<Message, MessageError> {
     let rest = bytes
         .strip_prefix(MESSAGE_MAGIC)
@@ -141,7 +113,6 @@ pub(super) fn decode_message(bytes: &[u8]) -> Result<Message, MessageError> {
     })
 }
 
-/// One answer's bytes.
 pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(32);
     bytes.extend_from_slice(ANSWER_MAGIC);
@@ -163,7 +134,6 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     bytes
 }
 
-/// One answer, from its bytes.
 pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
     let rest = bytes
         .strip_prefix(ANSWER_MAGIC)
@@ -211,7 +181,6 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
     }
 }
 
-/// Append one field, refusing a body longer than a field can name.
 fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), MessageError> {
     tlv::put(bytes, tag, body).map_err(|_| {
         frame(FramingFault::Field {
@@ -221,7 +190,6 @@ fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), MessageError> {
     })
 }
 
-/// A wire fault: a frame has no path, so it is the frame's spelling and not a file's.
 fn frame(reason: FramingFault) -> MessageError {
     MessageError::Frame { reason }
 }

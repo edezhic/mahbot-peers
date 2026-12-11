@@ -1,13 +1,6 @@
 //! The simulated world: one clock, one link, and the machines on it.
 //!
-//! A simulation owns a temporary parent directory; each machine gets its own
-//! root inside it and removes it when the machine is dropped. Nothing here is
-//! process-wide: two simulations in one test process share no state, which is
-//! what makes the suite safe to run in parallel.
-//!
-//! A simulation belongs to the runtime that created it — one `block_on` call.
-//! The endpoints it hands out are driven by tasks on that runtime, so a case
-//! keeps its whole simulation inside one `block_on`.
+//! A simulation belongs to the one `block_on` call that created it.
 
 use std::future::Future;
 use std::io;
@@ -22,7 +15,6 @@ use crate::link::Link;
 use crate::machine::{Machine, RootId};
 use crate::root::Root;
 
-/// One clock, one link, and every machine a test creates on them.
 pub struct Sim {
     clock: MockClock,
     link: Link,
@@ -49,39 +41,26 @@ impl Sim {
         })
     }
 
-    /// The clock every machine here shares. Advancing it is the only way time
-    /// moves in a test.
     #[must_use]
     pub fn clock(&self) -> &MockClock {
         &self.clock
     }
 
-    /// The link every machine here shares.
     #[must_use]
     pub fn link(&self) -> &Link {
         &self.link
     }
 
-    /// A path inside the simulation's parent that nothing has created.
-    ///
-    /// For a product surface that owns a directory of its own — the file sink's receiving
-    /// directory is the one — so a case can watch the surface create and harden it.
     #[must_use]
     pub fn place(&self, name: &str) -> std::path::PathBuf {
         self.dir.path().join(name)
     }
 
-    /// Create a machine: its own root with a key file in it, and its own address.
     pub fn machine(&self) -> io::Result<Machine> {
         self.machine_on(self.root()?)
     }
 
-    /// Create a machine whose key is a copy of `original`'s, as restoring a backup
-    /// of one machine onto another gives: the same identity, a second machine.
-    ///
-    /// Two roots are two peers, and this is the one way they can share a key. The
-    /// transport refuses a peer that presents this machine's own key, so such a
-    /// pair never connects; that refusal is a case of its own.
+    /// Two roots are two peers; this is the only way they share a key, and the pair never connects.
     pub fn clone_of(&self, original: &Machine) -> io::Result<Machine> {
         let root = self.root()?;
         original.root.copy_key_into(&root)?;
@@ -109,7 +88,6 @@ impl Sim {
         ))
     }
 
-    /// Two machines that already trust each other, ready to connect.
     pub fn trusting_pair(&self) -> io::Result<(Machine, Machine)> {
         let first = self.machine()?;
         let second = self.machine()?;
@@ -119,11 +97,7 @@ impl Sim {
     }
 }
 
-/// Drive the simulation until `future` resolves, and fail the case when it does not: the bound a
-/// case keeps on an await that may never resolve.
-///
-/// It lives here because it drives this simulation's clock, and both a case and the rig's own
-/// pairing steps need it.
+/// The bound a case keeps on an await that may never resolve; it drives this simulation's clock.
 pub(crate) async fn within<F: Future>(
     sim: &Sim,
     budget: Duration,

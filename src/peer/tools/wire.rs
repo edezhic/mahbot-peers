@@ -1,34 +1,9 @@
 //! The two frames the tools layer speaks: one request for the catalogue, one answer.
 //!
-//! # The bytes
-//!
-//! A request is `mahbot-peer-tools`: the magic and one form byte, and nothing else this build
-//! writes. An answer is `mahbot-peer-tools-answer`:
-//! `0x01` the status (one byte), `0x02` the catalogue (only with a catalogue: its tools in
-//! declaration order, each a `0x01` name field and its `0x02` description field, exactly as
-//! [`Catalogue::encode`](crate::peer::tools::Catalogue) writes them), `0x03` the delay in whole
-//! seconds (4, big-endian, only with a slow-down, read as clamped between
-//! [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT) and
-//! `LISTING_WINDOW`) and `0x04` the step that refused (one byte,
-//! only with a refusal). A refusal carries no text: the step is the answer, and the receiver's
-//! words stay on the receiver. The catalogue is the one text that crosses, and it crosses because
-//! it is the answer.
-//!
-//! A [`Listing::NotReached`](crate::peer::tools::Listing::NotReached) is the caller's own answer
-//! and has no wire form: this build writes no status for it. A request this build cannot read is
-//! answered nothing — the receiver ends the stream, and the caller's own read answers "not
-//! reached".
-//!
-//! The framing is the crate's: magic, one form byte, then `[tag][len u16 big-endian][body]`
-//! fields. A known field with the wrong shape is a refusal, and a field tag this build does not
-//! write is one too, so an answer is read whole or not at all. A known field of the answer that
-//! appears twice is read with the last occurrence winning, as the binding's fact is; inside a
-//! catalogue's own body a name opens a tool and a second one is a refusal, because a tool is one
-//! name and its description.
-//!
-//! What a frame's fault was is not reported: a request this build cannot read is answered
-//! nothing, and an answer it cannot read is [`Listing::NotReached`], so no caller can see a
-//! detail — the decoders answer whether they read the frame, and nothing more.
+//! A request is `mahbot-peer-tools` and one form byte, nothing more. An answer is
+//! `mahbot-peer-tools-answer`: `0x01` status (1 catalogue, 2 not ready, 3 slow-down, 4 refused),
+//! `0x02` the catalogue (each tool `0x01` name and `0x02` description, in declaration order),
+//! `0x03` the delay in seconds and `0x04` the step. Fields are `[tag][len u16 big-endian][body]`.
 
 use std::time::Duration;
 
@@ -41,25 +16,18 @@ use crate::peer::tools::{Catalogue, LISTING_WINDOW, Listing};
 /// The bytes a listing request opens with, so the inbox can tell it from every other frame.
 pub(crate) const LISTING_MAGIC: &[u8] = b"mahbot-peer-tools";
 
-/// The bytes an answer opens with.
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-tools-answer";
 
-// The inbox recognises a request on a prefix of `stream::PREFIX_BYTES`; a magic the prefix cannot
-// hold whole would make every request read as a message, and a listing would be answered as one.
+// The inbox recognises a request on a prefix of `stream::PREFIX_BYTES`, so the magic must fit it.
 const _: () = assert!(LISTING_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
-/// The answer's own bytes around a catalogue: its magic, its form byte, its status field and the
-/// catalogue field's header.
 const ANSWER_FRAMING_BYTES: usize = ANSWER_MAGIC.len() + 1 + 2 * tlv::HEADER_BYTES + 1;
-// A catalogue at the bound is still returned whole, so its framing must fit the room the answer
-// cap leaves above that bound.
 const _: () = assert!(
     ANSWER_FRAMING_BYTES
         <= crate::peer::tools::LISTING_ANSWER_BYTES - crate::peer::tools::MAX_CATALOGUE_BYTES
 );
 
-/// An answer's field tags. A tag this build does not write is refused.
 mod answer_tag {
     pub const STATUS: u8 = 0x01;
     pub const CATALOGUE: u8 = 0x02;
@@ -67,7 +35,6 @@ mod answer_tag {
     pub const STEP: u8 = 0x04;
 }
 
-/// The statuses an answer carries.
 mod status {
     pub const CATALOGUE: u8 = 1;
     pub const NOT_READY: u8 = 2;
@@ -75,7 +42,6 @@ mod status {
     pub const REFUSED: u8 = 4;
 }
 
-/// A request's bytes: the magic and the form, and nothing else this build writes.
 pub(super) fn request() -> Vec<u8> {
     let mut bytes = Vec::with_capacity(LISTING_MAGIC.len() + 1);
     bytes.extend_from_slice(LISTING_MAGIC);
@@ -83,26 +49,20 @@ pub(super) fn request() -> Vec<u8> {
     bytes
 }
 
-/// Whether one request's bytes are a frame this build reads: the magic, the form, and nothing
-/// else. This build writes no request field, so a field after the form is not this build's request.
 pub(super) fn decodes_request(bytes: &[u8]) -> bool {
     matches!(strip(bytes, LISTING_MAGIC), Some([]))
 }
 
-/// The answer that carries `catalogue`, in declaration order.
 pub(super) fn catalogue(catalogue: &Catalogue) -> Vec<u8> {
     let mut bytes = answer(status::CATALOGUE);
     tlv::put_short(&mut bytes, answer_tag::CATALOGUE, &catalogue.encode());
     bytes
 }
 
-/// The answer that says the pair has no name yet: neither this machine's binding nor the far
-/// side's claim has arrived.
 pub(super) fn not_ready() -> Vec<u8> {
     answer(status::NOT_READY)
 }
 
-/// The answer that asks the sender to wait `retry_after` before asking again.
 pub(super) fn slow_down(retry_after: Duration) -> Vec<u8> {
     let mut bytes = answer(status::SLOW_DOWN);
     let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
@@ -110,14 +70,12 @@ pub(super) fn slow_down(retry_after: Duration) -> Vec<u8> {
     bytes
 }
 
-/// The answer that refuses at `step`, and nothing else: the receiver's words stay there.
 pub(super) fn refused(step: Step) -> Vec<u8> {
     let mut bytes = answer(status::REFUSED);
     tlv::put_short(&mut bytes, answer_tag::STEP, &[step.as_byte()]);
     bytes
 }
 
-/// One answer, from its bytes; `None` when they are not an answer this build reads.
 pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
     let mut status = None;
     let mut catalogue = None;
@@ -158,7 +116,6 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
     })
 }
 
-/// The bytes of one answer: the magic, the form and its status, with its fields to follow.
 fn answer(status: u8) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(ANSWER_MAGIC.len() + 8);
     bytes.extend_from_slice(ANSWER_MAGIC);
@@ -167,8 +124,6 @@ fn answer(status: u8) -> Vec<u8> {
     bytes
 }
 
-/// The bytes after `magic` and its form byte; `None` when the bytes do not open with both, or
-/// open with a form this build does not write.
 fn strip<'a>(bytes: &'a [u8], magic: &[u8]) -> Option<&'a [u8]> {
     let rest = bytes.strip_prefix(magic)?;
     let (&form, rest) = rest.split_first()?;

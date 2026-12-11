@@ -1,9 +1,5 @@
-//! The action memory: one execution per identifier, the week it is kept, the journal that
-//! refuses rather than forgets, and the file's own privacy and format.
-//!
-//! Every case runs over the simulated link and the injected clock. A memory's week is measured
-//! in the layer's own moment — [`NOW`] plus the virtual time a case has moved — so a case that
-//! wants a week later says so instead of walking a week of the simulation's timers.
+//! The action memory: one execution per identifier, the week it is kept, the journal that refuses
+//! rather than forgets, and the file's own privacy and format.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -28,14 +24,10 @@ use super::super::rights::{label, person};
 use super::super::support::{field, io_error, pair};
 use super::{LONG, NOW, PROMPT, Ready, id, ran_with, ready, request, wait_for_executions};
 
-/// The bytes every memory opens with, before its version.
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
-/// The version this build writes.
 const VERSION: u8 = 1;
 
-/// One entry's body: its identifier, its moment, and any field a case nests inside it — a field
-/// this build does not write, which is what makes the memory one it refuses.
 fn entry(id: ActionId, at: Timestamp, extra: &[u8]) -> Vec<u8> {
     let mut body = field(0x01, id.as_bytes());
     body.extend_from_slice(&field(0x02, &at.unix_seconds().to_be_bytes()));
@@ -43,8 +35,6 @@ fn entry(id: ActionId, at: Timestamp, extra: &[u8]) -> Vec<u8> {
     body
 }
 
-/// A memory file: its magic, its version, then the executed entries, the unknown marks and
-/// whatever else the case appends whole.
 fn memory(executed: &[Vec<u8>], unknown: &[Vec<u8>], extra: &[Vec<u8>]) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.push(VERSION);
@@ -60,13 +50,10 @@ fn memory(executed: &[Vec<u8>], unknown: &[Vec<u8>], extra: &[Vec<u8>]) -> Vec<u
     bytes
 }
 
-/// A journal of `count` executed identifiers, from `id(1000)` up, all remembered at `at`.
 fn journal(at: Timestamp, count: u64) -> Vec<Vec<u8>> {
     (0..count).map(|n| entry(id(1000 + n), at, &[])).collect()
 }
 
-/// One operation offered three times runs once, and a new identifier runs again: the person
-/// running the command a second time asked for a second operation.
 pub(crate) fn an_action_runs_once_when_the_operation_is_offered_three_times() -> Result<(), String>
 {
     block_on(async {
@@ -102,7 +89,6 @@ pub(crate) fn an_action_runs_once_when_the_operation_is_offered_three_times() ->
                 "one operation offered three times was run {ran} times, not once"
             ));
         }
-        // A person running the command again is a new operation, with an identifier of its own.
         let again = request(&ready, id(2), b"echo").await?;
         if !ran_with(&again, b"done") {
             return Err(format!(
@@ -119,8 +105,6 @@ pub(crate) fn an_action_runs_once_when_the_operation_is_offered_three_times() ->
     })
 }
 
-/// An identifier belongs to one operation: the same identifier with a different body is
-/// answered as a repeat, and the second body never reaches the machine's own code.
 pub(crate) fn a_reused_identifier_is_a_repeat_whatever_the_body() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -157,8 +141,6 @@ pub(crate) fn a_reused_identifier_is_a_repeat_whatever_the_body() -> Result<(), 
     })
 }
 
-/// The memory is durable: after the receiver's own layer is dropped and reopened over the same
-/// root, a repeat of an identifier is still a repeat.
 pub(crate) fn an_action_remembers_across_the_receivers_restart() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -187,8 +169,6 @@ pub(crate) fn an_action_remembers_across_the_receivers_restart() -> Result<(), S
             laptop_messages,
             keeper,
         } = ready;
-        // The receiving machine restarts: its layer goes, and a new one opens over the same
-        // root, with an executor that has run nothing.
         drop(main_messages);
         let restarted = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
         restarted.serve(&main_managed.connections, &laptop);
@@ -218,8 +198,7 @@ pub(crate) fn an_action_remembers_across_the_receivers_restart() -> Result<(), S
     })
 }
 
-/// The memory keeps an identifier for a week of the layer's own time; after that a repeat runs
-/// again, which is the cost of remembering by identifier and nothing else.
+/// A week of the layer's own time, after which a repeat runs again.
 pub(crate) fn a_repeat_after_the_week_runs_again() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -255,15 +234,11 @@ pub(crate) fn a_repeat_after_the_week_runs_again() -> Result<(), String> {
     })
 }
 
-/// An answer that never came back is marked unknown durably, survives the sender's restart and
-/// is never offered again — not even to the machine that may have run it.
 pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
-        // The execution takes a moment, so the case can silence the link after the receiver
-        // took the action and before its answer is written.
         ready
             .main_messages
             .executions
@@ -271,8 +246,6 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        // The request is its own task: the case has to silence the link once the receiver has
-        // taken the action, and the answer is on its way back by then.
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
@@ -283,7 +256,6 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
                 .map_err(|error| error.to_string())
         });
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
-        // The laptop is gone before the answer reaches it: the action ran and nobody heard.
         sim.link().silence(ready.laptop.addr());
         let outcome = within(&sim, LONG, asked)
             .await?
@@ -314,7 +286,6 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
             laptop_messages,
             keeper,
         } = ready;
-        // The sender restarts: the mark is in the file, not in the layer that wrote it.
         drop(laptop_messages);
         let restarted = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let ready = Ready {
@@ -353,8 +324,6 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
     })
 }
 
-/// A repeat that arrives while the first execution is still running is answered already
-/// executed, and the first one still answers with what it ran.
 pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -376,8 +345,8 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
                 .await
                 .map_err(|error| error.to_string())
         });
-        // The identifier is remembered before the run it describes, so the repeat below is
-        // answered while the first execution is still holding.
+        // The identifier is remembered before the run it describes, so the repeat is answered while
+        // the first execution is still holding.
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
         let repeat = within(&sim, PROMPT, request(&ready, id(1), b"echo")).await??;
         if repeat != ActionAnswer::AlreadyExecuted {
@@ -386,9 +355,6 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
                  executed"
             ));
         }
-        // The repeat is the pair's traffic although it ran nothing: the receiver's journal
-        // proves it accepted the operation before, so a machine holding only this answer is not
-        // re-dialled for ever.
         let traffic = ready
             .laptop_managed
             .connections
@@ -429,8 +395,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
     })
 }
 
-/// A full memory refuses a new identifier rather than forgetting one, and the entries that
-/// expired are cleared before the journal is called full.
+/// Expired entries are cleared before the journal is called full.
 pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -440,7 +405,6 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        // The memory is a file under the machine's root, and the root is what names it.
         let full = memory(&journal(NOW, 4096), &[], &[]);
         ready
             .main
@@ -460,15 +424,12 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
                  actions"
             ));
         }
-        // Nothing was forgotten to make room: an identifier already in the journal is still
-        // answered as spent.
         let spent = request(&ready, id(1000), b"echo").await?;
         if spent != ActionAnswer::AlreadyExecuted {
             return Err(format!(
                 "an identifier in a full memory was answered `{spent:?}`, not already executed"
             ));
         }
-        // Every entry is now past the week: they are cleared before the cap is consulted.
         let expired = NOW.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() - 1;
         let stale = memory(
             &journal(Timestamp::from_unix_seconds(expired), 4096),
@@ -497,8 +458,6 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
     })
 }
 
-/// A result too large to carry is answered as a run that was not carried, and the identifier
-/// stays remembered: the command happened and can be run differently.
 pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -518,8 +477,6 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
                  carried"
             ));
         }
-        // A run whose result was not carried is the pair's traffic: the receiver ran it, and the
-        // answer says so.
         let traffic = ready
             .laptop_managed
             .connections
@@ -555,7 +512,6 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
                 "the receiver's code was handed {handed} actions, not the one it ran"
             ));
         }
-        // The boundary itself: a result of exactly the cap is carried whole.
         ready
             .main_messages
             .executions
@@ -574,8 +530,6 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
     })
 }
 
-/// The body is handed to the machine's own code exactly as the caller wrote it, under the pair
-/// the receiver knows.
 pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -623,7 +577,6 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
                 one.pair
             ));
         }
-        // A body exactly at the cap is carried whole, not refused a byte early.
         let exact = vec![b'y'; MAX_ACTION_BODY_BYTES];
         let ran = request(&ready, id(3), &exact).await?;
         if !ran_with(&ran, b"ok") {
@@ -645,7 +598,6 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
         if last.id != id(3) {
             return Err("the body at the cap was handed over under another identifier".to_owned());
         }
-        // A body one byte over the cap is refused before anything is sent.
         let too_long = vec![b'x'; MAX_ACTION_BODY_BYTES + 1];
         match request(&ready, id(2), &too_long).await {
             Err(error) if error.contains("more than") => {}
@@ -659,9 +611,6 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
     })
 }
 
-/// A person's trust withdrawal is the way out of a full journal, and it must work even when the
-/// peer's service is stopped for the whole withdrawal: the record keeps the withdrawal's
-/// moment, so the next look forgets everything recorded before it.
 pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -677,11 +626,9 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
                 "the first action was answered `{ran:?}`, not a run"
             ));
         }
-        // The product stops the peer's service on the withdrawal and starts it again after the
-        // return, so no sweep of the memory runs while the trust is gone.
         ready.main_messages.stop();
         // The withdrawal is one second after the first run, so the record's moment — not the
-        // sweep's own period, which is longer — is what forgets the identifier.
+        // sweep's period — is what forgets the identifier.
         sim.clock().advance(Duration::from_secs(1)).await;
         let egor = person("egor")?;
         ready
@@ -719,9 +666,6 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
     })
 }
 
-/// An unknown outcome whose trace cannot be kept names both: the caller is told the action may
-/// have run and that the memory could not record it, and the receiver's journal still answers
-/// the repeat as already executed.
 #[cfg(unix)]
 pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String> {
     block_on(async {
@@ -731,14 +675,11 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        // The receiver takes the action and outlives the execution budget, so its answer is
-        // `unknown` and the sender must keep a trace.
         ready.main_messages.executions.hold_for(
             &ready.laptop.fingerprint(),
             EXECUTION_BUDGET * 2,
             b"slow",
         );
-        // The laptop's memory is readable but not writable: the trace cannot be kept.
         ready
             .laptop
             .root
@@ -756,8 +697,6 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
                 "the fault does not name both the outcome and the trace: `{error}`"
             ));
         }
-        // The memory is back; the receiver's journal still answers the repeat, and nothing runs
-        // a second time.
         ready
             .laptop
             .root
@@ -780,9 +719,6 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
     })
 }
 
-/// An action memory is private to the account the product runs as: a directory another account
-/// can write, a memory another account can read and a linked directory are each refused, and
-/// putting the mode back opens the same memory.
 #[cfg(unix)]
 pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
     block_on(async {
@@ -817,7 +753,6 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
         }
         laptop.root.set_action_dir_mode(0o700).map_err(io_error)?;
         let reopened = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        // A memory another account can read is refused, and naming the file is not reading it.
         laptop
             .root
             .set_action_file_mode(&main.fingerprint(), 0o644)
@@ -854,8 +789,6 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
                 mark.id
             ));
         }
-        // A directory that is a symbolic link to another one is refused too: a memory must not
-        // be made to land outside the root.
         laptop
             .root
             .replace_action_dir_with_a_link()
@@ -868,14 +801,7 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
     })
 }
 
-/// An action memory of another version is refused, naming the file and both versions, and so is
-/// one carrying a field this build does not write — at the top of the file and nested inside an
-/// executed identifier. The file is never rewritten, and no action runs over it.
-///
-/// There is no additivity and no forward compatibility in a memory: a file a later build wrote is
-/// refused rather than read as this build's prefix and written back. Bytes that are not a memory,
-/// a version of zero and a file past the cap stay refused by their own errors. A memory this build
-/// cannot read is a person's to clear or repair, whichever fault it is, as a record's is.
+/// The file is never rewritten, and no action runs over a memory this build cannot read.
 pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -887,9 +813,6 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
             .serve(&ready.main_managed.connections, &ready.laptop);
         let peer = ready.laptop.fingerprint();
         let path = mahbot_peers::peer::paths::action_memory(ready.main.root.path(), &peer);
-        // A version this build does not write, a field of another build at the top of the file,
-        // and one nested inside an executed identifier this build reads: each is refused, and
-        // none is rewritten by the layer that has to read it.
         let mut newer = memory(&[], &[], &[]);
         newer[MAGIC.len()] = 2;
         let top = field(0x7f, b"written-by-another-build");
@@ -929,8 +852,6 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                 .root
                 .write_action(&peer, &planted)
                 .map_err(io_error)?;
-            // A real request makes the layer read the file: nothing runs over a memory it cannot
-            // read, and the answer says so rather than naming a run.
             let ran = request(&ready, id(1), b"echo").await?;
             if !matches!(ran, ActionAnswer::Unknown) {
                 return Err(format!(
@@ -949,14 +870,12 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                         return Err(format!("{what} was refused as `{said}`, not `{named}`"));
                     }
                     // The refusal carries what the repair costs: deleting the file forgets the
-                    // identifiers it remembers, so a caller repeating one would run again.
+                    // identifiers it remembers.
                     if !said.contains("deleting it forgets the operation identifiers") {
                         return Err(format!(
                             "{what} was refused without saying what deleting it costs: {said}"
                         ));
                     }
-                    // A file this build cannot read is a person's to clear or repair, whichever
-                    // fault it is, as a record's is.
                     if !error.person_can_help() {
                         return Err(format!("{what} is not a person's to clear or repair"));
                     }
@@ -969,7 +888,6 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                 return Err(format!("the refusal of {what} rewrote the file"));
             }
         }
-        // Bytes that are not a memory are refused, not read as an empty one.
         ready
             .main
             .root
@@ -989,8 +907,6 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                 ));
             }
         }
-        // A version of zero is not a memory either: a file that names no format cannot be read
-        // as the first one.
         let mut unversioned = MAGIC.to_vec();
         unversioned.push(0);
         ready
@@ -1010,7 +926,6 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                 ));
             }
         }
-        // A file over the cap is refused by its length before its fields are walked.
         let oversized =
             vec![
                 0u8;
@@ -1036,11 +951,8 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
     })
 }
 
-/// An identifier has one spelling: the lowercase hex it displays as, and that text read back.
-/// The other spellings — uppercase, the wrong length, not hex — are refused rather than
-/// silently naming another operation.
+/// An identifier's one spelling is the lowercase hex it displays as.
 pub(crate) fn an_identifier_round_trips_through_its_hex() -> Result<(), String> {
-    // A value with a letter in its hex, so the uppercase check is not a no-op.
     let id = id(0xab);
     let text = id.to_string();
     if ActionId::from_hex(&text) != Some(id) {

@@ -1,42 +1,9 @@
-//! The durable action memory: one file per peer under `actions/`.
+//! The durable action memory: one file per peer under `actions/`, named `<64 hex>.actions`.
 //!
-//! # The bytes
-//!
-//! `mahbot-peer-actions`, one version byte, then `[tag][len u16 big-endian][body]` fields:
-//! `0x01` one executed identifier, repeated oldest first, and `0x02` one unknown mark, repeated
-//! oldest first. Both are themselves a field list: `0x01` the identifier (16 bytes) and `0x02`
-//! the moment (8, seconds) — for an executed identifier the moment it ran, for a mark the
-//! moment the result stopped coming back. Both outer tags are lists, so each may repeat; inside
-//! an entry a field this build writes at most once is refused when it appears twice, because a
-//! reader that took the last of a repeated scalar would accept a shape this build never writes.
-//!
-//! The version this build writes is the only one it reads; any other is refused, naming the file
-//! and both versions, and the file is never rewritten. A field tag this build does not know is
-//! refused the same way: there is no additivity and no forward compatibility. Tags are appended,
-//! never inserted, and a tag's meaning never changes.
-//!
-//! # What it guarantees
-//!
-//! - **Atomic publish.** A memory is written beside its own path, flushed, and published by
-//!   one rename, so a reader never sees a half-written file and a crash leaves the previous
-//!   memory in place. A file that would pass `MAX_ACTIONS_BYTES` is refused before the
-//!   temporary file is written, so this build never publishes a file it cannot read back.
-//! - **One writer at a time, on this machine and on the root.** This process writes one memory
-//!   at a time: a mutex is held across the whole read-modify-publish, and one lock file per
-//!   peer is held for the same span, so the self-update window's second process cannot lose an
-//!   identifier either. A lock another writer holds answers [`ActionError::Busy`]; it is never
-//!   waited on.
-//! - **A memory is private.** The directory and every file are held to the key file's rule, and
-//!   a file reachable by another account is refused rather than read.
-//!
-//! # The two halves
-//!
-//! The executed identifiers are the receiver's journal: they are what makes a repeat "already
-//! executed". The unknown marks are the sender's trace: they are what survives a restart after
-//! an answer never came. They share a file because they share the peer, but they have separate
-//! caps and separate retention, so one peer's flood of actions cannot push another peer's
-//! identifiers out and a sender's own marks cannot fill the journal that protects a command
-//! from running twice.
+//! `mahbot-peer-actions`, one version byte, then `[tag][len u16 big-endian][body]` fields: `0x01`
+//! executed identifiers and `0x02` unknown marks, each repeated oldest first, each a field list of
+//! `0x01` the identifier (16 bytes) and `0x02` the moment (8, seconds). Any other version or an
+//! unknown tag is refused, and one lock file per peer is held over the read-modify-publish.
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -52,43 +19,31 @@ use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Coded, Fault};
 use crate::peer::tlv;
 
-/// The directory under a storage root that holds the memories.
 const DIR: &str = "actions";
 
-/// A memory file's extension.
 const EXTENSION: &str = "actions";
 
-/// The bytes every memory opens with.
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
-/// The format this build writes. Any other version is refused, naming the file and both versions,
-/// and the file is never rewritten.
 const VERSION: u8 = 1;
 
-/// A memory file's field tags. A tag this build does not know is refused, not preserved.
 mod tag {
     pub const EXECUTED: u8 = 0x01;
     pub const UNKNOWN: u8 = 0x02;
 }
 
-/// One identifier's field tags.
 mod entry_tag {
     pub const ID: u8 = 0x01;
     pub const AT: u8 = 0x02;
 }
 
-/// What remembering one identifier did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Remembered {
-    /// It was not there, and is now.
     Inserted,
-    /// This machine executed it before: the repeat is answered, not run.
     Already,
-    /// The journal is full: a new identifier is refused rather than an old one forgotten.
     Full,
 }
 
-/// One peer's memory, as it is read and rewritten.
 #[derive(Default)]
 struct MemoryFile {
     executed: Vec<Entry>,
@@ -96,10 +51,7 @@ struct MemoryFile {
 }
 
 impl MemoryFile {
-    /// Drop everything recorded before `since`, a withdrawal's moment.
-    ///
-    /// A moment equal to the withdrawal is kept: the two are whole seconds, and keeping a
-    /// same-second identifier is the only choice that cannot let a command run twice.
+    /// Drop everything recorded before `since`; a moment equal is kept, so nothing runs twice.
     fn forget_before(&mut self, since: Option<Timestamp>) {
         let Some(since) = since else {
             return;
@@ -108,7 +60,6 @@ impl MemoryFile {
         self.unknown.retain(|entry| entry.at >= since);
     }
 
-    /// The unknown marks recorded at or after `since`, oldest first.
     fn unknown_from(&self, since: Option<Timestamp>) -> impl Iterator<Item = &Entry> {
         self.unknown
             .iter()
@@ -116,7 +67,6 @@ impl MemoryFile {
     }
 }
 
-/// Whether `file` holds anything a withdrawal at `since` would drop.
 fn holds_before(file: &MemoryFile, since: Timestamp) -> bool {
     file.executed
         .iter()
@@ -124,7 +74,6 @@ fn holds_before(file: &MemoryFile, since: Timestamp) -> bool {
         .any(|entry| entry.at < since)
 }
 
-/// One remembered identifier.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     id: ActionId,
@@ -132,7 +81,6 @@ struct Entry {
     at: Timestamp,
 }
 
-/// The action memories of one storage root.
 pub(crate) struct ActionStore {
     files: Arc<store::Files>,
 }
@@ -153,11 +101,7 @@ impl ActionStore {
         })
     }
 
-    /// Remember one identifier as executed, answering what it was.
-    ///
-    /// Expired entries and everything recorded before `since` — the peer's most recent
-    /// withdrawal — are cleared before the journal is called full. The insert is published
-    /// before this returns, so a run that follows it is never missing from the memory.
+    /// Remember one identifier as executed; expired entries and those before `since` go first.
     pub(crate) fn remember(
         &self,
         peer: &PeerId,
@@ -198,12 +142,7 @@ impl ActionStore {
         self.write(peer, &mut file)
     }
 
-    /// Mark one identifier unknown for this peer.
-    ///
-    /// A mark already there keeps its first moment: retention is measured from when the result
-    /// stopped coming back, not from the last time the caller asked. Past [`MAX_UNKNOWN`] the
-    /// oldest mark is dropped — it is the trace nearest its own expiry, not a safety guarantee:
-    /// the receiving machine's journal is what stops a repeat from running twice.
+    /// Mark one identifier unknown; an existing mark keeps its first moment.
     pub(crate) fn mark_unknown(
         &self,
         peer: &PeerId,
@@ -226,7 +165,6 @@ impl ActionStore {
         self.write(peer, &mut file)
     }
 
-    /// Whether `id` is marked unknown for `peer` and still inside its retention.
     pub(crate) fn is_unknown(
         &self,
         peer: &PeerId,
@@ -240,7 +178,6 @@ impl ActionStore {
             .any(|entry| entry.id == id && entry.at.plus(ACTION_MEMORY_RETENTION) > now))
     }
 
-    /// Every unknown mark for `peer` inside its retention, oldest first.
     pub(crate) fn unknown(
         &self,
         peer: &PeerId,
@@ -258,18 +195,10 @@ impl ActionStore {
             .collect())
     }
 
-    /// Drop everything recorded before `since`, the peer's most recent withdrawal.
-    ///
-    /// The read-time filter already makes those entries absent; this is the compaction that
-    /// keeps the file from holding them for ever. A memory with nothing before the withdrawal is
-    /// neither locked nor rewritten, so a withdrawn peer that never acted gains no memory file
-    /// and no writer's `<hex>.lock` beside it.
+    /// Compact away entries before `since`; nothing to drop means neither lock nor rewrite.
     pub(crate) fn sweep(&self, peer: &PeerId, since: Timestamp) -> Result<(), ActionError> {
-        // A lock-free look first: the sweep runs every 30 s for every peer that was ever
-        // withdrawn, and `last_withdrawn_at` stays after a return, so most rounds have nothing
-        // to drop. A task that took its moment before the withdrawal can still write an entry
-        // stamped before it just after the withdrawal; every read filters such an entry out and
-        // the next sweep drops it, so skipping the lock here loses nothing.
+        // A lock-free look first: the sweep runs every 30 s and most rounds have nothing to drop;
+        // an entry written just after the withdrawal is filtered by every read, then swept.
         let seen = self.read(peer)?;
         if !holds_before(&seen, since) {
             return Ok(());
@@ -284,12 +213,10 @@ impl ActionStore {
         self.write(peer, &mut file)
     }
 
-    /// Read one peer's memory, or an empty one when the file is absent.
     fn read(&self, peer: &PeerId) -> Result<MemoryFile, ActionError> {
         store::read_coded(&self.files.path(peer))
     }
 
-    /// Publish one peer's memory.
     fn write(&self, peer: &PeerId, file: &mut MemoryFile) -> Result<(), ActionError> {
         self.files.write_coded(peer, file)
     }
@@ -345,27 +272,22 @@ impl From<store::Malformed> for ActionMalformed {
     }
 }
 
-/// Forget entries past their retention.
 fn trim(entries: &mut Vec<Entry>, now: Timestamp) {
     entries.retain(|entry| entry.at.plus(ACTION_MEMORY_RETENTION) > now);
 }
 
-/// The directory under `root` that holds the memories.
 pub(super) fn dir_in(root: &Path) -> PathBuf {
     root.join(DIR)
 }
 
-/// The memory file's path for `peer` inside `dir`.
 pub(super) fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
     store::path_in(dir, peer, EXTENSION)
 }
 
-/// The lock file's path for `peer` inside `dir`.
 pub(super) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
     store::lock_in(dir, peer)
 }
 
-/// The memory's bytes.
 fn encode(file: &MemoryFile) -> Result<Vec<u8>, ActionMalformed> {
     let mut bytes = Vec::with_capacity(256);
     bytes.extend_from_slice(MAGIC);
@@ -379,7 +301,6 @@ fn encode(file: &MemoryFile) -> Result<Vec<u8>, ActionMalformed> {
     Ok(bytes)
 }
 
-/// One entry's bytes.
 fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, ActionMalformed> {
     let mut body = Vec::with_capacity(32);
     put(&mut body, entry_tag::ID, entry.id.as_bytes())?;
@@ -391,9 +312,7 @@ fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, ActionMalformed> {
     Ok(body)
 }
 
-/// Read a memory from its bytes. The version must be exactly [`VERSION`]; any other is refused,
-/// as is a field tag this build does not know and a scalar field inside an entry that appears
-/// twice.
+/// Read a memory from its bytes; any other version, unknown tag or doubled scalar is refused.
 fn decode(bytes: &[u8]) -> Result<MemoryFile, ActionMalformed> {
     let rest = bytes
         .strip_prefix(MAGIC)
@@ -417,7 +336,6 @@ fn decode(bytes: &[u8]) -> Result<MemoryFile, ActionMalformed> {
     Ok(file)
 }
 
-/// One entry, from its bytes.
 fn read_entry(bytes: &[u8]) -> Result<Entry, ActionMalformed> {
     let mut seen = tlv::Seen::default();
     let mut id = None;
@@ -457,7 +375,6 @@ fn read_entry(bytes: &[u8]) -> Result<Entry, ActionMalformed> {
     })
 }
 
-/// Append one field, refusing a body longer than a field can name.
 fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), ActionMalformed> {
     tlv::put(bytes, tag, body).map_err(|_| {
         framing(FramingFault::Field {
@@ -467,12 +384,10 @@ fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), ActionMalformed>
     })
 }
 
-/// A framing fault as the file's own malformed reason.
 fn framing(reason: FramingFault) -> ActionMalformed {
     ActionMalformed::Framing(reason)
 }
 
-/// One field's framing fault, in the file's vocabulary.
 fn field_fault(error: tlv::FieldError) -> ActionMalformed {
     framing(FramingFault::Field {
         tag: error.tag,
@@ -480,7 +395,6 @@ fn field_fault(error: tlv::FieldError) -> ActionMalformed {
     })
 }
 
-/// A field tag this build does not read.
 fn unknown_field(tag: u8) -> ActionMalformed {
     framing(FramingFault::Field {
         tag,
@@ -488,7 +402,6 @@ fn unknown_field(tag: u8) -> ActionMalformed {
     })
 }
 
-/// `reason` at `path`.
 fn malformed_at(path: &Path, reason: ActionMalformed) -> ActionError {
     ActionError::Malformed {
         path: path.to_owned(),

@@ -1,14 +1,4 @@
 //! Beacon cases: the real server and the real client over the simulated link.
-//!
-//! Every case here is one acceptance criterion of the beacon: two clients find
-//! each other, the address answer follows the peer path, a restart forgets
-//! everything, registration is bound to the caller's key, an introduction is
-//! signed and delivered live only, the message set is closed, the version is
-//! explicit, and an impostor without the pinned key gets no answer. The tunnel's
-//! own cases are here too: two clients pair, the consent window and the signature
-//! are enforced, no machine pairs with itself, the capacity, the pending requests
-//! and the rate and quota are bounded, the wire types round-trip, and a tunnel
-//! that ends leaves nothing behind.
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
@@ -65,18 +55,11 @@ pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
     })
 }
 
-/// A beacon told to stop finishes with its connections before its run answers: with a live
-/// connection holding the endpoint open, the run reports the transport drained, within the
-/// beacon's shutdown bound. The report is the library's own — the endpoint exposes nothing else
-/// to observe the wait by — and what a client makes of the close is
-/// `a_stop_is_learned_at_once_and_rearms_after_the_return`'s.
 pub(crate) fn an_orderly_stop_reports_the_drain() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
-        // A live session holds a connection on the endpoint, so the drain has something to wait
-        // for.
         let _session = session(&sim, &beacon, &machine).await?;
         let drained = within(
             &sim,
@@ -102,8 +85,6 @@ pub(crate) fn registration_is_bound_to_the_caller_key() -> Result<(), String> {
         let victim_session = session(&sim, &beacon, &victim).await?;
         register(&sim, &victim_session).await?;
 
-        // The attacker registers itself. There is no id in the frame, so it can
-        // only ever register the key the handshake proved.
         let raw = RawClient::connect(&attacker, &beacon).await?;
         match Response::decode(&raw.send(&Request::Register.encode()).await?)
             .map_err(|error| error.to_string())?
@@ -122,8 +103,6 @@ pub(crate) fn registration_is_bound_to_the_caller_key() -> Result<(), String> {
             return Err("the attacker was not registered at its own path".to_owned());
         }
 
-        // A frame that asserts an address is not believed: the set has no such
-        // field, so the frame is refused and nothing is recorded.
         let mut claiming = Request::Register.encode();
         claiming.extend_from_slice(&[4, 127, 0, 0, 1, 0x1f, 0x90]);
         match Response::decode(&raw.send(&claiming).await?).map_err(|error| error.to_string())? {
@@ -138,7 +117,6 @@ pub(crate) fn registration_is_bound_to_the_caller_key() -> Result<(), String> {
             return Err("an address claim changed the victim's registration".to_owned());
         }
 
-        // The beacon's whole memory is the two registrations.
         let snapshot = beacon
             .registry()
             .lock()
@@ -185,10 +163,6 @@ pub(crate) fn introduction_is_signed_by_its_sender() -> Result<(), String> {
             return Err("an honestly relayed introduction did not verify".to_owned());
         }
 
-        // A compromised beacon holds the beacon's key, so it passes the pin, and
-        // still cannot speak for a machine: an altered payload is refused, and the
-        // code never passes through the beacon, so an alteration cannot influence
-        // what the two humans compare.
         let authentic = signed_introduction(&sender, &recipient, payload.clone())?;
         let mut altered_payload = payload;
         altered_payload[0] ^= 0xff;
@@ -224,8 +198,6 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
         register(&sim, &sender_session).await?;
         register(&sim, &recipient_session).await?;
 
-        // Every byte value, so a relay that rewrites, normalises or truncates
-        // anything is visible.
         let payload: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
         introduce(&sim, &sender_session, recipient.fingerprint(), &payload)
             .await
@@ -235,11 +207,6 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
             return Err("the payload did not arrive byte for byte".to_owned());
         }
 
-        // The beacon's whole memory is the two registrations: no payload, no
-        // queue, nothing about the message it just carried. The rendering names
-        // every field the registry holds, and the renderer's own destructuring
-        // stops compiling if a field is added, so a payload field cannot be added
-        // silently.
         let mut expected = [
             format!(
                 "{:?} at {} on ConnectionId(0) live",
@@ -278,23 +245,18 @@ pub(crate) fn closed_message_set_refuses_unknown_kinds() -> Result<(), String> {
         let unknown = Frame::new(PROTOCOL_VERSION, 0x77, Vec::new()).encode();
         expect_refusal(&raw, &unknown, Refusal::UnknownMessage).await?;
 
-        // A response and a push sent as a request are unknown in that direction.
         let response_kind = Frame::new(PROTOCOL_VERSION, 0x81, Vec::new()).encode();
         expect_refusal(&raw, &response_kind, Refusal::UnknownMessage).await?;
         let push_kind = Frame::new(PROTOCOL_VERSION, 0xC1, Vec::new()).encode();
         expect_refusal(&raw, &push_kind, Refusal::UnknownMessage).await?;
 
-        // A body that is not the length its kind implies.
         let wrong_length = Frame::new(PROTOCOL_VERSION, 0x02, vec![0; 33]).encode();
         expect_refusal(&raw, &wrong_length, Refusal::Malformed).await?;
 
-        // A second frame on the same stream: the set is closed per stream.
         let mut trailing = Request::Register.encode();
         trailing.push(0);
         expect_refusal(&raw, &trailing, Refusal::Malformed).await?;
 
-        // A frame that announces more than the protocol reads, refused before its
-        // body is buffered: only the header is sent.
         let mut oversized = vec![PROTOCOL_VERSION, 0x01];
         oversized.extend_from_slice(
             &u32::try_from(MAX_FRAME_BYTES)
@@ -313,8 +275,6 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let raw = RawClient::connect(&machine, &beacon).await?;
 
-        // The server answers under its own version and names the mismatch. The frame is written
-        // under the next version, which is one this build does not speak.
         let other = PROTOCOL_VERSION + 1;
         let frame = raw
             .send(&Frame::new(other, 0x01, Vec::new()).encode())
@@ -334,7 +294,6 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
             }
         }
 
-        // The client names both versions instead of misreading a body.
         let reply = Frame::new(other, 0x81, Vec::new()).encode();
         let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Reply(reply))
             .map_err(|error| error.to_string())?;
@@ -367,7 +326,6 @@ pub(crate) fn impostor_beacon_gives_no_answers() -> Result<(), String> {
         let impostor = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
 
-        // The address is the impostor's; the pinned key is the real beacon's.
         let client = Beacon::new(
             machine.endpoint().map_err(|error| error.to_string())?,
             sim.clock().runtime(),
@@ -382,7 +340,6 @@ pub(crate) fn impostor_beacon_gives_no_answers() -> Result<(), String> {
         if answered {
             return Err("an impostor without the pinned key gave a usable answer".to_owned());
         }
-        // And the client never reached either service: nothing was registered.
         for (side, registry) in [
             ("the impostor", impostor.registry()),
             ("the real beacon", beacon.registry()),
@@ -405,7 +362,6 @@ pub(crate) fn unauthenticated_caller_gets_nothing() -> Result<(), String> {
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
 
-        // A client that pins the beacon's key but presents no key of its own.
         let config = client_config(
             &machine,
             beacon.key(),
@@ -447,9 +403,6 @@ pub(crate) fn addresses_round_trip() -> Result<(), String> {
                 .map_err(|_| format!("{text} is not a socket address"))
         })
         .collect::<Result<_, _>>()?;
-    // A link-local address is meaningless without its scope, so the codec must
-    // carry both extra fields rather than decode a different address than it was
-    // given.
     addresses.push(SocketAddr::V6(SocketAddrV6::new(
         Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
         4433,
@@ -467,9 +420,6 @@ pub(crate) fn addresses_round_trip() -> Result<(), String> {
     Ok(())
 }
 
-/// Two clients ask the beacon for each other at once: both are answered `Tunneled`, what one
-/// writes arrives at the other byte for byte in both directions, and the beacon's registry shows
-/// one carried tunnel and no byte of what it carried.
 pub(crate) fn tunnel_pairing() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -493,9 +443,6 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
             .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut first_send, mut first_recv, _) = first_tunnel.into_parts();
         let (mut second_send, mut second_recv, _) = second_tunnel.into_parts();
-        // The beacon's whole memory names the pair and the connection it is carried on; the bytes
-        // it copied are nowhere in it, because there is no field to hold them. It is read while
-        // the tunnel is live, before either side ends its stream.
         let render = beacon
             .registry()
             .lock()
@@ -564,9 +511,7 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
     })
 }
 
-/// One side asks alone: the beacon holds the request for [`TUNNEL_CONSENT`] and then refuses it
-/// as not asked, and a request whose signature is for another peer is refused as a signature
-/// failure before anything is held.
+/// The beacon holds a request for `TUNNEL_CONSENT` and then refuses it as not asked.
 pub(crate) fn tunnel_consent() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -610,9 +555,8 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
                 "the beacon still holds a refused request: {render:?}"
             ));
         }
-        // A signature for another peer is this machine's consent for nobody: the beacon refuses
-        // it before holding anything. The signature is real — it is `first`'s own — so only the
-        // transcript it covers, which names a third machine, can be what the beacon rejects.
+        // A signature for another peer is this machine's consent for nobody, so the beacon refuses
+        // it before holding anything.
         let elsewhere = detached_identity().map_err(io_error)?;
         let raw = RawClient::connect(&first, &beacon).await?;
         let wrong = Request::Tunnel {
@@ -645,17 +589,11 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
     })
 }
 
-/// With [`MAX_TUNNELS`] tunnels carried, a further pair whose two sides both ask is refused as
-/// full, and the refusal leaves the carried tunnels and the pending request exactly as they were.
 pub(crate) fn tunnel_capacity() -> Result<(), String> {
     block_on(async {
         let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
         let now = Duration::ZERO;
         let mut registry = Registry::new();
-        // One identity may be a side of only its share of the carried places, whichever side it
-        // asks from. Here it is the second asker, so the share is charged to it: its sixteenth
-        // pair is carried, its seventeenth is answered as the beacon having no room. The case
-        // below asks first for the same number and is charged the same way.
         let caller = detached_identity().map_err(io_error)?;
         let mut peers = Vec::new();
         for index in 0..MAX_CARRIED_PER_CALLER {
@@ -704,8 +642,6 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 "one caller carries {carried} tunnels, not its share of {MAX_CARRIED_PER_CALLER}"
             ));
         }
-        // The request past the caller's share is answered as the beacon having no room, and the
-        // peer that asked first is still waiting for a tunnel it will not get.
         let extra = detached_identity().map_err(io_error)?;
         let first = Request::Tunnel {
             to: caller.fingerprint(),
@@ -746,7 +682,6 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         if registry.render(now).matches(" carried ").count() != MAX_CARRIED_PER_CALLER {
             return Err("the refusal changed the caller's carried tunnels".to_owned());
         }
-        // Another caller still gets a place: the share is one identity's, not the beacon's.
         let other_caller = detached_identity().map_err(io_error)?;
         let other_peer = detached_identity().map_err(io_error)?;
         let first = Request::Tunnel {
@@ -783,8 +718,6 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 return Err(format!("another caller was answered {other:?}, not paired"));
             }
         }
-        // The share is charged to both sides: an identity that asks *first* is a side of every
-        // place it is paired into just the same, so asking first is not a way around it.
         let mut asking_first = Registry::new();
         let waiting = detached_identity().map_err(io_error)?;
         for index in 0..MAX_CARRIED_PER_CALLER {
@@ -826,9 +759,6 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 }
             }
         }
-        // The identity that asked first is at its share of carried places. Its next request is
-        // still held — waiting is not carrying — and the peer that answers it is refused, which
-        // is the clause that charges the first asker: the peer's own share is untouched.
         let extra = detached_identity().map_err(io_error)?;
         let first = Request::Tunnel {
             to: extra.fingerprint(),
@@ -877,10 +807,8 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 asking_first.render(now).matches(" waiting ").count()
             ));
         }
-        // The honest residual: the share is of identities, not of machines. A party that mints
-        // enough keys can still take every carried place — eight identities, each taking its
-        // share, fill the rest of the beacon — which is why the share is not a defence against a
-        // party and only against one machine with the one key it has.
+        // The honest residual: the share is of identities, not machines; a party that mints enough
+        // keys can take every place.
         let mut party = Vec::new();
         for _ in 0..8 {
             party.push(detached_identity().map_err(io_error)?);
@@ -937,7 +865,6 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 registry.render(now).matches(" carried ").count()
             ));
         }
-        // Every place is taken: a fresh pair is refused as full, and nothing it asked is carried.
         let fresh = detached_identity().map_err(io_error)?;
         let other = detached_identity().map_err(io_error)?;
         let first = Request::Tunnel {
@@ -976,10 +903,8 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
     })
 }
 
-/// A pair the beacon already carries is answered as that fact and not as a shortage of places: a
-/// second request for the same pair has nothing to pair with while the pair's own tunnel is live,
-/// and calling it "full" would send a person to look at the beacon's capacity. A tunnel that ends
-/// frees the place, so the same pair is held again rather than answered as carried for ever.
+/// A pair already carried is that fact and not a shortage of places: "full" would send a person
+/// to look at capacity.
 pub(crate) fn tunnel_carried() -> Result<(), String> {
     block_on(async {
         let first = detached_identity().map_err(io_error)?;
@@ -1019,8 +944,6 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
                 ));
             }
         }
-        // The pair has its tunnel: a second request for it, from either side and in either
-        // direction, is that fact and not the beacon's capacity.
         for (me, to, id) in [
             (&first, second.fingerprint(), ConnectionId(3)),
             (&second, first.fingerprint(), ConnectionId(4)),
@@ -1042,9 +965,6 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
                 render.matches(" carried ").count()
             ));
         }
-        // The removal is exact: a pair the registry never carried — the same two ids the other
-        // way round — leaves the place taken, so a task whose tunnel ended late cannot free a
-        // newer one's.
         let key = tunnel_key(first.fingerprint(), second.fingerprint());
         registry.tunnel_ended(
             key,
@@ -1056,7 +976,6 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
         if registry.render(now).matches(" carried ").count() != 1 {
             return Err("a pair the registry never carried freed its place".to_owned());
         }
-        // The pair's own record of itself frees it, and the same pair is held again.
         registry.tunnel_ended(
             key,
             Carried {
@@ -1082,8 +1001,6 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
     })
 }
 
-/// A request whose machine has gone is dropped with its connection, so a peer that asks afterwards
-/// is held rather than paired with streams nobody will read, and the place it left is usable again.
 pub(crate) fn tunnel_abandoned() -> Result<(), String> {
     block_on(async {
         let first = detached_identity().map_err(io_error)?;
@@ -1109,8 +1026,6 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
                 ));
             }
         }
-        // The machine that asked goes away without its peer ever asking: the connection closing is
-        // what takes the request with it.
         registry.disconnect(ConnectionId(1));
         match registry.handle(
             second.public_key(),
@@ -1132,8 +1047,6 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
                 "a request whose machine went away was paired: {render:?}"
             ));
         }
-        // The place is not spent: the machine that came back asks, and the peer that is still
-        // asking pairs with it.
         match registry.handle(
             first.public_key(),
             ConnectionId(3),
@@ -1152,8 +1065,8 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
     })
 }
 
-/// A tunnel is paced and bounded: the beacon copies no faster than its rate, and a direction that
-/// passes its quota is reset with [`TUNNEL_LIMIT_CODE`] so the pair can name the limit.
+/// The beacon copies no faster than its rate, and resets a direction past its quota with
+/// `TUNNEL_LIMIT_CODE`.
 pub(crate) fn tunnel_limits() -> Result<(), String> {
     block_on(async {
         // Pacing: 1024 bytes a second, so four kilobytes take four seconds of virtual time.
@@ -1202,7 +1115,6 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
                 "four kilobytes at 1024 bytes a second took only {spent:?}"
             ));
         }
-        // The limit: a fresh beacon whose quota is smaller than what is written.
         let bounded = TestBeacon::start_with_tunnel(&sim, 1024 * 1024, 2048).map_err(io_error)?;
         let third = sim.machine().map_err(io_error)?;
         let fourth = sim.machine().map_err(io_error)?;
@@ -1236,8 +1148,6 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
             Ok::<_, String>(fourth_recv.read_exact(&mut got).await)
         })
         .await??;
-        // The reset names the limit, which is one of the two things the beacon says inside a
-        // tunnel.
         match ended {
             Err(quinn::ReadExactError::ReadError(quinn::ReadError::Reset(code)))
                 if code.into_inner() == u64::from(TUNNEL_LIMIT_CODE) =>
@@ -1252,8 +1162,6 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
     })
 }
 
-/// After a tunnel ends the beacon holds nothing about it: no carried entry, no pending request and
-/// no byte it copied.
 pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1312,8 +1220,6 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
     })
 }
 
-/// The tunnel's wire types round-trip: the request and its answer, the refusal set, and the
-/// protocol version the whole set travels under.
 pub(crate) fn wire_tunnel() -> Result<(), String> {
     if PROTOCOL_VERSION != 1 {
         return Err(format!(
@@ -1360,7 +1266,6 @@ pub(crate) fn wire_tunnel() -> Result<(), String> {
     Ok(())
 }
 
-/// Connect a session for `machine` to `beacon`.
 async fn session(sim: &Sim, beacon: &TestBeacon, machine: &Machine) -> Result<Session, String> {
     within(sim, BUDGET, beacon.client(machine)?.connect())
         .await?
@@ -1405,7 +1310,6 @@ async fn next_introduction(sim: &Sim, session: &Session) -> Result<Introduction,
     }
 }
 
-/// The push frame that carries an introduction's four fields.
 fn push(
     public: &PublicKey,
     to: PeerId,
@@ -1421,7 +1325,6 @@ fn push(
     .encode()
 }
 
-/// Connect to a rogue beacon at `rogue` and read the introduction it pushes.
 async fn pushed(
     sim: &Sim,
     rogue: &RogueBeacon,
@@ -1445,7 +1348,6 @@ async fn pushed(
     }
 }
 
-/// Send `bytes` and require the beacon to refuse them with `expected`.
 async fn expect_refusal(raw: &RawClient, bytes: &[u8], expected: Refusal) -> Result<(), String> {
     match refused(raw, bytes).await? {
         refusal if refusal == expected => Ok(()),
@@ -1469,8 +1371,7 @@ async fn refused(raw: &RawClient, bytes: &[u8]) -> Result<Refusal, String> {
     }
 }
 
-/// A client that advertises raw public keys and presents none: the server must
-/// refuse it, so an unauthenticated caller gets nothing.
+/// An unauthenticated caller gets nothing: a client that presents no key is refused.
 #[derive(Debug)]
 struct NoCertificate;
 

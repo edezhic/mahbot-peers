@@ -35,7 +35,6 @@ pub(crate) fn io_error(error: io::Error) -> String {
     error.to_string()
 }
 
-/// One field as the format writes it: a tag, a two-byte length and the body.
 pub(super) fn field(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     out.extend_from_slice(
@@ -47,7 +46,6 @@ pub(super) fn field(tag: u8, body: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Whether `haystack` holds `needle` verbatim.
 pub(super) fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     !needle.is_empty()
         && haystack.len() >= needle.len()
@@ -56,15 +54,8 @@ pub(super) fn holds_bytes(haystack: &[u8], needle: &[u8]) -> bool {
             .any(|window| window == needle)
 }
 
-/// Run a machine's presence and wait until the beacon holds its registration.
-///
-/// A running machine keeps itself findable: the presence registers by itself and stays
-/// registered until it is stopped. A case that needs it registered before the next step asks here
-/// rather than guessing how many scheduler turns a handshake and a registration take.
-///
-/// One `Presence` per machine per case: a second one would displace the first's registration, and
-/// that is the very thing the presence exists to prevent. A machine that restarts gets a new
-/// endpoint, so its presence is rebuilt after the restart.
+/// One `Presence` per machine per case: a second would displace the first's registration, the very
+/// thing the presence exists to prevent. A restart builds a new endpoint, so it is rebuilt.
 pub(super) async fn keep_findable(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -91,11 +82,6 @@ pub(super) async fn keep_findable(
     Ok(presence)
 }
 
-/// Await the moment the pair's recovery counts one dial that met the connection which
-/// carried nothing, and answer how many dials the episode had made.
-///
-/// The state shows it for the length of the gap that follows, so a case that samples once a
-/// poll finds it; an episode that is used up at once is the same answer.
 pub(super) async fn counted_dial(
     sim: &Sim,
     connections: &Connections,
@@ -104,11 +90,8 @@ pub(super) async fn counted_dial(
     let mut spent = Duration::ZERO;
     loop {
         match connections.recovery(peer) {
-            // A dial that reached nothing writes `NoDirectPath` (no beacon), `BeaconUnreachable`
-            // or `TunnelRefused` (a beacon that could not be asked, or would not carry the pair),
-            // and a connection it made that carried nothing writes `Ended` — or `TunnelEnded` when
-            // the beacon carried it. Each counts the dial, so this pattern cannot match an episode
-            // that has dialled nothing.
+            // A dial that reached nothing writes `NoDirectPath`, `BeaconUnreachable`, `TunnelRefused`
+            // or `TunnelEnded`, and one that carried nothing `Ended`; each counts.
             Recovery::Waiting {
                 dial,
                 last:
@@ -131,19 +114,12 @@ pub(super) async fn counted_dial(
                 connections.recovery(peer)
             ));
         }
-        // The state shows the counted dial for the length of the gap that follows, so a
-        // step of a tenth of the first gap finds it without spending the case's poll budget.
         sim.clock().advance(Duration::from_millis(100)).await;
         tokio::task::yield_now().await;
         spent += Duration::from_millis(100);
     }
 }
 
-/// The one service a case started, and how it ended, within `budget` of virtual time.
-///
-/// The budget is the case's: a refusal the service's own round meets arrives within a round
-/// or two, so a case that wants to show *which* path met it asks for seconds, and a case that
-/// only cares that it ended asks for more.
 pub(super) async fn single_ending(
     sim: &Sim,
     messaging: &Messaging,
@@ -159,9 +135,7 @@ pub(super) async fn single_ending(
     Ok(ending.clone())
 }
 
-/// The connection level a machine records for `peer`, with its own account, instance and
-/// assistant: the two sides of a case never share one, so a claim that arrived is always
-/// the peer's.
+/// The two sides of a case never share one, so a claim that arrived is always the peer's.
 pub(super) fn binding(account: &str, instance: &str, assistant: &Label) -> Result<Binding, String> {
     Ok(Binding::new(
         Account::new(account).map_err(|error| error.to_string())?,
@@ -170,18 +144,14 @@ pub(super) fn binding(account: &str, instance: &str, assistant: &Label) -> Resul
     ))
 }
 
-/// The same, for the machine a case calls the main one: its own account and instance, and
-/// the assistant the case names.
 pub(super) fn main_binding(assistant: &Label) -> Result<Binding, String> {
     binding("main-account", "main-instance", assistant)
 }
 
-/// The pair a machine's binding of `peer` names.
 pub(super) fn pair(peer: &Machine, assistant: &Label) -> Pair {
     Pair::new(peer.fingerprint(), assistant)
 }
 
-/// Run the manager's keeper for `peer` on its own task, as the peer runner does.
 pub(super) fn spawn_keeper(
     managed: &Managed,
     peer: &Machine,
@@ -192,12 +162,7 @@ pub(super) fn spawn_keeper(
     tokio::spawn(async move { connections.keep_connected(&endpoint, &peer).await })
 }
 
-/// The pieces one connected case needs, all live.
-///
-/// The manager owns the endpoint and the accept loop, so it lives as long as the case
-/// does; the message layers are the machines' own, and the keeper is the dialling
-/// side's, spawned once. The layers' services are the case's to start: a case that has
-/// to change a right or queue something first does it before the service runs.
+/// The manager owns the endpoint and the accept loop, so it lives as long as the case does.
 pub(super) struct Ready {
     pub(super) main: Machine,
     pub(super) laptop: Machine,
@@ -208,8 +173,7 @@ pub(super) struct Ready {
     pub(super) keeper: tokio::task::JoinHandle<StopCause>,
 }
 
-/// The same as [`ready`], with the dialling machine's manager built so the tunnel stage never
-/// runs: its direct answer stands, and a presence carries the punch.
+/// As [`ready`], with the tunnel stage never run: its direct answer stands.
 pub(super) async fn ready_without_tunnel(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -218,11 +182,6 @@ pub(super) async fn ready_without_tunnel(
     ready_bound(sim, beacon, false, floor, Catalogue::new(Vec::new()), false).await
 }
 
-/// Two paired machines, connected, with a message layer on each and the main bound to the
-/// laptop.
-///
-/// `bind_laptop` binds the other way round as well. The laptop dials, so the case has one
-/// keeper and one dialling direction to reason about.
 pub(super) async fn ready(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -240,8 +199,6 @@ pub(super) async fn ready(
     .await
 }
 
-/// Two paired machines, connected, with a message layer on each, the main bound to the laptop,
-/// and `catalogue` served by the main.
 async fn ready_bound(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -280,11 +237,7 @@ async fn ready_bound(
     Ok(ready)
 }
 
-/// The connection itself: managers, layers, keeper, and both sides' exchange.
-///
-/// `main_catalogue` is what the main machine's tools layer serves; the laptop serves nothing.
-/// `tunnel` is whether the dialling machine's manager carries the beacon's tunnel stage: `false`
-/// builds it with no beacon and no presence, so a later dial answers the direct-layer fact.
+/// `tunnel` is whether the dialling manager carries the beacon's tunnel stage.
 async fn connect(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -304,9 +257,7 @@ async fn connect(
         Messaging::open_with_catalogue(sim, &main, Arc::clone(&floor), main_catalogue)?;
     let laptop_messages = Messaging::open(sim, &laptop, floor)?;
     let keeper = spawn_keeper(&laptop_managed, &main);
-    // Both sides must hold the connection and have finished the exchange before the
-    // case speaks of either: the exchange is what makes the pair's "write to me" reach
-    // the side that did not decide it.
+    // Both sides must hold the connection and have finished the exchange before the case speaks.
     wait_live(sim, &main_managed.connections, &laptop.fingerprint()).await?;
     wait_live(sim, &laptop_managed.connections, &main.fingerprint()).await?;
     Ok(Ready {
@@ -320,10 +271,7 @@ async fn connect(
     })
 }
 
-/// Wait until `peer`'s pair holds a live connection, and hand it back.
-///
-/// The version exchange runs before adoption, so a connection the manager hands out is one a case
-/// may open its own stream on.
+/// The version exchange runs before adoption, so a connection handed out may carry a case's stream.
 pub(super) async fn wait_live(
     sim: &Sim,
     connections: &mahbot_peers::internals::peer::Connections,
@@ -340,13 +288,8 @@ pub(super) async fn wait_live(
     .await?
 }
 
-/// Prove the connection carries application data: open one bidirectional stream, write a
-/// few bytes and finish it. The far side need not read it.
-///
-/// The write is answered locally the moment quinn buffers it, so the proof is the wait
-/// after it: [`quinn::SendStream::stopped`] resolves when the peer's transport has
-/// acknowledged every byte, which a connection that carries nothing never does. A case
-/// bounds that wait with [`within`], like any other await that may never resolve.
+/// The write is answered locally the moment quinn buffers it, so the proof is the wait after it:
+/// [`quinn::SendStream::stopped`] resolves once every byte is acknowledged.
 pub(crate) async fn carries(connection: &quinn::Connection) -> Result<(), String> {
     let (mut send, _recv) = connection
         .open_bi()
@@ -363,12 +306,8 @@ pub(crate) async fn carries(connection: &quinn::Connection) -> Result<(), String
     Ok(())
 }
 
-/// The bytes [`carries`] writes: enough to be a stream frame, few enough to fit any
-/// window.
 const TRAFFIC: &[u8] = b"traffic";
 
-/// Answer the version exchange, which owns the first stream a connection carries: `version` and no
-/// fact, which is a peer that holds none.
 pub(super) async fn answer_version(connection: &Connection, version: u8) {
     if let Ok((mut send, mut recv)) = connection.accept_bi().await {
         let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
@@ -377,21 +316,12 @@ pub(super) async fn answer_version(connection: &Connection, version: u8) {
     }
 }
 
-/// Answer the version exchange with this build's number: what a real peer says, and what a case
-/// that is not about the version writes.
 pub(super) async fn answer_exchange(connection: &Connection) {
     answer_version(connection, mahbot_peers::internals::peer::PROTOCOL_VERSION).await;
 }
 
-/// Write a word on `client`'s half of a connection and read it on `server`'s.
-///
 /// [`carries`] proves a connection takes data; this proves the two halves a case holds are one
-/// connection and not two that merely share an address, which is what a case about a dialer
-/// receiving the wrong half has to show.
-///
-/// A manager finishes the binding exchange before it adopts a connection, so the first stream
-/// either half of a kept connection carries is the case's own word: nothing has to be drained
-/// first.
+/// connection, not two that share an address.
 pub(crate) async fn round_trip(client: &Connection, server: &Connection) -> Result<(), String> {
     let (mut send, _recv) = client
         .open_bi()
@@ -419,8 +349,6 @@ pub(crate) async fn round_trip(client: &Connection, server: &Connection) -> Resu
     Ok(())
 }
 
-/// Offer one frame's bytes over `connection` and read up to `limit` bytes of the answer,
-/// so a case can send a frame the typed layer would not produce.
 pub(super) async fn offer_frame(
     connection: &Connection,
     bytes: &[u8],
@@ -439,8 +367,6 @@ pub(super) async fn offer_frame(
         .map_err(|error| error.to_string())
 }
 
-/// How much virtual time one request may take before a case fails instead of
-/// hanging: every case's budget for an await that may never resolve.
 pub(crate) const BUDGET: Duration = Duration::from_secs(10);
 
 pub(crate) fn socket(port: u16) -> SocketAddr {
@@ -451,15 +377,12 @@ pub(crate) fn source(path: &str, text: &str) -> Source {
     Source::new(path, text)
 }
 
-/// A private temporary directory for a case that needs a storage root of its own
-/// without a simulated world around it: the key-file cases.
 pub(crate) fn temp_root() -> Result<tempfile::TempDir, String> {
     crate::root::identity_dir().map_err(io_error)
 }
 
-/// Wait for the pair's floor to refuse a message, and assert what each side's log holds: the
-/// sender's the class of the refusal and never the host's sentence, the receiver's the host's own
-/// words at the floor's step.
+/// The sender's log holds the class of the refusal and never the host's sentence, the receiver's
+/// the host's own words at the floor's step.
 pub(super) async fn floor_refused(
     sim: &crate::sim::Sim,
     sender: &AuditLog,
@@ -516,7 +439,6 @@ pub(super) async fn floor_refused(
     }
 }
 
-/// Sign `payload` as `from` for `to`: the one way a case hands a ceremony flight to a relay.
 pub(crate) fn signed_introduction(
     from: &Machine,
     to: &Machine,

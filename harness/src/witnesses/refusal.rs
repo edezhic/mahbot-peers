@@ -1,8 +1,4 @@
-//! One case about the failure vocabulary: every failure a host can hold answers the one question
-//! exactly as the refusal it converts to answers it.
-//!
-//! It reaches `internals` for the one payload a consumer cannot build — an access list the
-//! platform refused to read — and for the beacon's own error, which is not a product surface.
+//! One case: every failure a host can hold answers the one question as the refusal it converts to.
 use std::io;
 use std::path::PathBuf;
 
@@ -17,24 +13,9 @@ use mahbot_peers::peer::{
     TransferNameError, ViewOutcome,
 };
 
-/// The moment the errors this case builds are dated at.
 const NOW: Timestamp = Timestamp::from_unix_seconds(1_700_000_000);
 
-/// Every failure a host can hold answers the one question exactly as the refusal it converts to
-/// answers it.
-///
-/// The conversion is the crate's own reading of a layer's error, so a variant answered one way and
-/// converted another is one rule stated twice and drifted. Every variant of every error type that
-/// converts is listed here, so a new variant's answer is a line somebody writes rather than one a
-/// wildcard decides. Beside it, the facts this
-/// crate decides are asserted in the class the rule gives them: an argument the host passed — a
-/// body past its cap, a tool's or a transfer's name, a label, a destination whose access could not
-/// be judged, the storage root — a full queue of this machine's own, and another machine's answer
-/// are no person's act, while an access list the platform would not read is a moment rather than a
-/// fault nobody can change. The two names a host can pass and this machine cannot use print one
-/// sentence, the beacon's slow exchange and an unreadable access list reach the product as the same
-/// moment, and a right whose term passed answers the same in the state it leaves and in the refusal
-/// that names it.
+/// Every converting variant is listed, so a new variant's answer is a line somebody writes.
 pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), String> {
     let peer = Fingerprint::from_hex(&"0".repeat(64)).ok_or("a fingerprint is 64 hex digits")?;
     let id = PeerId::from_hex(&"0".repeat(64)).ok_or("a peer id is 64 hex digits")?;
@@ -233,7 +214,6 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         RightsError::person_can_help,
     )?;
 
-    // The facts this crate decides, in the class the rule gives them.
     for (what, answer) in [
         ("a missing storage root", record().person_can_help()),
         ("a missing storage root's log", audit().person_can_help()),
@@ -286,8 +266,7 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             return Err(format!("{what} is answered as a person's to repair"));
         }
     }
-    // The two names the host can pass and this machine cannot use print one sentence: the fact is
-    // the same, and only the rule the name broke follows it.
+    // The two names the host can pass print one sentence: the same fact, a different broken rule.
     let as_path = TransferNameError::NotOneComponent.to_string();
     let as_label = TransferNameError::Label(LabelError::Empty).to_string();
     const NAME: &str = "a transfer's name cannot be used: ";
@@ -324,12 +303,7 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
     Ok(())
 }
 
-/// The beacon's answer that it has no room reaches the product as a capacity fact of its own, not
-/// as an unreachable service.
-///
-/// A beacon error and a dial that met one are the same fact, and neither is answered as the beacon
-/// being gone: a person's act is a beacon on a machine with more memory, and a retry may find a
-/// place free, so the fact names capacity and not the network.
+/// A beacon with no room is a capacity fact of its own, not an unreachable service.
 pub(crate) fn a_full_beacon_is_a_capacity_fact() -> Result<(), String> {
     let peer = Fingerprint::from_hex(&"0".repeat(64)).ok_or("a fingerprint is 64 hex digits")?;
     let refused = [
@@ -355,7 +329,6 @@ pub(crate) fn a_full_beacon_is_a_capacity_fact() -> Result<(), String> {
     Ok(())
 }
 
-/// The record's refusal about a file whose access rule answered `reason`.
 fn record_with(reason: mahbot_peers::identity::Insecurity) -> RecordError {
     RecordError::Insecure {
         path: PathBuf::from("/root/peers"),
@@ -363,7 +336,6 @@ fn record_with(reason: mahbot_peers::identity::Insecurity) -> RecordError {
     }
 }
 
-/// Check every failure of one type against the refusal it converts to.
 fn agrees<T: Into<Refusal> + std::fmt::Display>(
     what: &str,
     failures: Vec<T>,

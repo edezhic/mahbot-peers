@@ -8,15 +8,9 @@ license = "MIT OR Apache-2.0"
 repository = "https://github.com/edezhic/mahbot-peers"
 description = "Type-check of the Windows key-file reader and writer, for both Windows targets, on a host that is not Windows."
 
-# Nothing from the library: `aws-lc-rs` compiles C for its target, so a check of the
-# library for a Windows target stops in a C compiler this host does not have. This
-# crate compiles the same access-list sources with only the platform dependencies
-# they use — `windows-sys` on Windows, `libc` on unix — and nothing else.
+# Nothing from the library: `aws-lc-rs` compiles C, which stops a Windows check on this host.
 [dependencies]
 
-# The included module gates each platform's rules with `any(<platform>, feature = "internals")`.
-# This crate compiles it with the feature off — a consumer build of the Windows half — so the
-# expected value is declared to `--check-cfg` without giving this crate a feature that does nothing.
 [lints.rust]
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(feature, values("internals"))'] }
 

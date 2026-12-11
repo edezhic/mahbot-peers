@@ -1,26 +1,4 @@
-//! The binding as a wire fact and the manager's handling of it: the claim keeps the
-//! other machine's newer decision, a fact of another version is refused, a peer of
-//! another peer-protocol version is refused before its connection is adopted — once per
-//! dial however many addresses answered — one that answers no version, or an exchange
-//! that cannot be read, is not adopted either, an address that answers with another build
-//! is forgotten while the peer's own build in the same set is adopted, a copy that dials in
-//! is refused without disturbing a live pair, a pair left with no address by that rule keeps
-//! the version fact instead of stopping, the episode such a refusal spends is cleared by the
-//! peer's own connection once it is updated — in the reason it keeps and in the state it
-//! reads, with no keeper ending and no runner restarted — a malformed fact changes nothing, a
-//! connection that only exchanged its binding carried nothing, a withdrawn machine is not
-//! reached, and a rebind takes effect at the next connection.
-//!
-//! Every case runs over the simulated link and the injected clock. Nothing here opens
-//! a socket or starts a process.
-//!
-//! # Why the withdrawn handshake is a full one
-//!
-//! `a_withdrawn_machine_is_not_reached` withdraws a machine's trust on the dialer and
-//! then dials it. The pin is the certificate verifier, and a resumed TLS session never
-//! asks it, so resumption is disabled on both sides (`tls::client_config_with_resolver`
-//! and `tls::server_config` say why): the handshake after a withdrawal is a full one,
-//! the pin runs, and the key the far side presents is refused as untrusted.
+//! The binding as a wire fact and the manager's handling of it.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -46,16 +24,12 @@ use super::rights::{label, paired_machines, person, refused, wait_claim};
 use super::support::{answer_exchange, answer_version, io_error, spawn_keeper};
 use super::transfers::raw_side;
 
-/// The bytes a fact opens with: the offset of its version byte is this length.
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
 
-/// How many task turns a case gives the exchange to finish on a clean link before it
-/// closes the connection. The exchange measures its own frames before it keeps the
-/// claim, so waiting for the claim is waiting for the measurement; a connection
-/// closed before it landed is judged as one that carried nothing.
+/// The exchange measures its own frames before it keeps the claim, so waiting for the claim is
+/// waiting for the measurement.
 const EXCHANGE_TURNS: usize = 32;
 
-/// The connection level a machine that binds records.
 fn binding_at(assistant: &Label) -> Result<Binding, String> {
     Ok(Binding::new(
         Account::new("main-account").map_err(|error| error.to_string())?,
@@ -64,7 +38,6 @@ fn binding_at(assistant: &Label) -> Result<Binding, String> {
     ))
 }
 
-/// The bytes of the fact a binding travels as.
 fn fact_at(assistant: &Label) -> Result<Vec<u8>, String> {
     binding_at(assistant)?
         .fact()
@@ -72,8 +45,6 @@ fn fact_at(assistant: &Label) -> Result<Vec<u8>, String> {
         .map_err(|error| error.to_string())
 }
 
-/// Wait until the pair holds no live connection, so the next dial is not judged by the
-/// tie-break against the connection just closed.
 async fn wait_no_live(sim: &Sim, connections: &Connections, peer: &PeerId) -> Result<(), String> {
     within(sim, Duration::from_secs(60), async {
         loop {
@@ -86,8 +57,6 @@ async fn wait_no_live(sim: &Sim, connections: &Connections, peer: &PeerId) -> Re
     .await
 }
 
-/// The fact's bytes with one field's tag, length and body dropped, as a peer of a
-/// build that does not know that field would send them.
 fn without_field(bytes: &[u8], drop_tag: u8) -> Result<Vec<u8>, String> {
     let mut out = bytes
         .get(..=FACT_MAGIC.len())
@@ -114,7 +83,6 @@ fn without_field(bytes: &[u8], drop_tag: u8) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Assert that a decoded fact carries the fields that were encoded.
 fn same_fields(found: &Fact, expected: &Fact) -> Result<(), String> {
     if found == expected {
         return Ok(());
@@ -128,8 +96,7 @@ fn same_fields(found: &Fact, expected: &Fact) -> Result<(), String> {
     ))
 }
 
-/// The claim is the other machine's latest decision: an older fact does not undo it,
-/// a newer one replaces it, and a claim is filed only on a record this machine already
+/// A claim is the other machine's latest decision, filed only on a record this machine already
 /// holds.
 pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
     block_on(async {
@@ -142,8 +109,6 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         let older = Timestamp::from_unix_seconds(NOW.unix_seconds() - 1);
         let newer = NOW.plus(Duration::from_secs(1));
 
-        // The facts are the main's own decisions, recorded through its own layer at the moments
-        // this case means: the machine stamps each from the clock it was built with.
         let moment = Arc::new(crate::messages::SimMoment::new(main.clock.clone(), older));
         let rights = mahbot_peers::internals::peer::rights::new(
             main.records(),
@@ -181,7 +146,6 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             ));
         }
 
-        // A re-delivered stale fact is not the latest decision.
         store
             .record_claim(&peer, &second_at_older)
             .map_err(|error| error.to_string())?;
@@ -197,7 +161,6 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             ));
         }
 
-        // A newer fact is the other machine's latest decision, and it is durable.
         store
             .record_claim(&peer, &second_at_newer)
             .map_err(|error| error.to_string())?;
@@ -211,9 +174,6 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
                 second
             ));
         }
-        // A claim is one side of a pair, so it is filed only on a record this machine already
-        // holds as a pair: a peer it holds none for is left without one rather than given a record
-        // holding a claim and no key, which the record's own read refuses.
         let stranger = sim.machine().map_err(io_error)?.fingerprint();
         store
             .record_claim(&stranger, &first_at_now)
@@ -221,8 +181,6 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         if laptop.reopen_records()?.get(&stranger).is_some() {
             return Err("a claim for a peer with no record created one".to_owned());
         }
-        // A record this machine holds as a stranger's — the failures it counted — is no more a
-        // pair, and the claim is not filed there either: the record stays one this build reads.
         store
             .record_failure(&stranger)
             .map_err(|error| error.to_string())?;
@@ -240,14 +198,8 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
     })
 }
 
-/// A fact of another version is refused, naming both versions, and so is a fact carrying a field
-/// this build does not write; a version of zero, bytes that are not a fact and a fact naming no
-/// assistant stay refused by their own errors. A fact of another build is a person's to mend —
-/// running the build that wrote it — and a field this build does not read is not.
-///
-/// There is no additivity and no forward compatibility in a fact either: the disk format it is
-/// stored in demands an exact match, and a later build's fact is refused rather than read as this
-/// build's prefix.
+/// A version of zero, bytes that are not a fact and a fact naming no assistant each keep their
+/// own error.
 pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let admin = label("admin")?;
@@ -257,7 +209,6 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
         let decoded = Fact::decode(&bytes).map_err(|error| error.to_string())?;
         same_fields(&decoded, &fact)?;
 
-        // A version above this build's.
         let mut newer = bytes.clone();
         newer[FACT_MAGIC.len()] = 2;
         let refused = Fact::decode(&newer)
@@ -291,7 +242,6 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
             );
         }
 
-        // A version byte of zero is not a fact.
         let mut zero = bytes.clone();
         zero[FACT_MAGIC.len()] = 0;
         match Fact::decode(&zero) {
@@ -303,7 +253,6 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
             }
         }
 
-        // Bytes that are not a fact at all.
         match Fact::decode(b"not a fact") {
             Err(FactError::Magic) => {}
             other => {
@@ -313,7 +262,6 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
             }
         }
 
-        // A fact that names no assistant cannot be read.
         let missing = without_field(&bytes, 0x03)?;
         match Fact::decode(&missing) {
             Err(FactError::Missing { field: "assistant" }) => {}
@@ -327,8 +275,6 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
     })
 }
 
-/// A fact this build cannot read is refused as the peer's bytes, naming the machine
-/// that sent them, and the claim already on file is untouched.
 pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -379,17 +325,12 @@ pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
     })
 }
 
-/// A connection that only exchanged its binding carried nothing, so the keeper counts it
-/// as a dial that carried nothing: the episode is used up instead of re-dialling for ever,
-/// and the pair is still being watched rather than given up on.
 pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
-        // The main binds the laptop, so every connection the laptop makes
-        // is answered with a fact and the exchange runs to its end.
         main.rights()?
             .bind(&laptop.fingerprint(), binding_at(&admin)?)
             .map_err(|error| error.to_string())?;
@@ -400,9 +341,6 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
         let mut measured = false;
         within(&sim, Duration::from_secs(600), async {
             loop {
-                // The episode is used up when the dials that carried nothing reach the cap:
-                // that is what bounds a peer that accepts and drops, and it is what this case
-                // waits for.
                 if keeper.is_finished()
                     || matches!(
                         managed_laptop.connections.recovery(&main.fingerprint()),
@@ -412,10 +350,6 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
                     return Ok::<(), String>(());
                 }
                 if let Some(live) = managed_laptop.connections.live(&main.fingerprint()) {
-                    // Let the exchange finish on the clean link before the connection
-                    // goes. It is the manager's handshake and not the pair's traffic, so
-                    // its frames must have been written — and measured — on this very
-                    // connection, or the case would say nothing about them.
                     for _ in 0..EXCHANGE_TURNS {
                         tokio::task::yield_now().await;
                     }
@@ -431,9 +365,6 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
                     })
                     .await?;
                     if !measured {
-                        // The claim is written after the measurement, so waiting for it
-                        // is waiting for the exchange's frames to have been subtracted
-                        // from this connection before it dies.
                         wait_claim(&sim, &claims, &main.fingerprint(), None).await?;
                         measured = true;
                     }
@@ -443,8 +374,6 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
             }
         })
         .await??;
-        // The dials carried nothing, so the pair's episode is used up — and the keeper is
-        // still running, because a peer that might stop dropping it is not given up on.
         if keeper.is_finished() {
             return Err("the keeper stopped after connections that carried nothing".to_owned());
         }
@@ -466,7 +395,6 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
             ));
         }
         keeper.abort();
-        // The exchange really ran: the laptop holds the fact the main sent.
         let claim = wait_claim(&sim, &claims, &main.fingerprint(), None).await?;
         if claim.fact().assistant() != &admin {
             return Err(format!(
@@ -479,15 +407,8 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
     })
 }
 
-/// A peer speaking another version of the peer protocol is refused as that fact, in both
-/// directions.
-///
-/// The version is settled once per connection, by the binding exchange, before the connection is
-/// adopted: the dial answers `ConnectFailure::Version` and spends the pair's episode at once, so
-/// the state names the two versions; the accept closes the connection and spends nothing, because
-/// an arrival is not a dial; neither adopts it, and each appends one `Act::VersionRefused` naming
-/// both to the audit log. The refusal a product reads is `Refusal::Version` — a person runs the
-/// same version on both machines — and never `NoPath`.
+/// The version is settled once per connection by the binding exchange, before the connection is
+/// adopted.
 pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -496,15 +417,11 @@ pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
         let theirs = spoken + 1;
         let (main, laptop) = paired_machines(&sim)?;
         let peer = laptop.fingerprint();
-        // The dial: the peer's remembered address answers with the peer's identity and a number
-        // this build does not speak, which is the one thing a case may not ask the library for.
         let raw = raw_side(&laptop, move |connection| async move {
             answer_version(&connection, theirs).await;
             let _ = connection.closed().await;
         })?;
         let managed = Managed::start(&sim, &beacon, &main, &main.records())?;
-        // The keeper's own entry point, because a version refusal is a fact about the pair's
-        // episode: a service-path dial on a pair no keeper has run for has no episode to spend.
         let (state, failure) = within(
             &sim,
             Duration::from_secs(120),
@@ -535,8 +452,6 @@ pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
         ) {
             return Err("the manager's last failure does not name the version".to_owned());
         }
-        // The episode is spent at once rather than a dial at a time: the repair is a person's, so
-        // the pair waits the slow re-check and the state names the two versions.
         match state {
             Recovery::Exhausted {
                 last:
@@ -555,7 +470,6 @@ pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
                 ));
             }
         }
-        // The refusal a product reads names the build, and a person is who fixes it.
         let refusal = mahbot_peers::internals::peer::refusal::from_connect(failure.clone());
         match &refusal {
             Refusal::Version {
@@ -591,8 +505,6 @@ pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
             }
         }
         raw.abort();
-        // The accept: a raw client presenting the peer's identity dials this machine and speaks
-        // another number on the first stream.
         let (_endpoint, connection) = raw_peer(
             &sim,
             &laptop,
@@ -602,7 +514,6 @@ pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
             Some(theirs),
         )
         .await?;
-        // The connection is closed rather than adopted, and the pair's recovery names why.
         within(&sim, Duration::from_secs(60), connection.closed()).await?;
         if managed.connections.live(&peer).is_some() {
             return Err("an accepted connection of another version was adopted".to_owned());
@@ -634,32 +545,22 @@ pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
     })
 }
 
-/// A peer that answers the handshake and says nothing on the version exchange is not adopted.
-///
-/// The exchange is what settles the version, so a stream that ends with no number on it is not a
-/// peer this build can read: the connection is closed, nothing is adopted, and the dial names the
-/// exchange rather than the tie-break or a blocked network. Nothing was read, so no disagreement is
-/// recorded — there is no version to name.
 pub(crate) fn a_peer_that_answers_no_version_is_not_adopted() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let peer = laptop.fingerprint();
-        // The far side answers the handshake, reads the exchange's frame and finishes without
-        // writing one of its own: no number, no fact.
         let raw = raw_side(&laptop, |connection| async move {
             if let Ok((_, mut recv)) = connection.accept_bi().await {
                 let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
             }
             let _ = connection.closed().await;
         })?;
-        // No beacon, so the direct attempt is the whole dial and its answer is the one a product
-        // reads.
         let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
         let answer = within(
             &sim,
             Duration::from_secs(120),
-            managed.connections.connect(&managed.endpoint, &peer),
+            crate::connect::dial(sim.clock(), &managed.connections, &managed.endpoint, &peer),
         )
         .await?;
         let Err(failure) = answer else {
@@ -688,8 +589,6 @@ pub(crate) fn a_peer_that_answers_no_version_is_not_adopted() -> Result<(), Stri
             );
         }
         raw.abort();
-        // The accept: a raw client presenting the peer's identity completes the handshake and
-        // opens no stream at all, so this machine reads no version either.
         let (_endpoint, connection) =
             raw_peer(&sim, &laptop, main.fingerprint(), main.addr(), None, None).await?;
         let end = within(&sim, Duration::from_secs(60), connection.closed()).await?;
@@ -716,7 +615,6 @@ pub(crate) fn a_peer_that_answers_no_version_is_not_adopted() -> Result<(), Stri
     })
 }
 
-/// Every version refusal in `machine`'s audit log, in the order the log holds them.
 fn refused_versions(machine: &Machine) -> Result<Vec<Entry>, String> {
     Ok(machine
         .audit()?
@@ -727,12 +625,6 @@ fn refused_versions(machine: &Machine) -> Result<Vec<Entry>, String> {
         .collect())
 }
 
-/// An address that answers with the peer's key and another build is not a route to the peer.
-///
-/// A record that proved three paths for one peer makes the dial reach all of them at once, and two
-/// of them are copies of the peer's key running another build: the copy is closed and forgotten
-/// like an address that answered with another key, the address that speaks this build's version is
-/// adopted, one row is written, and no episode is spent because the dial reached the peer.
 pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -740,10 +632,6 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
         let theirs = spoken + 1;
         let (main, laptop) = paired_machines(&sim)?;
         let peer = laptop.fingerprint();
-        // One peer at three addresses: the machine a person paired with, whose address the pairing
-        // recorded first, and two copies of its key restored onto machines of their own, which is
-        // how a record comes to hold several proved paths for one peer. The paired machine answers
-        // this build's number and the copies answer another.
         let answered = Arc::new(AtomicUsize::new(0));
         let at_peer = Arc::clone(&answered);
         let raw = raw_side(&laptop, move |connection| {
@@ -772,8 +660,6 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
             })?;
             copies.push((copy, served));
         }
-        // The paired machine's own address is recorded last, so it heads the remembered set; the
-        // dial tries the whole set at once and adopts whatever answers this build's version.
         main.records()
             .record_address(&peer, laptop.addr(), NOW)
             .map_err(|error| error.to_string())?;
@@ -805,8 +691,6 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
                 rows.len()
             ));
         }
-        // The copies are not routes to the peer: their addresses are out of the record, and the
-        // address that answered with this build's version is still there.
         let record = main
             .records()
             .reread(&peer)
@@ -823,9 +707,6 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
         if !record.addresses().contains(&laptop.addr()) {
             return Err("the address that speaks this build's version left the record".to_owned());
         }
-        // Nothing was spent, and the pair has no version refusal on file: the dial reached the
-        // peer, and a refusal says what the pair last met. Disconnecting proves it, because the
-        // state a product shows for a down pair is the one the episode left.
         if matches!(state, Recovery::Exhausted { .. }) {
             return Err(format!(
                 "a set that held the peer's own build left the pair reading `{state}`, not reached"
@@ -851,9 +732,6 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
     })
 }
 
-/// A machine whose trust was withdrawn is closed by the manager itself and refused by
-/// the keeper with the withdrawal as its cause, and a handshake that reaches the pin is
-/// refused as untrusted.
 pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -868,9 +746,12 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         within(
             &sim,
             Duration::from_secs(60),
-            managed_laptop
-                .connections
-                .connect(&managed_laptop.endpoint, &main.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed_laptop.connections,
+                &managed_laptop.endpoint,
+                &main.fingerprint(),
+            ),
         )
         .await?
         .map_err(|error| error.to_string())?;
@@ -883,8 +764,6 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
             ));
         }
 
-        // A keeper is already running, parked on the live connection: the withdrawal
-        // must stop it, not only a keeper started afterwards.
         let keeper = spawn_keeper(&managed_laptop, &main);
         within(&sim, Duration::from_secs(60), async {
             while managed_laptop
@@ -896,7 +775,6 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
             }
         })
         .await?;
-        // The person on the laptop withdraws the machine the laptop is connected to.
         laptop
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("egor")?)
@@ -909,9 +787,6 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
             return Err("the laptop's record does not say the trust was withdrawn".to_owned());
         }
 
-        // The manager stops reaching for the pair, and says why. It closes what is live
-        // itself, on its next round: the caller does not have to, and a caller holding
-        // another store over the root could not reach this manager at all.
         let end = within(&sim, Duration::from_secs(120), keeper)
             .await?
             .map_err(|error| format!("the keeper's task did not finish: {error}"))?;
@@ -931,8 +806,6 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
             }
         }
 
-        // And the next handshake is refused for the key it presents: resumption is
-        // off, so the handshake is a full one and the pin runs.
         match crate::connect::connect(&laptop, &main).await {
             Err(crate::connect::ConnectError::Connection(error)) => {
                 let refusal = mahbot_peers::internals::net::refusal(&error);
@@ -953,9 +826,6 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
     })
 }
 
-/// A withdrawal written through one store stops a manager built over another store of
-/// the same root: the live connection is closed and the keeper stops naming the
-/// withdrawal, with nothing asked of the caller.
 pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -966,20 +836,18 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
             .bind(&laptop.fingerprint(), binding_at(&admin)?)
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
-        // The manager holds a store of its own, opened separately from the one the
-        // rights layer withdraws through: two handles over one root, which is what a
-        // product ends up with. A third, opened here and untouched until it is asked the
-        // handshake's question below, is what keeps that question's answer from being
-        // the manager's refreshed map.
         let manager_store = laptop.reopen_records()?;
         let handshake_store = laptop.reopen_records()?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &manager_store)?;
         within(
             &sim,
             Duration::from_secs(60),
-            managed_laptop
-                .connections
-                .connect(&managed_laptop.endpoint, &main.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed_laptop.connections,
+                &managed_laptop.endpoint,
+                &main.fingerprint(),
+            ),
         )
         .await?
         .map_err(|error| error.to_string())?;
@@ -995,7 +863,6 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
             }
         })
         .await?;
-        // The person withdraws through the machine's own store, not the manager's.
         laptop
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("egor")?)
@@ -1006,15 +873,11 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         {
             return Err("the manager's own store saw the withdrawal without reading".to_owned());
         }
-        // The handshake's own question, asked of the handle opened before the withdrawal
-        // and never read since: it reads the record, so the key that was trusted a moment
-        // ago is not any more.
         if handshake_store.trusts(&main.fingerprint()) {
             return Err(
                 "a store loaded before the withdrawal still trusts the peer's key".to_owned(),
             );
         }
-        // No disconnect, no reload: the manager asks the record and closes what is live.
         let end = within(&sim, Duration::from_secs(120), keeper)
             .await?
             .map_err(|error| format!("the keeper's task did not finish: {error}"))?;
@@ -1033,13 +896,15 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         {
             return Err("the withdrawn pair still has a live connection".to_owned());
         }
-        // And the manager will not dial it again.
         match within(
             &sim,
             Duration::from_secs(60),
-            managed_laptop
-                .connections
-                .connect(&managed_laptop.endpoint, &main.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed_laptop.connections,
+                &managed_laptop.endpoint,
+                &main.fingerprint(),
+            ),
         )
         .await?
         {
@@ -1054,8 +919,6 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
     })
 }
 
-/// A binding changed while the connection is up takes effect at the next connection,
-/// and the claim it leaves still grants nothing.
 pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1063,8 +926,6 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         let (main, laptop) = paired_machines(&sim)?;
         let first = label("first")?;
         let second = label("second")?;
-        // The layer stamps a decision with its own clock, so the case reads that clock at the
-        // rebind instead of naming the moment.
         let moment = crate::messages::layer_moment(main.clock.clone());
         let rights = mahbot_peers::internals::peer::rights::new(
             main.records(),
@@ -1079,9 +940,12 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         within(
             &sim,
             Duration::from_secs(60),
-            managed_laptop
-                .connections
-                .connect(&managed_laptop.endpoint, &main.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed_laptop.connections,
+                &managed_laptop.endpoint,
+                &main.fingerprint(),
+            ),
         )
         .await?
         .map_err(|error| error.to_string())?;
@@ -1094,8 +958,6 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
             ));
         }
 
-        // The main changes its mind while the connection is up. The
-        // connection carries the old binding until it is closed and made again.
         let at = mahbot_peers::peer::Moment::now(&*moment);
         rights
             .bind(&laptop.fingerprint(), binding_at(&second)?)
@@ -1107,15 +969,17 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         within(
             &sim,
             Duration::from_secs(60),
-            managed_laptop
-                .connections
-                .connect(&managed_laptop.endpoint, &main.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed_laptop.connections,
+                &managed_laptop.endpoint,
+                &main.fingerprint(),
+            ),
         )
         .await?
         .map_err(|error| error.to_string())?;
         let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), Some(&second)).await?;
 
-        // The claim names the pair for the laptop's person and is still not authority.
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &laptop.rights()?,
@@ -1157,9 +1021,6 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
     })
 }
 
-/// A right withdrawn, and a right whose term passed, while the connection is up: the
-/// next question refuses both, naming its own step and moment, and the connection
-/// stays live — the decision reads the record afresh, not a view the connection took.
 pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1186,9 +1047,12 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         within(
             &sim,
             Duration::from_secs(60),
-            managed_laptop
-                .connections
-                .connect(&managed_laptop.endpoint, &main.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed_laptop.connections,
+                &managed_laptop.endpoint,
+                &main.fingerprint(),
+            ),
         )
         .await?
         .map_err(|error| error.to_string())?;
@@ -1219,8 +1083,6 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
             }
         }
         let withdrawn_at = NOW.plus(Duration::from_secs(1));
-        // The layer stamps the withdrawal from the clock it was given, so the case moves that
-        // clock to the instant it means.
         sim.clock()
             .advance_to(sim.clock().now() + Duration::from_secs(1));
         rights
@@ -1266,9 +1128,6 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
     })
 }
 
-/// A right withdrawn through one store over a root refuses the next question on
-/// another store over the same root: the decision re-reads the record, so no answer
-/// comes from a stale view — the shape another process on this machine has.
 pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1280,8 +1139,6 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
             pair: pair.clone(),
             capability: Capability::WORK,
         };
-        // The second store is loaded now, before the grant, so its map is the stale
-        // view the decision must not answer from.
         let first = main.rights()?;
         let second = mahbot_peers::internals::peer::rights::new(
             main.reopen_records()?,
@@ -1300,8 +1157,6 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
             ));
         }
         let at = NOW.plus(Duration::from_secs(1));
-        // The layer stamps the act with its own clock, so the withdrawal goes through a handle
-        // whose clock reads the moment the case means.
         let later = crate::messages::layer_moment(main.clock.clone());
         later.shift(Duration::from_secs(1));
         mahbot_peers::internals::peer::rights::new(

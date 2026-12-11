@@ -10,8 +10,6 @@ description = "The beacon server: introduction, address service and fallback car
 
 [dependencies]
 mahbot-peers = { path = "..", version = "0.1.0", features = ["internals"] }
-# No `runtime-tokio` here: the server is handed an endpoint and a runtime and
-# spawns its tasks on that runtime. Enabling it would also give the harness's
-# tokio a `time` feature, which the harness deliberately does without.
+# No `runtime-tokio`: the server is handed a runtime; enabling it would give the harness `time`.
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls.workspace = true

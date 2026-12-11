@@ -1,5 +1,4 @@
-//! Transport cases: the injected seams, the pinned handshake, the idle timer and
-//! the rebind.
+//! Transport cases: the injected seams, the pinned handshake, the idle timer and the rebind.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -56,8 +55,6 @@ pub(crate) fn pinned_handshake() -> Result<(), String> {
                 client.addr()
             ));
         }
-        // The halves belong to one connection: a word written on the client's half is read on
-        // the server's, which two connections that share an address could not do.
         within(
             &sim,
             Duration::from_secs(1),
@@ -70,7 +67,6 @@ pub(crate) fn pinned_handshake() -> Result<(), String> {
 
 pub(crate) fn untrusted_peer_is_refused() -> Result<(), String> {
     block_on(async {
-        // The server does not trust the client.
         let sim = Sim::new().map_err(io_error)?;
         let client = sim.machine().map_err(io_error)?;
         let server = sim.machine().map_err(io_error)?;
@@ -85,7 +81,6 @@ pub(crate) fn untrusted_peer_is_refused() -> Result<(), String> {
             Err(other) => return Err(format!("the refusal came from the wrong layer: {other}")),
         }
 
-        // The client does not trust the server.
         let sim = Sim::new().map_err(io_error)?;
         let client = sim.machine().map_err(io_error)?;
         let server = sim.machine().map_err(io_error)?;
@@ -100,9 +95,7 @@ pub(crate) fn untrusted_peer_is_refused() -> Result<(), String> {
     })
 }
 
-/// Drive a connected pair to just before `timeout` and past it: it must still be
-/// open at `timeout - 1 s` and `TimedOut` at `timeout + 1 s`, on both ends. This
-/// is where the transport's timer meets the injected clock.
+/// It must still be open at `timeout - 1 s` and `TimedOut` at `timeout + 1 s`, on both ends.
 async fn assert_idle_timeout(sim: &Sim, pair: &Pair, timeout: Duration) -> Result<(), String> {
     if pair.client.close_reason().is_some() {
         return Err("the connection closed before time moved".to_owned());
@@ -131,8 +124,6 @@ async fn assert_idle_timeout(sim: &Sim, pair: &Pair, timeout: Duration) -> Resul
 pub(crate) fn default_idle_timeout_applies() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        // The bare timeout, without the default keep-alive: a quiet connection that
-        // is not held must close at the documented instant.
         let (client, server) = sim.trusting_pair().map_err(io_error)?;
         let client = client.with_keep_alive(None);
         let server = server.with_keep_alive(None);
@@ -141,9 +132,6 @@ pub(crate) fn default_idle_timeout_applies() -> Result<(), String> {
     })
 }
 
-/// Start a handshake and drop it before the server's half is taken.
-/// A peer that presents this machine's own key is refused for being a copy, and
-/// the reason is not the one an untrusted stranger gets.
 pub(crate) fn own_identity_is_refused() -> Result<(), String> {
     use mahbot_peers::internals::net::refusal;
     use mahbot_peers::internals::tls::Refusal;
@@ -158,8 +146,6 @@ pub(crate) fn own_identity_is_refused() -> Result<(), String> {
         if clone.root_id() == original.root_id() {
             return Err("a clone shares the root it was copied from".to_owned());
         }
-        // A clone would have been paired with itself: its peer list holds the very
-        // key it presents, so the refusal cannot be the policy's.
         original.trust(&clone);
         clone.trust(&original);
         for (dialer, listener) in [(&original, &clone), (&clone, &original)] {
@@ -179,8 +165,6 @@ pub(crate) fn own_identity_is_refused() -> Result<(), String> {
             }
         }
 
-        // The same failure with a different cause reads differently: a peer whose
-        // key this machine does not remember is untrusted, not a copy.
         let sim = Sim::new().map_err(io_error)?;
         let dialer = sim.machine().map_err(io_error)?;
         let stranger = sim.machine().map_err(io_error)?;
@@ -196,9 +180,7 @@ pub(crate) fn own_identity_is_refused() -> Result<(), String> {
             }
             other => return Err(format!("an unpinned peer was not refused: {other:?}")),
         }
-        // Text that is not one of our refusals reads back as no refusal at all. The
-        // reader cannot tell who wrote the text, which is why what it answers is a
-        // log line and not evidence.
+        // The reader cannot tell who wrote the text, which is why what it answers is a log line.
         let foreign = quinn::ConnectionError::ApplicationClosed(quinn::ApplicationClose {
             error_code: quinn::VarInt::from_u32(0),
             reason: b"the peer went away".to_vec().into(),
@@ -210,8 +192,6 @@ pub(crate) fn own_identity_is_refused() -> Result<(), String> {
     })
 }
 
-/// The 32 bytes the handshake pins, the 64 characters a human reads and the bytes
-/// the other machine computes are one value.
 pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -247,7 +227,6 @@ pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
                 ));
             }
         }
-        // And the pin is what the trusting side's policy was asked about.
         if !server.trust.contains(&client.fingerprint())
             || !client.trust.contains(&server.fingerprint())
         {
@@ -257,7 +236,6 @@ pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
     })
 }
 
-/// A keep-alive holds a quiet connection past the idle timeout that would close it.
 pub(crate) fn keep_alive_holds_a_quiet_connection() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -272,25 +250,12 @@ pub(crate) fn keep_alive_holds_a_quiet_connection() -> Result<(), String> {
         if pair.client.close_reason().is_some() || pair.server.close_reason().is_some() {
             return Err("a keep-alive did not hold a quiet connection".to_owned());
         }
-        // The same connection without the keep-alive is what the idle-timeout cases
-        // close; this case only has to show the interval keeps it open.
         Ok(())
     })
 }
 
-/// Neither TLS configuration offers resumption, and the server sends no tickets: the
-/// pin is the certificate verifier, a resumed session never reaches it, and a machine
-/// whose trust was withdrawn must reach it on its next handshake.
-///
-/// This is the case that fails if either half is removed. rustls exposes no getter for
-/// the resumption setting, so the client half is compared with the value
-/// `Resumption::disabled()` itself renders as: any other resumption — the default
-/// in-memory store, or one built by hand — renders differently, and a rename inside the
-/// dependency changes both sides of the comparison equally. The withdrawal case beside
-/// this one proves the outcome over a real handshake; this one proves the two settings
-/// the outcome rests on, which a handshake cannot tell apart — a client with resumption
-/// off and a server that sends tickets, or the reverse, would each still refuse a
-/// resumption the other half never attempted.
+/// Neither configuration offers resumption and the server sends no tickets: a resumed session
+/// would never reach the pin.
 pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -303,9 +268,8 @@ pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String>
         )
         .map_err(|error| error.to_string())?;
         let disabled = format!("{:?}", rustls::client::Resumption::disabled());
-        // The comparison must be able to tell the two apart: if a future rustls rendered
-        // the setting opaquely, both sides would read alike and the check would pass
-        // without looking at anything.
+        // If a future rustls rendered the setting opaquely, both sides would read alike and the
+        // check would pass without proving anything.
         if disabled == format!("{:?}", rustls::client::Resumption::default()) {
             return Err(
                 "the resumption setting renders the same whatever it holds, so this case cannot tell resumption from its absence"
@@ -330,14 +294,8 @@ pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String>
     })
 }
 
-/// The provider every configuration here is built from offers one key exchange, and a peer's key
-/// is ML-DSA-44 or nothing.
-///
-/// The key exchange list is the whole mechanism of "mandatory": a peer that does not offer
-/// X25519MLKEM768 has no group in common, so the handshake ends instead of settling on a classical
-/// exchange. The signature scheme is settled one layer down: a peer's key is parsed as an
-/// ML-DSA-44 SubjectPublicKeyInfo or refused, so no other scheme can be the one a connection
-/// verifies.
+/// A peer that does not offer X25519MLKEM768 has no group in common, so the handshake ends
+/// instead of settling on a classical exchange.
 pub(crate) fn the_provider_offers_one_exchange_and_one_signature() -> Result<(), String> {
     let provider = mahbot_peers::internals::tls::provider();
     if provider.kx_groups.len() != 1 {
@@ -360,8 +318,6 @@ pub(crate) fn the_provider_offers_one_exchange_and_one_signature() -> Result<(),
             "the verifier cannot check an ML-DSA-44 signature: it supports {schemes:?}"
         ));
     }
-    // The scheme a connection settles on is the one a peer's key parses as, and that is exactly
-    // ML-DSA-44: another scheme's SubjectPublicKeyInfo is refused before the handshake can use it.
     let classical = {
         let mut spki = vec![
             0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, 0x70, 0x03, 0x21, 0x00,

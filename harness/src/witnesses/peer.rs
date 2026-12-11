@@ -1,8 +1,4 @@
 //! Peer-layer cases: the durable record and the acquaintance ceremony.
-//!
-//! Every case runs over the simulated link and the injected clock. Nothing here
-//! opens a socket or starts a process; a claim that needs a real network is in the
-//! capability inventory as unproducible, with what would produce it.
 
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
@@ -25,23 +21,18 @@ use crate::sim::{Sim, within};
 use super::rights::person;
 use super::support::{BUDGET, io_error, keep_findable, signed_introduction};
 
-/// A moment a case uses; the library never reads one.
 pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
 
-/// How much of the case's own time one step of a slow person's wait moves: small enough that the
-/// session's own keep-alive runs between the steps.
+/// Small enough that the session's own keep-alive runs between the steps.
 const STEP: Duration = Duration::from_secs(5);
 
-/// How much of the case's own time one pairing may take: enough for both people to compare
-/// through a registration's whole lifetime and a half, and consumed only by a case that is stuck.
+/// Enough for both people to compare through a registration's whole lifetime and a half.
 const PAIRING_BUDGET: Duration = Duration::from_secs(300);
 
-/// The strings one side showed its person, how the person answered, and how long they took.
 #[derive(Clone, Default)]
 pub(super) struct Shown {
     seen: Arc<Mutex<Vec<String>>>,
     accept: bool,
-    /// How much of the case's own time this person spends before answering.
     slow: Option<(MockClock, Duration)>,
 }
 
@@ -61,11 +52,6 @@ impl Shown {
         }
     }
 
-    /// A person who takes `by` of the case's own time before answering.
-    ///
-    /// The registration is refreshed at a third of its lifetime, so a comparison that takes
-    /// longer than that is compared under a refresh; one that takes longer than the lifetime
-    /// itself is compared after the registration would have expired if nothing refreshed it.
     pub(super) fn taking(clock: &MockClock, by: Duration) -> Self {
         Self {
             slow: Some((clock.clone(), by)),
@@ -88,8 +74,6 @@ impl Person for Shown {
             .expect("the shown list is not poisoned")
             .push(comparison.to_string());
         if let Some((clock, by)) = &self.slow {
-            // To a target rather than by a total, because both people compare at once and share
-            // one clock.
             let until = clock.elapsed() + *by;
             while let Some(step) = until
                 .checked_sub(clock.elapsed())
@@ -103,13 +87,9 @@ impl Person for Shown {
     }
 }
 
-/// The two sides of one comparison: the machines, how each enters, the people and
-/// the stores they write.
 pub(super) struct Pairing<'a> {
     pub left: &'a Machine,
     pub right: &'a Machine,
-    /// Each machine's one presence: the ceremony runs over it and never registers a session of
-    /// its own.
     pub left_presence: &'a Presence,
     pub right_presence: &'a Presence,
     pub left_opens: Opening,
@@ -120,7 +100,6 @@ pub(super) struct Pairing<'a> {
     pub right_store: &'a RecordStore,
 }
 
-/// Run one ceremony on each side over one beacon, and hand back both outcomes.
 pub(super) async fn pair_together(
     sim: &Sim,
     pairing: Pairing<'_>,
@@ -169,7 +148,6 @@ pub(super) fn paired(outcome: &Result<Outcome, String>) -> bool {
     matches!(outcome, Ok(Outcome::Paired { .. }))
 }
 
-/// What the beacon holds for each machine, at each address.
 fn held(beacon: &TestBeacon, expected: &[(PeerId, SocketAddr)]) -> Result<(), String> {
     let snapshot = beacon
         .registry()
@@ -193,13 +171,6 @@ fn held(beacon: &TestBeacon, expected: &[(PeerId, SocketAddr)]) -> Result<(), St
     Ok(())
 }
 
-/// Run one ceremony between two fresh machines over one beacon, with the initiator's person
-/// taking `left_by` of the case's own time to compare and the responder's person `right_by`, and
-/// hand the machines and their presences back once the pair is written and the beacon still holds
-/// both.
-///
-/// `what` names the case in a failure. The presences are the caller's to keep: dropping them
-/// unregisters the machines.
 pub(super) async fn pair_with_delay(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -244,16 +215,8 @@ pub(super) async fn pair_with_delay(
     Ok((left, right, left_presence, right_presence))
 }
 
-// ---------------------------------------------------------------------------
-// The durable record
-// ---------------------------------------------------------------------------
-
-/// A record survives a second open with everything it carries, and the peer's key it stores is the
-/// name it is filed under.
-///
-/// The key is kept whole beside the name rather than recomputed from it, and checked against that
-/// name on every read, so a file whose key field was replaced with another machine's valid key is
-/// refused instead of trusted.
+/// The key is kept whole beside the name and checked against it on every read, not recomputed
+/// from it.
 pub(crate) fn peer_record_round_trips() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -267,7 +230,6 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         store
             .record_address(&peer.fingerprint(), address, NOW)
             .map_err(|error| error.to_string())?;
-        // A second store over the same root is what a later start reads.
         let store = machine.reopen_records()?;
         let record = store
             .get(&peer.fingerprint())
@@ -284,9 +246,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         if record.failures() != 0 || record.attempt().is_some() {
             return Err("a fresh pairing carries failures or an attempt".to_owned());
         }
-        // The name is the digest of the key the file stores: the record carries the
-        // peer's 1334-byte public key and recomputes the digest from it, rather than
-        // keeping a second value beside it.
+        // The name is the digest of the key the file stores, recomputed rather than kept beside it.
         let bytes = machine
             .storage()
             .read_record(&peer.fingerprint())
@@ -303,7 +263,6 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         {
             return Err("the record does not store the peer's public key".to_owned());
         }
-        // The address codec the record and the ceremony share reads both families.
         let v6 = std::net::SocketAddr::from((
             std::net::Ipv6Addr::new(0x2001, 0xdb8, 0, 0, 0, 0, 0, 1),
             5555,
@@ -319,8 +278,8 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         {
             return Err("an IPv6 address did not survive the record".to_owned());
         }
-        // A link-local address without its scope cannot be dialed, so the scope and
-        // the flow info are part of the address, not decoration.
+        // A link-local address without its scope cannot be dialled, so the scope and the flow
+        // info are part of the address.
         let link_local = std::net::SocketAddr::V6(std::net::SocketAddrV6::new(
             std::net::Ipv6Addr::new(0xfe80, 0, 0, 0, 0, 0, 0, 1),
             5555,
@@ -338,8 +297,6 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         {
             return Err("a link-local address lost its scope or flow info".to_owned());
         }
-        // Another machine's valid key in this record's key field: its digest is not the name the
-        // file is filed under, so the record is refused rather than trusted.
         let bytes = machine
             .storage()
             .read_record(&peer.fingerprint())
@@ -392,8 +349,6 @@ pub(crate) fn peer_record_refuses_other_readers() -> Result<(), String> {
             Err(error) => return Err(format!("the insecure record reads `{error}`")),
             Ok(_) => return Err("a record readable by others was accepted".to_owned()),
         }
-        // The repair a person runs reaches a record the store refuses: naming the file
-        // does not open the store, so the mode can be put back.
         machine
             .storage()
             .set_record_mode(&peer.fingerprint(), 0o600)
@@ -416,8 +371,6 @@ pub(crate) fn peer_record_refuses_other_writers() -> Result<(), String> {
         store
             .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
-        // A directory another account can write lets it delete a record, which is a
-        // silent un-pairing: the store refuses it as it refuses an insecure file.
         machine
             .storage()
             .set_records_dir_mode(0o777)
@@ -427,7 +380,6 @@ pub(crate) fn peer_record_refuses_other_writers() -> Result<(), String> {
             Err(error) => return Err(format!("the insecure directory reads `{error}`")),
             Ok(_) => return Err("a record directory writable by others was accepted".to_owned()),
         }
-        // The repair reaches the directory the store refuses, as it reaches a record.
         machine
             .storage()
             .set_records_dir_mode(0o700)
@@ -451,8 +403,6 @@ fn record_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
     bytes.extend_from_slice(body);
 }
 
-/// A store opened over `machine`'s root must refuse its record as malformed, naming the record's
-/// file, with `tag`'s field the reason a person acts on.
 pub(crate) fn record_refused_at(
     machine: &Machine,
     peer: &PeerId,
@@ -484,8 +434,7 @@ pub(crate) fn record_refused_at(
     }
 }
 
-/// The address codec the record uses: family, octets, big-endian port, and for IPv6 the flow
-/// info and scope id.
+/// The address codec: family, octets, big-endian port, and for IPv6 the flow info and scope id.
 fn address_bytes(address: SocketAddr) -> Vec<u8> {
     match address {
         SocketAddr::V4(v4) => {
@@ -505,9 +454,6 @@ fn address_bytes(address: SocketAddr) -> Vec<u8> {
     }
 }
 
-/// A `peers/` directory that is not there is a fault of the moment, not a decision about the
-/// peer: the dial defers rather than refusing, the pair is not stopped, and once the directory
-/// is back the same dial reaches the peer and the record still says the pair is paired.
 pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -540,15 +486,16 @@ pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<
         let _managed_right =
             super::connection::Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = super::connection::Managed::start(&sim, &beacon, &left, &left_store)?;
-        // The records directory goes away with nothing in its place: the path is not a
-        // directory at this instant, which is a mount that went away, not an absent record.
         let hidden = left.storage().remove_records_dir().map_err(io_error)?;
         match within(
             &sim,
             BUDGET,
-            managed_left
-                .connections
-                .connect(&managed_left.endpoint, &right.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed_left.connections,
+                &managed_left.endpoint,
+                &right.fingerprint(),
+            ),
         )
         .await?
         {
@@ -570,15 +517,16 @@ pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<
                 ));
             }
         }
-        // Put the directory back: the same dial reaches the peer, and the record still holds
-        // the pair rather than having been read as an unpaired machine.
         hidden.restore().map_err(io_error)?;
         let connection = within(
             &sim,
             BUDGET,
-            managed_left
-                .connections
-                .connect(&managed_left.endpoint, &right.fingerprint()),
+            crate::connect::dial(
+                sim.clock(),
+                &managed_left.connections,
+                &managed_left.endpoint,
+                &right.fingerprint(),
+            ),
         )
         .await?
         .map_err(|error| error.to_string())?;
@@ -599,13 +547,6 @@ pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<
     })
 }
 
-/// The records' lock another handle holds is a fault of the moment, not a decision: a proof write
-/// answers `Busy` and is deferrable, and once the lock is released the write lands and the record
-/// is intact. A disproof that meets the same lock is held rather than waited for: the address stops
-/// being dialled at once, and the write that follows this case lands it.
-///
-/// The proof write is the one that answers on its first attempt: a person's act tries the lock for
-/// a bounded time first, which is `library.peer.record.person_write_locked_writes_nothing`'s case.
 pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -617,8 +558,6 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
             .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         let address = SocketAddr::from(([10, 0, 0, 31], 4331));
-        // An address the record remembers, which this handle then has to disprove while the lock
-        // is held by somebody else.
         let wrong = SocketAddr::from(([10, 0, 0, 32], 4332));
         first
             .record_address(&peer.fingerprint(), wrong, NOW)
@@ -635,12 +574,6 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
             }
             other => return Err(format!("a held record lock answers {other:?}")),
         }
-        // The disproof is not waited for and not lost: the write answers the same fault, and the
-        // address is out of the list a dial reads from this instant, because a re-read of the
-        // record carries the disproof the file does not hold yet.
-        // One second after the handshake that recorded it: a disproof of the same whole second as
-        // the proof is neither newer nor older, and the case that pins what a tie does is
-        // `a_proof_beats_an_older_disproof`.
         match second.forget_address(&peer.fingerprint(), wrong, NOW.plus(Duration::from_secs(1))) {
             Err(error @ RecordError::Busy { .. }) => {
                 if !error.deferrable() {
@@ -672,8 +605,6 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
         if !record.is_paired() || record.last_address() != Some(address) {
             return Err("the write after the lock did not land intact".to_owned());
         }
-        // The file itself carries the disproof now: a store that reads nothing but the files sees
-        // it, so the fact outlives the process that met it.
         let reopened = machine.reopen_records()?;
         let record = reopened
             .get(&peer.fingerprint())
@@ -687,18 +618,6 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
     })
 }
 
-/// A proof beats an older disproof whatever order the two arrive in.
-///
-/// The dangerous order is the one a held lock makes: a dial meets another machine's key at an
-/// address and the disproof cannot be written, a handshake then proves the address is the peer's,
-/// and the write that finally lands the held disproof must not publish it. A false disproof is
-/// worse than a lost one — it removes a working address for good — so a strictly newer proof wins
-/// whatever order the two arrive in. Two facts of one whole second are neither newer than the
-/// other: the record keeps the one written last, and both directions of that tie are driven here.
-/// The other order, a disproof older than a proof already on file, is the same rule read the other
-/// way; it is checked against the cache the store answers from as well as the file, because a write
-/// that carries another held fact must not publish it either. A disproof newer than the proof is
-/// the newer news and does remove the address.
 pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -714,8 +633,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         let disproved_at = NOW.plus(Duration::from_secs(10));
         let proved_at = NOW.plus(Duration::from_secs(20));
-        // A disproof of the address that answered with the peer's key a moment ago, made while
-        // another writer holds the records' lock: it is held, not written.
         let held = machine.storage().lock_record().map_err(io_error)?;
         match store.forget_address(&peer.fingerprint(), worked, disproved_at) {
             Err(error @ RecordError::Busy { .. }) => {
@@ -725,8 +642,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             }
             other => return Err(format!("a held record lock answers {other:?}")),
         }
-        // A handshake at the address proves it is the peer's again while the disproof is still
-        // held. It cannot be written either, and it must outrank the disproof from this instant.
         match store.record_address(&peer.fingerprint(), worked, proved_at) {
             Err(RecordError::Busy { .. }) => {}
             other => return Err(format!("a held record lock answers {other:?}")),
@@ -748,8 +663,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         if !record.addresses().contains(&worked) {
             return Err(format!("{worked} left the list a dial reads"));
         }
-        // The other order: the proof is on file and a disproof older than it arrives. It is not
-        // applied at all — not to the cache this store answers from, and not to the file.
         store
             .forget_address(&peer.fingerprint(), worked, disproved_at)
             .map_err(|error| error.to_string())?;
@@ -770,9 +683,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 "a disproof of {disproved_at} removed an address a handshake proved at {proved_at}"
             ));
         }
-        // The same refused disproof with another fact of this peer held for publication: the write
-        // takes the lock, so it carries the held fact and must still neither apply nor publish the
-        // disproof the proof on file outranks.
         let carried = SocketAddr::from(([10, 0, 0, 56], 4_516));
         let carried_at = proved_at.plus(Duration::from_secs(5));
         store
@@ -812,7 +722,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 "the write carrying a held fact did not publish the proof of {carried}"
             ));
         }
-        // A disproof newer than the proof is the newer news, and the address goes.
         let newer = proved_at.plus(Duration::from_secs(10));
         store
             .forget_address(&peer.fingerprint(), worked, newer)
@@ -826,8 +735,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 "a disproof of {newer} did not remove an address proved at {proved_at}"
             ));
         }
-        // A disproof carries no moment of its own, so a proof brings the address back whichever of
-        // the two was learned first: this one is older than the disproof that just removed it.
         store
             .record_address(&peer.fingerprint(), worked, disproved_at)
             .map_err(|error| error.to_string())?;
@@ -841,7 +748,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                  {worked} back"
             ));
         }
-        // A proof written after a strictly newer disproof brings the address back.
         store
             .record_address(
                 &peer.fingerprint(),
@@ -858,8 +764,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 "a proof written after the disproof of {newer} did not bring {worked} back"
             ));
         }
-        // A proof whose own write cannot land is held like a disproof: an older disproof cannot be
-        // published over it, and the next write of the record lands the proof.
         let held_proof = SocketAddr::from(([10, 0, 0, 53], 4_513));
         store
             .record_address(&peer.fingerprint(), held_proof, NOW)
@@ -876,7 +780,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             other => return Err(format!("a held record lock answers {other:?}")),
         }
         drop(held);
-        // Any write lands what is held: the proof, and not the disproof that was made before it.
         store
             .record_failure(&peer.fingerprint())
             .map_err(|error| error.to_string())?;
@@ -901,7 +804,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 record.learned_at(held_proof)
             ));
         }
-        // Durability: see `Machine::reopen_records`.
         let reopened = machine.reopen_records()?;
         let record = reopened
             .get(&peer.fingerprint())
@@ -913,9 +815,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 "a store opened afresh does not read the held proof of {held_proof} from the file"
             ));
         }
-        // The mirror: a held proof is not newer news than a disproof that lands after it when that
-        // disproof is the newer fact. The write's own decision is the last word in its own write, and
-        // the held proof is what is lost.
         let landed = SocketAddr::from(([10, 0, 0, 54], 4_514));
         store
             .record_address(&peer.fingerprint(), landed, NOW)
@@ -946,9 +845,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 "a disproof that is the newer news did not win over the held proof of {landed}"
             ));
         }
-        // Two facts of one whole second are neither newer than the other, so the record keeps the
-        // one written last: a disproof written after a proof of the same moment removes the
-        // address, and a proof written after a disproof of the same moment brings it back.
         let tied = SocketAddr::from(([10, 0, 0, 52], 4_512));
         store
             .record_address(&peer.fingerprint(), tied, NOW)
@@ -977,8 +873,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 "a proof of {tied} written after a disproof of the same moment did not bring it back"
             ));
         }
-        // A held proof outranks a disproof that arrives later with an older moment. The disproof's
-        // own write lands — the lock is free — so it is the merge that must refuse it, not the hold.
         let guarded = SocketAddr::from(([10, 0, 0, 55], 4_515));
         let guarded_at = NOW.plus(Duration::from_secs(30));
         let older = NOW.plus(Duration::from_secs(25));
@@ -1011,8 +905,6 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
     })
 }
 
-/// A disproved address is remembered, survives a reopen, is removed by a completed handshake
-/// at it, and does not by itself keep a record's file.
 pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1042,7 +934,6 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         if !record.disproved().contains(&address) {
             return Err("a disproved address was not remembered".to_owned());
         }
-        // The fact is the file's, so a restart keeps it.
         let store = machine.reopen_records()?;
         let record = store
             .get(&peer.fingerprint())
@@ -1050,7 +941,6 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         if !record.disproved().contains(&address) {
             return Err("the disproved address did not survive a reopen".to_owned());
         }
-        // A completed handshake at the address makes it somebody's again.
         store
             .record_address(&peer.fingerprint(), address, NOW)
             .map_err(|error| error.to_string())?;
@@ -1063,7 +953,6 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         if record.last_address() != Some(address) {
             return Err("a handshake at a disproved address was not remembered".to_owned());
         }
-        // A record holding only disproved addresses is still nothing to keep.
         let stranger = sim.machine().map_err(io_error)?;
         store
             .begin_attempt(&stranger.fingerprint(), NOW)
@@ -1081,8 +970,6 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         {
             return Err("a record holding only disproved addresses kept its file".to_owned());
         }
-        // Nothing at all is named by that peer: the records' lock is one file for the directory,
-        // so a ceremony with a stranger leaves no lock file of its own behind either.
         if machine
             .storage()
             .names_record_file(&stranger.fingerprint())
@@ -1096,9 +983,6 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
     })
 }
 
-/// A remembered address carries the moment it last answered, a record that lists an address with
-/// no moment or names a moment for an address it does not list is refused naming its file, and a
-/// proof strictly older than the address's own moment changes nothing at all.
 pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1129,9 +1013,6 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         {
             return Err("an address the record does not hold has a moment".to_owned());
         }
-        // A record this build did not write: the name, one address in the list, and no moment
-        // beside it. This build writes a moment for every address it lists, so the record is
-        // refused rather than read with an unknown age.
         let older = SocketAddr::from(([10, 0, 0, 13], 4113));
         let mut bytes = b"mahbot-peer-record".to_vec();
         bytes.push(1);
@@ -1150,8 +1031,6 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
             0x0c,
             "an address with no moment",
         )?;
-        // And a moment whose address the composed list does not hold: an age belongs to an
-        // address the record lists, so this too is a shape this build never writes.
         let stranger = SocketAddr::from(([10, 0, 0, 14], 4114));
         let mut moments = vec![2];
         moments.extend_from_slice(&address_bytes(older));
@@ -1169,8 +1048,6 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
             0x0c,
             "a moment for an address the record does not list",
         )?;
-        // The half that follows is about a record this build wrote, and the crafted files above
-        // are refused rather than read: the record is rebuilt from the pairing.
         machine
             .storage()
             .remove_record(&peer.fingerprint())
@@ -1182,8 +1059,6 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         store
             .record_address(&peer.fingerprint(), address, learned)
             .map_err(|error| error.to_string())?;
-        // A proof strictly older than the address's own recorded moment changes nothing at all, not
-        // even the head of the list: the record keeps the newer moment and the order it had.
         let newer = SocketAddr::from(([10, 0, 0, 15], 4115));
         store
             .record_address(
@@ -1337,8 +1212,6 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                     record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
                     record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x0a, &NOW.unix_seconds().to_be_bytes());
-                    // One `write` right for `admin`: capability, label, no term, the default as
-                    // its issuer, and no withdrawal or ending of the right's own.
                     let mut right = vec![1];
                     right.extend_from_slice(&5u16.to_be_bytes());
                     right.extend_from_slice(b"admin");
@@ -1464,15 +1337,12 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 RecordError::Malformed { reason, .. } if expected(reason) => {}
                 _ => return Err(format!("{what} was refused as `{error}`")),
             }
-            // A person acting on the refusal needs the file, not only the reason.
             if !error.to_string().contains(&path.display().to_string()) {
                 return Err(format!(
                     "{what} was refused without naming the file: {error}"
                 ));
             }
         }
-        // The name's spelling is part of the format: one peer, one file. The
-        // lowercase file from the last case goes, so only the name is judged.
         std::fs::remove_file(&path).map_err(io_error)?;
         let upper = path.with_file_name(format!("{}.record", "AB".repeat(32)));
         crate::root::write_private(&upper, b"not a record").map_err(io_error)?;
@@ -1488,12 +1358,6 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
     })
 }
 
-/// A record of another version is refused, naming the file and both versions, and so is a record
-/// carrying a field this build does not write: neither is read, neither is rewritten, and a store
-/// opened over the root refuses rather than answering a record for the peer.
-///
-/// There is no additivity and no forward compatibility in a record, so a file a later build wrote
-/// is a file this build refuses rather than one it reads as its own prefix and writes back.
 pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -1506,15 +1370,10 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
         let storage = machine.storage();
         let written = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
-        // A version this build does not write, and separately a field it does not write: both are
-        // a file another build wrote, and both are refused.
         let mut newer = written.clone();
         newer[b"mahbot-peer-record".len()] = 2;
         let mut stranger = written.clone();
         stranger.extend_from_slice(&[0x7f, 0x00, 0x03, 0xde, 0xad, 0xbe]);
-        // And a claim this build cannot read: the fact stored inside the record carries the peer
-        // protocol's version, and a record holding another build's is refused naming the path
-        // rather than read as one with no claim.
         let mut nested = written.clone();
         let mut fact = b"mahbot-peer-binding".to_vec();
         fact.push(2);
@@ -1525,8 +1384,6 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
                 .to_be_bytes(),
         );
         nested.extend_from_slice(&fact);
-        // And a claim holding a fact this build does not write: the account field twice, which a
-        // fact that arrives may carry (the peer's bytes are the peer's) but a stored one may not.
         let mut repeated = written.clone();
         let mut fact = b"mahbot-peer-binding".to_vec();
         fact.push(1);
@@ -1660,8 +1517,6 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
         store
             .record_address(&peer.fingerprint(), peer.addr(), NOW)
             .map_err(|error| error.to_string())?;
-        // An unfinished attempt is recorded with its expiry, so the restart has one
-        // more fact to keep.
         let attempt = store
             .begin_attempt(&peer.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
@@ -1685,7 +1540,6 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
                 "the attempt reads {kept:?} after the restart, not {attempt:?}"
             ));
         }
-        // The kept attempt still guards the peer, and its expiry still ends it.
         match store.begin_attempt(&peer.fingerprint(), NOW.plus(Duration::from_secs(1))) {
             Err(RecordError::AttemptInProgress { .. }) => {}
             other => return Err(format!("the restart lost the attempt's guard: {other:?}")),
@@ -1704,10 +1558,6 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
         Ok(())
     })
 }
-
-// ---------------------------------------------------------------------------
-// The ceremony
-// ---------------------------------------------------------------------------
 
 pub(crate) fn pairing_computes_one_string() -> Result<(), String> {
     block_on(async {
@@ -1767,8 +1617,6 @@ pub(crate) fn pairing_computes_one_string() -> Result<(), String> {
         {
             return Err("both people confirmed but a side did not record the pair".to_owned());
         }
-        // The outcome carries the peer's beacon-observed address, but the record
-        // does not store it: only an authenticated connection does.
         if left_store
             .get(&right.fingerprint())
             .and_then(|record| record.last_address())
@@ -1872,7 +1720,6 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
         if !paired(&first_left) || !paired(&first_right) {
             return Err("the first ceremony did not pair both sides".to_owned());
         }
-        // One side loses its record, as a restored backup or a deleted file does.
         right
             .storage()
             .remove_record(&left.fingerprint())
@@ -1881,7 +1728,6 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
         if right_store.is_paired(&left.fingerprint()) {
             return Err("the removed record was still trusted".to_owned());
         }
-        // The side that holds it keeps it and compares again; the other runs it.
         let left_shown = Shown::accepting();
         let right_shown = Shown::accepting();
         let (second_left, second_right) = pair_together(
@@ -1908,7 +1754,6 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
         if left_shown.seen().len() != 1 || right_shown.seen().len() != 1 {
             return Err("the repair did not compare again on both sides".to_owned());
         }
-        // Both hold it now: the ceremony answers "paired" and shows nothing.
         let left_shown = Shown::accepting();
         let right_shown = Shown::accepting();
         let (third_left, third_right) = pair_together(
@@ -2009,8 +1854,6 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         if !left_store.is_closed(&right.fingerprint()) {
             return Err("three rejections did not close the pair".to_owned());
         }
-        // A restart does not clear it: a fresh open of the same root reads the
-        // files, not the map this case wrote through.
         drop(left_store);
         let left_store = left.reopen_records()?;
         if !left_store.is_closed(&right.fingerprint()) {
@@ -2034,8 +1877,6 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         if !matches!(refused, Err(ref error) if error.contains("closed")) {
             return Err(format!("a closed pair started a ceremony: {refused:?}"));
         }
-        // A connection attempt names the closure rather than the absence of a
-        // record: "not trusted" is decided locally, and the cause is the closure.
         let endpoint = left.endpoint().map_err(|error| error.to_string())?;
         let manager = Connections::new(
             &left.identity,
@@ -2049,7 +1890,7 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         let refused = within(
             &sim,
             BUDGET,
-            manager.connect(&endpoint, &right.fingerprint()),
+            crate::connect::dial(sim.clock(), &manager, &endpoint, &right.fingerprint()),
         )
         .await?;
         match refused {
@@ -2059,7 +1900,6 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
             }) => {}
             other => return Err(format!("a closed pair connected as {other:?}")),
         }
-        // A person clears it on this machine, through the audited act.
         mahbot_peers::internals::peer::rights::new(
             left_store.clone(),
             left.audit()?,
@@ -2091,7 +1931,6 @@ pub(crate) fn pairing_attempt_expires() -> Result<(), String> {
             Err(RecordError::AttemptInProgress { .. }) => {}
             other => return Err(format!("a live attempt was not refused: {other:?}")),
         }
-        // Past its lifetime it stops being one, without a person doing anything.
         let later = NOW
             .plus(limits.attempt_lifetime())
             .plus(Duration::from_secs(1));
@@ -2124,14 +1963,12 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
             false,
         )
         .map_err(|error| error.to_string())?;
-        // Flight 2: the responder's commitment and fresh value.
         let second = step.send.ok_or("the responder sent nothing")?;
         sent.push(second.clone());
         let to_left = signed_introduction(&right, &left, second)?;
         let left_step = left_ceremony
             .receive(&to_left)
             .map_err(|error| error.to_string())?;
-        // Flight 3: the initiator's fresh value.
         let third = left_step.send.ok_or("the initiator sent no fresh value")?;
         sent.push(third.clone());
         let to_right = signed_introduction(&left, &right, third)?;
@@ -2145,7 +1982,6 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
         if left_comparison != right_comparison {
             return Err("the two sides showed different comparisons".to_owned());
         }
-        // Flight 4 and 5: both confirmations.
         let fourth = left_ceremony
             .confirm(true)
             .map_err(|error| error.to_string())?
@@ -2169,8 +2005,6 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
         }
         let comparison = mahbot_peers::internals::peer::comparison_bytes(&left_comparison);
         for bytes in &sent {
-            // Each flight was parsed by the side that received it — the ceremony calls above
-            // fail if one does not parse — so what is left is the bytes.
             if bytes
                 .windows(comparison.len())
                 .any(|window| window == comparison)
@@ -2182,15 +2016,11 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
     })
 }
 
-/// A flight byte outside the two values this build writes is refused rather than read as true, so
-/// only a flight written the way this build writes one is recognised at all.
 pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        // The opening's flags byte is the third byte of the flight: the version, the kind, then
-        // the flags, where this build writes 0 or 1.
         let (_, opening) = Ceremony::initiate(
             left.identity.public_key(),
             right.fingerprint(),
@@ -2213,9 +2043,6 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
             }
             Ok(_) => return Err("an opening with flags 2 was answered".to_owned()),
         }
-        // A whole ceremony up to the comparison, then the initiator's confirmation with its
-        // accepted byte set to 2. That byte is the last of the flight before the 32-byte binding
-        // that ends it.
         let (mut left_ceremony, first) = Ceremony::initiate(
             left.identity.public_key(),
             right.fingerprint(),
@@ -2262,14 +2089,6 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
     })
 }
 
-/// The six symbols name the pair: the same machine comparing with two peers that hold different
-/// keys shows two different strings, and the two sides of one ceremony always agree.
-///
-/// The transcript hashes both machines' public keys and both fresh values, and a name is its
-/// key's digest, so what a person compares is bound to the keys they are about to trust. A key
-/// change and a name change cannot be told apart from outside — the name *is* the key's digest —
-/// so the observable property is the one asserted here: two people who compare against different
-/// machines see different symbols, whatever else agrees.
 pub(crate) fn pairing_comparison_covers_the_keys() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2346,7 +2165,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
         let right_store = right.records();
-        // A machine registered with a beacon that then stops answering.
         let dead_presence = keep_findable(&sim, &dead, &left).await?;
         dead.close();
         let moment = FixedMoment(NOW);
@@ -2367,16 +2185,12 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         if !matches!(failed, Err(ref error) if error.contains("beacon")) {
             return Err(format!("a dead beacon ended {failed:?}"));
         }
-        // No unfinished attempt survives, so nothing blocks the retry the person
-        // makes as soon as the beacon is back. A record with no attempt and no
-        // pairing is not an attempt.
         if left_store
             .get(&right.fingerprint())
             .is_some_and(|record| record.attempt().is_some())
         {
             return Err("a failure before the first flight left an attempt behind".to_owned());
         }
-        // The live beacon is a different endpoint, so each machine registers with it anew.
         drop(dead_presence);
         let left_presence = keep_findable(&sim, &live, &left).await?;
         let right_presence = keep_findable(&sim, &live, &right).await?;
@@ -2405,7 +2219,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
     })
 }
 
-/// A peer that is reachable and silent is a flight timeout, not a beacon outage.
 pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2414,7 +2227,6 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
-        // The peer is registered and reachable, and never runs a ceremony.
         let _right_presence = keep_findable(&sim, &beacon, &right).await?;
         let moment = FixedMoment(NOW);
         let failed = within(
@@ -2435,8 +2247,6 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
             Err(error) if error.contains("no ceremony flight") && !error.contains("beacon") => {}
             other => return Err(format!("a silent peer ended {other:?}")),
         }
-        // The attempt ended without a comparison: it counts against nobody and does
-        // not block a retry.
         if left_store
             .get(&right.fingerprint())
             .is_some_and(|record| record.attempt().is_some())
@@ -2447,7 +2257,6 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
     })
 }
 
-/// A write that would cross the record's size cap is refused before it lands.
 pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2457,9 +2266,6 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
         store
             .record_pairing(peer.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
-        // Pad the record with `DEFAULT` markers for distinct assistants, as a machine that has
-        // bound this peer to many assistants has them: the address field this build adds would
-        // cross the cap.
         let mut bytes = machine
             .storage()
             .read_record(&peer.fingerprint())
@@ -2492,7 +2298,6 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
         {
             return Err("a refused write changed the file".to_owned());
         }
-        // The file is still a record this build opens.
         if machine.reopen_records()?.get(&peer.fingerprint()).is_none() {
             return Err("the refused write left the record unreadable".to_owned());
         }
@@ -2500,12 +2305,7 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
     })
 }
 
-/// Pad `bytes` with `DEFAULT` markers for distinct assistants until it reaches `room` bytes.
-///
-/// A marker is the pair's assistant and the moment the default acted, and a record refuses a
-/// repeated assistant, so every marker names a different one. Each label is as wide as the room
-/// left allows, so the padding lands exactly on `room` — which is what makes the next write the
-/// one that crosses the cap.
+/// A record refuses a repeated assistant, so every marker names a distinct one.
 fn pad_with_defaults(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
     let mut index = 0u32;
     while bytes.len() < room {
@@ -2514,10 +2314,6 @@ fn pad_with_defaults(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
         if width == 0 {
             return Err("the record cannot be padded to the cap with markers".to_owned());
         }
-        // A label is never empty, and one marker is never the same assistant as another: the
-        // digits name the marker, and the padding after them only fills the width. The last
-        // marker's room can be narrower than the digits need, so it carries a filler no other
-        // marker uses.
         let name = {
             let digits = index.to_string();
             if digits.len() < width {
@@ -2547,7 +2343,6 @@ fn pad_with_defaults(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// A `peers/` that is a symbolic link is refused, as a linked key file is.
 #[cfg(unix)]
 pub(crate) fn peer_record_refuses_a_symlinked_directory() -> Result<(), String> {
     block_on(async {
@@ -2570,9 +2365,7 @@ pub(crate) fn peer_record_refuses_a_symlinked_directory() -> Result<(), String> 
     })
 }
 
-/// The storage root is a caller's fact and is never created here: a mistyped or
-/// deleted root fails loudly instead of answering an empty set, and neither the root
-/// nor a parent of it is created.
+/// The storage root is the caller's fact and is never created here.
 pub(crate) fn peer_record_requires_its_root() -> Result<(), String> {
     let root = super::support::temp_root()?;
     let missing = root.path().join("no-such-dir").join("not-a-root");
@@ -2590,7 +2383,6 @@ pub(crate) fn peer_record_requires_its_root() -> Result<(), String> {
     Ok(())
 }
 
-/// A `peers/` directory this crate creates is private before it is read.
 #[cfg(unix)]
 pub(crate) fn peer_record_creates_a_private_directory() -> Result<(), String> {
     let sim = Sim::new().map_err(io_error)?;
@@ -2603,8 +2395,6 @@ pub(crate) fn peer_record_creates_a_private_directory() -> Result<(), String> {
     Ok(())
 }
 
-/// Dropping expired attempts — and only expired ones: an attempt another process is
-/// running keeps its guard, and a record that held nothing else is removed.
 pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -2612,8 +2402,6 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         let expired = sim.machine().map_err(io_error)?;
         let live = sim.machine().map_err(io_error)?;
         let paired = sim.machine().map_err(io_error)?;
-        // A ceremony a crash left behind: an attempt with a one-second lifetime and
-        // nothing else.
         let short = machine
             .records_with(Limits::default().with_attempt_lifetime(Duration::from_secs(1)))?;
         short
@@ -2621,11 +2409,9 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         let store = machine
             .records_with(Limits::default().with_attempt_lifetime(Duration::from_mins(15)))?;
-        // An attempt another process is running: it must survive the prune.
         store
             .begin_attempt(&live.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
-        // A paired peer with a failure and no attempt: both facts stay.
         store
             .record_pairing(paired.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
@@ -2661,7 +2447,6 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
             return Err("the prune lost the pairing or the failure count".to_owned());
         }
 
-        // Opening the store does not prune: the live attempt is still there.
         let reopened = machine.reopen_records()?;
         if reopened
             .get(&live.fingerprint())
@@ -2670,8 +2455,6 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
             return Err("opening the store dropped a live attempt".to_owned());
         }
 
-        // An attempt another process restarted after this store loaded the expired
-        // one is kept: the prune re-reads the file and checks the expiry again.
         let restarted = sim.machine().map_err(io_error)?;
         short
             .begin_attempt(&restarted.fingerprint(), NOW)
@@ -2681,8 +2464,6 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         other
             .restart_attempt(&restarted.fingerprint(), later)
             .map_err(|error| error.to_string())?;
-        // `short`'s map still holds the expired attempt, so its snapshot names the
-        // peer; the re-read finds the fresh one.
         short
             .prune_expired(later)
             .map_err(|error| error.to_string())?;
@@ -2695,10 +2476,6 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
             return Err("the prune kept the wrong attempt".to_owned());
         }
 
-        // One record that cannot be read does not stop the sweep: the rest are still
-        // pruned, and the refusal names the file a person has to act on. The sweep
-        // walks the records in peer-id order, so the unreadable one must sort first
-        // or a sweep that stopped at it would look like a pass.
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
         let (unreadable, doomed) = if first.fingerprint() < second.fingerprint() {

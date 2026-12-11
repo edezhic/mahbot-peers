@@ -1,20 +1,8 @@
 //! The beacon, in-process: the real server over the simulated link.
 //!
-//! There is no stand-in for the protocol here. The server is `mahbot-beacon`'s,
-//! served over the harness's abstract socket and driven by the harness's clock;
-//! the clients are the library's. A test can start it, stop it and restart it. A
-//! stop is the orderly one a stop signal produces: [`TestBeacon::close`] tells every
-//! connection the beacon is going away, and [`TestBeacon::stop_and_drain`] is the
-//! wait the binary makes before it exits. A stopped beacon serves no request, so the
-//! "beacon is down" case is expressible without a network.
-//!
-//! The server's whole memory is exposed as a [`Registry`] so a case can assert what
-//! the beacon does *not* hold: there is no mailbox and no payload in it, and the
-//! tunnel requests and carried tunnels it does hold name a pair and a connection
-//! and never a byte.
-//!
-//! The memory the beacon is told the machine has is the case's to move, because that figure is
-//! the host's and not the library's: [`PLENTY`] is the default.
+//! There is no stand-in for the protocol here: the server is `mahbot-beacon`'s, served over the
+//! harness's abstract socket and driven by the harness's clock. A stop is the orderly one a stop
+//! signal produces, so a stopped beacon serves no request.
 
 use std::io;
 use std::net::SocketAddr;
@@ -36,12 +24,8 @@ use crate::link::{Link, LinkedSocket};
 use crate::machine::Machine;
 use crate::sim::Sim;
 
-/// The memory a case's beacon is told the machine has unless it says otherwise: enough that the
-/// fixed ceiling, and not the memory, is what bounds it. A case that is about the memory rule
-/// passes its own figure.
 pub const PLENTY: u64 = 16 * 1024 * 1024 * 1024;
 
-/// An endpoint over the link's socket, carrying the server's TLS configuration.
 pub(crate) fn endpoint(
     socket: &Arc<LinkedSocket>,
     config: quinn::ServerConfig,
@@ -55,11 +39,8 @@ pub(crate) fn endpoint(
     )
 }
 
-/// A beacon client's configuration for a case that has to vary the TLS half:
-/// `alpn` is the protocol it offers, and `resolver` is where its identity comes
-/// from — `None` presents the machine's own key, `Some` supplies the case's own
-/// (the unauthenticated case presents none). The pinned key and the transport
-/// settings are the beacon client's own, so no case assembles them by hand.
+/// `None` presents the machine's own key, `Some` the case's own; the pinned key and transport
+/// settings are the client's own.
 pub(crate) fn client_config(
     machine: &Machine,
     key: Fingerprint,
@@ -88,7 +69,6 @@ pub(crate) fn client_config(
     Ok(config)
 }
 
-/// A running beacon and everything needed to restart it.
 pub struct TestBeacon {
     identity: Identity,
     socket: Arc<LinkedSocket>,
@@ -96,10 +76,7 @@ pub struct TestBeacon {
     clock: MockClock,
     runtime: Arc<dyn quinn::Runtime>,
     max_connections: usize,
-    /// The memory the beacon is told the machine has: the figure its capacity is derived from.
     memory: u64,
-    /// What the server paces and bounds one tunnel's direction by, when a case moves it to
-    /// prove the pacing or the limit cheaply: bytes per second, then bytes in one direction.
     tunnel: Option<(u64, u64)>,
     endpoint: Mutex<Option<Endpoint>>,
     task: Mutex<Option<tokio::task::JoinHandle<bool>>>,
@@ -107,14 +84,11 @@ pub struct TestBeacon {
 }
 
 impl TestBeacon {
-    /// Start a beacon with a fresh identity at the next free address.
     pub fn start(sim: &Sim) -> io::Result<Self> {
         Self::build(sim, MAX_CONNECTIONS, PLENTY, None)
     }
 
-    /// Start a beacon that paces each tunnel at `rate` bytes per second per direction and
-    /// ends it after `quota` bytes in one direction. A case moves both so the pacing and the
-    /// limit are provable without moving a gigabyte.
+    /// Moved so the pacing and the limit are provable without moving a gigabyte.
     pub fn start_with_tunnel(sim: &Sim, rate: u64, quota: u64) -> io::Result<Self> {
         Self::build(sim, MAX_CONNECTIONS, PLENTY, Some((rate, quota)))
     }
@@ -137,26 +111,21 @@ impl TestBeacon {
         Ok(beacon)
     }
 
-    /// Where it listens: the address a client pins.
     #[must_use]
     pub fn address(&self) -> SocketAddr {
         self.socket.addr()
     }
 
-    /// The key a client pins.
     #[must_use]
     pub fn key(&self) -> Fingerprint {
         self.identity.fingerprint()
     }
 
-    /// The identity itself, for a rogue server that must pass the pin.
     #[must_use]
     pub fn identity(&self) -> &Identity {
         &self.identity
     }
 
-    /// What the beacon remembers: the run in progress, or the last run's memory
-    /// once it is stopped.
     #[must_use]
     pub fn registry(&self) -> Arc<Mutex<Registry>> {
         Arc::clone(
@@ -168,7 +137,6 @@ impl TestBeacon {
         )
     }
 
-    /// A client for `machine`, on the endpoint the machine also uses for peers.
     pub fn client(&self, machine: &Machine) -> Result<Beacon, String> {
         let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
         Ok(Beacon::new(
@@ -180,44 +148,23 @@ impl TestBeacon {
         ))
     }
 
-    /// Close the endpoint as a stop signal's first half does: every connection is told the beacon
-    /// is going away and the endpoint closes. The server's task is aborted rather than awaited;
-    /// [`Self::stop_and_drain`] is the binary's whole stop, wait included.
+    /// Aborted rather than awaited; [`Self::stop_and_drain`] is the binary's whole stop.
     pub fn close(&self) {
         self.halt(true);
     }
 
-    /// Stop as the binary does: close, then wait for the server to finish with its connections.
-    /// Answers whether the transport drained within the beacon's shutdown bound — the same answer
-    /// the binary's exit status carries.
-    ///
-    /// # Errors
-    ///
-    /// When the beacon is not running — a plain [`Self::close`] takes its task — or when its
-    /// server task panicked.
+    /// Whether the transport drained within the beacon's shutdown bound, the binary's exit status.
     pub async fn stop_and_drain(&self) -> Result<bool, String> {
         let task = self
             .teardown(true)
             .ok_or_else(|| "the beacon is not running".to_owned())?;
-        // A caller that gives up on the wait — a case's bound firing — aborts the server with the
-        // handle rather than leaving it running.
         let _abort = AbortOnDrop(task.abort_handle());
         task.await.map_err(|error| error.to_string())
     }
 
-    /// Stop and start again at the same address with the same key, as a process
-    /// restart does. Everything registered is gone: there is no disk and no
-    /// recovery, and the stop is the close [`Self::close`] makes, so a client sees
-    /// what a real restart produces.
-    ///
-    /// # Errors
-    ///
-    /// When the stopped endpoint will not release its socket, so the restart
-    /// cannot be honest.
+    /// Everything registered is gone: there is no disk and no recovery.
     pub async fn restart(&mut self) -> Result<(), String> {
         self.close();
-        // The wait covers a killed beacon too: its connection tasks and transport
-        // state go only when the idle timeout expires.
         let steps = mahbot_peers::internals::beacon::BEACON_IDLE_TIMEOUT.as_secs() / 5 + 2;
         for _ in 0..steps {
             if Arc::strong_count(&self.socket) == 1 {
@@ -267,19 +214,14 @@ impl TestBeacon {
         Ok(())
     }
 
-    /// Take the endpoint and the task, telling every connection the beacon is going away when
-    /// `notify` is set, and abort the task without waiting for it.
     fn halt(&self, notify: bool) {
         if let Some(task) = self.teardown(notify) {
             task.abort();
         }
     }
 
-    /// Take the endpoint and the task, telling every connection the beacon is going away when
-    /// `notify` is set. Answers the task so the caller decides whether to abort it or wait for it.
     fn teardown(&self, notify: bool) -> Option<tokio::task::JoinHandle<bool>> {
-        // A poisoned slot means an earlier panic is already unwinding; a second
-        // panic here would abort the process and hide it.
+        // A poisoned slot means an earlier panic is unwinding; a second would abort the process.
         if let Ok(mut slot) = self.endpoint.lock()
             && let Some(endpoint) = slot.take()
             && notify
@@ -300,8 +242,7 @@ impl TestBeacon {
     }
 }
 
-/// Aborts the task it holds when dropped, so a caller that gives up on the wait does not leave the
-/// server running.
+/// Aborts the task it holds when dropped, so a caller that gives up leaves no server running.
 struct AbortOnDrop(tokio::task::AbortHandle);
 
 impl Drop for AbortOnDrop {

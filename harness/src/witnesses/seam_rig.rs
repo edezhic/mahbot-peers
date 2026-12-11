@@ -1,10 +1,6 @@
 //! The seam cases that need a closed item to arrange their state.
 //!
-//! These cases drive the same two runners a product does, but they set a record or read one
-//! through `mahbot_peers::internals`: a start-up prune and a disproved pair are states of the
-//! record, and nothing a consumer of the published crate calls writes them. This file's own text
-//! names the mechanism; the seam's own file stays product-only, and the inventory refuses that
-//! one file if its text names the mechanism as code.
+//! They set or read a record through `mahbot_peers::internals`, which no consumer can call.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +19,6 @@ use super::peer::Shown;
 use super::seam::person_name;
 use super::support::io_error;
 
-/// Opening the machine prunes an attempt whose lifetime passed, with no start-up call.
 pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -65,9 +60,6 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
     })
 }
 
-/// One peer's unreadable record does not stop the machine's cadence for another: the corrupt
-/// record is the one the sweep visits first, and the lapsed right on the peer after it is still
-/// ended.
 pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -75,8 +67,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
         let machine = sim.machine().map_err(io_error)?;
         let one = sim.machine().map_err(io_error)?;
         let two = sim.machine().map_err(io_error)?;
-        // The sweep visits the records in key order, so the corrupt record is the one that sorts
-        // first: with the defect present the sweep stops there and the peer after it never ends.
+        // The sweep visits the records in key order, so the corrupt record sorts first.
         let (corrupt, expiring) = if one.fingerprint() < two.fingerprint() {
             (one, two)
         } else {
@@ -109,16 +100,13 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
-        // Let the spawned cadence take its first poll, which registers its thirty-second timer.
         for _ in 0..10 {
             tokio::task::yield_now().await;
         }
-        // Written after the machine opened, so the open is clean and the cadence meets it.
         machine
             .storage()
             .write_record(&corrupt.fingerprint(), b"not a record")
             .map_err(io_error)?;
-        // Past the one-second term and the cadence's first thirty-second round.
         sim.clock().advance(Duration::from_secs(35)).await;
         for _ in 0..10 {
             tokio::task::yield_now().await;
@@ -136,8 +124,6 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
     })
 }
 
-/// One peer's unreadable record does not hide the other peers: every record is read on its own,
-/// and the fault is shown on the peer it belongs to.
 pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -161,7 +147,6 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
-        // Written after the machine opened, so the open is clean and the read meets it.
         machine
             .storage()
             .write_record(&corrupt.fingerprint(), b"not a record")
@@ -192,8 +177,6 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
     })
 }
 
-/// A stop whose record can no longer be read is still a stop: the read failed, so nothing says
-/// the cause has gone, and the trouble beside the state says why the record could not be read.
 pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -237,7 +220,6 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
                 "the machines did not pair: {paired:?} / {answered:?}"
             ));
         }
-        // The runner the product holds, kept across the record going unreadable.
         let runner = left_runner.peer(&right)?;
         left_runner.run_peer(&right)?;
         within(&sim, SEAM_BUDGET, async {
@@ -260,8 +242,6 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
         within(&sim, SEAM_BUDGET, left_runner.wait_end())
             .await?
             .ok_or("the peer runner did not end")?;
-        // The record can no longer be read, which says nothing about whether the person's
-        // withdrawal still holds.
         left.storage()
             .write_record(&right.fingerprint(), b"not a record")
             .map_err(io_error)?;
@@ -284,7 +264,6 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
     })
 }
 
-/// A start-up prune a momentary fault refused is shown in the machine's state, not dropped.
 pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -304,8 +283,6 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
             .begin_attempt(&peer.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
         sim.clock().advance(Duration::from_secs(10)).await;
-        // Hold the records' lock across the open, so the start-up prune answers a fault of the
-        // moment rather than pruning.
         let lock = machine.storage().lock_record().map_err(io_error)?;
         lock.lock().map_err(io_error)?;
         let runner = Runner::start(

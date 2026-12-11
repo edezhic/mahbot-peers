@@ -1,21 +1,7 @@
-//! The client an operator runs on two machines to exercise the library against a real beacon.
-//!
-//! It pairs, sends messages, offers files, grants and withdraws rights, and shows which route a
-//! pair's live connection takes — direct, or carried by the beacon — so two people can watch the
-//! whole of what the library does without a product around it.
-//!
-//! This file is the process entry point, and it is exempt from exactly the three source-scan
-//! invariants that bind an entry point: a real socket, the command line and the wall clock.
-//! `harness/src/invariants.rs` states the reason.
-//!
-//! The client is not a product: it hosts no assistant of its own, shows no screen, declares no
-//! tools and runs no actions. Its two labels — account `client` and instance `manual-test` — decide
-//! nothing; the assistant label is the operator's, and it is what names the pair.
-//!
-//! The storage root, the receive directory and the send directory are the operator's to create:
-//! this client only names the one that is missing, and the library refuses a root that is not
-//! private. A tool that created them silently would hide that refusal from the person who has to
-//! act on it.
+//! The client an operator runs on two machines to exercise the library against a real beacon: it
+//! pairs, sends messages, offers files, grants and withdraws rights, and shows which route a pair
+//! takes. It is not a product: it hosts no assistant, shows no screen, declares no tools and runs
+//! no actions. The storage root and the receive and send directories are the operator's to create.
 
 #![warn(clippy::pedantic)]
 #![allow(
@@ -51,28 +37,19 @@ use socket2::{Domain, Protocol, Socket, Type};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::UnboundedReceiver;
 
-/// How often the display, the peer loops and the transfers are looked at.
 const TICK: Duration = Duration::from_secs(2);
 
-/// How many of the log's last entries the first read prints.
 const AUDIT_FIRST_ROWS: usize = 20;
 
-/// How many ticks pass between two reads of the audit log: the whole log is capped at 16 MiB, so
-/// it is polled far less often than the state, which is small and cheap.
 const AUDIT_EVERY: u32 = 5;
 
-/// How long `wait` answers a pairing another machine starts.
 const PAIR_WAIT: Duration = Duration::from_secs(300);
 
-/// How long the fetch of the published document waits before it says the host is not answering:
-/// without it the default mode would hang forever on a machine with no route to the host.
+/// Without it the default mode would hang forever on a machine with no route to the host.
 const DOCUMENT_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// The socket's send and receive buffers, set before the bind because `std` has no way to set
-/// either and a real path across a network needs them sized.
 const SOCKET_BUFFER: usize = 4 * 1024 * 1024;
 
-/// The command line, as the operator wrote it.
 const USAGE: &str = "\
 usage: mahbot-peers-client --root DIR --receive DIR --send DIR --assistant LABEL --listen ADDR:PORT
                            [--beacon ADDR:PORT --pin FINGERPRINT]
@@ -91,25 +68,20 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    // Before anything is opened, so a missing directory is reported before a socket is bound.
     if let Err(error) = check_directories(&invocation) {
         return fail(error);
     }
-    // A mistake the operator can mend without the network — a port this machine cannot bind, a
-    // receive directory the library will refuse — is settled before the fetch, so it is reported
-    // at once rather than after twenty seconds of waiting for a document.
+    // A mistake the operator can mend without the network is settled before the fetch.
     let socket = match bind(invocation.listen) {
         Ok(socket) => socket,
         Err(error) => return fail(error),
     };
-    // A port of zero asks the system for one: what is declared to peers, and printed, must be the
-    // port the socket actually holds.
+    // A port of zero asks the system for one: what is printed must be the port the socket holds.
     invocation.listen = match socket.local_addr() {
         Ok(address) => address,
         Err(error) => return fail(format!("the bound address could not be read: {error}")),
     };
-    // `Unfinished::Keep` leaves an unfinished file in the receive directory's `.unfinished` place,
-    // so the next offer of the same name resumes from where it stopped.
+    // `Unfinished::Keep` leaves an unfinished file in `.unfinished`, so the next offer resumes.
     let sink = match Directory::open(&invocation.receive, Unfinished::Keep) {
         Ok(sink) => sink,
         Err(error) => return fail(error),
@@ -128,27 +100,20 @@ fn main() -> ExitCode {
     }
 }
 
-/// Say why the client cannot run, and answer the failure code.
 fn fail(error: impl std::fmt::Display) -> ExitCode {
     eprintln!("{}", console::escaped(error));
     ExitCode::FAILURE
 }
 
-/// Print one line of the library's own words: a refusal's wording may be the far side's.
 fn say(error: &impl std::fmt::Display) {
     println!("{}", console::escaped(error));
 }
 
-/// What the command line asked the client to do.
 enum Arguments {
-    /// Print the usage and leave.
     Help,
-    /// Run with this invocation.
     Run(Invocation),
 }
 
-/// The one way this client runs: where its state is, where files land and come from, the label
-/// that names the pair, the address it binds, and the beacon it was told about.
 struct Invocation {
     root: PathBuf,
     receive: PathBuf,
@@ -158,7 +123,6 @@ struct Invocation {
     beacon: Option<BeaconConfig>,
 }
 
-/// Read the command line.
 fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, String> {
     let mut root = None;
     let mut receive = None;
@@ -241,12 +205,11 @@ fn parse_args(mut args: impl Iterator<Item = String>) -> Result<Arguments, Strin
     }))
 }
 
-/// The value of the argument that names `name`.
 fn value(args: &mut impl Iterator<Item = String>, name: &str) -> Result<String, String> {
     args.next().ok_or_else(|| format!("{name} needs a value"))
 }
 
-/// Put `value` in `slot`, refusing a second one: every argument here is given at most once.
+/// Refusing a second one: every argument here is given at most once.
 fn set<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
     if slot.is_some() {
         return Err(format!("{name} was given twice"));
@@ -255,14 +218,12 @@ fn set<T>(slot: &mut Option<T>, value: T, name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Check the three directories the operator names, before anything is opened.
 fn check_directories(invocation: &Invocation) -> Result<(), String> {
     check_directory("storage root", &invocation.root)?;
     check_directory("receive directory", &invocation.receive)?;
     check_directory("send directory", &invocation.send)
 }
 
-/// One directory: it must exist and be a directory, and the repair is the operator's.
 fn check_directory(role: &str, dir: &Path) -> Result<(), String> {
     match std::fs::metadata(dir) {
         Ok(metadata) if metadata.is_dir() => Ok(()),
@@ -275,11 +236,8 @@ fn check_directory(role: &str, dir: &Path) -> Result<(), String> {
     }
 }
 
-/// Where the beacon's address and fingerprint came from.
 enum Origin {
-    /// `--beacon` and `--pin`.
     CommandLine,
-    /// The document the host publishes.
     Published,
 }
 
@@ -292,7 +250,6 @@ impl std::fmt::Display for Origin {
     }
 }
 
-/// Where the beacon is, and where that answer came from.
 fn resolve(invocation: &Invocation) -> Result<(BeaconConfig, Origin), String> {
     if let Some(beacon) = invocation.beacon {
         return Ok((beacon, Origin::CommandLine));
@@ -304,16 +261,10 @@ fn resolve(invocation: &Invocation) -> Result<(BeaconConfig, Origin), String> {
     ))
 }
 
-/// Fetch and read the published document.
-///
-/// The crypto provider is named explicitly because the library builds every rustls configuration
-/// with an explicit provider and installs no process default: the HTTP stack must not bring a
-/// second provider into the build, and `rustls-no-provider` keeps `ring` out of it.
 fn fetch_document() -> Result<document::Published, String> {
     let agent: ureq::Agent = ureq::Agent::config_builder()
         .timeout_global(Some(DOCUMENT_TIMEOUT))
-        // A redirect is followed only while it stays on HTTPS: the document is pinned by the
-        // address and key it carries, and fetching it in cleartext would defeat the pin.
+        // A redirect is followed only while it stays on HTTPS: cleartext would defeat the pin.
         .https_only(true)
         .tls_config(
             ureq::tls::TlsConfig::builder()
@@ -365,7 +316,6 @@ fn fetch_document() -> Result<document::Published, String> {
     })
 }
 
-/// Create, size and bind the socket the machine sends from.
 fn bind(listen: SocketAddr) -> Result<UdpSocket, String> {
     let socket = Socket::new(
         Domain::for_address(listen),
@@ -388,7 +338,6 @@ fn bind(listen: SocketAddr) -> Result<UdpSocket, String> {
     Ok(socket.into())
 }
 
-/// The client's clock: the host's own, read once per call, in whole seconds.
 struct Clock;
 
 impl Moment for Clock {
@@ -400,22 +349,15 @@ impl Moment for Clock {
     }
 }
 
-/// The operator's lines, read once by one thread.
-///
-/// The pairing prompt and the command loop share one receiver, so the two never race over the
-/// process's input: the command loop is not reading while a ceremony asks its person.
+/// The pairing prompt and the command loop share one receiver, so the two never race over input.
 struct Operator {
-    /// Each line as it was read, or the reason input ended: a line that is not valid text is not
-    /// the operator quitting, and it must not be read as one.
+    /// A line that is not valid text is not the operator quitting, and must not be read as one.
     lines: UnboundedReceiver<Result<String, String>>,
-    /// Whether the ceremony in flight has already shown this person the symbols.
     prompted: bool,
-    /// A reason input ended that a ceremony met first, kept for the command loop to report.
     ended: Option<String>,
 }
 
 impl Operator {
-    /// Start reading the process's standard input.
     fn new() -> Self {
         let (queue, lines) = mpsc::unbounded_channel();
         std::thread::spawn(move || {
@@ -439,7 +381,6 @@ impl Operator {
         }
     }
 
-    /// The next line, `None` when the input ended, or the reason it is not text.
     async fn line(&mut self) -> Result<Option<String>, String> {
         if let Some(reason) = self.ended.take() {
             return Err(reason);
@@ -469,7 +410,6 @@ impl Person for &mut Operator {
     }
 }
 
-/// Open the machine, print what it is, and run it beside the display and the command loop.
 async fn run(
     invocation: Invocation,
     beacon: BeaconConfig,
@@ -525,8 +465,7 @@ async fn run(
 
     let running = tokio::spawn(machine.clone().run());
     let sending = Arc::new(Mutex::new(Vec::new()));
-    // The first block is printed before the tick task starts, so an operator whose input is a pipe
-    // sees the machine's state even if the commands are all there already.
+    // The first block is printed before the tick task starts, so a piped operator still sees it.
     let printed = status_once(&machine, &sending);
     print!("{printed}");
     let display = tokio::spawn(tick(Arc::clone(&machine), Arc::clone(&sending), printed));
@@ -569,13 +508,11 @@ async fn run(
     }
 }
 
-/// One paired peer and the runner state the display read for it.
 struct Shown {
     peer: PairedPeer,
     state: Option<PeerState>,
 }
 
-/// The operator's machine, seen through the few handles a command needs.
 struct Client<'a> {
     machine: &'a Machine,
     operator: &'a mut Operator,
@@ -585,7 +522,6 @@ struct Client<'a> {
 }
 
 impl Client<'_> {
-    /// Run one command, answering whether the client keeps going.
     async fn run_command(&mut self, command: console::Command) -> bool {
         match command {
             console::Command::Help => console::help(),
@@ -603,10 +539,8 @@ impl Client<'_> {
         true
     }
 
-    /// Start a ceremony toward one machine.
     async fn pair(&mut self, peer: Fingerprint) {
-        // Boxed because the ceremony's own future is large enough that clippy's `large_futures`
-        // refuses to carry it through the command loop, which holds every command's future.
+        // Boxed because the ceremony's future is too large for clippy's `large_futures`.
         let outcome = Box::pin(
             self.machine
                 .pair(Opening::Initiate(peer), &mut *self.operator),
@@ -615,11 +549,9 @@ impl Client<'_> {
         report_pair(outcome);
     }
 
-    /// Answer a ceremony another machine starts.
     async fn wait(&mut self) {
         println!("waiting for a machine to start a pairing, for five minutes");
-        // The confirming side learns who is asking only when the ceremony ends, so nothing about
-        // the peer is printed before it: there is nothing true to print.
+        // The confirming side learns who is asking only when the ceremony ends.
         self.operator.prompted = false;
         let outcome = Box::pin(tokio::time::timeout(
             PAIR_WAIT,
@@ -631,8 +563,7 @@ impl Client<'_> {
         } else {
             println!("no pairing completed within five minutes");
             if self.operator.prompted {
-                // The prompt is answered after the attempt is written, so a ceremony cut here
-                // leaves one behind and the next attempt with that peer is refused.
+                // A ceremony cut here leaves an attempt behind, and the next one is refused.
                 println!(
                     "the symbols were shown, so an unfinished acquaintance is recorded for that peer: clear <the other machine's fingerprint> removes it"
                 );
@@ -640,7 +571,6 @@ impl Client<'_> {
         }
     }
 
-    /// Queue one message.
     fn send(&self, peer: Fingerprint, text: &str) {
         match self.machine.send(&peer, text.as_bytes()) {
             Ok(envelope) => println!(
@@ -652,11 +582,8 @@ impl Client<'_> {
         }
     }
 
-    /// Offer one file from the send directory.
     async fn offer(&self, peer: Fingerprint, name: TransferName) {
-        // Hashing reads the whole file, which for the sizes this check offers is seconds of work:
-        // it runs on a blocking thread, so the display keeps ticking while it runs, and the
-        // command loop waits for this offer.
+        // Hashing reads the whole file: it runs on a blocking thread, so the display keeps ticking.
         let files = Arc::clone(self.files);
         let hashing = name.clone();
         let measured = tokio::task::spawn_blocking(move || files.measure(&hashing)).await;
@@ -683,7 +610,6 @@ impl Client<'_> {
         }
     }
 
-    /// Grant one capability to a pair this machine decided.
     fn grant(&self, peer: Fingerprint, capability: Capability) {
         let Some(pair) = self.pair_of(peer) else {
             return;
@@ -698,7 +624,6 @@ impl Client<'_> {
         }
     }
 
-    /// Withdraw one capability from a pair this machine decided.
     fn withdraw(&self, peer: Fingerprint, capability: Capability) {
         let Some(pair) = self.pair_of(peer) else {
             return;
@@ -713,33 +638,24 @@ impl Client<'_> {
         }
     }
 
-    /// Clear the pairing attempt lock, so a new ceremony with that machine may be tried.
     fn clear(&self, peer: Fingerprint) {
         match self
             .machine
             .rights()
             .clear_attempt_lock(&peer, self.person.clone())
         {
-            // The answer is the postcondition: the call also succeeds when there was nothing to
-            // clear, so it does not say a lock was taken away.
+            // The call also succeeds when there was nothing to clear, so the answer says nothing.
             Ok(()) => println!("the pairing lock for {peer} is clear"),
             Err(error) => say(&error),
         }
     }
 
-    /// Report a network change.
     fn reconnect(&self) {
         self.machine.network_changed();
         println!("reported a network change: every live connection ends and is dialled again");
     }
 
-    /// Print every peer, every right and every transfer still held.
-    ///
-    /// The whole listing is one write, so the display's periodic block cannot land between two of
-    /// its lines: a peer's detail arrives whole or not at all.
     fn peers(&self) {
-        // Report and drop a transfer that ended since the last tick, so this lists the running
-        // ones, as the block does.
         finish_transfers(self.sending);
         let state = self.machine.state();
         let shown = shown_peers(self.machine, &state);
@@ -766,7 +682,6 @@ impl Client<'_> {
         print!("{text}");
     }
 
-    /// The pair this machine decided for `peer`, or the reason printed and `None`.
     fn pair_of(&self, peer: Fingerprint) -> Option<Pair> {
         match self.machine.rights().bound_pair(&peer) {
             Ok(Some(pair)) => Some(pair),
@@ -782,7 +697,6 @@ impl Client<'_> {
     }
 }
 
-/// Print how a ceremony ended, and the one repair a pair three mismatches closed needs.
 fn report_pair(outcome: Result<Outcome, PairError>) {
     match outcome {
         Ok(outcome) => println!("{}", console::outcome(&outcome)),
@@ -797,8 +711,6 @@ fn report_pair(outcome: Result<Outcome, PairError>) {
     }
 }
 
-/// The display: a status block printed when it changes, the peer loops, the transfers and the
-/// tail of the audit log.
 async fn tick(machine: Arc<Machine>, sending: Arc<Mutex<Vec<Transfer>>>, mut printed: String) {
     let mut ticks = tokio::time::interval(TICK);
     let running: Arc<Mutex<BTreeSet<Fingerprint>>> = Arc::new(Mutex::new(BTreeSet::new()));
@@ -822,14 +734,12 @@ async fn tick(machine: Arc<Machine>, sending: Arc<Mutex<Vec<Transfer>>>, mut pri
     }
 }
 
-/// The block as it stands now, for the print before the tick task starts.
 fn status_once(machine: &Machine, sending: &Mutex<Vec<Transfer>>) -> String {
     let state = machine.state();
     let shown = shown_peers(machine, &state);
     status_block(machine, &state, &shown, sending)
 }
 
-/// The paired peers, each with the state of its runner when this machine has one to ask.
 fn shown_peers(machine: &Machine, state: &MachineState) -> Vec<Shown> {
     state
         .peers
@@ -841,17 +751,14 @@ fn shown_peers(machine: &Machine, state: &MachineState) -> Vec<Shown> {
         .collect()
 }
 
-/// One peer's runner state, when the library hands out a runner for it.
 fn shown_state(machine: &Machine, peer: &PairedPeer) -> Option<PeerState> {
     machine.peer(&peer.peer).ok()?.state()
 }
 
-/// The peers whose loop this client started, locked.
 fn loops(set: &Mutex<BTreeSet<Fingerprint>>) -> MutexGuard<'_, BTreeSet<Fingerprint>> {
     set.lock().expect("the running loops are not poisoned")
 }
 
-/// Start the loop of every pair that has none, and report a loop that ends.
 fn start_loops(
     machine: &Arc<Machine>,
     shown: &[Shown],
@@ -859,9 +766,8 @@ fn start_loops(
 ) {
     for shown in shown {
         let Some(state) = &shown.state else { continue };
-        // A loop that ended on a decision is `Stopped`, not `Idle`, so this client does not
-        // restart it: the library re-derives `Idle` only when the cause no longer holds — a person
-        // re-pairing, for one — and the loop starts again then.
+        // A loop that ended on a decision is `Stopped`, and the library re-derives `Idle` only when
+        // the cause no longer holds.
         if !matches!(state.recovery, Recovery::Idle) {
             continue;
         }
@@ -889,13 +795,10 @@ fn start_loops(
     }
 }
 
-/// The transfers this client started, locked: the display, the command loop and the report of an
-/// ended transfer read the same list.
 fn started(list: &Mutex<Vec<Transfer>>) -> MutexGuard<'_, Vec<Transfer>> {
     list.lock().expect("the sending list is not poisoned")
 }
 
-/// Report every transfer that ended, once, and drop it from the list the display shows.
 fn finish_transfers(sending: &Mutex<Vec<Transfer>>) {
     let mut sending = started(sending);
     let mut index = 0;
@@ -910,7 +813,6 @@ fn finish_transfers(sending: &Mutex<Vec<Transfer>>) {
     }
 }
 
-/// Every incoming transfer the library still holds, for each pair this machine has.
 fn incoming(machine: &Machine, shown: &[Shown]) -> Vec<Incoming> {
     shown
         .iter()
@@ -918,7 +820,6 @@ fn incoming(machine: &Machine, shown: &[Shown]) -> Vec<Incoming> {
         .collect()
 }
 
-/// The status block, in the order the operator reads it.
 fn status_block(
     machine: &Machine,
     state: &MachineState,
@@ -968,13 +869,7 @@ fn status_block(
     text
 }
 
-/// Print the audit rows written since the last read; on the first read, the log's last
-/// [`AUDIT_FIRST_ROWS`] entries, because a refusal written while the client was starting is
-/// exactly the row this display exists to make visible.
-///
-/// `rows` counts the rows at the tail already printed: the log appends at the tail, so a count
-/// names them and a row is never printed twice. A compaction that gave rows away can only make the
-/// next read show fewer.
+/// `rows` counts the rows at the tail already printed, so a row is never printed twice.
 fn tail_audit(machine: &Machine, rows: &mut Option<usize>) {
     let entries = match machine.audit().entries() {
         Ok(entries) => entries,

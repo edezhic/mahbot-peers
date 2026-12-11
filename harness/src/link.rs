@@ -1,14 +1,8 @@
 //! The simulated link: datagrams between machines, with faults a test scripts.
 //!
-//! This is the seam the crate will use on a real network, not a parallel one: a
-//! machine's socket implements `quinn`'s `AsyncUdpSocket`, and the endpoint is
-//! built over it exactly as it would be over a UDP socket. What the link adds is
-//! control — drop, delay, reorder and duplicate — and a trace that makes a run
-//! reproducible.
-//!
-//! Faults are seeded or fixed by the plan, never probabilistic: a seed picks one
-//! datagram's fate by arithmetic, so the same seed over the same traffic
-//! produces the same trace.
+//! This is the seam the crate will use on a real network, not a parallel one: a machine's socket
+//! implements `quinn`'s `AsyncUdpSocket`, and the endpoint is built over it as over a UDP socket.
+//! Faults are seeded or fixed by the plan, never probabilistic: the same seed gives the same trace.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -24,19 +18,12 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 
 use crate::clock::MockClock;
 
-/// What the link does to one datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
     Drop,
     Delay(Duration),
     Duplicate,
-    /// Hold this datagram until the next one is sent, then deliver both in
-    /// reverse order.
-    ///
-    /// A datagram the plan drops is never sent, so it releases nothing: the held
-    /// one waits for the next datagram that is actually sent. Both facts are in
-    /// the trace, which records the drop with no deliveries and the held
-    /// datagram's own delivery when it is finally released.
+    /// A dropped datagram releases nothing: the held one waits for the next one actually sent.
     Reorder,
 }
 
@@ -49,18 +36,15 @@ pub struct Rates {
     pub reorder: u8,
 }
 
-/// How a run decides each datagram's fate.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub enum FaultPlan {
-    /// Deliver everything, in order, once.
     #[default]
     Clean,
-    /// Arithmetic on `(seed, sequence number)`: reproducible without recording.
-    Seeded { seed: u64, rates: Rates },
+    Seeded {
+        seed: u64,
+        rates: Rates,
+    },
     /// Every datagram delayed by exactly this much, so a round trip is twice it.
-    ///
-    /// A constant latency rather than a scripted one: a case that wants to count round
-    /// trips on the link says how long one is and lets every datagram cost the same.
     Latency(Duration),
 }
 
@@ -95,7 +79,6 @@ impl FaultPlan {
     }
 }
 
-/// One delivery of one datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Delivery {
     /// Virtual time since the link was created.
@@ -103,24 +86,14 @@ pub struct Delivery {
     pub to: SocketAddr,
 }
 
-/// What happened to one datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceEvent {
     pub seq: u64,
-    /// The source the datagram carried.
     pub from: SocketAddr,
-    /// The destination the sender named.
     pub to: SocketAddr,
-    /// The link clock's reading when the datagram was sent.
-    ///
-    /// The other half of [`Delivery::at`]: the two together are what
-    /// [`Link::round_trips`] measures, so a case counts a round trip by the link's own
-    /// reading rather than by how much virtual time the rig happened to spend.
+    /// The other half of [`Delivery::at`]: the two are what [`Link::round_trips`] measures.
     pub sent_at: Duration,
-    /// The faults applied, in the order the plan listed them.
     pub faults: Vec<Fault>,
-    /// One entry per copy the link routed to `to`; whether a socket was
-    /// listening there is the test's business.
     pub deliveries: Vec<Delivery>,
 }
 
@@ -131,10 +104,8 @@ impl TraceEvent {
     }
 }
 
-/// A recorded run. Two runs are the same run when their traces are equal.
 pub type Trace = Vec<TraceEvent>;
 
-/// An address another live socket already holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct AddressTaken(pub SocketAddr);
 
@@ -146,7 +117,6 @@ impl fmt::Display for AddressTaken {
 
 impl std::error::Error for AddressTaken {}
 
-/// The datagrams a test's machines send each other.
 #[derive(Clone)]
 pub struct Link {
     inner: Arc<LinkInner>,
@@ -159,30 +129,20 @@ struct LinkInner {
 
 struct LinkState {
     plan: FaultPlan,
-    /// Bumped by `set_plan`, so a delivery queued by an earlier run cannot land
-    /// in the next one's trace.
+    /// Bumped by `set_plan`, so a delivery from an earlier run cannot land in the next trace.
     generation: u64,
     seq: u64,
     sockets: BTreeMap<SocketAddr, Weak<LinkedSocket>>,
-    /// Addresses that accept nothing, as a process that is gone does: the socket
-    /// still exists, but no datagram reaches it until the address is resumed.
+    /// Addresses that accept nothing, as a process that is gone does, until they are resumed.
     silenced: BTreeSet<SocketAddr>,
-    /// One-directional firewall rules: a datagram from the first address to the
-    /// second is sent and reaches nothing.
     blocked: BTreeSet<(SocketAddr, SocketAddr)>,
     held: Option<Datagram>,
-    /// Whether `send` records what happened; see [`Link::record_trace`].
     tracing: bool,
-    /// How many datagrams were handed to their address, counted whether or not the
-    /// trace is recording: see [`Link::delivered`].
     delivered: u64,
     trace: BTreeMap<u64, TraceEvent>,
 }
 
-/// One datagram's decided fate: where it goes, when, and how many copies.
 struct Datagram {
-    /// The run it belongs to; a delivery from an older run is dropped when it
-    /// fires, even if it was already on its way.
     generation: u64,
     seq: u64,
     from: SocketAddr,
@@ -228,13 +188,8 @@ impl Link {
         self.inner.state.lock().expect("link state is not poisoned")
     }
 
-    /// Replace the fault plan and start a new run: the trace, the sequence
-    /// numbers, the held datagram and every socket's queue are cleared, and a
-    /// delivery queued by the previous run is dropped when it fires.
-    ///
-    /// The addresses are not touched — a machine keeps the address it was created
-    /// at — and neither are the firewall rules: a block is a configuration, like a
-    /// silenced address.
+    /// Replace the fault plan and start a new run: the trace, the sequence numbers, the held
+    /// datagram and every socket's queue are cleared. Addresses and firewall rules are not touched.
     pub fn set_plan(&self, plan: FaultPlan) {
         let mut state = self.state();
         state.plan = plan;
@@ -250,42 +205,22 @@ impl Link {
         }
     }
 
-    /// Everything that happened, in sequence order.
     #[must_use]
     pub fn trace(&self) -> Trace {
         self.state().trace.values().cloned().collect()
     }
 
-    /// Start or stop recording what happens to each datagram.
-    ///
-    /// With recording off, `send` still numbers the datagram, applies the plan and
-    /// delivers it — only the trace entry is skipped. A case that wants to prove
-    /// traffic without paying for a trace reads [`Self::delivered`] instead.
     pub fn record_trace(&self, on: bool) {
         self.state().tracing = on;
     }
 
-    /// How many datagrams the link has handed to their address since it was created.
-    ///
-    /// One per copy routed — a duplicated datagram counts twice — counted whether or
-    /// not the trace is recording, so a case can prove traffic with the trace off.
     #[must_use]
     pub fn delivered(&self) -> u64 {
         self.state().delivered
     }
 
-    /// How many round trips of `rtt` the link carried after `since_seq`, by the link's own
-    /// clock.
-    ///
-    /// The windows are aligned to the **first delivered datagram after `since_seq`**: each
-    /// delivered datagram is placed in the window `(sent_at - first.sent_at) / rtt`, and the
-    /// answer is how many windows carried one. A datagram sent and delivered inside one round
-    /// trip is 1, and nothing delivered after `since_seq` is 0. An idle gap is no window at
-    /// all — no datagram, no window — so the second a service spends between the handshake
-    /// and the first byte of the file costs nothing, and the count is the link's own work
-    /// rather than the virtual time the rig happened to spend. Aligning to the first datagram
-    /// rather than to the link's creation is what keeps the count from moving by one when a
-    /// run's start shifts.
+    /// Windows are aligned to the first delivered datagram after `since_seq`, so a run's start
+    /// shifting does not move the count, and an idle gap is no window at all.
     #[must_use]
     pub fn round_trips(&self, since_seq: u64, rtt: Duration) -> u64 {
         if rtt.is_zero() {
@@ -306,11 +241,6 @@ impl Link {
         u64::try_from(windows.len()).unwrap_or(u64::MAX)
     }
 
-    /// Register a socket at the lowest free address.
-    ///
-    /// # Panics
-    ///
-    /// When every address the link can hand out is taken.
     pub fn attach_next(&self) -> Arc<LinkedSocket> {
         let mut state = self.state();
         let addr = free_addr(&state).expect("the link has no free address");
@@ -327,48 +257,26 @@ impl Link {
         socket
     }
 
-    /// Stop delivering anything to `addr`, as a process that is gone does.
-    ///
-    /// The socket is not closed and its address stays taken: the sender keeps
-    /// transmitting into nothing, which is exactly what a killed peer looks like
-    /// from the outside. [`Link::resume`] undoes it.
+    /// The socket stays open and its address taken: the sender transmits into nothing.
     pub fn silence(&self, addr: SocketAddr) {
         self.state().silenced.insert(addr);
     }
 
-    /// Deliver to `addr` again.
     pub fn resume(&self, addr: SocketAddr) {
         self.state().silenced.remove(&addr);
     }
 
-    /// Stop delivering anything `from` sends to `to`: one firewall rule, one
-    /// direction, judged against the address the sender named.
-    ///
-    /// The datagram is still sent — the trace records it with the faults the plan
-    /// gave it and no deliveries — which is what a machine whose UDP is blocked
-    /// towards one peer looks like. Blocking a machine entirely is one rule per
-    /// destination it dials.
+    /// The datagram is still sent; the trace records it with no deliveries.
     pub fn blocks(&self, from: SocketAddr, to: SocketAddr) {
         self.state().blocked.insert((from, to));
     }
 
-    /// Deliver `from`'s datagrams to `to` again, undoing one [`Link::blocks`] rule.
     pub fn unblocks(&self, from: SocketAddr, to: SocketAddr) {
         self.state().blocked.remove(&(from, to));
     }
 
-    /// Move a socket to a new apparent address, as a path change does.
-    ///
-    /// A delivery still waiting on the clock resolves its destination when it
-    /// fires, so it lands wherever the address points by then — the old holder
-    /// is gone, and the new one receives it.
-    ///
-    /// Refused when another live socket already holds the address: silently
-    /// stealing it would look like a network fault the test never asked for.
-    ///
-    /// # Errors
-    ///
-    /// [`AddressTaken`] when another live socket holds `addr`.
+    /// A delivery still waiting on the clock resolves its destination when it fires. Refused when
+    /// another live socket holds the address: stealing it would look like a network fault.
     pub fn rebind(&self, socket: &Arc<LinkedSocket>, addr: SocketAddr) -> Result<(), AddressTaken> {
         let mut state = self.state();
         let taken = state
@@ -383,12 +291,7 @@ impl Link {
         Ok(())
     }
 
-    /// Move a socket to the lowest free address, allocating and moving under one
-    /// lock: a concurrent caller cannot be handed the address in between.
-    ///
-    /// # Panics
-    ///
-    /// When every address the link can hand out is taken.
+    /// Allocating and moving happen under one lock.
     pub fn rebind_next(&self, socket: &Arc<LinkedSocket>) -> SocketAddr {
         let mut state = self.state();
         let addr = free_addr(&state).expect("the link has no free address");
@@ -396,25 +299,11 @@ impl Link {
         addr
     }
 
-    /// The lowest address on the link that no live socket holds.
-    ///
-    /// A snapshot: another thread may attach the same address before the caller
-    /// uses it, which is why [`Link::attach_next`] and [`Link::rebind_next`]
-    /// allocate and attach in one step.
-    ///
-    /// # Panics
-    ///
-    /// When every address the link can hand out is taken, which is a test that
-    /// created more machines than the link has room for.
     #[must_use]
     pub fn alloc_addr(&self) -> SocketAddr {
         free_addr(&self.state()).expect("the link has no free address")
     }
 
-    /// Send one datagram from one machine to another.
-    ///
-    /// The datagram is what the sender emitted: the faults the plan gives it are
-    /// applied to the address it named.
     pub fn send(&self, from: SocketAddr, to: SocketAddr, bytes: Vec<u8>) {
         let sent_at = self.inner.clock.elapsed();
         let deliveries = {
@@ -428,16 +317,14 @@ impl Link {
             let mut dropped = false;
             for fault in &faults {
                 match fault {
-                    // A drop wins over every other fault: the datagram was never
-                    // sent, so nothing about it can be delivered or held.
+                    // A drop wins over every other fault: the datagram was never sent.
                     Fault::Drop => dropped = true,
                     Fault::Delay(by) => delay += *by,
                     Fault::Duplicate => copies += 1,
                     Fault::Reorder => reorder = true,
                 }
             }
-            // A blocked datagram is sent and reaches nothing, as a dropped one is,
-            // so it is not delivered: a firewall sits in front of the wire.
+            // A blocked datagram is sent and reaches nothing: a firewall sits in front of the wire.
             let target = if dropped || state.blocked.contains(&(from, to)) {
                 None
             } else {
@@ -471,17 +358,13 @@ impl Link {
                     };
                     if reorder {
                         match state.held.replace(datagram) {
-                            // Two holds in a row: the older one is released now.
                             Some(previous) => vec![previous],
                             None => Vec::new(),
                         }
                     } else {
                         match state.held.take() {
                             Some(mut previous) => {
-                                // The held datagram can never land before the one
-                                // that released it, so it waits for the later of the
-                                // two delays; with equal delays both land in the same
-                                // instant and the held one arrives second.
+                                // The held datagram waits for the later delay, so it lands second.
                                 previous.delay = previous.delay.max(delay);
                                 vec![datagram, previous]
                             }
@@ -509,17 +392,13 @@ impl Link {
         });
     }
 
-    /// Deliver one datagram, holding the link's state across the push: a
-    /// `set_plan` in another thread either happens entirely before this delivery
-    /// (and the generation check drops it) or entirely after it.
+    /// The state is held across the push, so a concurrent `set_plan` cannot interleave.
     fn deliver_now(&self, datagram: &Datagram) {
         let at = self.inner.clock.elapsed();
         let mut state = self.state();
         if state.generation != datagram.generation {
             return;
         }
-        // A silenced address is a peer that is gone: the datagram is sent into
-        // nothing, so the trace records it with no delivery.
         if state.silenced.contains(&datagram.to) {
             return;
         }
@@ -529,8 +408,6 @@ impl Link {
                 socket.push(datagram.from, datagram.bytes.clone());
             }
         }
-        // Counted whether or not the trace is recording: a case that proves traffic
-        // with tracing off reads this instead.
         state.delivered = state
             .delivered
             .saturating_add(u64::try_from(datagram.copies).unwrap_or(u64::MAX));
@@ -551,7 +428,6 @@ struct RxState {
     waker: Option<Waker>,
 }
 
-/// One machine's address on the link: an abstract UDP socket quinn drives.
 pub struct LinkedSocket {
     addr: Mutex<SocketAddr>,
     rx: Mutex<RxState>,
@@ -582,9 +458,7 @@ impl LinkedSocket {
         self.rx.lock().expect("receive queue is not poisoned")
     }
 
-    /// Drop everything queued for this socket, waking a reader that was parked
-    /// on it so the transport re-polls an empty queue instead of waiting for a
-    /// datagram that will never come.
+    /// Drop what is queued and wake a parked reader, so the transport re-polls an empty queue.
     pub fn clear(&self) {
         let waker = {
             let mut rx = self.rx();
@@ -623,9 +497,7 @@ impl AsyncUdpSocket for LinkedSocket {
     }
 
     fn try_send(&self, transmit: &Transmit) -> io::Result<()> {
-        // A socket that outlives its link sends into nothing: the datagram is
-        // lost, as it would be on a dead network, rather than reported as a
-        // socket error the transport would have to interpret.
+        // A socket that outlives its link loses datagrams, as on a dead network.
         let Some(link) = self.link.upgrade() else {
             return Ok(());
         };
@@ -652,9 +524,7 @@ impl AsyncUdpSocket for LinkedSocket {
                 rx.waker = Some(cx.waker().clone());
                 return Poll::Pending;
             };
-            // A datagram larger than the caller's buffer is dropped, not
-            // truncated: a truncated datagram would read as corruption rather
-            // than as the loss it is.
+            // Too large for the buffer: dropped, not truncated, which would read as corruption.
             if bytes.len() > buf.len() {
                 continue;
             }
@@ -675,42 +545,33 @@ impl AsyncUdpSocket for LinkedSocket {
     }
 }
 
-/// The lowest address the link hands out that no live socket holds.
 fn free_addr(state: &LinkState) -> Option<SocketAddr> {
     (0..ADDRESS_SPAN)
         .map(addr_at)
         .find(|addr| is_free(state, addr))
 }
 
-/// Whether no live socket holds `addr` and nothing has silenced it.
 fn is_free(state: &LinkState, addr: &SocketAddr) -> bool {
     state.sockets.get(addr).and_then(Weak::upgrade).is_none() && !state.silenced.contains(addr)
 }
 
-/// Point a socket's registry entry at `addr`.
+/// The socket's own address is written under the link's state lock, so the two never disagree.
 ///
-/// The socket's own address is written under the link's state lock, so the two
-/// never disagree: a concurrent rebind of the same socket sees the new key and
-/// moves one entry, and `free_addr` cannot hand out an address a live socket
-/// still sends from. The lock order is state then socket, the same order the
-/// rest of the link uses.
+/// Lock order is state then socket, the same order the rest of the link uses.
 fn move_socket(state: &mut LinkState, socket: &Arc<LinkedSocket>, addr: SocketAddr) {
     state.sockets.remove(&socket.addr());
     socket.set_addr(addr);
     state.sockets.insert(addr, Arc::downgrade(socket));
 }
 
-/// The address the link hands out for `index`. Nothing is ever bound to it.
 pub(crate) fn addr_at(index: u64) -> SocketAddr {
     let offset = index % ADDRESS_SPAN;
     let port = FIRST_PORT + u16::try_from(offset).unwrap_or(0);
     SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))
 }
 
-/// The first address the link hands out.
 const FIRST_PORT: u16 = 41_000;
 
-/// How many addresses the link cycles through before repeating one.
 const ADDRESS_SPAN: u64 = 20_000;
 
 fn mix(mut z: u64) -> u64 {

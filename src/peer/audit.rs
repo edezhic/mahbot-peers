@@ -1,158 +1,9 @@
-//! The record of what happened: one log under the storage root, in two parts.
+//! The record of what happened: one `audit.log` under the storage root, in two parts.
 //!
-//! # What it holds
-//!
-//! Every act [`Act`] names, with the moment it happened and, where the act has one, the right it
-//! was decided under. The moment is the machine's, from the clock it was given, like every other
-//! moment this crate records. A message's body, an action's body, a file's bytes and a screen's
-//! frames are never here: an entry names the envelope, the operation, the transfer's name or the
-//! view's size and pace, so
-//! the log says what happened without keeping what was said, what was asked, what was moved or
-//! what was shown.
-//!
-//! # Two parts, and the budget each has
-//!
-//! An entry belongs to one of two parts, decided by the act it records and never stored:
-//! `Part::Person` holds the acts a person took — a right they granted, widened or restored, a
-//! right or a trust they withdrew or restored, an attempt lock they cleared, a view of their own
-//! screen they stopped — and `Part::PeerDriven` holds everything else, which is what a peer's
-//! behaviour caused and what the machine did on its own: a term ending, a dropped queue, and the
-//! default right acting on acquaintance. A grant the default issued is peer-driven even though a
-//! person is named as its witness, because the person did not act, and so is the marker that a
-//! pair already held the right.
-//!
-//! The header states each part's byte budget, and neither part can take a byte of the other's.
-//! The person's part is a ring too, but only a person's own act may push an older person's act
-//! out: no peer's behaviour ever removes one, so a person is never locked out of withdrawing a
-//! right. The peer-driven part is a record of the most recent activity within its budget.
-//!
-//! # Fairness, and why the log cannot jam
-//!
-//! A part with no room for the entry being written makes room, and the one rewrite a compaction
-//! makes is what pays for it: the whole file is read, written again and flushed under the lock
-//! every other decision waits on. The peer-driven part charges the peer whose behaviour caused the
-//! overflow first, out of its own history, and stops once a quarter of the part is free: a peer
-//! holding a quarter or more pays for one rewrite per quarter, and a peer holding less pays for one
-//! rewrite per its own history's worth of entries, because that history is the room the part is
-//! left with. Whatever the overflow still is after that comes from the oldest of the part — all of
-//! it when the peer has no history at all, and the rest when its history is smaller than the
-//! overflow — and only as far as the overflow, so a peer with little of its own takes as little of
-//! another peer's activity as its entry needs. An entry with no peer to charge — a person's, or one
-//! the machine caused — frees a quarter of its part, since there is nothing to charge. So a peer
-//! that floods spends its own history first, another peer's activity is touched only by what the
-//! flooding peer cannot pay for, and no person's act is ever among the candidates. The log can
-//! never jam, and no peer and no amount of ordinary work can make an action, a transfer or a view
-//! unrecordable.
-//!
-//! A log over the cap its header states is brought back under it before the next entry is written,
-//! the same way: the part over its budget gives way, a quarter of it, whether or not the entry
-//! being written belongs to that part. So a file another hand left past the cap — or one a stale
-//! hint let grow there — never reaches a read that would refuse it.
-//!
-//! What gave way is counted in the header, which no frame and no eviction can reach, so the
-//! record of what was removed survives the flood that caused it: [`AuditLog::removed`] answers
-//! those counters — how many entries each part has given way over this log's life — and
-//! [`AuditLog::entries`] answers what is left. The peer-driven part is a record of recent
-//! activity, and how far back it reaches depends on how busy the machine is.
-//!
-//! # Why written before
-//!
-//! An entry is never rewritten, and each one is written before the act it describes takes
-//! effect: a crash between the entry and the act, or a record write the layer then refuses, may
-//! leave an entry for an act that did not happen, and never an act nobody recorded. For a person's
-//! act that changes a record the records' lock is taken first, so an act that cannot have the lock
-//! is refused before its entry; for the work a peer causes — an execution, a transfer, a view, a
-//! message leaving — the entry is the authorisation, written before the work it allows. There is
-//! one exception, and it is deliberate: a person stopping a view of their own screen is recorded
-//! after the stop, because the person's ability to stop being watched outranks the log — a stop
-//! whose entry cannot be written still ends the view. An entry, once framed, is never rewritten
-//! either: the log's one rewrite is a compaction, and it publishes the survivors of the frames it
-//! read under the lock, in their own order.
-//!
-//! # The bytes
-//!
-//! `mahbot-peer-audit`, one version byte, then the header's fields: the generation (8, big-endian,
-//! raised by every compaction, so a handle can tell that the file it cached was replaced), the
-//! entries of the person's part that gave way (8), the entries of the peer-driven part that gave
-//! way (8), the person's byte budget (4) and the peer-driven part's byte budget (4), and 14
-//! reserved zero bytes. The magic, the version and those fields are the 64 bytes every frame's
-//! offset is measured from. Frames follow to the end of the file:
-//! `[len u32 big-endian][body]`, each body `[tag][len u16 big-endian][body]` fields:
-//! `0x01` the moment (8, seconds) and `0x02` the act, itself `[code u8]` followed by the same
-//! field form. A frame is written once and never touched again. An act code outside the closed
-//! set this build writes is refused, and so is a known code whose fields do not decode and a
-//! field tag this build does not read: the log is exact, with no tolerance for another build's
-//! shape. Only the frame decides what is torn: a length that runs past the end of the file is a
-//! half-written entry, and everything framed is complete.
-//!
-//! The act body's tags 0x0d and 0x0e are retired: they were the remote-authority write's machine
-//! and reason, and they went with that act. They are never reused, because a field tag this build
-//! does not read is refused, and a number given a new meaning would silently change what a byte
-//! inside this format says.
-//!
-//! An act's capability byte is one of the five this build writes. An entry naming any other is
-//! refused as a whole, naming the file: a log is either this build's or it is not, and the repair
-//! is deleting it — which discards the history the file holds, and that is the cost of the rule.
-//!
-//! A header that is not this build's is refused: another magic, another version, a budget smaller
-//! than one entry, or budgets and header past [`MAX_FILE_BYTES`]. The fields after the version are
-//! read at the offsets this build chose, so a version this build does not know is not a prefix it
-//! may guess at.
-//!
-//! # The torn tail
-//!
-//! A crash can leave the last entry half written. Both places the log is opened for
-//! writing find the first entry that is incomplete or malformed: opening the log, and
-//! every append, under the exclusive lock the write takes. If nothing follows
-//! that entry it is a torn tail and the file is cut back to the last complete one — a
-//! process that died mid-append must not make the next process's entry the corruption
-//! that hides every entry after it. A malformed entry with complete entries after it
-//! is corruption, not a torn write, and is refused rather than quietly skipped. A
-//! crash inside the log's own first write leaves less than the header, and the bytes
-//! there are the header's prefix: the file is given a whole header, because a
-//! half-written header that refused for ever would make the log — and with it every
-//! right — impossible to open.
-//!
-//! # Reading
-//!
-//! [`AuditLog::entries`] answers every entry the file holds, in the order they were written.
-//! Reading always works: a log this build wrote is read whatever its size, and a log that is not
-//! there is an empty one — a person may delete `audit.log` while the machine runs, and the next
-//! append creates it again, with a handle that had walked the old file walking the new one from its
-//! header. A read is not a repair: it tolerates a torn tail without cutting it,
-//! and refuses only what it cannot believe — a foreign header, a corrupt frame, a file past what
-//! this build reads, or a log another account can reach, which is the privacy rule and not a
-//! judgement about the bytes.
-//!
-//! # Privacy and concurrency
-//!
-//! The file is private to the account the product runs as, with the key file's rule,
-//! and a file reachable by another account is refused. It is created through the same
-//! private temporary file and publish as the key and the record, so it carries the
-//! rule before its first byte lands. Every open — the create, the repair, each append,
-//! each read, and the temporary file a compaction publishes — is held to the rule on the
-//! descriptor it then uses, so a log swapped for a link or re-permissioned after it was
-//! created is refused instead of receiving the next grant, refusal or person's name.
-//! The storage root and the directory that holds it are judged by
-//! [`judge_root`](crate::identity::access) before the log is opened, so a root another
-//! account can write in never reaches this file.
-//!
-//! The log is replaced by a compaction, so a descriptor of it is not a lock: a writer waiting on one
-//! would wake to the file that was replaced. The lock is `audit.lock` beside it, which is created
-//! once and never replaced: a write holds it exclusive, and a read holds it shared when it can, so
-//! one write touches the log's bytes at a time and a reader that holds the lock cannot see an append
-//! half written. The two processes the self-update window keeps on one root therefore cannot
-//! interleave a write. The lock is held on the open file description rather than on the process, so
-//! two handles one process opens over one root contend for it exactly as two processes do.
-//!
-//! A compaction is the one write that is not an append: it rewrites the whole log into a private
-//! temporary file beside it and publishes it with a replacing rename, so a crash before the rename
-//! leaves the previous log intact and a reader sees either the old file or the new one. Its own
-//! descriptor of the log is dropped before the rename, and every reader that took the lock has
-//! finished, so no writer can append to the file being replaced; a reader that could not take the
-//! lock may still be inside the old file, which is why the publish replaces the directory entry
-//! rather than writing in place — that reader finishes against the file it opened, whole, and the
-//! next one opens the new file.
+//! `mahbot-peer-audit`, one version byte, then a 64-byte header: generation (8), entries of
+//! each part that gave way (8 + 8), the person's budget (4), the peer-driven budget (4), 14
+//! reserved zeros. Frames follow: `[len u32][body]`, each body `[tag][len u16][body]` — `0x01`
+//! the moment, `0x02` the act as `[code u8]` and fields. Tags `0x0d` and `0x0e` are retired.
 
 use std::fmt;
 use std::fs::File;
@@ -169,72 +20,42 @@ use crate::peer::rights::{Refusal, Step};
 use crate::peer::tlv;
 use crate::private;
 
-/// The file's name under the storage root.
 const FILE_NAME: &str = "audit.log";
 
-/// The lock file beside the log.
-///
-/// The log itself is replaced by a compaction, so a descriptor of it is not a lock a second writer
-/// can wait on: it would wake holding the file that was replaced. This one is created once and
-/// never replaced, so every write holds it exclusively and a read holds it shared when it can: one
-/// writer touches the log's bytes at a time, and a reader that holds the lock cannot see an append
-/// half written. A reader that cannot take it reads unlocked; [`AuditLog::hold`] states why.
+/// The log is replaced by a compaction, so a descriptor of it is not a lock; this one is never
+/// replaced.
 const LOCK_NAME: &str = "audit.lock";
 
-/// The bytes of a log this build creates with `budgets`, and no entry.
-///
-/// It is the one place the header is framed, so a caller that must hand a machine an empty log —
-/// the rig does — writes the crate's own bytes rather than a copy of the layout.
+// The rig writes an empty log by hand; a default build creates one by opening it.
 #[must_use]
 #[cfg_attr(not(feature = "internals"), allow(dead_code))]
 pub(crate) fn empty(budgets: Budgets) -> Vec<u8> {
     Header::fresh(budgets).encode()
 }
 
-/// The bytes the log opens with.
 const MAGIC: &[u8] = b"mahbot-peer-audit";
 
-/// The log format this build writes. Any other version is refused: the header's fields after the
-/// version are read at the offsets this build chose, so a version it does not know is not a prefix
-/// it may guess at.
+/// The header's fields are read at the offsets this build chose, so another version is not a
+/// prefix to guess at.
 const VERSION: u8 = 1;
 
-/// The bytes the header takes: the magic, the version, the generation, the two counters of entries
-/// that gave way, the two budgets, and what is reserved. Stated as a slice offset, because that is
-/// where the frames start.
+/// The bytes the header takes, and where the frames start.
 pub(crate) const HEADER_LEN: usize = 64;
 
-/// The header's length in the file's own units.
 const HEADER_BYTES: u64 = HEADER_LEN as u64;
 
-/// The most bytes one entry may have.
 pub(crate) const MAX_ENTRY_BYTES: u32 = 16 * 1024;
 
-/// The most bytes the whole log may have, the header and both parts' budgets together.
-///
-/// A log is read up to this and one torn entry past it, and refused past that rather than read
-/// into memory. A part is compacted before an append would leave it over its budget, and a log
-/// over this is brought back under it by the next append, so this build's own writes never leave
-/// the file more than one entry past it; see the module docs.
+/// A log is read up to this and one torn entry past it; the next append brings it back under.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 
-/// The bytes of the file the person's part may use.
-///
-/// The part holds only the acts a person took, and only another of the person's own acts may push
-/// one out, so this is the room a person's own history has and a peer can never take. One mebibyte
-/// is thousands of acts: far more than a person performs, and small enough that the part the peers
-/// and the machine fill keeps the rest of the file.
+/// Only another of the person's own acts may push one out, so a peer cannot take this room.
 pub const PERSON_BUDGET: u64 = 1024 * 1024;
 
-/// The bytes of the file the peer-driven part may use: everything the person's part does not.
-///
-/// The part holds what a peer's behaviour caused and what the machine did on its own, as a record
-/// of the most recent activity within this budget; see the module docs for how it makes room.
+/// Everything the person's part does not: a record of the most recent activity.
 pub const PEER_BUDGET: u64 = MAX_FILE_BYTES - HEADER_BYTES - PERSON_BUDGET;
 
-// Each part always holds one whole entry, so an entry of that part always has room somewhere: a
-// budget smaller than one frame and its length word would make a part that could never take an
-// entry it was given, and the log would refuse an act for want of room rather than make it.
+// Each part always holds one whole entry, so an entry of that part always has room.
 const _: () = {
     assert!(
         PERSON_BUDGET >= MAX_ENTRY_BYTES as u64 + 4,
@@ -250,24 +71,13 @@ const _: () = {
     );
 };
 
-/// The most bytes of a floor's reason the log keeps.
-///
-/// The reason is the host's own sentence, not a document. A longer one is cut on a
-/// character boundary for the record; the refusal the caller gets carries it whole.
+/// A longer floor reason is cut on a character boundary; the refusal carries it whole.
 const MAX_DETAIL_BYTES: usize = 1024;
 
-/// The most bytes an opening reads: the cap, plus room for the one entry a torn write
-/// can leave past it.
-///
-/// A crash can leave a partial entry, and a log that was just under the cap would then
-/// be just over it. The tail is cut before the cap is judged, so the read has to reach
-/// past the cap by as much as one entry and its length word.
+/// The cap plus room for the one entry a torn write can leave past it.
 const READ_LIMIT: u64 = MAX_FILE_BYTES + MAX_ENTRY_BYTES as u64 + 4;
 
-/// The act codes. The set is closed: a code outside it is refused, never kept.
-///
-/// Code 8 is retired: it was the act that refused a write, and that act is gone. No act may take
-/// it again — reusing a number would silently change what a byte means inside this format.
+/// The act codes are a closed set; code 8 is retired and no act may take it again.
 mod code {
     pub const GRANTED: u8 = 1;
     pub const REFUSED: u8 = 2;
@@ -287,11 +97,7 @@ mod code {
     pub const VERSION_REFUSED: u8 = 17;
 }
 
-/// The reason bytes an [`Act::Refused`] row carries, one per fact a refusal row can name.
-///
-/// A closed set: a byte outside it is not a refusal this build can read. A row naming
-/// [`Refusal::RecordUnusable`] is only ever read back: a record that is not one this machine may
-/// use is answered to the peer and never recorded.
+/// A closed set of reason bytes. `RECORD_UNUSABLE` is only ever read back, never written.
 mod refusal_code {
     pub const NOT_AUTHENTICATED: u8 = 1;
     pub const NOT_PAIRED: u8 = 2;
@@ -306,7 +112,6 @@ mod refusal_code {
     pub const FLOOR_BROKEN: u8 = 11;
 }
 
-/// The act body's field tags.
 mod field_tag {
     pub const PEER: u8 = 0x01;
     pub const ASSISTANT: u8 = 0x02;
@@ -335,30 +140,22 @@ mod field_tag {
     pub const THEIRS: u8 = 0x1b;
 }
 
-/// The entry body's field tags.
 mod entry_tag {
     pub const AT: u8 = 0x01;
     pub const ACT: u8 = 0x02;
 }
 
-/// One thing that happened, and when the machine's clock says it did.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Entry {
-    /// The moment the machine stamped it, from the clock it was given.
     pub at: Timestamp,
-    /// What was decided.
     pub act: Act,
 }
 
-/// What a write or a question decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Act {
-    /// A right was created, widened or restored.
-    ///
-    /// A grant a person issued is their act and is kept with the acts a person took; one the
-    /// default issued on acquaintance, and the marker that a pair already held the right, are the
-    /// machine acting rather than a person, and are kept with what the peers caused.
+    /// A grant a person issued is their act; one the default issued, and the already-held
+    /// marker, are the machine acting and are kept with what the peers caused.
     Granted {
         pair: Pair,
         capability: Capability,
@@ -366,180 +163,110 @@ pub enum Act {
         expires_at: Option<Timestamp>,
         kind: GrantKind,
     },
-    /// A question was refused, naming the step and the reason.
     Refused {
         pair: Pair,
         capability: Capability,
         refusal: Refusal,
     },
-    /// A listing of this machine's catalogue was refused, at this step.
-    ///
-    /// Its own row rather than a [`Self::Refused`] one, because the same "work on me" right
-    /// answers both a request to act and a request to see what this machine offers, and a
-    /// person reading the log must be able to tell a peer that tried to enumerate this
-    /// machine's tools from one that tried to run something. It names the pair, the
-    /// capability and the step, and it is written before it is answered — except when the
-    /// pair's record is gone: there is no pair to record against, so no row is written.
+    /// Its own row rather than a `Refused` one, so a person can tell a peer that tried to
+    /// enumerate this machine's tools from one that tried to run something.
     ListingRefused {
         pair: Pair,
         capability: Capability,
         refusal: Refusal,
     },
-    /// A right's term passed and the ending is now on file.
-    Ended { pair: Pair, capability: Capability },
-    /// A person withdrew a right. The row stays, which is what stops the default
-    /// re-creating it.
+    Ended {
+        pair: Pair,
+        capability: Capability,
+    },
     Withdrawn {
         pair: Pair,
         capability: Capability,
         by: PersonName,
     },
-    /// A person withdrew trust in a machine; `rights` is how many rows it held.
     TrustWithdrawn {
         peer: Fingerprint,
         by: PersonName,
         rights: usize,
     },
-    /// A person restored a withdrawn machine, and the default issued again.
-    TrustRestored { peer: Fingerprint, by: PersonName },
-    /// A person cleared the pairing attempt lock.
-    AttemptLockCleared { peer: Fingerprint, by: PersonName },
-    /// A message this machine dropped because a receiver refused it or could not read it.
+    TrustRestored {
+        peer: Fingerprint,
+        by: PersonName,
+    },
+    AttemptLockCleared {
+        peer: Fingerprint,
+        by: PersonName,
+    },
     MessageRefused {
         peer: Fingerprint,
-        /// The envelope's identifier, 16 bytes: the message is named without its body.
         id: [u8; 16],
-        /// The envelope's count, so a person can order what was refused.
         count: u64,
-        /// Why this machine dropped it. A class, not a sentence: nothing a peer sends is
-        /// written here.
         reason: RefusedReason,
     },
-    /// Messages were dropped: what waited past the retention, or a whole queue whose peer's
-    /// trust was withdrawn.
     MessagesDropped {
         peer: Fingerprint,
-        /// What was dropped, oldest first.
         dropped: Vec<Dropped>,
-        /// Why they went.
         reason: DropReason,
     },
-    /// An action was recorded before it ran, naming the peer, the right it ran under and the
-    /// operation's identifier. It never carries the body: what the command actually was is the
-    /// product's own record, keyed by the identifier.
-    ///
-    /// The entry is written before the run it describes, as every entry that authorises work is:
-    /// what an entry then stands for is *Why written before*'s. An execution the machine's own
-    /// code declines leaves the entry behind, which is the same direction.
+    /// It never carries the body: what the command was is the product's own record, keyed by
+    /// the identifier.
     ActionExecuted {
         pair: Pair,
         capability: Capability,
-        /// The operation's identifier, 16 bytes.
         id: [u8; 16],
-        /// Who issued the right it ran under.
         issuer: Issuer,
-        /// The right's term, when it had one.
         expires_at: Option<Timestamp>,
     },
-    /// A named tool was authorised before it ran, naming the tool exactly as this machine
-    /// declared it, the pair it was authorised for and the operation's identifier.
-    ///
-    /// It never carries the body: what the tool does with it is the product's. The row is
-    /// written before the run, like [`Self::ActionExecuted`], so it says which tool was
-    /// authorised and not what the executor then did with it, and it is peer-driven, so a
-    /// peer's tool calls can never push a person's own act out of the log.
+    /// The tool's name exactly as this machine declared it, and the row is written before the
+    /// run.
     ToolExecuted {
         pair: Pair,
         capability: Capability,
-        /// The tool's name, exactly as this machine declared it.
         name: Vec<u8>,
-        /// The operation's identifier, 16 bytes.
         id: [u8; 16],
-        /// Who issued the right it ran under.
         issuer: Issuer,
-        /// The right's term, when it had one.
         expires_at: Option<Timestamp>,
     },
-    /// A file transfer was authorised, naming the permission, the transfer's name, its length
-    /// and the digest it must have. It never carries the file: where the bytes land is the
-    /// product's, and the crate has none of them.
-    ///
-    /// The entry is written before the transfer starts, as every entry that authorises work is:
-    /// what an entry then stands for is *Why written before*'s. Room is always made for it in the
-    /// log's peer-driven part, so a transfer is never refused for want of one.
+    /// Written before the transfer starts, and never refused for want of room in the log.
     TransferAllowed {
         pair: Pair,
         capability: Capability,
-        /// The transfer's name, exactly as the product supplied it: the crate never mints
-        /// one and never interprets one.
         name: Vec<u8>,
-        /// The file's length in bytes.
         length: u64,
-        /// SHA-256 over the whole file, as the product supplied it.
         digest: [u8; 32],
-        /// Who issued the right it was authorised under.
         issuer: Issuer,
-        /// The right's term, when it had one.
         expires_at: Option<Timestamp>,
     },
-    /// A view of this machine's screen was allowed, naming the permission, the size and the pace
-    /// the watched machine applied, and the right it ran under. It never carries a frame: what a
-    /// screen showed is the product's, and the crate has none of it.
-    ///
-    /// The entry is written before the first capture, as every entry that authorises work is: a
-    /// machine with the right and no screen leaves no "allowed" entry, and no screen is captured
-    /// before the act is recorded. It is peer-driven, so a peer that keeps asking for views pushes
-    /// its own earlier entries out of the log rather than a person's.
+    /// Written before the first capture: a machine with the right and no screen leaves no
+    /// allowed entry.
     ScreenAllowed {
         pair: Pair,
         capability: Capability,
-        /// The most bytes one frame may have, as the watched machine applied it.
         bytes: u32,
-        /// How often a frame is captured, as the watched machine applied it.
         every: Duration,
-        /// Who issued the right the view was allowed under.
         issuer: Issuer,
-        /// The right's term, when it had one.
         expires_at: Option<Timestamp>,
     },
-    /// A person stopped a view of this machine's screen.
-    ///
-    /// It is the one entry a person's act writes after the act it describes rather than before:
-    /// the person's ability to stop being watched outranks the log, so a stop whose entry cannot
-    /// be written still ends the view. What it records is that a person stopped a view they found
-    /// running, so it is written even when another cause ended the view in the same instant.
+    /// The one entry written after the act it describes: a person's ability to stop being
+    /// watched outranks the log.
     ScreenStopped {
         pair: Pair,
-        /// The person who stopped it.
         by: PersonName,
     },
-    /// A peer spoke another version of the peer protocol: the version byte was read and this
-    /// build's answered, and nothing else on the connection was read or kept.
-    ///
-    /// Written by the machine that holds the pair before the refusal is answered, and it names both
-    /// versions. A dial writes one row however many of its addresses answered with another build; a
-    /// connection that arrives from one writes its own, because an arrival is not a dial. It is
-    /// peer-driven, so a peer that keeps dialling evicts its own earlier rows and never a person's.
+    /// One row per dial however many addresses answered with another build; an arrival writes
+    /// its own.
     VersionRefused {
         peer: Fingerprint,
-        /// The version this machine speaks.
         spoken: u8,
-        /// The version the peer speaks.
         theirs: u8,
     },
 }
 
-/// Why this machine dropped a message the receiver would not take.
-///
-/// A closed set for this build: the log writes one byte, and a byte it does not know is not
-/// guessed. A log carrying one is refused when it is read, and a log of another version is refused
-/// before any of its entries are read at all.
+/// A closed set: the log writes one byte, and a byte it does not know is not guessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RefusedReason {
-    /// The receiver decided against the message: its rights, or its floor.
     Rights,
-    /// The receiver could not read the frame.
     Unreadable,
 }
 
@@ -552,23 +279,15 @@ impl fmt::Display for RefusedReason {
     }
 }
 
-/// Why messages were dropped.
-///
-/// A closed set for this build, for the reason [`RefusedReason`] gives. Every reason here is
-/// this machine's own doing: a peer's answer never drops a message, so it never writes one of
-/// these.
+/// A closed set; every reason here is this machine's own doing, never a peer's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DropReason {
-    /// The message waited past the layer's retention.
     Expired,
-    /// This machine's trust in the peer was withdrawn, so its queue went with it.
     TrustWithdrawn,
 }
 
 impl DropReason {
-    /// Whether a person's act can change this: the one question every failure answers the same way.
-    ///
     /// A withdrawn trust is a person's; the retention passing is a moment's.
     #[must_use]
     pub const fn person_can_help(&self) -> bool {
@@ -576,42 +295,25 @@ impl DropReason {
     }
 }
 
-/// One dropped message, named without its body.
-///
-/// A plain record rather than the message layer's own type: the log keeps what it needs
-/// to say which messages went, and a dependency the other way would make the audit
-/// module know the queue's shape.
+/// A plain record rather than the message layer's own type, so this module need not know the
+/// queue's shape.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Dropped {
-    /// The envelope's count.
     pub count: u64,
-    /// The envelope's identifier, 16 bytes.
     pub id: [u8; 16],
 }
 
-/// Which of the log's two parts an entry belongs to.
-///
-/// The part is derived from the act an entry records and never stored, so a frame carries no part
-/// of its own and the file's layout does not depend on it. See the module docs for what each part
-/// holds and what may push an entry out of it.
+/// Derived from the act an entry records and never stored, so a frame carries no part of its
+/// own.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Part {
-    /// The acts a person took. Only another of the person's own acts may push one out.
     Person,
-    /// What a peer's behaviour caused and what the machine did on its own: a record of the most
-    /// recent activity within the part's budget.
     PeerDriven,
 }
 
 impl Act {
-    /// Which of the log's two parts this act's entry belongs to.
-    ///
-    /// A person's act is theirs: a right they granted, widened or restored, a right or a trust
-    /// they withdrew or restored, an attempt lock they cleared, a view of their own screen they
-    /// stopped. Everything else is peer-driven — in particular a grant the default issued
-    /// ([`Issuer::Default`]) and the marker that a pair already held the right
-    /// ([`GrantKind::AlreadyHeld`]), because those are the machine acting on acquaintance rather
-    /// than a person acting, and they are written as often as peers appear.
+    /// A grant the default issued and the already-held marker are peer-driven: they are written
+    /// as often as peers appear.
     #[must_use]
     pub(crate) const fn part(&self) -> Part {
         match self {
@@ -629,10 +331,7 @@ impl Act {
         }
     }
 
-    /// The peer whose behaviour caused this act.
-    ///
-    /// The pair's peer for every act that names a pair, and the named machine for the acts that
-    /// name one without a pair. Every act this build writes names a peer.
+    /// Every act this build writes names a peer.
     #[must_use]
     pub(crate) fn peer(&self) -> Fingerprint {
         match self {
@@ -656,32 +355,20 @@ impl Act {
     }
 }
 
-/// How a grant changed the pair's rights.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GrantKind {
-    /// The pair had no row for the capability.
     Created,
-    /// A live row's term or issuer changed.
     Widened,
-    /// A withdrawn or ended row was restored.
     Restored,
-    /// The default acted for a pair that already held the capability: nothing was
-    /// written, and the marker is what stops it acting again.
     AlreadyHeld,
 }
 
-/// The byte budgets a log this handle creates is given.
-///
-/// A log that is already there states its own budgets in its header, and those are what every
-/// handle uses: these are written only into a file this handle creates, or creates again because
-/// the file was deleted. The rig sets them small so that a part can be filled without writing a
-/// hundred thousand entries; a product uses [`Default`].
+/// Written only into a file this handle creates; a log that is already there states its own
+/// budgets and those win.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Budgets {
-    /// The bytes the person's part may use.
     pub person: u64,
-    /// The bytes the peer-driven part may use.
     pub peer: u64,
 }
 
@@ -695,8 +382,7 @@ impl Default for Budgets {
 }
 
 impl Budgets {
-    /// The budgets as the header states them: four bytes each, so a budget past that is written as
-    /// the largest the header can name, and refused when the header is read back.
+    /// Four bytes each, so a budget past that is written as the largest the header can name.
     fn as_u32(self) -> (u32, u32) {
         (
             u32::try_from(self.person).unwrap_or(u32::MAX),
@@ -705,28 +391,18 @@ impl Budgets {
     }
 }
 
-/// The log's fixed header: what the file states about itself.
-///
-/// Written only when the file is created or replaced, so it is the one part of the log that a frame
-/// cannot overwrite and no eviction can reach.
+/// Written only when the file is created or replaced, so no frame and no eviction can reach
+/// it.
 #[derive(Clone, Copy, Debug)]
 struct Header {
-    /// Raised by every compaction, so a handle whose descriptor is the file a compaction replaced
-    /// can tell that it is stale.
     generation: u64,
-    /// How many entries of the person's part have given way, over this log's life.
     person_removed: u64,
-    /// How many entries of the peer-driven part have given way, over this log's life.
     peer_removed: u64,
-    /// The bytes the person's part may use.
     person_budget: u32,
-    /// The bytes the peer-driven part may use.
     peer_budget: u32,
 }
 
 impl Header {
-    /// The header of a log this build creates: no generation, nothing removed yet, and the budgets
-    /// the handle states.
     fn fresh(budgets: Budgets) -> Self {
         let (person_budget, peer_budget) = budgets.as_u32();
         Self {
@@ -738,7 +414,6 @@ impl Header {
         }
     }
 
-    /// The bytes this header is written as.
     fn encode(self) -> Vec<u8> {
         let mut bytes = Vec::with_capacity(HEADER_LEN);
         bytes.extend_from_slice(MAGIC);
@@ -752,11 +427,8 @@ impl Header {
         bytes
     }
 
-    /// The header those bytes are, refusing anything this build did not write.
-    ///
-    /// The magic and the version must be this build's, because the fields after them are read at
-    /// the offsets this build chose; each budget must hold one whole entry, or the part it names
-    /// could never take an entry it was given; and the header and both budgets must fit the cap.
+    /// The fields after the magic are read at the offsets this build chose, so a version this
+    /// build did not write is refused.
     fn decode(bytes: &[u8], path: &Path) -> Result<Self, AuditError> {
         let malformed = |detail: &str| AuditError::Malformed {
             path: path.to_owned(),
@@ -798,7 +470,6 @@ impl Header {
         Ok(header)
     }
 
-    /// The bytes `part` may use, as the file states them.
     const fn budget(&self, part: Part) -> u64 {
         match part {
             Part::Person => self.person_budget as u64,
@@ -806,46 +477,33 @@ impl Header {
         }
     }
 
-    /// The most bytes a log with these budgets may hold: the header and both parts.
     const fn cap(&self) -> u64 {
         HEADER_BYTES + self.budget(Part::Person) + self.budget(Part::PeerDriven)
     }
 }
 
-/// What a log whose version byte is not this build's says, naming both numbers.
-///
 /// The one wording of the fact, whether the header that carries the byte is whole or short.
 fn version_detail(found: u8) -> String {
     format!("the version byte is {found}; this build writes {VERSION}")
 }
 
-/// `N` bytes of a header, at `offset`.
-///
-/// Only called on a slice that [`Header::decode`] has already found to be at least a whole header
-/// long, so the range is inside it.
+/// Only called on a slice `Header::decode` has already found to be a whole header long.
 fn at<const N: usize>(bytes: &[u8], offset: usize) -> [u8; N] {
     let mut field = [0u8; N];
     field.copy_from_slice(&bytes[offset..offset + N]);
     field
 }
 
-/// What this handle last saw the log whole at.
 #[derive(Clone, Copy, Debug)]
 struct Cache {
-    /// The generation of the file it was taken of.
     generation: u64,
-    /// The length the log was whole at.
     length: u64,
-    /// The eight bytes that end at [`Self::length`]: the hint `boundary` describes.
     boundary: [u8; 8],
-    /// The bytes the person's part held.
     person: u64,
-    /// The bytes the peer-driven part held.
     peer: u64,
 }
 
 impl Cache {
-    /// The start of a walk: the file's header, and nothing counted.
     const fn start(header: &Header) -> Self {
         Self {
             generation: header.generation,
@@ -856,7 +514,6 @@ impl Cache {
         }
     }
 
-    /// The bytes the part held.
     const fn bytes(&self, part: Part) -> u64 {
         match part {
             Part::Person => self.person,
@@ -865,37 +522,20 @@ impl Cache {
     }
 }
 
-/// How many entries each of the log's parts has given way over this log's life.
-///
-/// The peer-driven part is a record of recent activity, and how far back it reaches depends on how
-/// busy the machine is: these counters say how much has gone, and [`AuditLog::entries`] says what
-/// is left. The person's part gives way only to another of the person's own acts, so its counter
-/// stays at zero on a machine where no person has acted often enough to fill it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Removed {
-    /// The entries of the person's part that gave way.
     pub person: u64,
-    /// The entries of the peer-driven part that gave way.
     pub peer: u64,
 }
 
-/// The log of one storage root.
-///
-/// Cheap to clone: every clone names the same file. Nothing is held open between calls, so a
-/// restart and a second process see the same log.
+/// Cheap to clone: every clone names the same file, and nothing is held open between calls.
 #[derive(Clone, Debug)]
 pub struct AuditLog {
     path: PathBuf,
-    /// The lock file beside it: the one file every write to the log holds, and every read that can,
-    /// and which no compaction replaces.
     lock: PathBuf,
-    /// The budgets a log this handle creates is given. A log that is already there states its own,
-    /// and those win: the file is the authority on its own bounds.
     budgets: Budgets,
-    /// The generation, the length and the boundary this handle last saw the log whole at, or
-    /// `None` when it does not know. An append walks only what follows it: a torn tail another
-    /// process left is in that window, and the bytes before it were complete when this handle left
-    /// them. The cache is a shortcut and not an authority; see [`AuditLog::scan`].
+    /// A shortcut and not an authority: a walk that comes out anything but clean is thrown away
+    /// and the log is walked from its header instead.
     cache: Arc<Mutex<Option<Cache>>>,
 }
 
@@ -908,47 +548,23 @@ impl PartialEq for AuditLog {
 impl Eq for AuditLog {}
 
 impl AuditLog {
-    /// The log's path under `root`.
-    ///
-    /// The log's name is this module's, so a caller that must name it without opening
-    /// it — a repair, a backup, a log that is already torn — asks here instead of
-    /// spelling `audit.log`. Opening would create the file when it is absent and repair
-    /// it when it is torn, which is not what such a caller is doing. Crate-internal:
-    /// [`crate::peer::paths::audit`] is the public spelling.
     #[must_use]
     pub(crate) fn path_in(root: &Path) -> PathBuf {
         root.join(FILE_NAME)
     }
 
-    /// The lock file's path under `root`, beside the log.
-    ///
-    /// Named for a backup or a repair as the log is: it is one of the files the crate keeps under a
-    /// root. Crate-internal: [`crate::peer::paths::audit_lock`] is the public spelling.
     #[must_use]
     pub(crate) fn lock_in(root: &Path) -> PathBuf {
         root.join(LOCK_NAME)
     }
 
-    /// Open the log under `root`, creating it on the first start and cutting a torn tail back to
-    /// the last complete entry.
-    ///
-    /// The root must exist and is never created. The file is created through a private temporary
-    /// file and a publish that never replaces, so it carries the rule before its first byte lands
-    /// and a log another process created in the same instant is that process's; a log that is
-    /// already there is not replaced. Opening repairs, so it takes the write access a repair
-    /// needs — a log on a read-only mount is refused, and [`Self::entries`] is the read that does
-    /// not.
-    ///
-    /// A log reachable by another account is refused, never trusted.
+    /// The root must exist and is never created, and a log that is already there is not
+    /// replaced.
     pub(crate) fn open(root: &Path) -> Result<Self, AuditError> {
         Self::open_with(root, Budgets::default())
     }
 
-    /// Open the log under `root`, creating it with `budgets` when it is not there.
-    ///
-    /// A log that is already there states its own budgets in its header, and those are what this
-    /// handle uses: `budgets` are written only into a file this call creates, or one a later
-    /// append creates because the file was deleted.
+    /// A log that is already there states its own budgets, and those are what this handle uses.
     pub(crate) fn open_with(root: &Path, budgets: Budgets) -> Result<Self, AuditError> {
         if !root.is_dir() {
             return Err(AuditError::RootMissing {
@@ -968,20 +584,9 @@ impl AuditLog {
         Ok(log)
     }
 
-    /// Append one entry, durably, before returning.
-    ///
-    /// The log is opened through the privacy rule and written under the lock file, so the
-    /// self-update window's two processes cannot interleave one and a log another account can
-    /// reach is refused before a grant, a refusal or a person's name is written into it; the entry
-    /// is flushed before the call returns, so it is durable before the caller goes on to the act it
-    /// describes.
-    ///
-    /// A tail another process left half written is cut back before this one writes past it, so the
-    /// entry this call writes is never the corruption that hides it. Room is always made for the
-    /// entry: when its part has none, entries of that part give way first — the module docs state
-    /// the batch and the peer-driven part's fairness rule — and a log over the cap its header
-    /// states is brought back under it, so an append never fails for want of room and no peer can
-    /// take a person's acts away.
+    /// The entry is flushed before the call returns, so it is durable before the caller goes on to
+    /// the act it describes. Room is always made: the entry's own part gives way first, and a
+    /// log over its cap is brought back under it.
     pub(crate) fn append(&self, entry: &Entry) -> Result<(), AuditError> {
         let body = encode_entry(entry).map_err(|detail| AuditError::Malformed {
             path: self.path.clone(),
@@ -1065,11 +670,7 @@ impl AuditLog {
         Ok(())
     }
 
-    /// Every complete entry, in the order they were written.
-    ///
-    /// The peer-driven part is a record of recent activity, and how far back it reaches depends on
-    /// how busy the machine is: [`Self::removed`] says how much has given way. A log that is not
-    /// there is an empty one.
+    /// A log that is not there is an empty one.
     pub fn entries(&self) -> Result<Vec<Entry>, AuditError> {
         let _held = self.hold(true)?;
         let Some(file) =
@@ -1089,10 +690,8 @@ impl AuditLog {
         Ok(entries)
     }
 
-    /// How many entries each part has given way over this log's life.
-    ///
     /// The counters are in the header, which no frame and no eviction can reach, so they survive
-    /// the flood that caused them. A log that is not there has given nothing away.
+    /// the flood that caused them.
     pub fn removed(&self) -> Result<Removed, AuditError> {
         let _held = self.hold(true)?;
         let Some(file) =
@@ -1107,19 +706,9 @@ impl AuditLog {
         })
     }
 
-    /// Take the lock file, creating it when it is absent, and hold it until the answer drops.
-    ///
-    /// `shared` is a read: it takes the lock shared, so it waits for a write and writes wait for
-    /// it, which is what keeps a read from seeing an append half written. A read asks nothing of
-    /// the lock file and cannot be refused by it: one that is absent, a link, reachable by another
-    /// account, or that will not take the lock leaves the log read unlocked, because reading
-    /// always works and what the shared lock adds is only that no append is half written under the
-    /// read — a torn tail the reader's own descriptor tolerates anyway.
-    ///
-    /// A write keeps the rule the rest of this crate keeps: a lock file another account can reach is
-    /// refused, with the file named and the command that fixes it. The tolerance is the reader's and
-    /// only the reader's, because an account that can open the lock file can hold it and stall every
-    /// decision, while a read it slips past changes nothing the log says.
+    /// A read that cannot take the lock reads unlocked: reading always works, and what the
+    /// shared lock adds is only that no append is half written under it. A write refuses a
+    /// lock file another account can reach.
     fn hold(&self, shared: bool) -> Result<Option<File>, AuditError> {
         if shared {
             let Some(lock) = private::open_private(&self.lock).ok().flatten() else {
@@ -1138,16 +727,11 @@ impl AuditLog {
         Ok(Some(lock))
     }
 
-    /// The lock file opened for writing, created empty when it is not there.
     fn lock_file(&self) -> Result<File, AuditError> {
         private::open_or_create_private(&self.lock).map_err(|error| opened_error(&self.lock, error))
     }
 
-    /// Open the log for writing, creating it with this handle's budgets when it is absent.
-    ///
-    /// The create is the private temporary file and the publish that never replaces, so the log
-    /// carries the rule before its first byte lands and a log another process created in the same
-    /// instant is that process's.
+    /// The create is the private temporary file and a publish that never replaces.
     fn ensure(&self) -> Result<File, AuditError> {
         if let Some(file) =
             private::repair_private(&self.path).map_err(|error| opened_error(&self.path, error))?
@@ -1160,12 +744,8 @@ impl AuditLog {
         self.opened(private::repair_private(&self.path))
     }
 
-    /// The log's header, read from the descriptor.
-    ///
     /// A file shorter than the header whose bytes are the header's own start is a create that was
-    /// interrupted inside it: it holds no entry, so it is given a whole header rather than refused,
-    /// because a half-written header that refused for ever would make the log impossible to open.
-    /// A file shorter than the header that is not its start is corruption.
+    /// interrupted inside it, and is given a whole header rather than refused.
     fn header_of(&self, file: &mut File) -> Result<Header, AuditError> {
         let length = self.length(file)?;
         if length < HEADER_BYTES {
@@ -1174,7 +754,6 @@ impl AuditLog {
         read_header(file, &self.path)
     }
 
-    /// Give a file shorter than the header a whole one, when what is there is the header's start.
     fn whole_header(&self, file: &mut File, length: u64) -> Result<(), AuditError> {
         let header = Header::fresh(self.budgets).encode();
         let mut there = vec![0u8; usize::try_from(length).unwrap_or(0)];
@@ -1189,8 +768,8 @@ impl AuditLog {
                 source,
             })?;
         if !header.starts_with(&there) {
-            // A short file that opens with the magic and another build's version byte is that
-            // fact, not a truncated start: naming both numbers is what a person can act on.
+            // A short file with the magic and another build's version is that fact, not a
+            // truncated start.
             if let Some(&version) = there.strip_prefix(MAGIC).and_then(<[u8]>::first)
                 && version != VERSION
             {
@@ -1221,8 +800,6 @@ impl AuditLog {
             path: self.path.clone(),
             source,
         })?;
-        // The caller reads the header from this descriptor next, and a write leaves the cursor at
-        // its end.
         file.seek(SeekFrom::Start(0))
             .map_err(|source| AuditError::Io {
                 path: self.path.clone(),
@@ -1231,13 +808,8 @@ impl AuditLog {
         Ok(())
     }
 
-    /// The eight bytes that end at `at`, or zeros when the log is not that long.
-    ///
-    /// The cache holds them as a hint that the prefix it counted is still the file's: a compaction
-    /// moves every frame it keeps, and a log deleted and created again usually has different bytes
-    /// at the same offset. It is a hint and not a proof — eight bytes can coincide — which is why a
-    /// walk that began at the cache never cuts a tail or refuses: one that comes out anything but
-    /// clean is thrown away and the log is walked from its header instead.
+    /// A hint that the prefix the cache counted is still the file's, not a proof: eight bytes can
+    /// coincide.
     fn boundary(&self, file: &mut File, at: u64) -> Result<[u8; 8], AuditError> {
         let mut bytes = [0u8; 8];
         if at >= 8 {
@@ -1255,12 +827,8 @@ impl AuditLog {
         Ok(bytes)
     }
 
-    /// The cache, when it still describes this file: the same generation, a log no shorter than it
-    /// counted and no longer than the cap its header states, and the same bytes at its boundary.
-    ///
-    /// The cap is part of it so that a hint which under-counted a part cannot outlive the room the
-    /// parts have: past the cap the log is walked from its header, and [`AuditLog::append`] brings
-    /// it back under the cap before it writes.
+    /// The cap is part of it, so a hint that under-counted a part cannot outlive the room the
+    /// parts have.
     fn cached(
         &self,
         file: &mut File,
@@ -1277,16 +845,12 @@ impl AuditLog {
         Ok(describes.then_some(cache))
     }
 
-    /// Walk what this handle has not seen yet, cut a torn tail back, and answer what each part
-    /// holds.
-    ///
-    /// Only a walk that began at the header cuts a torn tail back, refuses, or decides a compaction
-    /// — [`AuditLog::append`] walks from the header before it makes room — so a hint taken of
-    /// another file costs a walk and, at worst, mis-counts a part's bytes.
+    /// Only a walk that began at the header cuts a torn tail back, refuses, or decides a
+    /// compaction.
     fn scan(&self, file: &mut File, header: &Header) -> Result<Cache, AuditError> {
         let length = self.length(file)?;
-        // A log longer than one torn entry past its cap is not a torn write: it is refused rather
-        // than walked, so a hostile file cannot make this allocate.
+        // A log longer than one torn entry past its cap is not a torn write: it is refused
+        // rather than walked, so a hostile file cannot make this allocate.
         if length > READ_LIMIT {
             return Err(AuditError::TooLarge {
                 path: self.path.clone(),
@@ -1314,8 +878,6 @@ impl AuditLog {
         Ok(self.remembered(cache))
     }
 
-    /// Walk the log from `start` to its end: what each part holds, and the length the log is whole
-    /// at when its tail is half written.
     fn walk(
         &self,
         file: &mut File,
@@ -1358,23 +920,14 @@ impl AuditLog {
         Ok((cache, torn))
     }
 
-    /// The cache, kept for the next walk.
     fn remembered(&self, cache: Cache) -> Cache {
         self.remember(cache);
         cache
     }
 
-    /// Rewrite the log without the entries of `short`'s part that give way, and publish it.
-    ///
-    /// The survivors keep their order and their bytes; the header goes on to the next generation,
-    /// counts what gave way, and keeps the file's own budgets. The whole file is written to a
-    /// private temporary file beside the log, flushed, and published with a replacing rename, so a
-    /// crash before the rename leaves the previous log intact.
-    ///
-    /// The caller holds the lock file exclusively, and no descriptor of the log is open while the
-    /// rename lands — this one is dropped first and no reader that took the lock is inside one — so
-    /// nothing is appended to the file being replaced and the publish is the same call on every
-    /// platform.
+    /// An entry is never rewritten: the survivors keep their order and their bytes, the header
+    /// goes on to the next generation, counts what gave way and keeps the file's own budgets.
+    /// No descriptor of the log is open while the rename lands.
     fn compact(
         &self,
         mut file: File,
@@ -1441,21 +994,17 @@ impl AuditLog {
             path: self.path.clone(),
             source,
         })?;
-        // The log's own descriptor is dropped before the rename, and every reader that took the
-        // lock has finished, so no append can land in the file being replaced. A reader that could
-        // not take the lock may be inside the old file; the rename leaves it reading the file it
-        // opened, whole, and the next reader opens the new one.
+        // A reader that could not take the lock may be inside the old file; the rename leaves
+        // it reading the file it opened, whole.
         drop(file);
         temp.persist(&self.path).map_err(|error| AuditError::Io {
             path: self.path.clone(),
             source: error.error,
         })?;
-        // The file under the path is new, and what this handle knew was the file it replaced.
         self.forget();
         Ok(())
     }
 
-    /// The log's length on disk.
     fn length(&self, file: &File) -> Result<u64, AuditError> {
         file.metadata()
             .map(|metadata| metadata.len())
@@ -1465,17 +1014,14 @@ impl AuditLog {
             })
     }
 
-    /// Remember what this handle last saw the log whole at.
     fn remember(&self, cache: Cache) {
         *self.cache.lock().expect("the log's cache is not poisoned") = Some(cache);
     }
 
-    /// Forget it, so the next walk starts at the header.
     fn forget(&self) {
         *self.cache.lock().expect("the log's cache is not poisoned") = None;
     }
 
-    /// Open the log through the privacy rule, naming this module's errors.
     fn opened(
         &self,
         opening: Result<Option<File>, private::PrivateFileError>,
@@ -1491,40 +1037,24 @@ impl AuditLog {
     }
 }
 
-/// One frame as a walk found it.
 struct Frame {
-    /// Where the frame starts in the file.
     offset: u64,
-    /// The frame's length, its four-byte length word included.
     size: u64,
-    /// Which part the entry belongs to.
     part: Part,
-    /// The peer whose behaviour caused it.
     peer: Fingerprint,
 }
 
-/// What a part is short of, when the entry being written does not fit it.
 struct Shortfall {
-    /// The part the entry belongs to.
     part: Part,
-    /// The peer whose behaviour caused it, when one did: the first entries to give way are its own.
     peer: Option<Fingerprint>,
-    /// The bytes the part held when the file was walked.
     used: u64,
-    /// The bytes the part may hold.
     budget: u64,
-    /// The entry being written, its length word included.
     frame: u64,
 }
 
 impl Shortfall {
-    /// What must give way before `frame` is written, if anything.
-    ///
-    /// The entry's own part when it has no room for the entry. Otherwise the part over its budget
-    /// when the log is over the cap its header states: a hint that under-counted a part can leave
-    /// one part over and the other under, and an append to the under one would carry the file on
-    /// past the cap until a read refused it. The part that is over gives way, so the log comes back
-    /// under its cap; the entry did not cause that overflow, so no peer is charged for it.
+    /// The entry's own part when it has no room for it; otherwise the part over its budget, when
+    /// the log is over the cap its header states.
     fn of(
         header: &Header,
         cache: &Cache,
@@ -1554,34 +1084,17 @@ impl Shortfall {
     }
 }
 
-/// What a compaction takes out.
 struct Eviction {
-    /// One flag per frame: whether it gives way.
     gone: Vec<bool>,
-    /// How many entries of the person's part gave way.
     person: u64,
-    /// How many entries of the peer-driven part gave way.
     peer: u64,
 }
 
-/// Which frames give way so that `short`'s part has room for the entry, or the log has room under
-/// its cap.
-///
-/// The peer-driven part charges the peer whose behaviour caused the overflow first, out of its own
-/// history, and stops once a quarter of the part's budget is free: that is what keeps a peer with a
-/// history of its own from rewriting the log for every entry. A peer whose history is shorter than
-/// that quarter gives all of it. Whatever the entry still needs after that comes from the oldest of
-/// the part — all of it when the peer had no history, and only the rest when its history was smaller
-/// than the entry — so a peer with nothing of its own takes as little of another peer's activity as
-/// the overflow forces, and no person's entry is ever among the candidates of this part.
-///
-/// The person's part, and a peer-driven entry whose act names no peer, free a quarter of the budget
-/// with nothing to charge first. At least one entry always gives way, and a single frame always
-/// fits, because a part's budget holds one whole entry.
+/// The peer-driven part charges the peer whose behaviour caused the overflow first, out of its
+/// own history, and stops once a quarter of the budget is free; whatever is still needed
+/// comes from the oldest of the part. No person's entry is ever a candidate of this part.
 fn victims(frames: &[Frame], short: &Shortfall) -> Eviction {
     let target = short.budget - short.budget / 4;
-    // The peer whose behaviour caused the overflow, when the act names one: only the peer-driven
-    // part charges one, and an act that names no peer has nothing to charge.
     let cause = if short.part == Part::PeerDriven {
         short.peer
     } else {
@@ -1604,8 +1117,8 @@ fn victims(frames: &[Frame], short: &Shortfall) -> Eviction {
             peer += 1;
         }
     }
-    // With a peer to charge and nothing of its own left, only what the entry needs comes out of
-    // the part; with no peer to charge, the batch goes on to a quarter as a part's does.
+    // With a peer to charge and nothing of its own left, only what the entry needs comes out
+    // of the part.
     let aim = if cause.is_some() {
         short.budget
     } else {
@@ -1628,8 +1141,8 @@ fn victims(frames: &[Frame], short: &Shortfall) -> Eviction {
     Eviction { gone, person, peer }
 }
 
-/// The log's bytes, held to `cap`: one byte more is read, so a file past the cap is
-/// refused with the size it holds.
+/// One byte more than the cap is read, so a file past the cap is refused with the size it
+/// holds.
 fn capped(file: File, cap: u64, path: &Path) -> Result<Vec<u8>, AuditError> {
     let (bytes, length) =
         private::read_capped(file, cap + 1).map_err(|source| AuditError::Unreadable {
@@ -1646,7 +1159,6 @@ fn capped(file: File, cap: u64, path: &Path) -> Result<Vec<u8>, AuditError> {
     Ok(bytes)
 }
 
-/// A private open's refusal, named as this module's.
 fn opened_error(path: &Path, error: private::PrivateFileError) -> AuditError {
     match error {
         private::PrivateFileError::Insecure(reason) => AuditError::Insecure {
@@ -1660,8 +1172,7 @@ fn opened_error(path: &Path, error: private::PrivateFileError) -> AuditError {
     }
 }
 
-/// A private create's refusal, named as this module's: a create that failed could not
-/// write, which is not the same as a log that cannot be read.
+/// A create that failed could not write, which is not the same as a log that cannot be read.
 fn created_error(path: &Path, error: private::PrivateFileError) -> AuditError {
     match error {
         private::PrivateFileError::Insecure(reason) => AuditError::Insecure {
@@ -1675,7 +1186,6 @@ fn created_error(path: &Path, error: private::PrivateFileError) -> AuditError {
     }
 }
 
-/// The header of the log, read from a descriptor that is at least a whole header long.
 fn read_header(file: &File, path: &Path) -> Result<Header, AuditError> {
     let mut bytes = Vec::with_capacity(HEADER_LEN);
     file.take(HEADER_BYTES)
@@ -1687,14 +1197,8 @@ fn read_header(file: &File, path: &Path) -> Result<Header, AuditError> {
     Header::decode(&bytes, path)
 }
 
-/// Walk every complete frame, validating each entry, and answer where a torn tail starts.
-///
-/// `base` is where `body` starts in the file, so a frame's offset is the file's own. A malformed
-/// frame with complete frames after it is corruption: it is refused. Only the last frame may be
-/// incomplete, and its offset is what an append cuts the file back to. The walk hands each entry
-/// to `on_frame` with its offset and its length, so a caller that needs only the counts keeps no
-/// vector of a dense log — hundreds of thousands of small entries — and one that needs them
-/// collects them.
+/// Only the last frame may be incomplete; a malformed frame with complete frames after it is
+/// corruption, and is refused.
 fn walk_frames(
     body: &[u8],
     base: u64,
@@ -1709,9 +1213,8 @@ fn walk_frames(
         };
         let length = u32::from_be_bytes(length);
         if length == 0 || length > MAX_ENTRY_BYTES {
-            // A complete length word this build never writes is corruption: a partial
-            // write can only leave fewer than four bytes, or a body short of the length
-            // those four name.
+            // A complete length word this build never writes is corruption: a partial write
+            // leaves fewer than four bytes, or a body short of the length they name.
             return Err(AuditError::Malformed {
                 path: path.to_owned(),
                 detail: format!(
@@ -1735,12 +1238,10 @@ fn walk_frames(
     Ok(None)
 }
 
-/// Append one `[tag][len u16 big-endian][body]` field.
 fn put_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), String> {
     tlv::put(bytes, tag, body).map_err(|_| "a field is longer than 65535 bytes".to_owned())
 }
 
-/// The fields one act body carries, as they were read.
 #[derive(Default)]
 struct Fields {
     peer: Option<Fingerprint>,
@@ -1776,8 +1277,8 @@ impl Fields {
         let mut seen = tlv::Seen::default();
         for field in tlv::Fields::new(body) {
             let (tag, body) = field.map_err(|error| field_detail(error.tag, error.detail))?;
-            // Every act field is written at most once, so a repeat is a shape this build never
-            // writes and not a later value that wins.
+            // Every act field is written at most once, so a repeat is not a later value that
+            // wins.
             if !seen.first(tag) {
                 return Err(field_detail(tag, "appears twice"));
             }
@@ -1869,7 +1370,6 @@ impl Fields {
                 field_tag::TOOL_NAME => fields.tool_name = Some(body.to_vec()),
                 field_tag::SPOKEN => fields.spoken = Some(one_byte(tag, body)?),
                 field_tag::THEIRS => fields.theirs = Some(one_byte(tag, body)?),
-                // An act field this build does not read is refused, never guessed.
                 _ => return Err(field_detail(tag, "is not a field this build reads")),
             }
         }
@@ -1902,12 +1402,10 @@ fn field_detail(tag: u8, detail: &str) -> String {
     format!("act field {tag:#04x} {detail}")
 }
 
-/// The framing's fault, in the act field's words.
 fn field_error(error: tlv::FieldError) -> String {
     field_detail(error.tag, error.detail)
 }
 
-/// One byte, or the act field's refusal naming the tag.
 fn one_byte(tag: u8, body: &[u8]) -> Result<u8, String> {
     let [byte] = body else {
         return Err(field_detail(tag, "is not one byte"));
@@ -1922,7 +1420,6 @@ fn read_peer(tag: u8, body: &[u8]) -> Result<Fingerprint, String> {
     Ok(Fingerprint::from_digest(bytes))
 }
 
-/// One label field whole, or the act field's refusal naming the tag.
 fn read_label(tag: u8, body: &[u8]) -> Result<Label, String> {
     Label::decode_whole(body).map_err(|detail| field_detail(tag, &detail))
 }
@@ -1963,7 +1460,6 @@ fn read_dropped(tag: u8, body: &[u8]) -> Result<Vec<Dropped>, String> {
     Ok(dropped)
 }
 
-/// A `DROP` field: why messages went.
 fn read_drop_reason(tag: u8, body: &[u8]) -> Result<DropReason, String> {
     match one_byte(tag, body)? {
         1 => Ok(DropReason::Expired),
@@ -1972,7 +1468,6 @@ fn read_drop_reason(tag: u8, body: &[u8]) -> Result<DropReason, String> {
     }
 }
 
-/// One entry's body: the moment and the act.
 fn encode_entry(entry: &Entry) -> Result<Vec<u8>, String> {
     let mut body = Vec::with_capacity(48);
     put_field(
@@ -1984,7 +1479,6 @@ fn encode_entry(entry: &Entry) -> Result<Vec<u8>, String> {
     Ok(body)
 }
 
-/// One act's bytes: its code and the fields that code names.
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per act, each three lines: the act table is read in one place"
@@ -2150,8 +1644,6 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-/// Append an allowed view: the pair and capability, the applied size and pace, the issuer and the
-/// term.
 fn put_screen_allowed(
     act: &mut Vec<u8>,
     pair: &Pair,
@@ -2176,7 +1668,6 @@ fn put_screen_allowed(
     Ok(())
 }
 
-/// Append a grant: the pair and capability, the issuer, the term and the kind.
 fn put_granted(
     act: &mut Vec<u8>,
     pair: &Pair,
@@ -2197,8 +1688,6 @@ fn put_granted(
     put_field(act, field_tag::KIND, &[grant_kind_byte(kind)])
 }
 
-/// Append an executed action, naming its tool when it was one: the pair and capability, the
-/// identifier, the tool's name if any, the issuer and the term.
 fn put_action_executed(
     act: &mut Vec<u8>,
     pair: &Pair,
@@ -2224,8 +1713,6 @@ fn put_action_executed(
     Ok(())
 }
 
-/// Append an authorised transfer: the pair and capability, the name, the length, the digest,
-/// the issuer and the term.
 fn put_transfer_allowed(
     act: &mut Vec<u8>,
     pair: &Pair,
@@ -2250,7 +1737,6 @@ fn put_transfer_allowed(
     Ok(())
 }
 
-/// Append a refused message: the machine, the envelope and the class of the refusal.
 fn put_message_refused(
     act: &mut Vec<u8>,
     peer: &Fingerprint,
@@ -2264,7 +1750,6 @@ fn put_message_refused(
     put_field(act, field_tag::REASON, &[refused_reason_byte(reason)])
 }
 
-/// Append a dropped queue: the machine, the messages and the reason.
 fn put_messages_dropped(
     act: &mut Vec<u8>,
     peer: &Fingerprint,
@@ -2276,7 +1761,6 @@ fn put_messages_dropped(
     put_field(act, field_tag::DROP, &[drop_reason_byte(reason)])
 }
 
-/// Append the dropped messages: 24 bytes each, a count and an identifier.
 fn put_dropped(act: &mut Vec<u8>, dropped: &[Dropped]) -> Result<(), String> {
     let mut body = Vec::with_capacity(dropped.len() * 24);
     for one in dropped {
@@ -2286,7 +1770,6 @@ fn put_dropped(act: &mut Vec<u8>, dropped: &[Dropped]) -> Result<(), String> {
     put_field(act, field_tag::DROPPED, &body)
 }
 
-/// Append a refusal: its step, its reason, and the moment or the floor's words.
 fn put_refusal(
     act: &mut Vec<u8>,
     pair: &Pair,
@@ -2300,8 +1783,8 @@ fn put_refusal(
         Refusal::NotPaired => refusal_code::NOT_PAIRED,
         Refusal::Closed => refusal_code::CLOSED,
         Refusal::TrustWithdrawn => refusal_code::TRUST_WITHDRAWN,
-        // No live decision records this: a record read failure is a `RightsError`. The arm keeps
-        // the mapping total, beside the code that reads it back.
+        // No live decision records this: the arm keeps the mapping total, beside the code
+        // that reads it back.
         Refusal::RecordUnusable { .. } => refusal_code::RECORD_UNUSABLE,
         Refusal::NoRight { .. } => refusal_code::NO_RIGHT,
         Refusal::RightWithdrawn { .. } => refusal_code::RIGHT_WITHDRAWN,
@@ -2324,8 +1807,6 @@ fn put_refusal(
     Ok(())
 }
 
-/// A reason as the log keeps it: at most [`MAX_DETAIL_BYTES`], cut on a character
-/// boundary.
 fn detail_bytes(reason: &str) -> &[u8] {
     if reason.len() <= MAX_DETAIL_BYTES {
         return reason.as_bytes();
@@ -2344,13 +1825,11 @@ fn put_pair(bytes: &mut Vec<u8>, pair: &Pair) -> Result<(), String> {
     put_field(bytes, field_tag::ASSISTANT, &label)
 }
 
-/// Append the pair and the capability the act names.
 fn put_capability(bytes: &mut Vec<u8>, pair: &Pair, capability: Capability) -> Result<(), String> {
     put_pair(bytes, pair)?;
     put_field(bytes, field_tag::CAPABILITY, &[capability.as_byte()])
 }
 
-/// Append the acting person's label as the act's person field.
 fn put_person(bytes: &mut Vec<u8>, person: &PersonName) -> Result<(), String> {
     let mut label = Vec::new();
     person.label().encode_into(&mut label);
@@ -2392,7 +1871,6 @@ const fn refused_reason_byte(reason: RefusedReason) -> u8 {
     }
 }
 
-/// One entry's body, back to an [`Entry`].
 fn decode_entry(body: &[u8]) -> Result<Entry, String> {
     let mut seen = tlv::Seen::default();
     let mut at = None;
@@ -2422,12 +1900,10 @@ fn decode_entry(body: &[u8]) -> Result<Entry, String> {
 fn decode_act(body: &[u8]) -> Result<Act, String> {
     let (&code, fields) = body.split_first().ok_or("the act names no code")?;
     // A code this build knows but whose fields it cannot read is refused, never guessed and
-    // never dropped: the log is exact. A code it does not know is refused by the table's own last
-    // arm.
+    // never dropped.
     decode_known_act(code, fields)
 }
 
-/// One act this build knows, from the fields it wrote.
 #[expect(
     clippy::too_many_lines,
     reason = "one arm per act, each three lines: the act table is read in one place"
@@ -2557,7 +2033,6 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
     }
 }
 
-/// The refusal a refusal row names, from its step, its reason and the moment or the floor's words.
 fn refusal_of(fields: &Fields) -> Result<Refusal, String> {
     let step = fields.step.ok_or("the refusal names no step")?;
     let reason = fields.reason.ok_or("the refusal names no reason")?;
@@ -2591,49 +2066,41 @@ fn refusal_of(fields: &Fields) -> Result<Refusal, String> {
     }
 }
 
-/// Why the log could not be read, written or believed.
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum AuditError {
-    /// The storage root does not exist. It is never created here, so this is `AuditLog::open`'s
-    /// loud refusal and not a state a retry passes.
-    RootMissing { path: PathBuf },
-    /// The operating system could not read the file.
-    Unreadable { path: PathBuf, source: io::Error },
-    /// The file is reachable by an account the rule does not allow.
-    Insecure { path: PathBuf, reason: Insecurity },
-    /// The bytes are not a log, or an entry is corrupt.
-    Malformed { path: PathBuf, detail: String },
-    /// A write or a read failed.
-    Io { path: PathBuf, source: io::Error },
-    /// An entry larger than a part's budget, or a file past what this build can read.
-    ///
-    /// `bytes` is what the file holds, or what the entry the caller tried to write would take;
-    /// `cap` is the limit it passes. Neither can be produced by this build's own writes: every
-    /// part's budget holds one whole entry, and a log over its cap is brought back under it by the
-    /// next append.
-    TooLarge { path: PathBuf, bytes: u64, cap: u64 },
+    RootMissing {
+        path: PathBuf,
+    },
+    Unreadable {
+        path: PathBuf,
+        source: io::Error,
+    },
+    Insecure {
+        path: PathBuf,
+        reason: Insecurity,
+    },
+    Malformed {
+        path: PathBuf,
+        detail: String,
+    },
+    Io {
+        path: PathBuf,
+        source: io::Error,
+    },
+    /// Neither can be produced by this build's own writes: every part's budget holds one whole
+    /// entry, and a log over its cap is brought back under by the next append.
+    TooLarge {
+        path: PathBuf,
+        bytes: u64,
+        cap: u64,
+    },
 }
 
 impl AuditError {
-    /// Whether this is a fault of the moment that another attempt may pass, rather than a
-    /// decision a person must act on.
-    ///
-    /// The name is [`crate::peer::RecordError::deferrable`]'s, so one word means one
-    /// thing across the crate, and the rule is that one: what this machine could not reach this
-    /// instant is retried, and a state somebody must change is not. Two answers are a fault of the
-    /// moment: [`Self::Unreadable`] is the operating system refusing the read — the bytes were not
-    /// seen — and [`Self::Io`] is the same refusal on a write, so the entry was not written. A log
-    /// has no `Busy` of its own: the lock it takes is `audit.lock` beside it, and it waits rather
-    /// than refusing. It has no directory inside the root that can go missing by itself either,
-    /// so it has no `Gone` to retry, and [`Self::RootMissing`] is not here: it is
-    /// `AuditLog::open`'s refusal of a root that is not a directory, which a caller must see
-    /// rather than retry.
-    ///
-    /// Everything else is a decision: a log another account can read, bytes that are not a log,
-    /// and a file or an entry past what this build can read. An access list the platform refused to
-    /// read is the one [`Self::Insecure`] that is a fault of the moment: the rule has no finding,
-    /// and reading it again may have one.
+    /// The name and the rule are `RecordError::deferrable`'s: what this machine could not reach
+    /// this instant is retried, and a state somebody must change is not. An access list the
+    /// platform refused to read is the one `Insecure` that is a fault of the moment.
     #[must_use]
     pub fn deferrable(&self) -> bool {
         match self {
@@ -2694,12 +2161,8 @@ impl std::error::Error for AuditError {
 }
 
 impl AuditError {
-    /// Whether a person's act can change this: the one question every failure answers the same way.
-    ///
-    /// A fault [`Self::deferrable`] calls the moment's is the machine's to retry, a root the host
-    /// mistyped is the host's to correct, and an access rule that refused the log answers as its
-    /// reason does — an access list the platform could not read is the moment's too. Everything
-    /// else is a person's to repair.
+    /// A fault `deferrable` calls the moment's is the machine's to retry, a root the host mistyped
+    /// is the host's to correct.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
@@ -2711,12 +2174,7 @@ impl AuditError {
 }
 
 impl RefusedReason {
-    /// Whether a person's act can change this: the one question every failure answers the same way.
-    ///
-    /// The reason is the receiver's own decision, and a floor it was given or a supply it does not
-    /// have decides as many of those as a right a person could grant. The answer that holds for
-    /// every refusal this reason stands for is that no person's act is promised to change it; the
-    /// refusal's own answer says which, where a host has the refusal.
+    /// The reason is the receiver's own decision; no person's act is promised to change it.
     #[must_use]
     pub const fn person_can_help(self) -> bool {
         false

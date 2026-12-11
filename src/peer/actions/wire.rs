@@ -1,32 +1,9 @@
 //! The two frames the action layer speaks: one request and one answer.
 //!
-//! # The bytes
-//!
-//! Both are `magic`, one form byte, then `[tag][len u16 big-endian][body]` fields, the same
-//! framing the record, the log, the binding and the message frames use.
-//!
-//! An action is `mahbot-peer-action`: `0x01` the operation's identifier (exactly 16 bytes),
-//! `0x02` its kind (one byte, `1` for a command, `2` for a tool call), `0x03` the body (0 to
-//! [`MAX_ACTION_BODY_BYTES`]) and `0x04` the tool's name (1 to
-//! [`MAX_TOOL_NAME_BYTES`](crate::peer::MAX_TOOL_NAME_BYTES), required with a tool call, refused
-//! with a command, and read past with a kind this build does not know, because that kind is
-//! answered unsupported before anything looks for a name). The first three are required, and the
-//! body and the name are the two variable-length fields, so an action is at most
-//! [`MAX_ACTION_FRAME_BYTES`].
-//!
-//! An answer is `mahbot-peer-action-answer`: `0x01` the status (one byte), `0x02` the step that
-//! refused (one byte, only with a refusal), `0x03` the result (0 to [`MAX_RESULT_BYTES`], only
-//! with a run) and `0x04` the delay in whole seconds (4, big-endian, only with a slow-down). A
-//! reader clamps it between [`MIN_THROTTLE_WAIT`] and `ACTION_WINDOW`, the window the receiver
-//! counts the sender's actions in; a delay this machine writes is already inside both. A
-//! refusal carries no text: the step is the answer, and the receiver's words stay on the
-//! receiver. The set is closed: a status, a step or a field this build does not write is refused,
-//! and nothing is tolerated inside a form. A reader takes an answer whole or not at
-//! all, and reads up to a cap well above this frame.
-//!
-//! A missing required field is a refusal, and so is a body or a result longer than its cap — a frame
-//! is read whole or not at all. A known field that appears twice is read with the last occurrence
-//! winning, as the binding's fact is.
+//! An action is `mahbot-peer-action`, one form byte, then `0x01` the identifier (16 bytes), `0x02`
+//! the kind (1 command, 2 tool call), `0x03` the body and `0x04` the tool's name. An answer is
+//! `mahbot-peer-action-answer`: `0x01` the status (1-14), `0x02` the step, `0x03` the result and
+//! `0x04` the delay in seconds. Fields are `[tag][len u16 big-endian][body]`, unknown tags refused.
 
 use std::time::Duration;
 
@@ -41,13 +18,10 @@ use crate::peer::rights::Step;
 use crate::peer::tlv;
 use crate::peer::tools::check_name;
 
-/// The bytes an action opens with.
 pub(super) const ACTION_MAGIC: &[u8] = b"mahbot-peer-action";
 
-/// The bytes an answer opens with.
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-action-answer";
 
-/// An action's field tags. A tag this build does not write is refused.
 mod action_tag {
     pub const ID: u8 = 0x01;
     pub const KIND: u8 = 0x02;
@@ -55,7 +29,6 @@ mod action_tag {
     pub const TOOL: u8 = 0x04;
 }
 
-/// An answer's field tags. A tag this build does not write is refused.
 mod answer_tag {
     pub const STATUS: u8 = 0x01;
     pub const STEP: u8 = 0x02;
@@ -63,7 +36,6 @@ mod answer_tag {
     pub const RETRY_AFTER: u8 = 0x04;
 }
 
-/// An action's bytes.
 pub(super) fn encode_action(action: &Action) -> Vec<u8> {
     let body = action.body();
     let mut bytes = Vec::with_capacity(32 + body.len());
@@ -78,7 +50,6 @@ pub(super) fn encode_action(action: &Action) -> Vec<u8> {
     bytes
 }
 
-/// One action, from its bytes.
 pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
     let rest = bytes
         .strip_prefix(ACTION_MAGIC)
@@ -133,8 +104,7 @@ pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
         (ActionKind::COMMAND, Some(_)) => {
             return Err(field_fault(action_tag::TOOL, "is not a command's field"));
         }
-        // A kind this build does not know is answered `Unsupported` before anything looks for a
-        // tool, so a name beside it is read past rather than making the frame unreadable.
+        // An unknown kind is answered `Unsupported`, so a name beside it is read past.
         _ => None,
     };
     Ok(Action {
@@ -145,7 +115,6 @@ pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
     })
 }
 
-/// One answer's bytes.
 pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
     let mut bytes = Vec::with_capacity(32);
     bytes.extend_from_slice(ANSWER_MAGIC);
@@ -182,7 +151,6 @@ pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
     bytes
 }
 
-/// One answer, from its bytes.
 pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
     let rest = bytes
         .strip_prefix(ANSWER_MAGIC)
@@ -260,12 +228,10 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
     }
 }
 
-/// A frame fault.
 fn frame(reason: FramingFault) -> ActionError {
     ActionError::Frame { reason }
 }
 
-/// One field's framing fault, in the frame's vocabulary.
 fn field_error(error: tlv::FieldError) -> ActionError {
     frame(FramingFault::Field {
         tag: error.tag,
@@ -273,7 +239,6 @@ fn field_error(error: tlv::FieldError) -> ActionError {
     })
 }
 
-/// A known field with the wrong shape.
 fn field_fault(tag: u8, detail: &str) -> ActionError {
     frame(FramingFault::Field {
         tag,

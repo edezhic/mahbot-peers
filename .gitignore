@@ -1,8 +1,5 @@
 /target
-# macOS metadata, never part of the tree.
 .DS_Store
-# The beacon's identity is never checked in: the README keeps a key root outside the
-# checkout, and this keeps an accidental copy from being committed.
+# The beacon's identity is never checked in: a key root lives outside the checkout.
 *.key
-# A stray rlib a build can drop at the root, never part of the tree.
 /liblib.rlib

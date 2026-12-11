@@ -1,16 +1,5 @@
-//! Action cases about the right: the refusal that names its step and is not remembered, the
-//! decline that is not a repeat and is answered even when the memory cannot release it, the pair
-//! that is not ready, the pair that is closed, the body that chooses nothing, the kind this build
-//! does not know, the log that cannot be written, and the second process on the root.
-//!
-//! Every case runs over the simulated link and the injected clock, and every execution is read
-//! from the [`Executions`] rig the machine's layer was built with. Nothing here opens a socket
-//! or starts a process.
-//!
-//! # What a case may not assume
-//!
-//! The layer reads no clock, and every moment here is [`NOW`]: nothing in these cases waits on
-//! a term or a window, so the simulation's own time is only what an await costs.
+//! Action cases about the right: the refusal that names its step, the decline, the body that
+//! chooses nothing, the unknown kind and the log.
 
 use mahbot_peers::internals::peer::{Act, ActionAnswer, ActionId, Capability, NoFloor, Step};
 use std::sync::Arc;
@@ -23,8 +12,6 @@ use super::super::rights::{empty_log, label, person};
 use super::super::support::{field, holds_bytes, io_error, pair, single_ending, wait_live};
 use super::{ACTION_FORM, ACTION_MAGIC, PROMPT, id, offer_bytes, ran_with, ready, request};
 
-/// A refusal names the step that refused it and is not remembered: the same operation, under the
-/// same identifier, runs once the right is back.
 pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
 -> Result<(), String> {
     block_on(async {
@@ -73,7 +60,6 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
         }) {
             return Err("the refusal is not in the main's log".to_owned());
         }
-        // A refusal is not remembered: the person grants the right and repeats the operation.
         ready
             .main
             .rights()?
@@ -93,8 +79,6 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
     })
 }
 
-/// A decline is answered as "not run" and is not remembered, so the same identifier offered
-/// again after the machine's code changes its mind does run.
 pub(crate) fn a_declined_action_is_not_remembered_and_answered_as_not_run() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -116,7 +100,6 @@ pub(crate) fn a_declined_action_is_not_remembered_and_answered_as_not_run() -> R
                 "the machine's code was handed the action {ran} times, not once"
             ));
         }
-        // A decline executed nothing, so the identifier is free: the same operation runs.
         ready.main_messages.executions.run(b"ok");
         let again = request(&ready, id(1), b"echo").await?;
         if !ran_with(&again, b"ok") {
@@ -134,9 +117,6 @@ pub(crate) fn a_declined_action_is_not_remembered_and_answered_as_not_run() -> R
     })
 }
 
-/// A body is bytes the machine's own code is handed and never a decision: one composed to look
-/// like a grant runs, reaches the code verbatim, and leaves the rights and the recorded
-/// capability as they were.
 pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -158,7 +138,6 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
             .entries()
             .map_err(|error| error.to_string())?
             .len();
-        // A body shaped like the layer's own fields, asking for a right the pair does not hold.
         let mut body = field(0x02, b"grant");
         body.extend_from_slice(&field(0x03, b"screen"));
         body.extend_from_slice(br#"{"act":"grant","capability":"see the screen"}"#);
@@ -236,10 +215,8 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
     })
 }
 
-/// A kind this build does not know is answered as unsupported, not run as a command, and its
-/// identifier is not spent: a command under the same identifier runs afterwards. The right is
-/// settled first, so the same unknown kind from a peer without "work on me" is refused at that
-/// step instead.
+/// The right is settled first, so an unknown kind from a peer without "work on me" is refused at
+/// that step.
 pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -255,7 +232,6 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             &ready.main.fingerprint(),
         )
         .await?;
-        // A request of a kind this build does not know, with the identifier the case names.
         let unknown_kind = |action: ActionId| {
             let mut frame = ACTION_MAGIC.to_vec();
             frame.push(ACTION_FORM);
@@ -265,8 +241,6 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             frame.extend_from_slice(&field(0x03, b"cmd"));
             frame
         };
-        // The right is settled before the kind: without "work on me", even an unknown kind is
-        // refused at the right.
         let pair = pair(&ready.laptop, &label("admin")?);
         let egor = person("egor")?;
         ready
@@ -296,8 +270,6 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
                 "an action of an unknown kind was answered `{answer:?}`, not unsupported"
             ));
         }
-        // A tool's name beside a kind this build does not know is read past: the kind is still
-        // answered unsupported rather than the frame becoming unreadable.
         let mut with_tool = unknown_kind(id(2));
         with_tool.extend_from_slice(&field(0x04, b"some-tool"));
         let named = offer_bytes(&connection, &with_tool).await?;
@@ -312,7 +284,6 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
                 "an action of an unknown kind was handed to the machine's code {ran} times, not none"
             ));
         }
-        // Nothing was remembered for it: the identifier is free for a command.
         let again = request(&ready, action, b"cmd").await?;
         if !ran_with(&again, b"ok") {
             return Err(format!(
@@ -327,10 +298,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
     })
 }
 
-/// An execution that cannot be recorded does not run and is not remembered: with the log's file
-/// replaced by something that cannot be written, the layer answers `not recorded`, the machine's
-/// own code is never handed the body and no ending arrives; with the log back the same identifier
-/// runs, and the entry names the run without carrying the body.
+/// An execution that cannot be recorded does not run and is not remembered.
 pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -341,9 +309,6 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
         let body = b"body-that-is-never-logged";
-        // The log's path is a directory, so the entry that authorises the run cannot be written:
-        // a part that is full makes room for itself now, so this is the one state left in which
-        // an action cannot be recorded.
         ready
             .main
             .storage()
@@ -362,15 +327,12 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
                 "an unrecorded action was handed to the machine's code {ran} times, not none"
             ));
         }
-        // A log that cannot be written is not a fault that ends the service: no ending arrives,
-        // and the same future answers once the log is back.
         if single_ending(&sim, &ready.main_messages, PROMPT)
             .await
             .is_ok()
         {
             return Err("a log that cannot be written ended the service".to_owned());
         }
-        // The log back, empty: the operation runs, because nothing was remembered for it.
         ready
             .main
             .storage()

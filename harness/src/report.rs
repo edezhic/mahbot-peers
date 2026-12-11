@@ -1,18 +1,10 @@
 //! What a check found: the counts it walked and the violations it reported.
-//!
-//! The inventory check, the case run and the invariant check answer in the same shape, so a
-//! case can assert on any of them with one helper.
 
 use std::fmt;
 
-/// What a check found.
 #[derive(Debug)]
 pub struct Report<V> {
-    /// What the check walked, and how many, under its own name: `inventory::check` walks the
-    /// capabilities, `inventory::run` the cases it asked, `invariants::check` the files.
     pub walked: (&'static str, usize),
-    /// What it held each walked entry to, and how many: the witnesses `check` paired them with,
-    /// the capabilities `run`'s cases spoke for, the invariants `invariants::check` applied.
     pub matched: (&'static str, usize),
     pub violations: Vec<V>,
 }
@@ -34,7 +26,6 @@ impl<V> Report<V> {
 }
 
 impl<V: fmt::Display> Report<V> {
-    /// Every count and violation on its own line, for a failing assertion.
     #[must_use]
     pub fn describe(&self) -> String {
         use std::fmt::Write as _;
@@ -51,8 +42,6 @@ impl<V: fmt::Display> Report<V> {
     }
 }
 
-/// What a panic payload says, for the report: the message a reader needs to see
-/// which claim blew up and why.
 #[must_use]
 pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
     payload

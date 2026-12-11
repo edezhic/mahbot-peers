@@ -1,8 +1,5 @@
 #!/usr/bin/env bash
-# The deploy script's paths that decide what the owner's host is left holding, run against
-# stubs of the host's tools.
-#
-#   bash deploy/beacon-deploy.test.sh
+# The deploy script's paths that decide what the owner's host is left holding, against stubs.
 set -euo pipefail
 
 here=$(cd "$(dirname "$0")" && pwd)
@@ -16,11 +13,9 @@ fail() {
 have() { [ -e "$1" ] || fail "$2"; }
 lack() { [ ! -e "$1" ] || fail "$2"; }
 
-# --- the host's tools, as the script uses them -----------------------------
 mkdir -p "$work/stub"
 
-# `-l` is the authorization probe: it denies a command named in `sudo_denies`, so a rule
-# that covers only part of what the deploy needs is one of the cases below.
+# `-l` denies a command named in `sudo_denies`: a rule covering only part of the deploy is caught.
 cat > "$work/stub/sudo" <<'EOF'
 #!/bin/sh
 [ "$1" = "-n" ] && shift
@@ -36,7 +31,6 @@ fi
 exec "$@"
 EOF
 
-# `no_journal` puts the account outside the group that may read the journal.
 cat > "$work/stub/id" <<'EOF'
 #!/bin/sh
 case "$*" in
@@ -47,9 +41,7 @@ case "$*" in
 esac
 EOF
 
-# GNU spellings, whatever the host's own stat speaks: try the script's own form first, and
-# translate only where it is not understood. BSD's `%Lp` drops the setuid and sticky bits, so
-# the mode is taken from `%p` — file type first — and its last four digits kept.
+# GNU spellings whatever the host's stat speaks; BSD's `%Lp` drops setuid, so `%p` is kept.
 cat > "$work/stub/stat" <<'EOF'
 #!/bin/sh
 if /usr/bin/stat -c '%a' / >/dev/null 2>&1; then
@@ -61,12 +53,7 @@ case "$2" in
 esac
 EOF
 
-# Ownership is the one thing a sandbox cannot hand out; the mode and the copy are what the
-# script's logic depends on. `install_fails` breaks the one install that writes a root-owned
-# file — the unit's — and `copy_fails` the deploy account's own copy of the binary.
-# `previous_copy_fails` breaks the copy of the running binary to the rollback target, and
-# `restore_fails` the second root-owned install: the one that puts the previous unit back.
-# `document_fails` breaks the install that writes the published document.
+# Ownership is what a sandbox cannot hand out; each `*_fails` flag breaks one install or copy.
 cat > "$work/stub/install" <<'EOF'
 #!/bin/bash
 [ -f "$SIMSTATE/install_fails" ] && case "$*" in *"-o root"*) exit 1 ;; esac
@@ -89,11 +76,7 @@ done
 exec /usr/bin/install "${args[@]}"
 EOF
 
-# One flag per unit state: `active`, `loadstate`, `show_fails`, `restart_fails`, `never_active`,
-# `stop_fails`, `reload_fails`, `silent`, `bad_identity`, `bad_address`, and `journal` holding the
-# lines the beacon would have printed. The identity it comes up as is read from the binary, so a
-# build marked BAD is a beacon that came back as somebody else. `reload_fails` breaks one
-# `daemon-reload` and then works, so a restore after it can still succeed.
+# One flag per unit state; `journal` holds the lines the beacon would have printed.
 cat > "$work/stub/systemctl" <<'EOF'
 #!/bin/sh
 S=$SIMSTATE
@@ -106,10 +89,8 @@ case "$1" in
     ;;
   restart)
     [ -f "$S/restart_fails" ] && exit 1
-    # `never_active`: the restart job succeeds and the process is gone before anything asks.
     [ -f "$S/never_active" ] && exit 0
     : > "$S/active"
-    # A unit that comes up and says nothing is a beacon nothing can verify.
     [ -f "$S/silent" ] && exit 0
     fp=$SIMIDENTITY
     [ -f "$S/bad_identity" ] && fp=abc123
@@ -117,7 +98,6 @@ case "$1" in
     addr=$SIMADDRESS
     [ -f "$S/bad_address" ] && addr=203.0.113.9:4433
     { echo "identity $fp"; echo "listening on $addr"; } >> "$S/journal"
-    # `journal_lost`: the journal goes unreadable once this restart has written to it.
     [ -f "$S/journal_lost" ] && : > "$S/journal_unreadable"
     ;;
   stop)
@@ -129,8 +109,7 @@ esac
 exit 0
 EOF
 
-# The cursor is the journal's line count at the time it was taken, so `--after-cursor` really
-# returns only what the last restart wrote. `journal_unreadable` breaks every read.
+# The cursor is the journal's line count, so `--after-cursor` returns only the last restart's.
 cat > "$work/stub/journalctl" <<'EOF'
 #!/bin/sh
 S=$SIMSTATE
@@ -138,7 +117,6 @@ S=$SIMSTATE
 for a in "$@"; do
   case "$a" in
     --show-cursor)
-      # `cursor_fails`: the journal cannot be positioned, so a restart cannot be judged.
       [ -f "$S/cursor_fails" ] && exit 1
       n=$(wc -l < "$S/journal" 2>/dev/null || echo 0)
       [ "$n" -gt 0 ] && echo "-- cursor: $n"
@@ -155,12 +133,10 @@ done
 exit 0
 EOF
 
-# The wait loop's own pacing: nothing in a sandbox needs to wait for it.
 printf '#!/bin/sh\nexit 0\n' > "$work/stub/sleep"
 
 chmod +x "$work/stub/"*
 
-# --- a fresh host per case -------------------------------------------------
 sandbox() {
   chmod -R u+rwx "$work/root" "$work/opt" "$work/peers" 2>/dev/null || true
   rm -rf "$work/opt" "$work/etc" "$work/root" "$work/state" "$work/unit" "$work/unit-holder" \
@@ -171,8 +147,7 @@ sandbox() {
   sed -e "s#/opt/mahbot-beacon#$work/opt#g" -e "s#/etc/systemd/system#$work/etc#g" \
     -e "s#/var/lib/mahbot-peers#$work/peers#g" \
     "$here/beacon-deploy.sh" > "$work/deploy.sh"
-  # The sandbox is a rewrite of the script's own host paths; if any spelling changes, say so
-  # here rather than running the real one against the real host.
+  # A host path whose spelling changed must fail here, not run the real one against the host.
   grep -q "$work/opt" "$work/deploy.sh" || fail "the sandbox rewrite of /opt/mahbot-beacon no longer applies"
   grep -q "$work/etc" "$work/deploy.sh" || fail "the sandbox rewrite of /etc/systemd/system no longer applies"
   grep -q "$work/peers" "$work/deploy.sh" || fail "the sandbox rewrite of /var/lib/mahbot-peers no longer applies"
@@ -187,8 +162,6 @@ sandbox() {
   chmod +x "$work/good" "$work/good2" "$work/bad"
 }
 
-# The identity a good binary prints and the one a BAD build comes up as; the address is the
-# literal the unit starts the beacon on, so the document can be compared exactly.
 identity=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
 other=fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210
 address=178.62.30.96:4433
@@ -200,18 +173,14 @@ deploy() {
     bash "$work/deploy.sh" "$@"
 }
 
-# A deploy whose beacon binds and prints another address, so the document's address can be shown
-# to follow the unit rather than a constant in the script.
 deploy_on() { # $1 = the address the beacon will say it bound, then the deploy arguments
   local bound=$1
   shift
   address=$bound deploy "$@"
 }
 
-# The mode of a path, in the script's own GNU spelling through the same stub.
 mode() { PATH="$work/stub:$PATH" stat -c '%a' "$1" | sed 's/^0*//'; }
 
-# A host where the beacon already runs, with one binary kept to go back to.
 installed() {
   sandbox
   deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 ||
@@ -223,8 +192,6 @@ installed() {
 binary=$work/opt/bin/mahbot-beacon-server
 previous=$binary.previous
 
-# --- the cases -------------------------------------------------------------
-# An option with no value names itself rather than ending in bash's own message.
 sandbox
 deploy --binary > "$work/out" 2>&1 && fail "a --binary with no path was accepted"
 grep -q '^beacon-deploy: --binary needs a path' "$work/out" ||
@@ -237,8 +204,6 @@ have "$binary" "a first deploy installed no binary"
 have "$work/etc/mahbot-beacon.service" "a first deploy installed no unit"
 lack "$previous" "a first deploy kept a rollback target"
 grep -q 'first start' "$work/out" || fail "a first deploy did not say it was the first"
-# The document holds exactly the address the unit starts the beacon on and the identity this
-# deploy read back, readable by others and never left half written.
 printf '{"address":"%s","fingerprint":"%s"}\n' "$address" "$identity" > "$work/expected"
 have "$document" "a verified deploy published no document"
 cmp -s "$work/expected" "$document" ||
@@ -246,8 +211,6 @@ cmp -s "$work/expected" "$document" ||
 [ "$(mode "$document")" = 644 ] || fail "the document is mode $(mode "$document"), not 0644"
 lack "$document.next" "a verified deploy left a half-written document behind"
 
-# The address is the unit's, not a constant in the script: a unit that starts the beacon on
-# another address publishes that one, and the beacon's own `listening on` line agrees with it.
 sandbox
 sed 's/--listen [^ ]*/--listen 192.0.2.10:5000/' "$work/unit" > "$work/unit-other"
 deploy_on 192.0.2.10:5000 --unit-file "$work/unit-other" --binary "$work/good" > "$work/out" 2>&1 ||
@@ -283,7 +246,6 @@ deploy --rollback > "$work/out" 2>&1 || fail "a rollback without the document di
 lack "$work/peers" "a rollback without the document directory created it"
 lack "$document" "a rollback without the document directory wrote a document"
 
-# A first deploy that fails while the service is up: stopped first, then nothing is left.
 sandbox
 touch "$work/state/active" "$work/state/restart_fails"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -293,8 +255,6 @@ lack "$binary" "a failed first deploy left its binary"
 lack "$work/opt/mahbot-beacon.service" "a failed first deploy left its unit copy"
 lack "$work/state/active" "a failed first deploy left the service running"
 
-# A first deploy that cannot come up and cannot be stopped says which of the two it observed,
-# and leaves the binary for a person rather than removing it from under a live process.
 sandbox
 touch "$work/state/active" "$work/state/restart_fails" "$work/state/stop_fails"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -304,8 +264,6 @@ have "$binary" "a deploy that could not stop the service removed the binary anyw
 have "$work/etc/mahbot-beacon.service" "a deploy that could not stop the service removed the unit anyway"
 have "$work/state/active" "a stop that failed still marked the service stopped"
 
-# A redeploy whose restart fails is not a beacon that came up as somebody else: the binary
-# goes back, the unit is stopped, and the deploy says a person is needed.
 installed
 cp "$binary" "$work/before"
 touch "$work/state/restart_fails"
@@ -316,7 +274,6 @@ lack "$work/state/active" "a failed restart left the service marked running"
 cmp -s "$work/before" "$binary" || fail "a failed restart left the new binary in place"
 have "$previous" "a deploy that gave up left no rollback target"
 
-# A give-up that cannot stop the unit names that rather than claiming it is stopped.
 installed
 cp "$binary" "$work/before"
 touch "$work/state/restart_fails" "$work/state/stop_fails"
@@ -327,7 +284,6 @@ grep -q 'the unit could not be stopped' "$work/out" ||
 cmp -s "$work/before" "$binary" || fail "a give-up that could not stop left the new binary in place"
 have "$work/state/active" "a stop that failed still marked the service stopped"
 
-# A beacon installed but never redeployed has no binary to go back to.
 sandbox
 deploy --unit-file "$work/unit" --binary "$work/good" > /dev/null 2>&1
 deploy --rollback > "$work/out" 2>&1 && fail "--rollback with nothing to roll back to was accepted"
@@ -335,8 +291,6 @@ grep -q 'no previous binary' "$work/out" || fail "an empty rollback target was n
 have "$binary" "a refused rollback removed the binary"
 have "$work/etc/mahbot-beacon.service" "a refused rollback removed the unit"
 
-# A rollback whose previous binary starts but never answers is the one path where giving up
-# is the only thing that stops the unit.
 installed
 touch "$work/state/silent"
 deploy --rollback > "$work/out" 2>&1 && fail "a rollback to a silent binary was accepted"
@@ -344,9 +298,6 @@ grep -q 'needs a person' "$work/out" || fail "a rollback that did not come back 
 lack "$work/state/active" "a rollback that gave up left the service running"
 have "$previous" "a rollback that gave up spent its target"
 
-# A journal that goes unreadable once the restart has written to it is a beacon that cannot be
-# proven to have come back: the previous binary still goes back, and the unit is stopped when
-# that cannot be verified either.
 installed
 cp "$binary" "$work/before"
 touch "$work/state/journal_lost"
@@ -358,8 +309,7 @@ cmp -s "$work/before" "$binary" || fail "a deploy that could not verify left the
 have "$previous" "a deploy that could not verify spent its rollback target"
 lack "$work/state/active" "a deploy that could not verify left the service running"
 
-# A journal that cannot be positioned stops the deploy before it touches anything: nothing is
-# disturbed, and nothing is blamed for a failure that is the journal's.
+# A journal that cannot be positioned stops the deploy before it touches anything.
 installed
 cp "$binary" "$work/before"
 touch "$work/state/cursor_fails"
@@ -369,9 +319,6 @@ grep -q 'no journal position could be read' "$work/out" || fail "an unreadable j
 cmp -s "$work/before" "$binary" || fail "a deploy that could not verify replaced the binary"
 have "$work/state/active" "a deploy that could not verify stopped the service"
 
-# A copy that fails must not move a stale file into the binary's place, and must not leave
-# the unit this run installed: a first deploy that did would leave a unit with no binary
-# under it, and a redeploy a new unit running the old binary.
 sandbox
 printf 'stale\n' > "$binary.next"
 touch "$work/state/copy_fails"
@@ -395,8 +342,6 @@ cmp -s "$work/unit" "$work/etc/mahbot-beacon.service" ||
   fail "a failed copy did not put the previous unit back"
 have "$work/state/active" "a failed copy stopped the service"
 
-# A deploy that cannot keep the running binary as the one to go back to does not start: the
-# unit this run installed goes back and the service is left alone.
 installed
 sed 's/^Description=.*/Description=changed/' "$work/unit" > "$work/unit2"
 cp "$binary" "$work/before"
@@ -410,8 +355,6 @@ cmp -s "$work/unit" "$work/etc/mahbot-beacon.service" ||
   fail "a failed copy to the rollback target left the new unit installed"
 have "$work/state/active" "a failed copy to the rollback target stopped the service"
 
-# A service that comes up and says nothing is never verified, and the wait ends by saying so.
-# The new binary does not survive it and neither does the service.
 installed
 cp "$binary" "$work/before"
 touch "$work/state/silent"
@@ -421,8 +364,6 @@ grep -q 'did not prove it came back' "$work/out" || fail "a silent service was r
 cmp -s "$work/before" "$binary" || fail "a silent beacon left the new binary in place"
 lack "$work/state/active" "a deploy that gave up left the service running"
 
-# A restart that succeeds while the unit is not active proves nothing either: the deploy says
-# it did not prove the beacon came back.
 sandbox
 touch "$work/state/never_active"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -439,8 +380,6 @@ grep -q 'does not load' "$work/out" || fail "a unit that does not load was not n
 lack "$work/etc/mahbot-beacon.service" "a unit that does not load was left installed"
 lack "$binary" "a deploy that installed no unit installed its binary anyway"
 
-# A host whose systemd cannot be asked whether the unit loads is a deploy that cannot tell,
-# and it says so rather than blaming the unit.
 sandbox
 touch "$work/state/show_fails"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -448,8 +387,6 @@ deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
 grep -q 'could not say whether' "$work/out" || fail "an unreadable load state was not named"
 lack "$work/etc/mahbot-beacon.service" "a deploy that could not judge the unit left it installed"
 
-# A unit that cannot be written at all is not a deploy that succeeded, and it leaves neither
-# the unit it installed nor its binary behind.
 sandbox
 touch "$work/state/install_fails"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -459,8 +396,6 @@ lack "$work/etc/mahbot-beacon.service" "a unit that could not be installed was l
 lack "$work/opt/mahbot-beacon.service" "a failed unit install left its unit copy"
 lack "$binary" "a deploy that installed no unit installed its binary anyway"
 
-# A restore that cannot put the previous unit back is named as that: the deploy does not claim
-# the host is as it was. The new unit was installed before the failure and stays installed.
 installed
 sed 's/^Description=.*/Description=changed/' "$work/unit" > "$work/unit2"
 cp "$binary" "$work/before"
@@ -474,8 +409,6 @@ grep -q 'Description=changed' "$work/etc/mahbot-beacon.service" ||
 cmp -s "$work/before" "$binary" || fail "a failed restore changed the binary"
 have "$work/state/active" "a failed restore stopped the service"
 
-# A unit that was written and not reloaded is not a unit that could not be installed: the
-# message says which, and the unit this run replaced goes back.
 installed
 sed 's/^Description=.*/Description=changed/' "$work/unit" > "$work/unit2"
 cp "$binary" "$work/before"
@@ -488,8 +421,6 @@ cmp -s "$work/unit" "$work/etc/mahbot-beacon.service" ||
 cmp -s "$work/before" "$binary" || fail "a unit that was not reloaded changed the binary"
 have "$work/state/active" "a unit that was not reloaded disturbed the service"
 
-# A journal the account cannot read is a deploy that cannot prove the identity it is about to
-# disturb: it stops at that read, before it touches the host.
 installed
 cp "$binary" "$work/before"
 touch "$work/state/journal_unreadable"
@@ -500,8 +431,6 @@ grep -q 'could not be read for its identity line' "$work/out" ||
 cmp -s "$work/before" "$binary" || fail "a deploy that could not read the journal replaced the binary"
 have "$work/state/active" "a deploy that could not read the journal disturbed the service"
 
-# A rollback runs whatever the journal holds: a journal it cannot read still gets the binary
-# back, and the verification that cannot run is what leaves the unit stopped.
 installed
 deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 ||
   fail "the deploy of the second binary failed: $(cat "$work/out")"
@@ -515,8 +444,6 @@ grep -q 'could not be verified' "$work/out" || fail "a rollback with an unreadab
 grep -q 'proves the beacon answers' "$work/out" &&
   fail "a rollback with an unreadable journal claimed a proof it did not make"
 
-# A rollback whose previous binary cannot be put back names that and leaves the unit alone:
-# the new binary is still what is installed, and nothing has been restarted.
 installed
 deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 ||
   fail "the deploy of the second binary failed: $(cat "$work/out")"
@@ -542,8 +469,6 @@ deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
 grep -q 'must be able to read' "$work/out" || fail "an unreadable key root was not named"
 lack "$binary" "a refused deploy installed its binary"
 
-# A key root under a holder anyone can write in can be replaced entry by entry, so the holder
-# is judged too; a sticky holder is the one allowance.
 sandbox
 mkdir -p "$work/holder/root"
 chmod 700 "$work/holder/root"
@@ -568,8 +493,7 @@ deploy --rollback > "$work/out" 2>&1 || fail "--rollback with an empty journal f
 grep -q 'proves the beacon answers' "$work/out" ||
   fail "--rollback did not say what an empty journal leaves it proving"
 
-# A changed unit is installed and the one it replaced is kept; a deploy that changes the
-# unit and then fails puts that one back.
+# A changed unit is installed and the one it replaced is kept; a failed deploy puts that one back.
 installed
 sed 's/^Description=.*/Description=changed/' "$work/unit" > "$work/unit2"
 deploy --unit-file "$work/unit2" --binary "$work/good" > "$work/out" 2>&1 ||
@@ -583,8 +507,7 @@ deploy --unit-file "$work/unit" --binary "$work/bad" > "$work/out" 2>&1 &&
 grep -q 'Description=changed' "$work/etc/mahbot-beacon.service" ||
   fail "a failed deploy did not put the previous unit back"
 
-# A deploy that changes the unit's address and then fails puts the previous unit back and starts
-# it: the rollback is not judged against the address of the unit it just replaced.
+# The rollback is not judged against the address of the unit it has just replaced.
 installed
 sed 's/--listen [^ ]*/--listen 192.0.2.10:5000/' "$work/unit" > "$work/unit-other"
 cp "$binary" "$work/before"
@@ -595,8 +518,6 @@ cmp -s "$work/unit" "$work/etc/mahbot-beacon.service" ||
   fail "a failed address change did not put the previous unit back"
 have "$work/state/active" "a failed address change stopped the service"
 
-# The document's directory is the admin's: a publishing deploy refuses when it is absent, not
-# writable by the account, or closed to others, and touches nothing.
 sandbox
 rmdir "$work/peers"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -630,7 +551,6 @@ grep -q 'or the document could be replaced' "$work/out" ||
   fail "a world-writable document directory was not named"
 lack "$binary" "a refused deploy installed its binary"
 
-# The address the document publishes must be one a client can dial: the wildcard is refused.
 sandbox
 sed 's/--listen [^ ]*/--listen 0.0.0.0:4433/' "$work/unit" > "$work/unit-wild"
 deploy --unit-file "$work/unit-wild" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -638,8 +558,6 @@ deploy --unit-file "$work/unit-wild" --binary "$work/good" > "$work/out" 2>&1 &&
 grep -q 'binds the wildcard' "$work/out" || fail "a wildcard listen address was not named"
 lack "$binary" "a refused deploy installed its binary"
 
-# An out-of-range octet, a port outside 1-65535, and anything that is not a literal IPv4 address
-# are refused too: the document publishes an address and a port a client can dial.
 for bad in 999.1.1.1:4433 178.62.30.96:0 beacon.example:4433; do
   sandbox
   sed "s/--listen [^ ]*/--listen $bad/" "$work/unit" > "$work/unit-bad"
@@ -648,8 +566,6 @@ for bad in 999.1.1.1:4433 178.62.30.96:0 beacon.example:4433; do
   lack "$binary" "$bad: a refused deploy installed its binary"
 done
 
-# An identity that is not sixty-four lowercase hex is not written: the deploy fails after the
-# beacon is up, and no document appears.
 sandbox
 touch "$work/state/bad_identity"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -658,8 +574,6 @@ grep -q 'sixty-four lowercase hexadecimal' "$work/out" ||
   fail "an identity of the wrong shape was not named"
 lack "$document" "a deploy with an identity of the wrong shape wrote a document"
 
-# The address written is the one the beacon bound: the journal's `listening on` line is the
-# beacon's own word, and a disagreement is not a verified deploy.
 sandbox
 touch "$work/state/bad_address"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -668,8 +582,6 @@ grep -q 'listening on 203.0.113.9:4433, and the unit starts it on 178.62.30.96:4
   fail "a beacon on another address was not named"
 lack "$document" "a deploy whose beacon bound another address wrote a document"
 
-# A document that cannot be written leaves the previous one in place, and the half-written file a
-# failed install would have left is taken with it.
 installed
 cp "$document" "$work/before-doc"
 printf 'stale\n' > "$document.next"
@@ -680,7 +592,6 @@ grep -q 'could not be written' "$work/out" || fail "a failed document write was 
 cmp -s "$work/before-doc" "$document" || fail "a failed document write changed the document"
 lack "$document.next" "a failed document write left a half-written file"
 
-# Both directories the deploy writes in are the account's, and each names itself when it is not.
 for path in "$work/opt" "$work/opt/bin"; do
   sandbox
   chmod 500 "$path"
@@ -690,7 +601,6 @@ for path in "$work/opt" "$work/opt/bin"; do
   lack "$binary" "$path: a refused deploy installed its binary"
 done
 
-# A sudo rule missing a command is named before anything is installed.
 sandbox
 echo restart > "$work/state/sudo_denies"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
@@ -698,7 +608,6 @@ deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
 grep -q 'systemctl restart' "$work/out" || fail "the missing sudo command was not named"
 lack "$binary" "a deploy with an incomplete sudo rule installed its binary anyway"
 
-# An account outside systemd-journal cannot read the unit's log, so the deploy says so.
 sandbox
 touch "$work/state/no_journal"
 deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&

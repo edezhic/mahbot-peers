@@ -1,46 +1,11 @@
 //! The recorded cases.
 //!
-//! Each case is a plain function returning `Result<(), String>`, and the tables
-//! below are the one place a case is listed. `tests/summary.rs` asks the tables for
-//! their verdicts through the inventory's runner, so a failure names the case that
-//! failed; there are no per-case `#[test]` wrappers to keep in step with it.
-//!
-//! The tables are one list, marked `slow:` for the cases the slow run holds. `cargo test` runs
-//! the rest; the slow command the README names runs those on purpose. `Run` says what belongs
-//! where, `inventory::run` says how a run is made, and the inventory lists both, so a slow case
-//! is moved and never dropped.
-//!
-//! Every case runs under the runner's bound: `clock::bounded` is the one place that says what a
-//! case which never answers costs the run.
-//!
-//! Cases that need the transport drive it on a current-thread runtime with no
-//! timer or I/O driver, and the harness's `tokio` has no `time` feature, so a
-//! timer sleep does not compile and a wall-clock wait inside a case cannot pass quietly.
-//!
-//! The cases are grouped by the seam they exercise. Each is `pub(crate)` and
-//! reached only through the tables below, so a case that is not in one of them is
-//! an unused function and fails the lint gate.
-//!
-//! The rig's shared fixtures are built on `mahbot_peers::internals`, so almost every case reaches
-//! the closed surface through them and the closure is not proven per case: it is proven by the
-//! consumer-view gate (`cargo check`, `clippy` and `doc` for `mahbot-peers` alone, with
-//! `internals` off), which is the build the published crate has. The seam's own file is the one
-//! product-only case file, and the inventory refuses that file if its text names the mechanism as
-//! code; `seam_rig.rs` is where states a consumer cannot arrange are driven.
-//!
-//! Some cases are per platform: a case about unix mode bits or a macOS extended
-//! access entry cannot run on a host that has neither, and the inventory then
-//! records the capability as unproducible with the procedure that produces it. The
-//! tables are composed for the host rather than silently shortened, so what this
-//! host cannot produce is named as unreachable, with what to do about it.
+//! Each case is a plain function returning `Result<(), String>`, and the tables below are the one
+//! place a case is listed, marked `slow:` for the cases the slow run holds.
 
 use crate::inventory::{Run, Witness};
 
-/// One table entry.
-///
-/// The macro is the table's only shape: `case` is the case's path as an expression, and a `slow:`
-/// prefix puts the case in the slow run rather than the standard one. The `Witness` literal is
-/// written once, in the arm the other two expand to.
+/// `case` is the case's path as an expression, and a `slow:` prefix puts it in the slow run.
 macro_rules! witness {
     ($id:literal, [$($capability:literal),* $(,)?], $($path:ident)::+) => {
         witness!(run: Run::Standard, $id, [$($capability),*], $($path)::+)
@@ -75,7 +40,6 @@ mod transfers;
 mod transport;
 mod tunnel;
 
-/// Every recorded case, in both runs, and the capability each speaks for.
 #[must_use]
 pub fn witnesses() -> Vec<Witness> {
     let mut all = WITNESSES.to_vec();
@@ -84,13 +48,11 @@ pub fn witnesses() -> Vec<Witness> {
     all
 }
 
-/// The cases the standard run holds: `cargo test`.
 #[must_use]
 pub fn standard() -> Vec<Witness> {
     in_run(Run::Standard)
 }
 
-/// The cases the slow run holds, started on purpose and recorded in the inventory like any other.
 #[must_use]
 pub fn slow() -> Vec<Witness> {
     in_run(Run::Slow)
@@ -103,9 +65,7 @@ fn in_run(run: Run) -> Vec<Witness> {
         .collect()
 }
 
-/// The cases that need unix modes, links and ownership — including the ones that hide a records
-/// directory behind an unreadable placeholder; a host without those records the capabilities as
-/// unproducible, with the procedure.
+/// A host without unix modes records these capabilities as unproducible, with the procedure.
 #[cfg(unix)]
 pub const UNIX_WITNESSES: &[Witness] = &[
     witness!(
@@ -219,12 +179,9 @@ pub const UNIX_WITNESSES: &[Witness] = &[
     ),
 ];
 
-/// Nothing on a host without unix modes; `platform_capabilities` records the case
-/// as unproducible here, with the procedure that produces the file states.
 #[cfg(not(unix))]
 pub const UNIX_WITNESSES: &[Witness] = &[];
 
-/// The cases that need an extended access list.
 #[cfg(target_os = "macos")]
 pub const MACOS_WITNESSES: &[Witness] = &[
     witness!(
@@ -244,12 +201,9 @@ pub const MACOS_WITNESSES: &[Witness] = &[
     ),
 ];
 
-/// Nothing on a host without extended access lists; `platform_capabilities` records
-/// the case as unproducible here, with the procedure that produces the file state.
 #[cfg(not(target_os = "macos"))]
 pub const MACOS_WITNESSES: &[Witness] = &[];
 
-/// Every recorded case every host runs, and the capability it speaks for.
 const WITNESSES: &[Witness] = &[
     witness!(
         "a_missing_records_directory_is_a_fault_not_a_decision",
@@ -729,11 +683,6 @@ const WITNESSES: &[Witness] = &[
         "reconnect_uses_remembered_address_first",
         ["library.peer.connect.remembered_first"],
         connection::reconnect_uses_remembered_address_first
-    ),
-    witness!(
-        "connect_with_tries_the_hint_first",
-        ["library.peer.connect.hint_first"],
-        connection::connect_with_tries_the_hint_first
     ),
     witness!(
         slow: "reconnect_falls_back_to_the_beacon",

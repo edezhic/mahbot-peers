@@ -1,16 +1,9 @@
-//! TLS 1.3 with raw public keys (RFC 7250) and a pin, not a certificate chain.
-//!
-//! Both sides present their ML-DSA-44 SubjectPublicKeyInfo and both check the
-//! peer's bytes against the policy they were given. There is no PKI here: the
-//! only trust decision is "is this the name I remember", which is why the
-//! policy is a trait the caller supplies rather than a certificate store.
-//!
-//! The provider is fixed here too, and it is closed: one key exchange — the hybrid
-//! X25519MLKEM768 — and one signature scheme, ML-DSA-44. A peer that offers only classical
-//! ones has no path through this configuration, which is the point: there is nothing to
-//! fall back to.
+//! TLS 1.3 with raw public keys (RFC 7250) and a pin, not a certificate chain: both sides present
+//! their ML-DSA-44 SubjectPublicKeyInfo and check the peer's against the policy they were given.
+//! The provider is closed: the hybrid X25519MLKEM768 and ML-DSA-44, with nothing to fall back to.
 
-// The server half of the pinning is used by the beacon crate through `internals`.
+// The rig pins and inspects a handshake, and the beacon library builds its endpoint through it; a
+// default build reaches TLS through the machine.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
 
 use std::fmt;
@@ -24,36 +17,18 @@ use rustls::{DigitallySignedStruct, DistinguishedName, SignatureScheme};
 
 use crate::identity::{Fingerprint, Identity, PublicKey};
 
-/// The protocol the peer layer speaks. Fixed here so a mismatch fails the
-/// handshake instead of reaching application code. The beacon has its own.
-///
-/// The name identifies the peer protocol and carries no version, because a version in the
-/// handshake name fails before a byte is exchanged: the fact would read as a generic transport
-/// error and could name only one side. The version travels in the connection-level exchange
-/// instead, where each side reads the other's number and the refusal names both. A peer that
-/// offers another name is still refused at the handshake, which is what keeps a beacon
-/// connection from completing here.
+/// The peer layer's ALPN name; the version travels in the connection-level exchange, not here.
 pub const ALPN: &[u8] = b"mahbot-peers";
 
-/// Why a handshake refused the key a peer presented.
-///
-/// The two are told apart because they mean different things and lead to
-/// different actions: an untrusted peer is a stranger or a revoked machine, while
-/// our own identity arriving from the network is a copy of this machine's storage
-/// root, which no amount of pairing can make into a second machine.
+/// A stranger or a revoked machine; our own key arriving is a copy of the storage root.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Refusal {
-    /// The peer presented this machine's own key: a copy of the storage root, not
-    /// another machine. Two peers with one identity are one machine, so the
-    /// connection is refused instead of talking to ourselves.
     OwnIdentity,
-    /// The peer presented a key this machine does not remember.
     Untrusted,
 }
 
 impl Refusal {
-    /// The words the refusal carries into the local handshake error.
     pub(crate) const fn phrase(self) -> &'static str {
         match self {
             Self::OwnIdentity => "is this machine's own identity",
@@ -61,12 +36,7 @@ impl Refusal {
         }
     }
 
-    /// The reason a refusal left behind, when the text is one of ours.
-    ///
-    /// rustls hands a refused key back as an opaque error, and quinn carries the
-    /// text of whichever side ended the connection — so the value is a reading of
-    /// text, not a decision. [`crate::net::refusal`] is the way in for a failed
-    /// connection.
+    /// A reading of text, not a decision: quinn carries whichever side's text ended the connection.
     pub(crate) fn of(reason: &str) -> Option<Self> {
         [Self::OwnIdentity, Self::Untrusted]
             .into_iter()
@@ -74,12 +44,7 @@ impl Refusal {
     }
 }
 
-/// The provider every configuration here is built from: the hybrid exchange, ML-DSA-44,
-/// and nothing else to fall back to.
-///
-/// The key exchange list is the whole mechanism of "mandatory": a peer that does not offer
-/// X25519MLKEM768 has no group in common, so the handshake ends instead of settling on a
-/// classical exchange.
+/// A peer without X25519MLKEM768 has no group in common, so the handshake ends there.
 #[must_use]
 pub fn provider() -> CryptoProvider {
     let mut provider = rustls::crypto::aws_lc_rs::default_provider();
@@ -87,10 +52,7 @@ pub fn provider() -> CryptoProvider {
     provider
 }
 
-/// Whether a presented key is refused, and why.
-///
-/// The machine's own key is decided first, and on the key's own bytes: a restored backup is a
-/// copy of a machine that is still running, and no policy entry can make it a peer.
+/// The machine's own key is decided first: a restored backup is a copy of a running machine.
 pub(crate) fn refusal(
     me: &PublicKey,
     presented: &PublicKey,
@@ -105,16 +67,11 @@ pub(crate) fn refusal(
     }
 }
 
-/// Who a connection may talk to.
 pub trait PeerPolicy: fmt::Debug + Send + Sync {
     fn trusts(&self, peer: &Fingerprint) -> bool;
 }
 
-/// A client configuration that pins the server's fingerprint and presents the
-/// identity's raw public key.
-///
-/// `alpn` is the service's own name: the peer layer and the beacon are two
-/// protocols, and a connection offered to one must not complete on the other.
+/// `alpn` keeps the peer layer and the beacon apart: one must not complete on the other's name.
 pub fn client_config(
     me: &Identity,
     policy: Arc<dyn PeerPolicy>,
@@ -130,21 +87,8 @@ pub fn client_config(
     )
 }
 
-/// A client configuration with a caller-supplied certificate resolver.
-///
-/// The resolver is where the client's identity comes from, so a caller can present a key it
-/// holds elsewhere. `me` is still needed: it names the machine whose own key must never be
-/// accepted back from the network.
-///
-/// # Why resumption is off
-///
-/// The pin is [`ServerCertVerifier::verify_server_cert`], and rustls does not call it
-/// on a resumed session: a resumed handshake carries a ticket, not a certificate. A
-/// machine that completed a handshake before its trust was withdrawn could then
-/// resume that session afterwards and never reach the pin, which is exactly what a
-/// withdrawal must prevent. Resumption buys nothing here — a pair is long-lived and
-/// connects rarely — so it is disabled rather than special-cased, and the server
-/// sends no tickets either ([`server_config`]).
+/// The pin is `verify_server_cert`, which rustls does not call on a resumed session: a machine that
+/// completed a handshake before its trust was withdrawn could resume it and never reach the pin.
 pub fn client_config_with_resolver(
     me: &Identity,
     resolver: Arc<dyn rustls::client::ResolvesClientCert>,
@@ -166,11 +110,7 @@ pub fn client_config_with_resolver(
     Ok(config)
 }
 
-/// A server configuration that pins the client's fingerprint and refuses our own.
-///
-/// It sends no session tickets, for the reason [`client_config_with_resolver`]
-/// states: the pin is the client-certificate verifier, and a resumed session never
-/// reaches it.
+/// Sends no session tickets: a resumed session never reaches the pin.
 pub fn server_config(
     me: &Identity,
     policy: Arc<dyn PeerPolicy>,
@@ -192,12 +132,7 @@ pub fn server_config(
     Ok(config)
 }
 
-/// The pin, for both halves of one handshake.
-///
-/// A client checks the server's raw key and a server checks the client's, and the four rules around
-/// that check are the same on both sides: TLS 1.2 is refused, TLS 1.3 signatures are verified against
-/// the peer's raw key with the provider's one scheme, and only that scheme is offered. So the two
-/// traits are implemented over one value and each rule is written once.
+/// TLS 1.2 refused; TLS 1.3 signatures checked against the raw key with the one scheme offered.
 #[derive(Debug)]
 struct Pinned {
     me: PublicKey,
@@ -206,13 +141,10 @@ struct Pinned {
 }
 
 impl Pinned {
-    /// TLS 1.2 is not offered, so a signature under it is refused rather than checked.
     fn tls12_refused() -> Result<HandshakeSignatureValid, rustls::Error> {
         Err(rustls::Error::General("TLS 1.2 is not offered".into()))
     }
 
-    /// The one signature check both halves make: the peer's raw key against the provider's
-    /// schemes.
     fn tls13_signature(
         &self,
         message: &[u8],
@@ -227,7 +159,6 @@ impl Pinned {
         )
     }
 
-    /// The one scheme offered, so a peer with a classical one has no path here.
     fn schemes() -> Vec<SignatureScheme> {
         vec![SignatureScheme::ML_DSA_44]
     }
@@ -315,9 +246,7 @@ impl ClientCertVerifier for Pinned {
     }
 }
 
-/// The pin itself: exactly an ML-DSA-44 SubjectPublicKeyInfo, trusted by policy and
-/// never this machine's own key. Anything else is refused before its signature is even
-/// looked at.
+/// Exactly an ML-DSA-44 SubjectPublicKeyInfo, trusted by policy and never this machine's own key.
 fn pin(
     me: &PublicKey,
     policy: &Arc<dyn PeerPolicy>,

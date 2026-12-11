@@ -1,35 +1,7 @@
-//! The capability inventory, the check that pairs it with recorded cases, and the run that asks
-//! those cases for their verdicts.
+//! The capability inventory, and the check that pairs it with the recorded cases.
 //!
-//! The behaviours this workspace claims are listed here: either witnessed by a recorded case
-//! or recorded as unproducible, with the fact that puts the case out of reach here and the
-//! procedure that produces it elsewhere. The check runs in both directions, because either half
-//! can drift: an entry with no case fails, and a case whose entry no longer exists fails.
-//!
-//! The pairing reads the tables and runs nothing; [`run`] runs the cases, as wide as the machine
-//! and with a bound on each one, so a stuck case fails the run by name instead of ending it.
-//!
-//! The list is maintained by hand and the check cannot prove it exhaustive; it
-//! proves that what is listed is witnessed, and that nothing is witnessed that
-//! is not listed. It also judges every recorded procedure, on every host, because a
-//! record nobody here can run is worth only what an operator can follow: a blank
-//! one, one with an unfilled `<placeholder>`, one that changes a key file without
-//! saying its root is a scratch one, one that quotes a repair ending in `it`
-//! instead of naming the file, and one whose code span names an item the published
-//! crate keeps to itself are each a violation.
-//!
-//! Two of those rules read the sources rather than the table, so neither can drift from the
-//! code. Which names a procedure may not spell is read from `src/`: a `pub(crate)` method, a
-//! type of a module the crate keeps to itself, and a path into one are the closed surface, and a
-//! name a reachable module re-exports is not. An item gated by a `#[cfg(feature = …)]` attribute
-//! is not part of the surface a default build exposes. The other source rule keeps the seam's own
-//! case file honest: it may drive the rig's fixtures, but its text may not name
-//! `mahbot_peers::internals` as code.
-//!
-//! The rig's own cases reach the closed surface through its shared fixtures, so the closure is
-//! not proven per case. It is proven by the consumer-view gate — `cargo check`, `clippy` and
-//! `doc` for `mahbot-peers` alone, with the `internals` feature off — which is the build the
-//! published crate has.
+//! Both directions are checked, because either half can drift: an entry with no case fails, and a
+//! case whose entry no longer exists fails. The check runs no case; `run` asks the cases.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -46,18 +18,12 @@ use crate::clock::{Bounded, bounded};
 pub struct Capability {
     /// Stable id, namespaced by owner: `library.identity.…`, `library.peer.…`.
     pub id: &'static str,
-    /// `Some` with the fact that puts the case out of reach, when no case can exist
-    /// here; the procedure an operator elsewhere follows is the entry's own, so the
-    /// two cannot part company.
+    /// `Some` with the fact that puts the case out of reach here; the procedure rides on the entry.
     pub unproducible: Option<&'static str>,
-    /// The recorded procedure that produces the state elsewhere, if this entry has
-    /// one — attached to the entry so no id can be typed twice or misspelt, and set
-    /// whichever branch of a `cfg!` built the entry.
     pub procedure: Option<&'static str>,
 }
 
 impl Capability {
-    /// An entry that a recorded case must witness.
     #[must_use]
     pub const fn witnessed(id: &'static str) -> Self {
         Self {
@@ -67,8 +33,6 @@ impl Capability {
         }
     }
 
-    /// An entry that no case here can witness: why not, and how a host that can
-    /// produces it.
     #[must_use]
     pub const fn unproducible(id: &'static str, why: &'static str, how: &'static str) -> Self {
         Self {
@@ -78,8 +42,6 @@ impl Capability {
         }
     }
 
-    /// The same entry with its recorded procedure, for a host that witnesses the state
-    /// and still has to judge the text an operator elsewhere follows.
     #[must_use]
     pub const fn with_procedure(mut self, how: &'static str) -> Self {
         self.procedure = Some(how);
@@ -87,29 +49,20 @@ impl Capability {
     }
 }
 
-/// A recorded case that witnesses at least one capability; one case may carry several
-/// claims. The case runs once, whatever the number.
+/// A recorded case: one run, however many capability ids it speaks for.
 #[derive(Clone, Copy)]
 pub struct Witness {
     /// Stable id, unique across the table; this is the "recorded case".
     pub id: &'static str,
-    /// The capability ids this case speaks for.
     pub capabilities: &'static [&'static str],
-    /// Which run holds it: the standard one, or the slow one started on purpose.
     pub run: Run,
-    /// The case itself. It returns `Err` with the reason it failed.
     pub case: fn() -> Result<(), String>,
 }
 
-/// Which run a case belongs to.
-///
-/// `Standard` is `cargo test`; `Slow` is the command the README's "Building and testing" names,
-/// started on purpose.
+/// `Standard` is `cargo test`; `Slow` runs only under the slow command.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Run {
-    /// Runs under `cargo test`.
     Standard,
-    /// Runs under the slow command only; see the README's "Building and testing".
     Slow,
 }
 
@@ -122,125 +75,88 @@ impl fmt::Debug for Witness {
     }
 }
 
-/// One way a check fails: a disagreement between the inventory and the witness table, a case's
-/// verdict, or a case's cost.
+/// One way a check fails: the tables disagreeing, or a case's verdict or cost.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Violation {
     DuplicateCapability(&'static str),
     DuplicateWitness(&'static str),
-    /// The inventory is empty, so the check proves nothing.
     NoCapabilities,
-    /// A case speaks for an entry already declared impossible.
     WitnessForUnproducible {
         witness: &'static str,
         capability: &'static str,
     },
-    /// A capability no case speaks for and no reason excuses.
     Unwitnessed {
         capability: &'static str,
     },
-    /// A case for a capability the inventory no longer lists.
     OrphanWitness {
         witness: &'static str,
         capability: &'static str,
     },
-    /// An entry marked unproducible without saying what puts the case out of reach.
     NoReason {
         capability: &'static str,
     },
-    /// An entry marked unproducible without saying how a host that can produces it.
     NoProcedure {
         capability: &'static str,
     },
-    /// A procedure with an unfilled placeholder such as `<root>` or `<path>`: the
-    /// operator cannot run it, and could aim it at anything.
+    /// An unfilled `<placeholder>` such as `<root>`: an operator cannot run it and could aim
+    /// it at anything.
     Placeholder {
         capability: &'static str,
         placeholder: &'static str,
     },
-    /// A procedure that changes a key file without saying its root is a scratch one.
-    /// Aimed at an installation's own root while it runs, it would leave that machine
-    /// unable to load its key.
+    /// Changes a key file without saying its root is a scratch one: aimed at a live root, it
+    /// leaves that machine unable to load its key.
     NotOnScratchRoot {
         capability: &'static str,
     },
-    /// A procedure quoting a repair that ends in `it` rather than naming the file: the
-    /// runtime message carries the path, so a quote without one is stale and not a
-    /// command an operator can run.
+    /// Quotes a repair ending in `it` rather than naming the file; the runtime message carries
+    /// the path, so the quote is stale.
     PathlessCommand {
         capability: &'static str,
     },
-    /// The case ran and its claim did not hold.
     Failed {
         witness: &'static str,
         capability: &'static str,
         detail: String,
     },
-    /// The case panicked instead of returning a verdict.
     Panicked {
         witness: &'static str,
         capability: &'static str,
         detail: String,
     },
-    /// A case answered, but cost more real time than any case in the run should: it has grown
-    /// past its neighbours, and its cost is the work it does. Cost is a property of the case, not
-    /// of each claim it speaks for, so this is reported once.
+    /// Cost is the case's, not each claim's, so it is reported once.
     Slow {
         witness: &'static str,
         took: Duration,
         budget: Duration,
     },
-    /// The case did not answer within the bound the run gave it: it waits on something no clock
-    /// will wake, and the runner abandoned it rather than wait for it.
     TimedOut {
         witness: &'static str,
         capability: &'static str,
         bound: Duration,
     },
-    /// The inventory judged fewer procedures than `PROCEDURE_FLOOR`, so one has gone missing.
     ProcedureFloor {
         judged: usize,
     },
-    /// A procedure names an item the published crate does not expose, so an operator
-    /// following it would reach for something a consumer cannot call.
     ProcedureNamesPrivate {
         capability: &'static str,
         name: String,
     },
-    /// The seam's own case file names the rig's one mechanism as code. The file drives fixtures
-    /// built on the mechanism, but its own text must exercise the published surface, so a case
-    /// cannot reach a closed item the way a consumer cannot.
     SeamFileReachesInternals,
-    /// A public name a host can reach by more than one path.
     NameHasTwoPaths {
         name: String,
         modules: Vec<String>,
     },
-    /// A reachable type carries a type no public module exposes: a host can hold the value but
-    /// cannot name its type.
     UnnameablePayload {
         name: String,
         held: String,
     },
-    /// The one-path rule did not report a surface that exposes one name from two modules, so it
-    /// is blind and every clean surface passes it vacuously.
     OnePathRuleBlind,
-    /// The one-path rule did not report a glob re-export that exposes a second path, so it is
-    /// blind to the shape a glob creates.
     GlobRuleBlind,
-    /// The payload rule did not report a reachable type carrying a closed type, so it is blind.
     PayloadRuleBlind,
-    /// The reachability walk did not treat a `pub enum` a closed module declares and a reachable
-    /// one re-exports as reachable, so both enum checks would pass over it.
     ReexportRuleBlind,
-    /// The payload rule did not report a reachable type whose public method takes or returns a
-    /// closed type, so a public call's unnameable value passes it.
     SignatureRuleBlind,
-    /// The reachability walk did not follow a re-export through two closed modules, so a type the
-    /// tree lifts that way is treated as unreachable and both enum checks pass over it.
     TwoHopRuleBlind,
-    /// The published source could not be read, so a procedure naming a closed item would pass a
-    /// scan that read nothing. A scan that saw no surface must not pass.
     SurfaceUnreadable,
 }
 
@@ -379,15 +295,8 @@ impl fmt::Display for Violation {
     }
 }
 
-/// What the check found.
 pub type Report = crate::report::Report<Violation>;
 
-/// The claims this workspace makes, for this host: the library's and the few the
-/// harness keeps about its own machines.
-///
-/// An entry is a behaviour a caller may rely on. Entries only one platform can produce are
-/// added by the platform table, so a host that cannot produce them says so with the
-/// procedure that does, instead of passing over them.
 #[must_use]
 pub fn capabilities() -> Vec<Capability> {
     let mut all = CAPABILITIES.to_vec();
@@ -395,13 +304,11 @@ pub fn capabilities() -> Vec<Capability> {
     all
 }
 
-/// The seam file's text, read when this file is compiled so the check never scans nothing.
+/// The seam file's text, read at compile time so the check never scans nothing.
 const SEAM_TEXT: &str = include_str!("witnesses/seam.rs");
 
-/// The one mechanism a rig case reaches, spelled as a case file spells it.
 const INTERNALS: &str = "mahbot_peers::internals";
 
-/// `text` with comments and string-literal contents removed, ready to be searched for a path.
 fn stripped(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut characters = text.chars().peekable();
@@ -456,71 +363,33 @@ fn stripped(text: &str) -> String {
     out
 }
 
-/// The shipped crate's closed surface, as its own sources spell it.
-///
-/// Read from `src/` when the check runs rather than kept as a hand-written list: a name that
-/// becomes public stops being reported without anybody editing a table, and a name added to the
-/// closed surface is caught the day it is added. A procedure is what an operator elsewhere
-/// follows, so naming a closed type, method or module sends them to something a consumer of the
-/// published crate cannot call.
+/// The shipped crate's closed surface, read from `src/` at check time so no hand-written list
+/// can drift.
 #[derive(Debug, Default)]
 struct ClosedSurface {
-    /// `(type, method)` for every `pub(crate) fn` inside an `impl` block.
     members: BTreeSet<(String, String)>,
-    /// `(type, method)` for every `pub fn` inside an `impl` block.
     public_members: BTreeSet<(String, String)>,
-    /// Every item declared `pub(crate)` anywhere, and every top-level `pub` item of a module the
-    /// crate keeps to itself.
     items: BTreeSet<String>,
-    /// Every item declared `pub` in a reachable module, and every name a reachable module
-    /// re-exports: what makes a bare name reachable.
     public_items: BTreeSet<String>,
-    /// Every name a reachable module exposes as a public path, keyed to the modules that expose
-    /// it: a name with two paths is a name a host cannot import twice.
     exposed: BTreeMap<String, BTreeSet<String>>,
-    /// Every `pub enum` declared anywhere in the crate, keyed by the module that declares it and
-    /// its name: the declarations the reachability walk has to answer for.
     enums: BTreeSet<(String, String)>,
-    /// The module paths a reachable module globs (`pub use crate::peer::*`), each of which
-    /// exposes every `pub` name the source module declares.
     globs: BTreeSet<(String, String)>,
-    /// Every named re-export's full alias path and the full path it reaches for
-    /// (`peer::transfer::SinkError` → `peer::transfer::sink::SinkError`), for every module: a
-    /// re-export chain may pass through a module the crate keeps to itself, and only the last hop
-    /// names the declaration.
     chains: BTreeMap<String, String>,
-    /// The declaration paths a reachable module's re-export reaches once every hop is followed.
     resolved: BTreeSet<String>,
-    /// Every name a module declares `pub`, reachable or not: what a glob exposes.
     declared: BTreeMap<String, BTreeSet<String>>,
-    /// The type names each declared `pub enum`/`pub struct` carries in its body, keyed by
-    /// `(module, name)`: a reachable type whose payload names a type no public module exposes is
-    /// a value a host can hold but cannot name.
     payloads: BTreeMap<(String, String), BTreeSet<String>>,
-    /// The type names a type's `pub fn` signatures carry, keyed by the module the `impl` block sits
-    /// in and the type's name: a public call that takes or returns a type no public module exposes
-    /// is the same unnameable value in another position. The block's module is the key because an
-    /// `impl` may sit elsewhere than the declaration; [`Self::resolve_signature_owners`] answers
-    /// the declaration it belongs to.
     signature_payloads: BTreeMap<(String, String), BTreeSet<String>>,
-    /// The module paths the crate keeps to itself, `peer::connect` and `beacon` included.
     closed: BTreeSet<String>,
-    /// The names that are modules rather than items: a procedure naming a module alone spells a
-    /// word — the key file's own name is `identity.key` — while a path *into* one is a reach.
     modules: BTreeSet<String>,
 }
 
 impl ClosedSurface {
-    /// Read every source under `src/`.
-    ///
-    /// `None` when the tree or one of its files cannot be read: a scan that read nothing must
-    /// not pass, so the caller reports it instead of judging procedures against an empty set.
+    /// `None` when the tree cannot be read: a scan that read nothing must not pass.
     fn read() -> Option<Self> {
         let root = std::path::Path::new(SRC);
         let mut files = Vec::new();
         walk(root, &mut files)?;
         files.sort();
-        // The module path each file holds, keyed by the path this walk spells.
         let mut modules = BTreeMap::new();
         for file in &files {
             if let Some(module) = module_of(root, file) {
@@ -528,7 +397,6 @@ impl ClosedSurface {
             }
         }
         let mut surface = Self::default();
-        // The crate root is reachable; everything below is decided from what declares it.
         let mut reachable = vec![(modules.get(&root.join("lib.rs"))?.clone(), false)];
         let mut seen = BTreeSet::new();
         while let Some((module, closed)) = reachable.pop() {
@@ -557,14 +425,9 @@ impl ClosedSurface {
                 reachable.push((child, child_closed));
             }
             surface.absorb(&text, &module, closed);
-            // The hop a re-export names is recorded for every module: a re-export chain may pass
-            // through a module the crate keeps to itself, and only its last hop names the
-            // declaration the reachability checks answer for.
             surface.record_chains(&text, &module);
-            // A name a reachable module re-exports is a name a consumer can write: the record's
-            // own error type is `pub(crate)`-module machinery re-exported from `peer`, and a
-            // procedure naming it is naming the published surface. `internals` is not reachable,
-            // so what it re-exports stays closed.
+            // A name a reachable module re-exports is one a consumer can write; `internals` is
+            // not reachable, so what it re-exports stays closed.
             if !closed {
                 surface.absorb_reexports(&text, &module);
             }
@@ -574,9 +437,6 @@ impl ClosedSurface {
         Some(surface)
     }
 
-    /// Follow every reachable module's re-export to the path that declares the name: a name a host
-    /// writes may be lifted through a module the crate keeps to itself, and the declaration the
-    /// reachability checks answer for is the last hop's.
     fn resolve_chains(&mut self) {
         let mut resolved = BTreeSet::new();
         for (name, modules) in &self.exposed {
@@ -595,13 +455,8 @@ impl ClosedSurface {
         self.resolved = resolved;
     }
 
-    /// Answer, for each `impl` block, the module that declares the type it belongs to: a block may
-    /// sit in a module other than its type's, so the bare owner name it carries is resolved against
-    /// the declarations the walk found. An owner the block's own module declares is that one — the
-    /// shape a same-named type elsewhere in the tree must not borrow — and anything else falls back
-    /// to every module that declares the name, which judges one block against several same-named
-    /// types rather than missing one. An owner no module declares is a trait's blanket `impl`, which
-    /// has no payloads to judge.
+    /// A block may sit outside its type's module; an owner no module declares is a blanket
+    /// `impl`, which has no payloads to judge.
     fn resolve_signature_owners(&mut self) {
         let declared: Vec<(String, String)> = self.payloads.keys().cloned().collect();
         let mut resolved: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
@@ -625,8 +480,6 @@ impl ClosedSurface {
         self.signature_payloads = resolved;
     }
 
-    /// Take one file's items and members, given the module it holds and whether that module is
-    /// reachable.
     fn absorb(&mut self, text: &str, module: &str, closed: bool) {
         let lines: Vec<&str> = text.lines().collect();
         let mut index = 0;
@@ -646,8 +499,7 @@ impl ClosedSurface {
                 if let Some(owner) = impl_owner(&header)
                     && !header.trim_end().ends_with("{}")
                 {
-                    // A block on the header's own line — `impl Error for X {}` — has no body to
-                    // scan, and the next line is the next item rather than part of this one.
+                    // A header with no body — `impl Error for X {}` — ends on its own line.
                     let mut inner = body;
                     while inner < lines.len() {
                         let held = lines[inner];
@@ -694,16 +546,11 @@ impl ClosedSurface {
                 }
                 match visibility {
                     // A `pub` item of a module the crate keeps to itself is not reachable: the
-                    // beacon's `Beacon` is `pub` and no consumer can name it. One a re-export
-                    // lifts into a reachable module is reachable after all, which `public_items`
-                    // answers from the re-export.
+                    // beacon's `Beacon` is `pub` and no consumer can name it.
                     Visibility::Public if closed => {
                         self.items.insert(name);
                     }
                     Visibility::Public => {
-                        // A declaration in a reachable module is a path a host writes, the same
-                        // way a re-export is: one name declared here and re-exported there has
-                        // two paths, so both are recorded in the one map.
                         if module != "peer::paths" {
                             self.exposed
                                 .entry(name.clone())
@@ -722,8 +569,6 @@ impl ClosedSurface {
         }
     }
 
-    /// Record one module's named re-export hops, reachable or not: a chain may pass through a
-    /// module the crate keeps to itself, so the hop is the alias path and the path it reaches for.
     fn record_chains(&mut self, text: &str, module: &str) {
         for reexport in reexports(text, module) {
             if let Reexport::Named { name, path } = reexport {
@@ -732,7 +577,6 @@ impl ClosedSurface {
         }
     }
 
-    /// Take one reachable module's re-exports: every name it lifts is a path a host writes.
     fn absorb_reexports(&mut self, text: &str, module: &str) {
         if module.starts_with("internals") {
             return;
@@ -741,7 +585,7 @@ impl ClosedSurface {
             match reexport {
                 Reexport::Named { name, .. } => {
                     // `peer::paths` is the one public module whose function names collide with
-                    // the modules they name, so it is the one exception to the one-path rule.
+                    // the modules they name.
                     if module != "peer::paths" {
                         self.exposed
                             .entry(name.clone())
@@ -759,9 +603,6 @@ impl ClosedSurface {
         }
     }
 
-    /// A surface built from synthetic sources, for the controls: the declaration, the re-export
-    /// and the payload have to come out of the parser, not a hand-built map. A closed module
-    /// stands for the machinery a consumer cannot name.
     fn scan(sources: &[(&str, &str, bool)]) -> Self {
         let mut surface = Self::default();
         for (module, text, closed) in sources {
@@ -776,10 +617,7 @@ impl ClosedSurface {
         surface
     }
 
-    /// The names a reachable module exposes from more than one module, whether by declaring the
-    /// name `pub`, by re-exporting it, or by globbing a module that declares it: each has two
-    /// public paths, so a host that imports both modules by glob cannot compile, and which one a
-    /// bare name means is decided by accident.
+    /// Each has two public paths, so a host that imports both modules by glob cannot compile.
     fn duplicate_paths(&self) -> Vec<(String, Vec<String>)> {
         let mut exposed = self.exposed.clone();
         for (module, source) in &self.globs {
@@ -797,14 +635,8 @@ impl ClosedSurface {
             .collect()
     }
 
-    /// The reachable public types that carry a type no public module exposes: the `Role` shape,
-    /// where a call returns a value a host can hold but cannot name. A type's body and its public
-    /// methods are both places a payload sits.
-    ///
-    /// Nameability is the name's: a reachable module exposes it, or a module that declares it is
-    /// reachable. The path is exact where the parser can follow it, but a re-export chain through
-    /// a closed module and a type a macro generates are both invisible to it, so a name a
-    /// reachable module exposes counts.
+    /// A reachable type whose body or public method carries a type no public module exposes: a
+    /// host can hold the value but cannot name it.
     fn unreachable_payloads(&self) -> Vec<(String, String)> {
         let mut declared: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
         for (module, name) in self.payloads.keys() {
@@ -838,15 +670,11 @@ impl ClosedSurface {
         found
     }
 
-    /// Whether a declaration in `module` named `name` is a path a host can write.
     fn is_reachable(&self, module: &str, name: &str) -> bool {
         self.exposed
             .get(name)
             .is_some_and(|modules| modules.contains(module))
-            // A re-export lifted through one or more modules the crate keeps to itself: the hop a
-            // host writes names the last module, and the declaration is the one at the end.
             || self.resolved.contains(&format!("{module}::{name}"))
-            // A reachable module that globs the declaring one exposes every name it declares.
             || (self
                 .declared
                 .get(module)
@@ -854,10 +682,8 @@ impl ClosedSurface {
                 && self.globs.iter().any(|(_, source)| source == module))
     }
 
-    /// The enums a host can reach: a `pub enum` declared in a reachable module, or one a reachable
-    /// module re-exports from the module that declares it. The module is part of the key:
-    /// `peer`'s `Refusal` and the beacon wire's `Refusal` are different types, and a closed
-    /// module's `Refusal` is not reachable because `peer` re-exports its own.
+    /// The module is part of the key: `peer`'s `Refusal` and the beacon wire's `Refusal` are
+    /// different types.
     fn reachable_enums(&self) -> BTreeSet<(String, String)> {
         self.enums
             .iter()
@@ -866,8 +692,6 @@ impl ClosedSurface {
             .collect()
     }
 
-    /// Every type a host can reach, enums and structs alike: what a check that asks a question of
-    /// a failure type has to answer for.
     fn reachable_types(&self) -> BTreeSet<(String, String)> {
         self.payloads
             .keys()
@@ -876,11 +700,8 @@ impl ClosedSurface {
             .collect()
     }
 
-    /// The names one procedure's code spans spell that the published crate keeps to itself.
-    ///
-    /// A span is tokenised on everything that is not alphanumeric, `_` or `::`, so `A::b` is read
-    /// as the path it is and `b` as a bare name. A name is reported when the crate declares it
-    /// closed and no `pub` item anywhere answers to it.
+    /// A span is tokenised on everything but alphanumerics, `_` and `::`; a name is reported
+    /// when the crate declares it closed and no `pub` item answers to it.
     fn private_names(&self, how: &str) -> Vec<String> {
         let mut found: Vec<String> = Vec::new();
         for span in how.split('`').skip(1).step_by(2) {
@@ -899,13 +720,10 @@ impl ClosedSurface {
         found
     }
 
-    /// Whether one token names something the published crate does not expose.
     fn names_a_closed_item(&self, token: &str) -> bool {
         let segments: Vec<&str> = token.split("::").filter(|each| !each.is_empty()).collect();
-        // A path into a closed module names the module: `beacon::Beacon` names `beacon`,
-        // `peer::connect` names the closed `peer::connect`, `internals::peer::Connections` names
-        // the closed `internals::peer`. A single word that is only a module is not a reach: a
-        // procedure writing `beacon` names the service, not a call into the crate.
+        // A path into a closed module names the module; a single word that is only a module is
+        // not a reach.
         if segments.len() > 1 && self.closed.contains(segments[0]) {
             return true;
         }
@@ -915,8 +733,6 @@ impl ClosedSurface {
             }
         }
         match segments.as_slice() {
-            // A bare name is an item, and a module is not one: a procedure writing `identity.key`
-            // spells a file's name, not a call, so a name that is only a module is left alone.
             [] => false,
             [name] => {
                 self.items.contains(*name)
@@ -932,24 +748,11 @@ impl ClosedSurface {
     }
 }
 
-/// One `pub use` statement's contribution, as a reachable module spells it.
 enum Reexport {
-    /// A name the module lifts, and the full path it reaches for (`peer::Refusal`).
     Named { name: String, path: String },
-    /// A module whose every `pub` name the statement exposes.
     Glob { path: String },
 }
 
-/// The re-exports one reachable module spells, as its `pub use` statements write them.
-///
-/// A named re-export carries the name a consumer writes and the full path the statement reaches
-/// for, so `Malformed as KeyFileMalformed` still lifts `identity::keyfile::Malformed` and a closed
-/// module's `TransportError` is reachable because `peer` re-exports it. A glob names no name but
-/// exposes every `pub` name of the module it reaches for. `self`/`super`/`crate` are path words
-/// rather than names. The statement may span lines, so the gather runs until the semicolon. A
-/// `pub use` behind a `#[cfg(feature = …)]` attribute is skipped: the name it lifts is not in a
-/// default build, so a consumer cannot write it. The crate's own `internals` feature is the case
-/// that matters, and the rule is stated for any feature gate rather than that one name.
 fn reexports(text: &str, module: &str) -> Vec<Reexport> {
     let lines: Vec<&str> = text.lines().collect();
     let mut names = Vec::new();
@@ -989,7 +792,6 @@ fn reexports(text: &str, module: &str) -> Vec<Reexport> {
             continue;
         }
         let body = statement.split(';').next().unwrap_or(&statement);
-        // A `pub use path::{A, B}` statement: the group's path prefixes every name inside it.
         let (prefix, inner) = match body.split_once('{') {
             Some((prefix, rest)) => (
                 format!("{}::", prefix.trim().trim_end_matches("::")),
@@ -1045,8 +847,6 @@ fn reexports(text: &str, module: &str) -> Vec<Reexport> {
     names
 }
 
-/// The module path a `pub use` item reaches for, with `crate`/`self`/`super` resolved against the
-/// module that spells it and a relative path prefixed with that module.
 fn resolve_path(path: &str, module: &str) -> String {
     let path = path
         .trim()
@@ -1080,9 +880,6 @@ fn resolve_path(path: &str, module: &str) -> String {
     }
 }
 
-/// The type names a top-level `pub enum`/`pub struct` carries in its body: an enum's variant
-/// payloads and a struct's `pub` fields. Comments and attributes are skipped; only the type
-/// position of each field is read, so a field or variant name is not mistaken for a type.
 fn body_types(lines: &[&str], start: usize, kind: &str) -> BTreeSet<String> {
     let mut types = BTreeSet::new();
     for (offset, line) in lines[start..].iter().enumerate() {
@@ -1101,11 +898,7 @@ fn body_types(lines: &[&str], start: usize, kind: &str) -> BTreeSet<String> {
     types
 }
 
-/// The type names one field or variant line carries: inside a tuple payload's `(...)`, or after
-/// each named field's `:`. The name before a `:` is the field's, not a type.
 fn field_types(line: &str, into: &mut BTreeSet<String>) {
-    // A tuple payload — `Variant(Type)` or `pub struct Foo(Type)` — names no field, so the whole
-    // parenthesised part is type.
     if let (Some(open), Some(close)) = (line.find('('), line.rfind(')'))
         && close > open
     {
@@ -1121,8 +914,6 @@ fn field_types(line: &str, into: &mut BTreeSet<String>) {
     }
 }
 
-/// Split a field line on the commas that are not inside `<>`, `()`, `[]` or `{}`, after stripping
-/// the braces of a variant's own body.
 fn split_fields(line: &str) -> Vec<&str> {
     let line = line
         .trim()
@@ -1147,10 +938,6 @@ fn split_fields(line: &str) -> Vec<&str> {
     fields
 }
 
-/// The type names one `pub fn` signature carries: the capitalised words inside its parameter list
-/// and its return type. A function's own name and its parameter names are lower-case, so they are
-/// not read as types, and a generic parameter or a bound the crate does not declare is dropped by
-/// the caller's lookup.
 fn signature_types(lines: &[&str], start: usize) -> BTreeSet<String> {
     let mut signature = String::new();
     let mut depth = 0i32;
@@ -1171,7 +958,6 @@ fn signature_types(lines: &[&str], start: usize) -> BTreeSet<String> {
     words
 }
 
-/// The identifiers one type position spells, for [`field_types`].
 fn collect_types(line: &str, into: &mut BTreeSet<String>) {
     let mut word = String::new();
     for character in line.chars() {
@@ -1186,25 +972,19 @@ fn collect_types(line: &str, into: &mut BTreeSet<String>) {
     }
 }
 
-/// Whether an attribute, whole, gates its item behind a feature.
-///
-/// `internals` is the crate's one non-default feature; any `feature = …` gate is treated the
-/// same way, because the answer is about what a default build exposes rather than about one
-/// name. A `cfg` that mentions neither is not a feature gate and leaves the item public.
+/// Any `feature = …` gate is treated the same way: the question is what a default build
+/// exposes.
 #[must_use]
 pub fn cfg_gates_a_feature(attribute: &str) -> bool {
     attribute.trim_start().starts_with("#[cfg(")
         && (attribute.contains("internals") || attribute.contains("feature"))
 }
 
-/// Whether an attribute, whole, gates its item behind the `internals` feature itself.
 #[must_use]
 pub fn cfg_gates_internals(attribute: &str) -> bool {
     cfg_gates_a_feature(attribute) && attribute.contains("internals")
 }
 
-/// The whole `#[…]` attribute that starts at `lines[index]`, joined, and the index of the first
-/// line after it.
 #[must_use]
 pub fn attribute_at(lines: &[&str], index: usize) -> (String, usize) {
     let mut attribute = String::new();
@@ -1222,10 +1002,8 @@ pub fn attribute_at(lines: &[&str], index: usize) -> (String, usize) {
     (attribute, index)
 }
 
-/// Where the published crate's own sources live, beside the harness.
 const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../src");
 
-/// Every `.rs` file under `directory`, sorted by the walk's own path.
 fn walk(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) -> Option<()> {
     for entry in std::fs::read_dir(directory).ok()? {
         let entry = entry.ok()?;
@@ -1239,8 +1017,6 @@ fn walk(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) -> Opt
     Some(())
 }
 
-/// The module path a file holds: `src/lib.rs` is the root, `src/a/b.rs` and `src/a/b/mod.rs`
-/// are both `a::b`.
 fn module_of(root: &std::path::Path, file: &std::path::Path) -> Option<String> {
     let relative = file.strip_prefix(root).ok()?;
     let mut segments: Vec<String> = relative
@@ -1255,23 +1031,15 @@ fn module_of(root: &std::path::Path, file: &std::path::Path) -> Option<String> {
     Some(segments.join("::"))
 }
 
-/// How a declaration is visible.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Visibility {
-    /// `pub`.
     Public,
-    /// `pub(crate)`.
     Crate,
-    /// Neither: a name only this module and its children see.
     Private,
 }
 
-/// The module declarations one file makes, with whether each is `pub` in a default build.
-///
-/// Only `mod x;` counts: an inline `mod tag { … }` holds constants, not a module a procedure
-/// could name. A declaration behind a `#[cfg(feature = …)]` attribute is not public: the module
-/// it names is not in a default build, so a consumer cannot write it. The crate's own `internals`
-/// feature is the case that matters, and the rule is stated for any feature gate.
+/// A declaration behind a `#[cfg(feature = …)]` attribute is not public: that module is not in
+/// a default build.
 fn declarations(text: &str) -> Vec<(String, bool)> {
     let lines: Vec<&str> = text.lines().collect();
     let mut found = Vec::new();
@@ -1307,18 +1075,12 @@ fn declarations(text: &str) -> Vec<(String, bool)> {
     found
 }
 
-/// Whether a trimmed line opens the item whose keyword is `keyword`.
 fn starts_with_keyword(trimmed: &str, keyword: &str) -> bool {
     trimmed.strip_prefix(keyword).is_some_and(|rest| {
         rest.is_empty() || rest.starts_with(|next: char| !next.is_alphanumeric() && next != '_')
     })
 }
 
-/// The visibility, keyword and name of an item declaration, if the line is one.
-///
-/// The line's first word is the visibility; the name is the identifier after the item's keyword,
-/// so `pub(crate) const fn open(` reads as the function `open` and `pub struct Rights {` as the
-/// type `Rights`.
 fn item(trimmed: &str) -> Option<(Visibility, &str, String)> {
     let (visibility, rest) = if let Some(rest) = trimmed.strip_prefix("pub(crate)") {
         (Visibility::Crate, rest)
@@ -1332,9 +1094,8 @@ fn item(trimmed: &str) -> Option<(Visibility, &str, String)> {
     };
     let mut words = rest.split_whitespace().peekable();
     let mut word = words.next()?;
-    // Modifiers come before the keyword: `const fn`, `async fn`, `unsafe fn`. A `const` that is
-    // not followed by a function is the keyword itself — `pub const LIMIT: u32` declares a
-    // constant, and a constant is a public name like any other.
+    // A `const` not followed by a function is the keyword itself, and a constant is a public
+    // name like any other.
     while matches!(word, "async" | "unsafe" | "default")
         || word.starts_with('"')
         || (word == "const"
@@ -1361,11 +1122,8 @@ fn item(trimmed: &str) -> Option<(Visibility, &str, String)> {
     Some((visibility, word, name))
 }
 
-/// The type an `impl` header is for: the type after `for` when there is one, otherwise the type
-/// the header names.
 fn impl_owner(header: &str) -> Option<String> {
     let mut rest = header.strip_prefix("impl")?.trim_start();
-    // `impl<'a>` and `impl<F: Fn() -> bool>`: the generic list is not the owner.
     if rest.starts_with('<') {
         let mut depth = 0;
         let mut cut = None;
@@ -1400,18 +1158,12 @@ fn impl_owner(header: &str) -> Option<String> {
     (!name.is_empty()).then_some(name)
 }
 
-/// The types a host can reach, as the crate's own sources spell them, read once for a whole scan:
-/// a `pub` type in a module a consumer can name, or one a reachable module re-exports.
 #[derive(Clone, Debug)]
 pub(crate) struct Reachable {
-    /// The `pub enum` declarations, which a marker check answers for.
     pub(crate) enums: BTreeSet<(String, String)>,
-    /// Every `pub` enum and struct, which a check asking a failure type a question answers for.
     pub(crate) types: BTreeSet<(String, String)>,
 }
 
-/// What a host can reach in the crate's own sources, or `None` when `src/` cannot be read: a caller
-/// then judges every declaration rather than passing over a surface it never saw.
 #[must_use]
 pub(crate) fn reachable() -> Option<Reachable> {
     let surface = ClosedSurface::read()?;
@@ -1421,20 +1173,13 @@ pub(crate) fn reachable() -> Option<Reachable> {
     })
 }
 
-/// The module a `src/` source path holds, for a caller that has a scanned [`Source`] rather than
-/// the absolute file the surface walk read.
-///
-/// [`Source`]: crate::invariants::Source
 #[must_use]
 pub(crate) fn module_of_source(path: &str) -> Option<String> {
     module_of(std::path::Path::new("src"), std::path::Path::new(path))
 }
 
-/// The claims only one platform can decide, for this host.
-///
-/// Both variants are compiled on every host and only one is chosen: a claim stated
-/// with `#[cfg]` in two places is a branch nobody on the other platform ever
-/// type-checks, which is how a table that cannot build elsewhere ships green.
+/// Both variants are compiled on every host and one is chosen, so a table that cannot build
+/// elsewhere cannot ship green.
 fn platform_capabilities() -> Vec<Capability> {
     let insecure_file = if cfg!(unix) {
         Capability::witnessed("library.identity.key_file.insecure_file")
@@ -1682,12 +1427,8 @@ fn platform_capabilities() -> Vec<Capability> {
     ]
 }
 
-/// One entry whose only witness needs a state this host can build with unix calls.
-///
-/// The claim itself is about this crate's layers and holds on every host; what is unverified
-/// elsewhere is that the platform answers those states the same way, which `why` says in the words
-/// that entry's states need — [`UNIX_STATE_WHY`] for a directory put into a state the operating
-/// system refuses, [`RECORD_FAULT_WHY`] for the record fault.
+/// The claim holds on every host; what is unverified elsewhere is that the platform answers
+/// those states the same way.
 fn host_dependent(id: &'static str, why: &'static str, how: &'static str) -> Capability {
     if cfg!(unix) {
         Capability::witnessed(id).with_procedure(how)
@@ -1696,7 +1437,6 @@ fn host_dependent(id: &'static str, why: &'static str, how: &'static str) -> Cap
     }
 }
 
-/// Why a case built on a unix file state cannot be claimed on another host.
 const UNIX_STATE_WHY: &str = "each case puts a directory into a state the operating system refuses — hidden, unreadable, or closed to writes — and the harness builds that state with a unix mode or a directory replaced by a link. Whether another host reports those states as the same refusal is unverified: this workspace has no Windows host, and the Windows reader and writer are only type-checked, by `windows-check`, for both Windows targets. The crate's own rule is the same on every host; what is unproduced here is the fault the case makes";
 
 const MOMENTARY_RUNNER_HOW: &str = "In a scratch root, run the case `a_momentary_fault_does_not_end_the_runner` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, starts both runners, moves one machine's `peers/` directory aside for ten clock seconds, and asserts that neither runner has ended; it then puts the directory back and waits for the pair to be live again. Nothing in the scratch root is kept";
@@ -1713,7 +1453,6 @@ const PEER_RECORD_PRIVATE_DIR_HOW: &str = "In a scratch root, run the case `peer
 
 const PEER_RECORD_INSECURE_DIR_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_writers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 777` on the `peers/` directory in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 700` on the same directory makes the same store open and the pairing readable.";
 
-/// What a host that can produce this state does.
 const PEER_RECORD_SYMLINK_HOW: &str = "In a scratch root, run the case `peer_record_refuses_a_symlinked_directory` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, renames `peers/` aside and puts a symbolic link in its place, then opens the store again, which refuses with `it is a symbolic link, which is never followed`. Replacing the link with the real directory makes the same store open and the pairing readable.";
 
 const AUDIT_BEFORE_EFFECT_HOW: &str = "In a scratch root, run the case `the_audit_is_written_before_the_record_changes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it closes the record's directory to writes with `chmod 555`, grants a right, sees the record write fail, and reads the log — the grant is there and the right is not; `chmod 700` on the same directory restores it.";
@@ -1728,26 +1467,20 @@ const ACTIONS_PRIVATE_HOW: &str = "In a scratch root, run the case `an_action_fi
 
 const ACTIONS_UNTRACED_HOW: &str = "In a scratch root, run the case `an_untraceable_unknown_names_both_outcomes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, holds the receiving machine's execution past its 60-second budget, makes the sender's `actions/` directory readable but not writable with `chmod 500`, and asks one action; the call answers a fault naming both outcomes, and `chmod 700` on the same directory lets a repeat be answered as already executed.";
 
-/// What a host that can produce this state does.
 const UNREADABLE_RECORD_HOW: &str = "In a scratch root, run the case `an_unreadable_record_is_not_an_unpaired_machine` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, `chmod 644` on the peer's record file in the scratch root, and dials, which refuses with `not trusted: its record cannot be read` and names the record. `chmod 600` on the same file in the same scratch root makes the same dial connect.";
 
 const RECORD_FAULT_WHY: &str = "the case produces the fault by putting an empty directory where the records directory belongs and closing it to every account, so a record read through it is refused by the operating system before a byte is seen. A unix host answers that as an I/O fault. Whether a Windows host does the same is unverified: this workspace has no Windows host, and the reader answers only a missing path as \"no record\", so a host that reports this path as one that does not resolve would see a refusal instead of the deferral. The directory that carries the fault is `peers/` itself, not a record's own path: a directory at a record's path is a different state — the reader refuses a non-regular file as insecure before it reads a byte, on every platform, and that is a decision rather than a deferral. The fault cannot be arranged on such a host without an access-list edit, and this suite builds none. The Windows reader and writer are type-checked for both Windows targets by `windows-check`, which any host builds";
 
-/// What a host that can put a queue and a records directory out of reach does.
 const LATE_DECISION_HOW: &str = "In a scratch root, run the case `a_decision_outlives_its_round` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines and runs both services; it queues one message on the receiving machine and makes that queue unreadable, so each of the receiving service's rounds ends on the message layer's `Io` and the service sleeps its poll; it moves the receiving machine's `peers` directory aside so a first transfer's stream task meets `RecordError::Gone` and files that fault of the moment; it puts the directory back and replaces the audit log with bytes that are not a log, so a second transfer's stream task meets `TransferError::Audit(AuditError::Malformed)`; and it moves no clock between the two faults, so the next round takes the decision the one cell holds and the peer runner's reading service ends with the transfer layer's refusal. A cell per round would have carried both faults into the round that started the reader, and the service would never end. Nothing in the scratch root is kept";
 
-/// What a host that can produce this state does.
 const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_the_dial` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and dials — the answer is `Refusal::Momentary` naming the record, the keeper keeps running, the dial count does not advance, and the directory is put back when the case ends. Nothing in the scratch root is kept.";
 
-/// What a host that can produce this state does.
-const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and asks for a dial — the answer is `Refusal::Momentary` naming the record, the pair keeps the connection it holds and still carries on it, no stop is written, and once the directory is back the same connection still carries. Nothing in the scratch root is kept.";
+const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and asks for a dial — the answer is the connection the pair already holds, the pair keeps it and still carries on it, no stop is written, and once the directory is back the same connection still carries. Nothing in the scratch root is kept.";
 
-/// What a host that can produce this state does.
 const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and replaces the laptop's `peers` directory with an empty directory no account may enter — an ask whose record fault is still unread when the budget's last dial-length begins is answered `ActionError::Refused` with `Refusal::Momentary` naming the record and does not stop the pair; when the directory is put back while a second ask waits, the ask reads trust again and the link shows its own dial; and after a dial that met a silent peer, the fault is answered with that failure rather than the deferral. Nothing in the scratch root is kept.";
 
-// The paragraphs every procedure shares, written once: each expands to a string
-// literal, so a record splices it in with `concat!` instead of repeating the sentence
-// most likely to drift.
+// The paragraphs every procedure shares, written once and spliced in with `concat!` so the
+// sentence most likely to drift is not repeated.
 macro_rules! build_once {
     () => {
         "From the checkout's root, build once as yourself: `cargo build -p mahbot-beacon-server`, the binary that loads its key from the root through the key file's own writer — the same one a machine uses. It is `target/debug/mahbot-beacon-server`; no step runs `cargo` under `sudo`, so `target/` stays yours. "
@@ -1779,13 +1512,8 @@ macro_rules! stop_and_clean {
     };
 }
 
-// The recorded procedures. Each one names a scratch root of its own before it changes
-// anything, says which state it needs before it runs a command, and checks the result
-// of each change — the refusal it must raise, or the same identity once repaired — so a
-// reader can follow it without filling in a placeholder, and none of them touches the
-// root the product uses. The inventory check refuses a procedure that leaves an
-// unfilled `<placeholder>`, quotes a repair that ends in `it` instead of naming the
-// file, or changes a key file without saying its root is a scratch one.
+// Every recorded procedure names a scratch root, states the state it needs, and checks the
+// result of each change; none touches a root a product uses.
 const WINDOWS_CREATE_PROTECTED_HOW: &str = concat!(
     "On a Windows host, where the harness's Windows half would run if it could build there. ",
     build_once!(),
@@ -1798,11 +1526,8 @@ const WINDOWS_CREATE_PROTECTED_HOW: &str = concat!(
 
 const BUFFER_WIPED_WHY: &str = "the wipe is a write to memory the library has already released: no safe code in the rig can read a buffer after the library has dropped it, and a case that looked at freed memory would be reading another allocation's bytes. The fact is not observable from a case at all";
 
-/// How a host that can watch memory produces it.
 const BUFFER_WIPED_HOW: &str = "Read the source: the key file's reader wipes the bytes it read as soon as they have been decoded, and its creator wipes the container once it has been written and flushed, whatever the outcome; the identity wipes its own seed when it goes away, and the mechanism is the `zeroize` crate. A host that can observe memory runs the beacon binary under a memory sanitiser or a debugger with a watchpoint on the buffer's address, and sees the bytes zeroed before the allocation is freed; this workspace's suite has no such observer, and the claim is recorded as unproducible rather than pretended.";
 
-/// What a host that can put a storage root, or the directory that holds it, into a mode another
-/// account can write through does.
 const ROOT_MODE_HOW: &str = concat!(
     "On a unix host, where `cargo test -p mahbot-peers-harness` runs the case `a_root_others_can_write_is_refused` itself. ",
     build_once!(),
@@ -1815,7 +1540,6 @@ const ROOT_MODE_HOW: &str = concat!(
     "Ctrl-C, then `chmod 700 \"$(dirname \"$root\")\"` and `rm -rf \"$(dirname \"$root\")\"`.",
 );
 
-/// What a host that can give a storage root to a second account does.
 const ROOT_OWNER_HOW: &str = concat!(
     "On a unix host with a second account, run the shell as the account the product runs as and use `sudo` only for the ownership step: this suite runs as one unprivileged account and spawns no process, so it never produces a directory owned by another. ",
     build_once!(),
@@ -1915,10 +1639,7 @@ const WINDOWS_DACL_HOW: &str = concat!(
     "(9) `rmdir /s /q \"%root%\"`.",
 );
 
-/// The claims every host witnesses: the library's and the harness's together.
 const CAPABILITIES: &[Capability] = &[
-    // The library: identity, the pinned handshake, the transport seam, the
-    // beacon.
     Capability::witnessed("library.identity.digest_fingerprint"),
     Capability::witnessed("library.tls.pinned_handshake"),
     Capability::witnessed("library.tls.untrusted_peer_refused"),
@@ -1927,7 +1648,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::unproducible(
         "library.beacon.stop_signal",
         "the suite starts no process and sends no signal, so the delivery of the signal and the exit status have no verdict here; nor can a drain that will not finish be staged — quinn drains even a frozen peer in milliseconds — so the branch that abandons it has no case on any host; the close and the bounded wait are `library.beacon.orderly_shutdown`",
-        "on two hosts, as in `library.peer.connect.real_network`: start a beacon from this repository, run the client on each with its own storage root, receive directory, send directory and declared address, the same `--assistant` label, and the beacon given with `--beacon` and `--pin`, pair them by the six symbols, then force the pair onto the carried route — block what each client sends from its peer port to everything but the beacon's port, as the two-host check's step 8 spells it, and type `reconnect` on either client until the block reads `route via the beacon`. Stop the beacon with SIGTERM: each client's block shows the registration gone after one failed dial rather than a refresh interval later, and the carried pair loses its connection at once, while the beacon's own output shows `stopping: telling every connection the beacon is going away` and then `stopped`, and its exit status is zero, without the service manager having to kill it. Start it again with the same command: both registrations return and the pair is carried again with no person and no restart. A second SIGTERM sent straight after the first often lands while the drain is still running and ends the process at once with a non-zero status — the check shows that as well as the orderly stop — and one sent after the drain finds the process already gone",
+        "on two hosts, as in `library.peer.connect.real_network`: start a beacon from this repository, run the client on each with its own storage root, receive directory, send directory and declared address, the same `--assistant` label, and the beacon given with `--beacon` and `--pin`, pair them by the six symbols, then force the pair onto the carried route — block, on each host, everything a client sends from its peer port except to the beacon's port, and type `reconnect` on either client until the block reads `route via the beacon`. Stop the beacon with SIGTERM: each client's block shows the registration gone after one failed dial rather than a refresh interval later, and the carried pair loses its connection at once, while the beacon's own output shows `stopping: telling every connection the beacon is going away` and then `stopped`, and its exit status is zero, without the service manager having to kill it. Start it again with the same command: both registrations return and the pair is carried again with no person and no restart. A second SIGTERM sent straight after the first often lands while the drain is still running and ends the process at once with a non-zero status — the check shows that as well as the orderly stop — and one sent after the drain finds the process already gone",
     ),
     Capability::witnessed("library.beacon.register_identity"),
     Capability::witnessed("library.beacon.introduction_authenticated"),
@@ -1952,7 +1673,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.net.default_idle_timeout"),
     Capability::witnessed("library.net.keep_alive"),
     Capability::witnessed("library.net.quiet_pair_default"),
-    // The peer layer: the durable record, the ceremony and the manager.
     Capability::witnessed("library.peer.record.root_required"),
     Capability::witnessed("library.peer.record.drops_expired_attempts"),
     Capability::witnessed("library.peer.record.round_trip"),
@@ -1978,7 +1698,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.pairing.flight_bytes"),
     Capability::witnessed("library.peer.pairing.comparison_covers_keys"),
     Capability::witnessed("library.peer.connect.direct"),
-    Capability::witnessed("library.peer.connect.hint_first"),
     Capability::witnessed("library.peer.connect.remembered_first"),
     Capability::witnessed("library.peer.connect.beacon_second"),
     Capability::witnessed("library.peer.connect.stops"),
@@ -2070,8 +1789,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.rights.withdrawn_while_connected"),
     Capability::witnessed("library.peer.rights.ended_while_connected"),
     Capability::witnessed("library.peer.rights.fresh_view"),
-    // The message layer: the queue a sender keeps, the offer it makes, the answers a
-    // receiver gives, and the rights around both.
     Capability::witnessed("library.peer.messages.compose"),
     Capability::witnessed("library.peer.messages.body_stored_as_written"),
     Capability::witnessed("library.peer.messages.queue_bounded"),
@@ -2103,8 +1820,6 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.messages.offering_is_not_traffic"),
     Capability::witnessed("library.peer.messages.format"),
     Capability::witnessed("library.peer.messages.malformed"),
-    // The action layer: the identifier the caller names, the at-most-once memory, the answer
-    // that never guesses, the right, and the one connection it shares with messages.
     Capability::witnessed("library.peer.actions.identifier_from_caller"),
     Capability::witnessed("library.peer.actions.identifier_is_one_operation"),
     Capability::witnessed("library.peer.actions.at_most_once"),
@@ -2147,13 +1862,11 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.actions.service_reports_a_broken_memory"),
     Capability::witnessed("library.peer.actions.identifier_hex"),
     Capability::witnessed("library.peer.actions.not_sent_not_spent"),
-    // The tools: the catalogue a product declares, the listing a peer holding the right asks
-    // for, and the named call that runs as an action.
     Capability::witnessed("library.peer.tools.seam_invoke"),
     Capability::unproducible(
         "library.peer.connect.real_network",
         "the suite opens no socket and starts no process, so no real path exists here; the simulated link proves the order the dials go in and what the connection manager does with a wire that drops, delays and reorders, not what a real router does, and the classes that do not connect are refused by construction rather than observed",
-        "on two hosts behind different home routers, start a beacon from this repository on one of them and run the client on each with its own `--root`, `--receive`, `--send`, `--assistant` (the same label on both machines) and `--listen` (that machine's own address and port), pointed at the beacon with `--beacon` and `--pin`; pair the two machines by comparing the six symbols, and read the block each client prints: the pair comes up with `route direct` where the punch works and `route via the beacon` where it cannot. To force the carried route, block what each client sends from its peer port to everything but the beacon's port — by port, not by host, as the two-host check's step 8 spells it — and type `reconnect` on either client: the block settles on `route via the beacon`, with messages still delivered over it (it is reprinted only when it changes, so a `route none` or `dialling` line may or may not be seen on the way). Stop the beacon with SIGTERM and start it again: each registration returns and the pair is carried again with no person and no restart. Lift the block and type `reconnect` again: a carried connection is not converted into a direct one while it lives, so ending it is what lets the next dial punch through — where the punch works on this topology the block then reads `route direct`, and where it cannot the pair comes back carried, which is not a failure. The record learns an address from a completed direct handshake and none from a carried connection — a rule the library keeps and the block does not print — and nothing the beacon prints says which route a pair took: its output is its identity, its listening address, its memory and share, the count of connections it serves, and its stop",
+        "on two hosts behind different home routers, start a beacon from this repository on one of them and run the client on each with its own `--root`, `--receive`, `--send`, `--assistant` (the same label on both machines) and `--listen` (that machine's own address and port), pointed at the beacon with `--beacon` and `--pin`; pair the two machines by comparing the six symbols, and read the block each client prints: the pair comes up with `route direct` where the punch works and `route via the beacon` where it cannot. To force the carried route, block, on each host, everything a client sends from its peer port except to the beacon's port — by port, not by host — and type `reconnect` on either client: the block settles on `route via the beacon`, with messages still delivered over it (it is reprinted only when it changes, so a `route none` or `dialling` line may or may not be seen on the way). Stop the beacon with SIGTERM and start it again: each registration returns and the pair is carried again with no person and no restart. Lift the block and type `reconnect` again: a carried connection is not converted into a direct one while it lives, so ending it is what lets the next dial punch through — where the punch works on this topology the block then reads `route direct`, and where it cannot the pair comes back carried, which is not a failure. The record learns an address from a completed direct handshake and none from a carried connection — a rule the library keeps and the block does not print — and nothing the beacon prints says which route a pair took: its output is its identity, its listening address, its memory and share, the count of connections it serves, and its stop",
     ),
     Capability::unproducible(
         "library.peer.record.crash_mid_publish",
@@ -2175,15 +1888,12 @@ const CAPABILITIES: &[Capability] = &[
         "no case builds the access-list state the Windows reader refuses: granting a second account read access needs an elevated prompt and a second account, and the suite spawns no process and holds one account; the rule is type-checked for both Windows targets",
         "in a scratch root on Windows, open the log once on an empty root — it creates `audit.log`, and `icacls \"%audit%\"` shows the owner, SYSTEM and Administrators with no `(I)` entries — then run `icacls` to grant a second account read access and reopen: the refusal names the file and the account; `icacls \"%audit%\" /inheritance:r /grant:r \"%USERNAME%\":F` restores it and the same log opens",
     ),
-    // The harness itself: the machine it builds and the clock it forbids waiting on.
     Capability::witnessed("harness.machine.restart"),
     Capability::unproducible(
         "harness.clock.no_wall_clock_wait",
         "no single case can prove an absence across the suite, and measuring elapsed wall time inside one would need the clock this harness forbids, and would be flaky besides; the absence is enforced structurally instead — in a default build the harness's tokio has no `time` feature, so a timer sleep does not compile, the runtime it builds has no timer driver, so a sleep that did compile would panic, and the single-source-of-time invariant forbids a thread sleep or a real-time wait outside `clock.rs`. The one real-time wait in the rig is the runner's bound on a case (`clock::bounded`), which no case waits on to make time pass: it is what abandons a case that waits on nothing wakable",
         "read `harness/Cargo.toml` for the absent `time` feature, and run the default suite; a change that adds the feature or a driver fails the review of that file, and a thread sleep or a real-time wait anywhere outside `harness/src/clock.rs` fails `workspace.single_source_of_time`",
     ),
-    // The key file: one identity per root, created once, readable only by the
-    // accounts the rule allows, and never replaced.
     Capability::witnessed("library.identity.key_file.one_identity_per_root"),
     Capability::witnessed("library.identity.key_file.created_once"),
     Capability::witnessed("library.identity.key_file.malformed"),
@@ -2357,12 +2067,8 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.seam.startup_prune"),
 ];
 
-/// The first `<placeholder>` in a procedure.
-///
-/// A record is for an operator, who can fill nothing in: a path or an account left
-/// as `<root>` is one the reader has to guess, and the guess can be the live storage
-/// root. The shape is narrow — a short run of name characters between angle
-/// brackets — so ordinary prose is not caught.
+/// A record is for an operator, who can fill nothing in: `<root>` is a guess, and the guess can
+/// be the live storage root.
 fn placeholder(text: &'static str) -> Option<&'static str> {
     fn name_like(inner: &str) -> bool {
         !inner.is_empty()
@@ -2383,31 +2089,23 @@ fn placeholder(text: &'static str) -> Option<&'static str> {
     None
 }
 
-/// Whether a procedure quotes a repair that names no file.
-///
-/// The runtime message carries the path, so a quoted `chmod 600 it` is both stale and
-/// unrunnable; only a code span that holds one of the tools is judged, so prose that
-/// says "run it" is left alone.
+/// The runtime message carries the path, so a quoted `chmod 600 it` is stale and unrunnable.
 fn quotes_a_pathless_command(how: &str) -> bool {
     how.split('`').skip(1).step_by(2).any(|span| {
         (span.contains("chmod") || span.contains("icacls")) && span.trim_end().ends_with(" it")
     })
 }
 
-/// Whether a procedure changes a key file, by the commands that would.
-///
-/// Such a record must also say that its root is a scratch one: aimed at the root an
-/// installation uses, `chmod 644` on the key leaves that machine unable to load it.
+/// Such a record must also say its root is a scratch one: `chmod 644` on a live key leaves that
+/// machine unable to load it.
 fn changes_a_key_file(how: &str) -> bool {
     ["identity.key", "chmod", "chown", "icacls"]
         .iter()
         .any(|needle| how.contains(needle))
 }
 
-/// The rules that judge a recorded procedure, whatever host reads it.
-///
 /// [`check`] runs them over every recorded procedure, not only the entries this host cannot
-/// produce: a stale procedure for the host that does produce its case would otherwise go unread.
+/// produce.
 #[must_use]
 fn procedure_violations(capability: &'static str, how: &'static str) -> Vec<Violation> {
     let mut violations = Vec::new();
@@ -2426,11 +2124,6 @@ fn procedure_violations(capability: &'static str, how: &'static str) -> Vec<Viol
     violations
 }
 
-/// The seam-file rule alone: whether the seam's own case file names the rig's mechanism as code.
-///
-/// Split out so the rule that can go red can be exercised on a doctored file text without running
-/// the whole suite twice. [`check`] calls it with the real file's text, and the summary test calls
-/// it with a doctored one.
 #[must_use]
 pub fn seam_file_violations(seam_text: &str) -> Vec<Violation> {
     if stripped(seam_text).contains(INTERNALS) {
@@ -2440,26 +2133,13 @@ pub fn seam_file_violations(seam_text: &str) -> Vec<Violation> {
     }
 }
 
-/// The fewest recorded procedures the check must judge.
-///
-/// Every entry that records one has it judged, so this is the count the tables compose on every
-/// host. A `with_procedure` dropped from a witnessed entry leaves that entry's case passing, so the
-/// floor is what notices; a deliberate removal lowers it in the same change.
+/// Every entry that records a procedure has it judged, so this is the count the tables compose
+/// on every host; a `with_procedure` dropped from a witnessed entry leaves that entry's case
+/// passing, and the floor is what notices.
 const PROCEDURE_FLOOR: usize = 44;
 
-/// Check the inventory against the witness table. Both directions are checked: an entry with no
-/// witness and a witness with no entry are each a violation.
-///
-/// A witness names every capability its case speaks for, and an entry declared unproducible here
-/// cannot be witnessed on this host.
-///
-/// This is the table check: it refuses a duplicate entry or case, an entry with no case, a case for
-/// an entry that does not exist, an unproducible entry without a reason and a procedure, a
-/// procedure with an unfilled placeholder, one that changes a key file outside a scratch root, a
-/// pathless command, a name the published surface keeps private, or fewer procedures than
-/// `PROCEDURE_FLOOR` — and it runs no case. [`run`]
-/// asks the cases for their verdicts, which is the part that costs time and the part that needs a
-/// bound.
+/// An entry with no witness and a witness with no entry are each a violation; an entry declared
+/// unproducible here cannot be witnessed on this host.
 #[must_use]
 pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
     let mut report = Report::new(
@@ -2470,9 +2150,6 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
     if inventory.is_empty() {
         report.violations.push(Violation::NoCapabilities);
     }
-    // The one mechanism's own shape — a non-default feature and one module — is pinned by
-    // `the_rig_mechanism_is_one` in the summary test; `seam_file_violations` reads the seam file,
-    // so neither is asserted twice here.
     report.violations.extend(seam_file_violations(SEAM_TEXT));
     let surface = ClosedSurface::read();
     if surface.is_none() {
@@ -2490,8 +2167,7 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
                 .push(Violation::UnnameablePayload { name, held });
         }
     }
-    // The one-path rule's own controls: each shape the rule exists for must be reported, and the
-    // declaration, the re-export, the glob and the payload must be what the parser found.
+    // Each shape the rule exists for must be reported, or the rule is blind.
     let declared_then_reexported = ClosedSurface::scan(&[
         ("one", "pub enum Twice { One }\n", false),
         ("other", "pub use crate::one::Twice;\n", false),
@@ -2513,8 +2189,6 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
     if closed_payload.unreachable_payloads().is_empty() {
         report.violations.push(Violation::PayloadRuleBlind);
     }
-    // The third shape: a type a closed module declares and a reachable one re-exports is a path a
-    // host writes, so both enum checks have to judge it.
     let closed_reexported = ClosedSurface::scan(&[
         ("one", "pub enum Hidden { A }\n", true),
         ("two", "pub use crate::one::Hidden;\n", false),
@@ -2525,8 +2199,6 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
     {
         report.violations.push(Violation::ReexportRuleBlind);
     }
-    // The fourth shape: a public method that takes or returns a closed type is the same
-    // unnameable value as a field of one.
     let closed_signature = ClosedSurface::scan(&[
         ("one", "pub enum Hidden { A }\n", true),
         (
@@ -2538,9 +2210,6 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
     if closed_signature.unreachable_payloads().is_empty() {
         report.violations.push(Violation::SignatureRuleBlind);
     }
-    // The two-hop shape: a closed module re-exporting from another closed one, which a reachable
-    // module then re-exports. Only the last hop names the declaration, and the tree lifts
-    // `SinkError`, `FramingFault` and `Route` exactly this way.
     let two_hop = ClosedSurface::scan(&[
         ("one", "pub enum Hidden { A }\n", true),
         ("two", "pub use crate::one::Hidden;\n", true),
@@ -2616,8 +2285,6 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
                 });
                 continue;
             };
-            // A case may speak for any entry; what it cannot do is prove an entry that is declared
-            // unproducible on this host.
             if entry.unproducible.is_some() {
                 report.violations.push(Violation::WitnessForUnproducible {
                     witness: witness.id,
@@ -2634,41 +2301,17 @@ pub fn check(inventory: &[Capability], witnesses: &[Witness]) -> Report {
     report
 }
 
-/// How long one case may take before the run abandons it and names it.
-///
-/// The rig's time is a value a case moves, so a case's cost is work rather than waiting; the cases
-/// that prove the bound itself are the only ones that pay real time, and every case in the tree
-/// finishes well inside this. The bound is a ceiling for a stuck case, not a budget for a slow one;
-/// `clock::bounded` says what it catches. Both runs share it, and a slow case does larger work, so
-/// its margin is thinner: a slow case that grows past it wants its own bound rather than a higher
-/// one here.
+/// A ceiling for a stuck case, not a budget for a slow one; both runs share it, and a slow case
+/// does larger work, so its margin is thinner.
 pub const CASE_BOUND: Duration = Duration::from_secs(60);
 
-/// The most real time one case may cost before the run names it.
-///
-/// A guard against growth, not a load meter: a case's cost is the work it does, and how long that
-/// work takes depends on how busy the host is, so a budget anywhere near a case's cost would fail
-/// healthy rounds on a loaded machine. This sits far above every case the standard run holds and
-/// below the hard bound, so what it names is a case that has grown pathologically rather than one
-/// that met a busy CPU; the hard bound is what catches a hang.
+/// Far above every case the standard run holds and below the hard bound, so what it names is a
+/// case that has grown pathologically rather than one that met a busy CPU.
 pub const CASE_BUDGET: Duration = Duration::from_secs(40);
 
-/// Run every case, on as many threads as this machine has, and report each failure against the
-/// capabilities the case speaks for.
-///
-/// The cases share nothing — each builds what it needs, and no case reads what another built — so
-/// the run is as wide as the machine. Each case is given `bound` on a thread of its own and reported
-/// by name if the bound takes it; what an abandoned thread holds, no other case reads.
-///
-/// `budget` is the most real time a case may cost before its cost is reported: a case at or past
-/// it has grown past its neighbours. The slow run passes `None`: its cases are slow on purpose.
-///
-/// A run that has abandoned the limit's worth of cases has already failed, and the bound is what
-/// every remaining case would cost, so it stops asking rather than spend a round proving the same
-/// thing again. The abandoned cases are named in the report either way.
-///
-/// Which cases a run holds, and whether each one speaks for an entry the inventory lists, are
-/// [`check`]'s questions; this one asks the cases it is given for their verdicts.
+/// The cases share nothing, so the run is as wide as the machine; each is given `bound` on its
+/// own thread and reported by name if the bound takes it. `budget` is the most real time a case
+/// may cost before its cost is reported; the slow run passes `None`.
 #[must_use]
 pub fn run(witnesses: &[Witness], bound: Duration, budget: Option<Duration>) -> Report {
     let next = AtomicUsize::new(0);
@@ -2699,7 +2342,6 @@ pub fn run(witnesses: &[Witness], bound: Duration, budget: Option<Duration>) -> 
                             .violation(witness.id, capability, bound)
                             .map(|violation| (index, violation))
                     }));
-                    // Cost is a property of the case, not of each claim it speaks for.
                     if let (Some(budget), Some(took)) = (budget, took)
                         && took >= budget
                     {
@@ -2716,8 +2358,7 @@ pub fn run(witnesses: &[Witness], bound: Duration, budget: Option<Duration>) -> 
             });
         }
     });
-    // The counts are what the run did, not what it was handed: a run that stopped asking reports
-    // the cases it asked, so a failing report cannot imply the rest were proven.
+    // The counts are what the run did, not what it was handed.
     let mut report = Report::new(
         ("witnesses", ran.load(Ordering::Relaxed)),
         ("capabilities", spoken_for.load(Ordering::Relaxed)),
@@ -2732,12 +2373,8 @@ pub fn run(witnesses: &[Witness], bound: Duration, budget: Option<Duration>) -> 
     report
 }
 
-/// Time every case on its own, in table order: the measurement the slow split was made from.
-///
-/// One case at a time, so a number is the case's own work rather than a share of the machine. A case
-/// that does not answer costs the bound, and a case that panics costs what it took to panic. This is
-/// a measurement, not a check: it answers what each case costs, and the split those costs justify is
-/// pinned in the summary test.
+/// One case at a time, so a number is the case's own work; a case that does not answer costs
+/// the bound.
 #[must_use]
 pub fn serial_costs(witnesses: &[Witness], bound: Duration) -> Vec<(&'static str, Duration)> {
     witnesses
@@ -2746,29 +2383,22 @@ pub fn serial_costs(witnesses: &[Witness], bound: Duration) -> Vec<(&'static str
         .collect()
 }
 
-/// How many cases a run asks at once: one per core.
 fn workers() -> usize {
     available_parallelism().map_or(1, NonZeroUsize::get)
 }
 
-/// How many cases a run lets the bound take before it stops asking.
-///
-/// One is a run that has failed: the case is named, and every further case would cost the bound
-/// again to say the same thing, so the run stops at the first. That keeps a suite that has come
-/// apart to one bound rather than a bound per stuck case.
+/// One abandoned case is a failed run, and every further case would cost the bound again to say
+/// the same thing.
 pub(crate) const ABANDONED_LIMIT: usize = 1;
 
-/// What one case answered.
 enum Outcome {
     Passed,
     Failed(String),
     Panicked(String),
-    /// It did not answer within the bound it was given.
     TimedOut,
 }
 
 impl Outcome {
-    /// The violation this outcome is for one of the case's capabilities, or `None` when it held.
     fn violation(
         &self,
         witness: &'static str,
@@ -2796,8 +2426,7 @@ impl Outcome {
     }
 }
 
-/// One case's verdict, taken on its own thread so the bound holds whatever it waits on, and what
-/// it cost when it answered.
+/// One case's verdict, on its own thread, so the bound holds whatever it waits on.
 fn outcome(witness: &Witness, bound: Duration) -> (Outcome, Option<Duration>) {
     let case = witness.case;
     match bounded(witness.id, bound, move || std::panic::catch_unwind(case)) {
@@ -2817,9 +2446,7 @@ fn outcome(witness: &Witness, bound: Duration) -> (Outcome, Option<Duration>) {
             Some(took),
         ),
         Bounded::TimedOut => (Outcome::TimedOut, None),
-        // A thread that ended without answering gave the run no verdict, which is a failure. The
-        // `catch_unwind` above covers the case body, so no case in the tree can reach this: it is
-        // the rig itself coming apart, and it is reported as such rather than waited for.
+        // `catch_unwind` covers the case body, so this is the rig itself coming apart.
         Bounded::Lost => (
             Outcome::Failed("its thread ended without answering".to_owned()),
             None,

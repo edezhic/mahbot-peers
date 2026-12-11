@@ -1,19 +1,8 @@
 //! The summary checks: cross-cutting claims, made once over the whole workspace.
 //!
-//! These are the tests that must not pass vacuously. The inventory check pairs every
-//! capability with a case, refusing both a capability with no case and a case for a
-//! capability that no longer exists, over exactly the table the host composes. The cases
-//! themselves are then run through the inventory's runner: the ones `cargo test` holds, and
-//! the ones the slow command the README names holds. The invariant check scans every
-//! source file and refuses an empty scan, an invariant whose own control it fails to catch,
-//! and an invariant that does not hold. A source file may be exempt from named invariants:
-//! `check` itself keeps the exemption narrow (nothing the file still trips goes unreported),
-//! and the test below proves it load-bearing (every exempted invariant still trips it).
-//! Every scanned source must also belong to a declared scope, so a new crate cannot
-//! sit outside the claims about shipped code.
-//!
-//! The invariant check proves itself in-process: every invariant carries a positive control its
-//! own check must catch, and an empty scan is refused rather than passed.
+//! These are the tests that must not pass vacuously: the inventory check pairs every capability
+//! with a case in both directions, and the invariant check refuses an empty scan and an invariant
+//! whose own control it fails to catch.
 
 use mahbot_peers_harness::invariants::{
     ACCEPTOR_FILES, BINDING_FILE, CLIENT_FILE, ENTRY_FILE, EXEMPT, INBOX_FILE, INVARIANTS,
@@ -26,33 +15,25 @@ use mahbot_peers_harness::inventory::{
 };
 use mahbot_peers_harness::witnesses;
 
-/// The most cases the standard run may hold.
-///
-/// A budget guard, not a target: the run has a two-minute budget, and a case that pushes past this
-/// figure is a deliberate decision about that budget rather than a number to bump.
+/// A budget guard, not a target: a case that pushes past this figure is a deliberate decision.
 const STANDARD_CEILING: usize = 305;
 
-/// The most cases the slow run may hold.
 const SLOW_CEILING: usize = 57;
 
-/// The inventory is the two-way pairing, over both runs: an entry with no case and a case with no
-/// entry are each a failure, and a case is a case wherever it runs.
+/// An entry with no case and a case with no entry are each a failure, wherever the case runs.
 #[test]
 fn every_capability_has_a_witness_and_every_witness_a_capability() {
     let report = check(&capabilities(), &witnesses::witnesses());
     assert!(report.is_ok(), "{}", report.describe());
 }
 
-/// The standard run: every case that costs a moment, on as many threads as the machine has.
 #[test]
 fn every_standard_case_passes() {
     let report = run(&witnesses::standard(), CASE_BOUND, Some(CASE_BUDGET));
     assert!(report.is_ok(), "{}", report.describe());
 }
 
-/// The slow run: the cases the standard run does not pay for. They are not in `cargo test`; the
-/// command that runs them is in the README's "Building and testing". A slow case is slow on
-/// purpose, so this run has no budget for one.
+/// The slow run: not in `cargo test`, and with no budget for a slow case.
 #[test]
 #[ignore = "the slow run: started on purpose, not part of `cargo test`"]
 fn every_slow_case_passes() {
@@ -60,16 +41,9 @@ fn every_slow_case_passes() {
     assert!(report.is_ok(), "{}", report.describe());
 }
 
-/// The split between the two runs is a hand-kept decision, so it is pinned here the way the
-/// exemption table is. A case in the slow run has no verdict in `cargo test`, so the split is
-/// argued rather than drifted, and each bound catches a different drift: the ratio fails when
-/// cases leave the standard run and cannot see one come back, the standard ceiling fails when cases
-/// accumulate there whichever run they came from, and the slow ceiling fails when the slow run
-/// becomes the place cases are parked. Each ceiling sits a few cases above the count the run holds,
-/// so growth is a deliberate edit rather than drift and the two-minute budget is never spent by
-/// accumulation. Which cases are slow is the `slow:` marker in the table, where a move is reviewed
-/// with the case it moves, and `harness/tests/costs.rs` is how the costs behind a move are measured
-/// again.
+/// Each bound catches a different drift: the ratio fails when cases leave the standard run, the
+/// standard ceiling when cases accumulate there, the slow ceiling when the slow run becomes a
+/// parking place. Each ceiling sits above the count, so growth is a deliberate edit.
 #[test]
 fn the_split_is_the_one_argued_here() {
     let standard = witnesses::standard().len();
@@ -103,11 +77,6 @@ fn invariants_hold_over_every_source() {
 
 #[test]
 fn every_exemption_is_exactly_the_invariants_the_file_trips() {
-    // The exempted files, and how many invariants each is excused from, are a hand-kept list,
-    // so a new entry has to be argued for here rather than added quietly. The two process entry
-    // points answer to the wall clock, the socket and the environment; the two acceptor files
-    // answer for the one stream reader each has; the unix creator answers for the writable
-    // handle a `create_new` needs.
     let mut exempted: Vec<(&str, usize)> = EXEMPT
         .iter()
         .map(|exemption| (exemption.path, exemption.exempt_from.len()))
@@ -136,11 +105,6 @@ fn every_exemption_is_exactly_the_invariants_the_file_trips() {
             .iter()
             .find(|source| source.path == exemption.path)
             .unwrap_or_else(|| panic!("{} is exempt but not in the scan", exemption.path));
-        // That the file trips nothing outside this list is what `check` enforces in
-        // `invariants_hold_over_every_source`: it skips only the named claims. What
-        // needs saying here is the other direction — an exemption the file no longer
-        // needs is a stale excuse — and that every named id really covers the file,
-        // since a typo would excuse nothing and pass quietly.
         for id in exemption.exempt_from {
             let invariant = find(id).expect("an exemption names a listed invariant");
             assert!(
@@ -159,8 +123,6 @@ fn every_exemption_is_exactly_the_invariants_the_file_trips() {
 
 #[test]
 fn the_acceptor_lists_name_the_same_files() {
-    // The files excused from the third-acceptor claim are exactly the ones the per-file claim
-    // holds to one call site, so a third excused file cannot escape that check.
     let mut excused: Vec<&str> = EXEMPT
         .iter()
         .filter(|exemption| exemption.exempt_from.contains(&"peer.one_stream_acceptor"))
@@ -190,8 +152,6 @@ fn the_persistent_state_invariant_covers_every_beacon_library_source() {
         !library_sources.is_empty(),
         "the beacon's library sources are not in the scan"
     );
-    // The scope is a hand-kept list; a new file in the beacon's library must be
-    // added to it, not silently left outside the claim.
     for source in library_sources {
         assert!(
             invariant.covers(&source.path),
@@ -199,8 +159,6 @@ fn the_persistent_state_invariant_covers_every_beacon_library_source() {
             source.path
         );
     }
-    // The process entry point is not part of it: it binds the socket and writes the
-    // key file, so its key handling is scanned by the identity claims instead.
     assert!(
         !invariant.covers(ENTRY_FILE),
         "the entry point became part of the beacon's no-state claim; the claim is about the library"
@@ -217,10 +175,7 @@ fn the_entry_point_is_scanned_by_the_key_name_invariant() {
     );
 }
 
-/// The shipped scope is a hand-kept list, so a crate added beside the listed ones
-/// would be scanned and yet outside every claim scoped to shipped code — the
-/// key-name invariant included. Every scanned source must be in one list or the
-/// other, which makes adding a crate a deliberate act.
+/// Every scanned source must be in one list or the other, so adding a crate is a deliberate act.
 #[test]
 fn every_scanned_source_is_shipped_code_or_the_test_rig() {
     for source in workspace_sources() {
@@ -236,9 +191,6 @@ fn every_scanned_source_is_shipped_code_or_the_test_rig() {
     }
 }
 
-/// The beacon's no-state claim has a hand-kept scope, so a second source in the
-/// entry-point crate would sit outside it unseen. The crate holds the entry point
-/// and nothing else.
 #[test]
 fn the_beacon_entry_crate_holds_only_the_entry_point() {
     let sources = workspace_sources();
@@ -254,9 +206,7 @@ fn the_beacon_entry_crate_holds_only_the_entry_point() {
     );
 }
 
-/// The seam's own case file may drive fixtures built on the mechanism, but its text may name only
-/// public items. The check reads the file as code, so a comment or string that spells the path is
-/// not a reach, and a doctored file is refused once.
+/// The check reads the file as code, so a comment or string that spells the path is not a reach.
 #[test]
 fn the_seam_file_reaches_no_mechanism() {
     let real = include_str!("../src/witnesses/seam.rs");
@@ -266,8 +216,6 @@ fn the_seam_file_reaches_no_mechanism() {
         "the real seam file must be clean: {clean:?}"
     );
 
-    // The file text with one reaching line appended. The real file's own text is used, so the
-    // refusal cannot be accused of inventing the seam.
     let doctored = format!("{real}\nuse mahbot_peers::internals::peer::RecordStore;\n");
     let report = seam_file_violations(&doctored);
     assert_eq!(
@@ -280,8 +228,6 @@ fn the_seam_file_reaches_no_mechanism() {
         other => panic!("the refusal must be the seam-file rule: {other:?}"),
     }
 
-    // The scanner reads code, not prose: the same path in a comment and in a string literal is
-    // not a reach.
     let prose = format!(
         "{real}\n// use mahbot_peers::internals::peer::RecordStore;\n\
          const _: &str = \"mahbot_peers::internals::peer::RecordStore\";\n"
@@ -293,19 +239,8 @@ fn the_seam_file_reaches_no_mechanism() {
     );
 }
 
-/// The one mechanism is a non-default feature, one module and one visibility switch: every item the
-/// workspace gates behind the `internals` feature alone is pinned by file, whole attribute and item,
-/// so a second gated item — a `mod`, a `use`, a `fn`, a `struct` or an `impl`, however the gate is
-/// spelled — fails.
-///
-/// A rule bound to one platform is gated with that platform *and* the feature —
-/// `#[cfg(any(unix, feature = "internals"))]` and the two other spellings below — so a consumer
-/// build compiles only its own platform's rules while the rig's build compiles them all. That is
-/// the same one mechanism, narrowed: the attribute is checked against those three spellings, and
-/// an attribute that names any other feature is not a platform gate and fails as a second
-/// mechanism. The narrowings themselves are confined to the files that decide key-file and root
-/// access, so a gated item anywhere else fails instead of passing; how many rules each of those
-/// files carries is the module's own business.
+/// A rule bound to one platform is gated with that platform and the feature, so a consumer build
+/// compiles only its own rules. An attribute naming any other feature is a second mechanism.
 #[test]
 fn the_rig_mechanism_is_one() {
     let manifest = include_str!("../../Cargo.toml");
@@ -322,9 +257,6 @@ fn the_rig_mechanism_is_one() {
         mechanism.contains("pub mod peer"),
         "the mechanism is not one module re-exporting the closed surface"
     );
-    // Every gated item in the workspace: the file, the whole attribute that gates it and the item.
-    // The answer is split: the feature gates that are the mechanism itself, and the
-    // platform-or-internals gates that only narrow it.
     type Items = Vec<(String, String, String)>;
     fn gated(sources: &[Source]) -> (Items, Items) {
         let mut mechanism = Items::new();
@@ -359,9 +291,7 @@ fn the_rig_mechanism_is_one() {
         (mechanism, platform)
     }
 
-    /// The three spellings a platform gate takes: a platform predicate and the one feature. Any
-    /// other attribute that mentions `internals` is a second mechanism, not a narrowing of this
-    /// one.
+    /// The three spellings a platform gate takes; any other `internals` attribute is a second.
     const PLATFORM_GATES: [&str; 3] = [
         "#[cfg(any(unix, feature = \"internals\"))]",
         "#[cfg(any(target_os = \"macos\", feature = \"internals\"))]",
@@ -396,9 +326,6 @@ fn the_rig_mechanism_is_one() {
         !platform.is_empty(),
         "the platform gates were not found, so the pin proves nothing"
     );
-    // The narrowings live in the files that decide access and nowhere else: a gate added to
-    // another file, or one of these files losing its own, fails here. How many rules each file
-    // carries is the module's business, so adding one needs no edit here.
     const ACCESS_FILES: [&str; 3] = [
         "src/identity/access/mod.rs",
         "src/identity/access/windows.rs",
@@ -419,8 +346,6 @@ fn the_rig_mechanism_is_one() {
     }
 }
 
-/// The inventory floor is the one capability count this workspace asserts, and it is the count
-/// the tables compose here. A shrinking list must not look like a pass.
 #[test]
 fn the_capability_inventory_holds_its_floor() {
     let capabilities = capabilities();

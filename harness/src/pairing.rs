@@ -1,10 +1,7 @@
-//! Two machines on one simulation, registered with one beacon, with a runner each and the
-//! ceremony between them: the scaffolding every pair-based case starts from.
+//! Two machines on one simulation, registered with one beacon, with a runner each and the ceremony
+//! between them: the scaffolding every pair-based case starts from.
 //!
-//! The rig builds the simulation, the beacon, two machines, one executor and two runners, and then
-//! takes four steps: name each machine's binding, wait for both registrations, run the ceremony and
-//! wait for both links. It is written once here, so a change to what a pair needs cannot land in
-//! one place and not another.
+//! Written once here, so a change to what a pair needs cannot land in one place and not another.
 
 use std::sync::Arc;
 
@@ -18,18 +15,10 @@ use crate::machine::Machine;
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, within};
 
-/// The assistant the left machine of a pair declares.
 pub const LEFT_ASSISTANT: &str = "left-assistant";
 
-/// The assistant the right machine of a pair declares.
 pub const RIGHT_ASSISTANT: &str = "right-assistant";
 
-/// The machine's own connection-level fact: the account, instance and assistant a product names.
-///
-/// # Errors
-///
-/// The seam's refusal, as text: an account, an instance or an assistant name the product could
-/// not have declared.
 pub fn binding(assistant: &str) -> Result<Binding, String> {
     Ok(Binding::new(
         Account::new("harness-account").map_err(|error| error.to_string())?,
@@ -38,11 +27,6 @@ pub fn binding(assistant: &str) -> Result<Binding, String> {
     ))
 }
 
-/// Wait until both machines' registrations are live.
-///
-/// # Errors
-///
-/// The refusal, as text: a machine that never registered within [`SEAM_BUDGET`] of virtual time.
 pub async fn registered(sim: &Sim, left: &Arc<Runner>, right: &Arc<Runner>) -> Result<(), String> {
     within(sim, SEAM_BUDGET, async {
         loop {
@@ -57,15 +41,7 @@ pub async fn registered(sim: &Sim, left: &Arc<Runner>, right: &Arc<Runner>) -> R
     .await?
 }
 
-/// Run the ceremony between the two machines and require both to accept it.
-///
 /// The left machine initiates and names `right`, the one fact the ceremony takes from outside.
-/// `left_person` and `right_person` are the comparison each side's person makes.
-///
-/// # Errors
-///
-/// The seam's refusal, as text: a ceremony that did not pair both sides, or a side that never
-/// answered within [`SEAM_BUDGET`] of virtual time.
 pub async fn ceremony<L, R>(
     sim: &Sim,
     left_runner: &Arc<Runner>,
@@ -96,14 +72,8 @@ where
     Ok(())
 }
 
-/// Wait until both sides call the pair's link up.
-///
 /// `left` and `right` are the handles the runners were built over, and each side is asked for the
 /// other.
-///
-/// # Errors
-///
-/// The refusal, as text: a link that never came up within [`SEAM_BUDGET`] of virtual time.
 pub async fn connected(
     sim: &Sim,
     left_runner: &Arc<Runner>,
@@ -126,8 +96,6 @@ pub async fn connected(
     .await?
 }
 
-/// The simulation, the one beacon, the two machines and the executor both pair-based rigs start
-/// from.
 pub struct Scaffold {
     pub sim: Sim,
     pub beacon: TestBeacon,
@@ -136,13 +104,6 @@ pub struct Scaffold {
     pub executions: Arc<Executions>,
 }
 
-/// Build the scaffold: a simulation, a beacon on it, two machines with disjoint roots, and one
-/// executor over the simulation's runtime.
-///
-/// # Errors
-///
-/// The rig's own refusal, as text: a simulation or a machine that could not be built, or a
-/// beacon that did not start.
 pub fn scaffold() -> Result<Scaffold, String> {
     let sim = Sim::new().map_err(|error| error.to_string())?;
     let beacon = TestBeacon::start(&sim).map_err(|error| error.to_string())?;
@@ -158,12 +119,7 @@ pub fn scaffold() -> Result<Scaffold, String> {
     })
 }
 
-/// One machine's runner over `supplies`, with the rig's executor filled in: `binding` is the
-/// machine's own fact, `None` for a machine that hosts no assistant.
-///
-/// # Errors
-///
-/// The seam's refusal, as text.
+/// `binding` is the machine's own fact, `None` for a machine that hosts no assistant.
 pub fn runner(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -182,12 +138,7 @@ pub fn runner(
     )
 }
 
-/// The two runners of a scaffold's pair, started, so each registers at the beacon: `left_binding`
-/// and `right_binding` are each machine's own fact, `None` for a machine that hosts no assistant.
-///
-/// # Errors
-///
-/// The seam's refusal, as text.
+/// Started, so each registers at the beacon; each binding is that machine's own fact.
 pub fn runners(
     scaffold: &Scaffold,
     left: Supplies,

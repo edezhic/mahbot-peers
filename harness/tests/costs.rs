@@ -1,17 +1,5 @@
 //! The measurement the split between the two runs was made from: what each case the standard run
-//! holds costs on its own, most expensive first, and which capabilities that leaves with their only
-//! verdict in the slow run.
-//!
-//! Neither is a check and neither belongs to a run — `cargo test` skips them as ignored, and the slow
-//! command names the summary target, so it does not reach them either. They are started on purpose:
-//!
-//! ```sh
-//! cargo test -p mahbot-peers-harness --test costs -- --ignored --nocapture
-//! ```
-//!
-//! Run them when the split needs arguing again: a case that has grown past its neighbours is the one
-//! to move to the slow run, and a slow case that has become cheap is the one to bring back, by
-//! flipping its `slow:` marker and running this again.
+//! holds costs on its own, most expensive first, and which capabilities only a slow case witnesses.
 
 use mahbot_peers_harness::inventory::{CASE_BOUND, Witness, capabilities, serial_costs};
 use mahbot_peers_harness::witnesses;

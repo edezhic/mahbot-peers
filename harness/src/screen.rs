@@ -1,12 +1,7 @@
 //! The screen rig: a capture supply and a frames sink for the cases that need one.
 //!
-//! A view has a product surface at both ends — the watched machine's [`Capture`] and the
-//! viewer's [`Frames`] — so a case that has to prove the gate or the clamp controls both from
-//! here and reads what each was asked. [`Reel`] is the supply: it answers a script of captures.
-//! [`Viewer`] is the sink: it records the frames it takes.
-//!
-//! Nothing here reads a wall clock: the machines are the seam's own, built by
-//! [`crate::runner::Runner`] exactly as a product builds them.
+//! A view has a product surface at both ends — the watched machine's [`Capture`] and the viewer's
+//! [`Frames`] — so a case that proves the gate or the clamp controls both from here.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,29 +9,16 @@ use std::sync::{Arc, Mutex};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{Available, Capture, Captured, Frames, Taken, Want};
 
-/// The most a [`Viewer`] will ever record: enough for a case that watches a view for a while, and
-/// a bound so a view left running cannot grow the rig's memory without limit.
+/// A bound so a view left running cannot grow the rig's memory without limit.
 const RECORDED: usize = 4096;
 
-/// The capture supply the watched machine is built with: a script of answers.
-///
-/// The script is answered in order and its last answer repeats, so `[Frame, Frame, NotNow]` is
-/// two frames and then a machine with nothing to show, and `[NotNow]` is one that never shows
-/// anything.
+/// The script is answered in order and its last answer repeats.
 pub struct Reel {
-    /// What each capture answers, in order.
     script: Vec<Captured>,
-    /// How many captures the layer asked for.
     captures: AtomicUsize,
 }
 
 impl Reel {
-    /// A supply that answers `script` in order, the last answer repeating.
-    ///
-    /// # Panics
-    ///
-    /// When `script` is empty: a supply with no answer at all is one that never produces, which
-    /// a one-answer script says more plainly.
     #[must_use]
     pub fn scripted(script: Vec<Captured>) -> Arc<Self> {
         assert!(
@@ -49,10 +31,6 @@ impl Reel {
         })
     }
 
-    /// A supply of `count` frames of `bytes` bytes each, and then nothing to show.
-    ///
-    /// Every byte of frame `index` is the frame's own number, so a case can tell the frames
-    /// apart and check that what the sink took is what the capture produced.
     #[must_use]
     pub fn frames(count: usize, bytes: usize) -> Arc<Self> {
         let mut script: Vec<Captured> = (0..count)
@@ -81,14 +59,11 @@ impl Capture for Reel {
     }
 }
 
-/// The viewer's sink: the frames it took.
 pub struct Viewer {
-    /// The frames this sink took, in order.
     frames: Mutex<Vec<Vec<u8>>>,
 }
 
 impl Viewer {
-    /// A sink that takes everything.
     #[must_use]
     pub fn taking() -> Arc<Self> {
         Arc::new(Self {
@@ -96,7 +71,6 @@ impl Viewer {
         })
     }
 
-    /// The frames this sink took, in order.
     #[must_use]
     pub fn frames(&self) -> Vec<Vec<u8>> {
         self.frames
@@ -105,7 +79,6 @@ impl Viewer {
             .clone()
     }
 
-    /// How many frames this sink took.
     #[must_use]
     pub fn count(&self) -> usize {
         self.frames

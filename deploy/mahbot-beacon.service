@@ -3,8 +3,6 @@ Description=mahbot beacon: introduction, address service and fallback carrier
 Documentation=https://github.com/edezhic/mahbot-peers#the-beacons-host
 After=network-online.target
 Wants=network-online.target
-# A binary that cannot start — one that refuses its key root, say — is retried, but not
-# forever: after this many starts in this window the unit stays failed instead of looping.
 StartLimitIntervalSec=60
 StartLimitBurst=3
 
@@ -12,20 +10,15 @@ StartLimitBurst=3
 Type=simple
 User=mahbot-beacon
 Group=mahbot-beacon
-# The key root. `StateDirectory=` is what makes it writable at all under
-# `ProtectSystem=strict`; systemd creates it, owned by this account at mode 0700, when it
-# is absent, and never removes it.
+# The key root: `StateDirectory=` is what makes it writable at all under `ProtectSystem=strict`.
 StateDirectory=mahbot-beacon
 StateDirectoryMode=0700
-# UDP 4433, never 443: "The beacon's host" in the README says why. The literal address is the
-# one the deploy publishes, so a client dials exactly what the service was started with.
+# UDP 4433, never 443; the literal address is the one the deploy publishes.
 ExecStart=/opt/mahbot-beacon/bin/mahbot-beacon-server --listen 178.62.30.96:4433 --root /var/lib/mahbot-beacon
 StandardOutput=journal
 StandardError=journal
-# Restart on a failure; a person's `systemctl stop` is not one.
 Restart=on-failure
 RestartSec=2s
-# Hardening.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes

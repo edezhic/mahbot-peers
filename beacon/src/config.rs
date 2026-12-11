@@ -1,11 +1,5 @@
-//! The beacon's configuration and its server-side TLS.
-//!
-//! Parsing the command line is a pure function: the process entry point reads the
-//! arguments and hands them here, which keeps the exempted surface — the part that
-//! really touches the environment — down to the calls themselves. The key file is
-//! not here at all: its format, its one create and its privacy rule are the
-//! library's, the same ones a machine's identity uses — and so is the rule that
-//! judges the root the key lives in, which [`USAGE`] states for the operator.
+//! The beacon's configuration and its server-side TLS; the key file's format and privacy rule are
+//! the library's.
 
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -16,7 +10,6 @@ use mahbot_peers::internals::beacon::{ALPN, BeaconError, CONNECTION_WINDOW, tran
 use mahbot_peers::internals::identity::Identity;
 use mahbot_peers::internals::tls::{self, PeerPolicy};
 
-/// What the binary tells its operator, verbatim.
 pub const USAGE: &str = "\
 usage: mahbot-beacon-server --listen ADDRESS --root DIR [--memory BYTES]
 
@@ -46,17 +39,13 @@ away before the process exits, so a connected client learns at once instead of
 waiting out its own timeout. A second signal exits without waiting.
 ";
 
-/// Where the beacon listens, where its key lives, and what memory it sizes itself to.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Config {
     pub listen: SocketAddr,
     pub root: PathBuf,
-    /// The memory to size itself to, when an operator says which; `None` is the machine's own
-    /// total, read by the process entry point.
     pub memory: Option<u64>,
 }
 
-/// What one command line asked for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Invocation {
     Serve(Config),
@@ -64,11 +53,7 @@ pub enum Invocation {
 }
 
 impl Invocation {
-    /// Parse the arguments after the program name.
-    ///
-    /// # Errors
-    ///
-    /// A message naming the offending argument, ending with [`USAGE`].
+    /// Fails with a message naming the offending argument, ending with [`USAGE`].
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut listen = None;
         let mut root = None;
@@ -111,40 +96,26 @@ impl Invocation {
     }
 }
 
-/// A server configuration for the beacon: it presents its own key, accepts any
-/// caller's, and speaks [`ALPN`].
-///
-/// Accepting any key is the point: the beacon authenticates a caller (the
-/// handshake proves the key) but does not authorize it. Trust is the product's,
-/// from the pinned key and the ceremony, never the beacon's.
-///
-/// # Errors
-///
-/// [`BeaconError::Transport`] when rustls or quinn refuses the configuration.
+/// Accepting any key is the point: the beacon authenticates a caller but does not authorize it, and
+/// trust is the product's. Fails with [`BeaconError::Transport`] when rustls or quinn refuses it.
 pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig, BeaconError> {
     let tls = tls::server_config(me, Arc::new(AnyCaller), ALPN)
         .map_err(|error| BeaconError::Transport(error.to_string()))?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|error| BeaconError::Transport(format!("{error:?}")))?;
     let mut transport = transport_config()?;
-    // The server never accepts a unidirectional stream: clients open bidirectional
-    // ones and nothing else, so advertising credit for a stream it would not read
-    // is receive window a peer could pin on the only internet-facing process.
+    // The server never accepts a unidirectional stream: its credit would be pinnable receive
+    // window.
     transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
-    // The send side is bounded to the same window the receive side advertises, instead of the
-    // transport's own nine times it: one connection makes the beacon hold one window in each
-    // direction, which is what its capacity is derived from. The client keeps its own send bound,
-    // because what a peer machine holds is not the beacon's.
+    // The send side is bounded to the receive window, so one connection holds one window each way.
     transport.send_window(CONNECTION_WINDOW);
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
     Ok(config)
 }
 
-/// The beacon accepts every caller. Its policy is authentication, not
-/// authorization: the handshake proves which key is calling, and the beacon binds
-/// a registration to that key. Whether a machine may talk to another is decided
-/// by the machines, from pinned keys and the ceremony.
+/// Authentication, not authorization: the handshake proves which key is calling; trust is the
+/// product's.
 #[derive(Debug)]
 struct AnyCaller;
 

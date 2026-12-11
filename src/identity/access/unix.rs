@@ -1,14 +1,6 @@
-//! The unix reader and writer: mode bits and ownership, the extended access list on
-//! macOS, and the mode every file and directory this crate creates is born with.
-//!
-//! `symlink_metadata` would answer about a link rather than about the file a link
-//! points at; the descriptor does not have that problem, so the file is opened
-//! with `O_NOFOLLOW` and everything is read from the descriptor.
-//!
-//! Creation is the other half: [`create_file`] asks for mode 0600 in the one `open`
-//! and [`create_directory`] for mode 0700 in the one `mkdir`, so there is no instant
-//! in which what this crate creates is reachable by another account. The mode is
-//! pinned again on the descriptor afterwards, as the same rule applied twice.
+//! The unix reader and writer: mode bits and ownership, the extended access list on macOS, and
+//! the mode every file and directory this crate creates is born with — 0600 in the one `open`,
+//! 0700 in the one `mkdir`, so nothing it creates is reachable by another account for an instant.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -18,8 +10,6 @@ use std::path::Path;
 use super::{Cause, Insecurity, Object, Opening, unix_refusal};
 
 pub(super) fn open(path: &Path, options: &mut OpenOptions) -> io::Result<Opening> {
-    // `O_NOFOLLOW` refuses a link outright, `O_NONBLOCK` keeps a FIFO from
-    // waiting for a writer before it is refused as not a regular file.
     options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     match options.open(path) {
         Ok(file) => Ok(Opening::File(file)),
@@ -31,22 +21,11 @@ pub(super) fn open(path: &Path, options: &mut OpenOptions) -> io::Result<Opening
     }
 }
 
-/// Pin the mode of a file this crate just created to its owner alone.
-///
-/// The crate that creates it asks for 0600 already, so this changes nothing in
-/// practice; it is the step that makes "the file is private" a thing this crate
-/// did rather than a thing a dependency promised, and the same step Windows fills
-/// with an explicit DACL.
 pub(super) fn make_private(file: &File) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     file.set_permissions(std::fs::Permissions::from_mode(0o600))
 }
 
-/// Pin the mode of a directory this crate just created to its owner alone.
-///
-/// The same step as the key file's, with the directory's mode: owner read, write and
-/// search, nothing for anyone else. The descriptor is opened the way [`check_dir`]
-/// opens one, so a link is never followed.
 pub(super) fn make_directory_private(dir: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
     let mut options = OpenOptions::new();
@@ -58,11 +37,7 @@ pub(super) fn make_directory_private(dir: &Path) -> io::Result<()> {
         .set_permissions(std::fs::Permissions::from_mode(0o700))
 }
 
-/// Create a file with mode 0600 from the creating call, and pin it on the descriptor again.
-///
-/// `create_new` is the whole of the rule's protection here: the mode is set by the kernel
-/// in the one `open`, so there is no instant in which the file exists with a wider one.
-/// The re-pin is the belt and braces, as it is for the key file.
+/// The kernel sets the mode in the one `open`, so the file never exists with a wider one.
 pub(super) fn create_file(path: &Path) -> io::Result<File> {
     use std::os::unix::fs::OpenOptionsExt;
 
@@ -76,10 +51,6 @@ pub(super) fn create_file(path: &Path) -> io::Result<File> {
     Ok(file)
 }
 
-/// Create a directory with mode 0700 from the creating call, and pin it again.
-///
-/// `mkdir` carries the mode, so a second process never sees the directory with a wider
-/// one; the re-pin is the same belt and braces [`create_file`] keeps.
 pub(super) fn create_directory(path: &Path) -> io::Result<()> {
     use std::os::unix::fs::DirBuilderExt;
 
@@ -98,9 +69,6 @@ pub(super) fn check(file: &File) -> io::Result<Option<Insecurity>> {
     }
     #[cfg(target_os = "macos")]
     {
-        // A mode is not the whole story on macOS: a 0600 file can still carry an
-        // extended access entry that grants everyone read. The account is read once
-        // and decides both facts: whose the file is, and whether an entry names it.
         extended_entries(file, me, Object::File)
     }
     #[cfg(not(target_os = "macos"))]
@@ -109,17 +77,8 @@ pub(super) fn check(file: &File) -> io::Result<Option<Insecurity>> {
     }
 }
 
-/// Check a directory that holds records: the directory rule, without the
-/// regular-file check. A world-writable directory lets another account delete a
-/// record, which is a silent un-pairing; a directory others can merely read is accepted.
-///
-/// The directory is opened with `O_NOFOLLOW | O_DIRECTORY`, so a link is refused
-/// outright, as the key file's own rule refuses one, and records cannot be made to
-/// land outside the root through a linked `peers/`.
+/// A write bit lets another account delete a record, a silent un-pairing; a read bit takes nothing.
 pub(super) fn check_dir(dir: &Path) -> io::Result<Option<Insecurity>> {
-    // The descriptor check below refuses a link, but `O_DIRECTORY` changes the
-    // errno a link answers with on macOS, so the link is also refused by its own
-    // metadata first: a `peers/` that is a link must not pass for a directory.
     if std::fs::symlink_metadata(dir)?.file_type().is_symlink() {
         return Ok(Some(Insecurity::of(&Cause::Link)));
     }
@@ -157,12 +116,7 @@ pub(super) fn check_dir(dir: &Path) -> io::Result<Option<Insecurity>> {
     }
 }
 
-/// Check a directory the caller names, following a symbolic link to its target.
-///
-/// [`check_dir`] refuses a link, because a directory this crate creates must be the one it
-/// thinks it is; a product's storage root may legitimately be a link, so the target is
-/// judged instead. Everything else is [`check_dir`]'s rule, with `object` choosing between
-/// the root's rule and the holder's.
+/// A product's storage root may legitimately be a link, so the target is judged, not refused.
 pub(super) fn check_following(path: &Path, object: Object) -> io::Result<Option<Insecurity>> {
     let metadata = std::fs::metadata(path)?;
     if !metadata.is_dir() {
@@ -174,8 +128,6 @@ pub(super) fn check_following(path: &Path, object: Object) -> io::Result<Option<
     }
     #[cfg(target_os = "macos")]
     {
-        // The extended list is read from a descriptor, and this one follows the link the
-        // caller named: the target is what is judged.
         let mut options = OpenOptions::new();
         options.read(true).custom_flags(libc::O_DIRECTORY);
         extended_entries(&options.open(path)?, me, object)
@@ -186,27 +138,17 @@ pub(super) fn check_following(path: &Path, object: Object) -> io::Result<Option<
     }
 }
 
-/// The account this process runs as: the effective account, which is the one the
-/// kernel checks an open against.
 fn me() -> u32 {
     // SAFETY: `geteuid` reads one process property and touches no memory.
     unsafe { libc::geteuid() }
 }
 
-/// The login name the platform has for `uid`, when it has one.
-///
-/// Only a refusal that already happened reads this, to spell `nobody` rather than
-/// `4294967294`. An account with no directory entry — a deleted account, an id from
-/// another host — has no name, and the refusal reports its number instead of failing.
+/// Only a refusal reads this, to spell `nobody` rather than its number; a deleted account has none.
 pub(super) fn account_name(uid: u32) -> Option<String> {
-    // The re-entrant call fills this frame's buffer, so two threads formatting a
-    // refusal at once cannot overwrite each other's answer. A name past the buffer
-    // is answered with an error, which becomes "no name" rather than a panic.
     let mut entry = std::mem::MaybeUninit::<libc::passwd>::uninit();
     let mut buffer = [0u8; 1024];
     let mut answer: *mut libc::passwd = std::ptr::null_mut();
-    // SAFETY: `answer` receives a pointer into `entry` or is set to null; `buffer`
-    // is the storage the call may fill and `len` is that storage's length.
+    // SAFETY: `answer` receives a pointer into `entry` or is set to null; `buffer` is its storage.
     let status = unsafe {
         libc::getpwuid_r(
             uid,
@@ -233,30 +175,19 @@ pub(super) fn account_name(uid: u32) -> Option<String> {
 fn extended_entries(file: &File, me: u32, object: Object) -> io::Result<Option<Insecurity>> {
     use std::os::fd::AsRawFd;
 
-    // `sys/acl.h` defines `ACL_MAX_ENTRIES` as 128; this ceiling sits above it, so a
-    // list longer than the platform allows still cannot spin the loop. An entry that
-    // allows is tagged `ACL_EXTENDED_ALLOW` (a deny is `ACL_EXTENDED_DENY`).
+    // `sys/acl.h` defines `ACL_MAX_ENTRIES` as 128; this ceiling sits above it.
     const MAX_ENTRIES: usize = 169;
     const EXTENDED_ALLOW: u32 = 1;
 
     let acl = ffi::get_fd(file.as_raw_fd());
     if acl.is_null() {
         let error = io::Error::last_os_error();
-        // Two answers mean "nothing is granted beyond the mode", and refusing on
-        // either would refuse every key written on this platform: Darwin reports a
-        // file with no extended entries as `ENOENT` rather than as an empty list,
-        // and a volume without ACL support reports `ENOTSUP` or `EOPNOTSUPP`.
+        // No extended entries is `ENOENT` on Darwin; no ACL support is `ENOTSUP`/`EOPNOTSUPP`.
         return match error.raw_os_error() {
             Some(libc::ENOENT | libc::ENOTSUP | libc::EOPNOTSUPP) => Ok(None),
             _ => Err(error),
         };
     }
-    // Darwin answers -1 both at the end of the list and on an error, so the cursor
-    // itself cannot say which it was: that one ambiguity is an accepted residual,
-    // since no API here separates them. A failure to read an entry that *is* there
-    // can be told apart, and is: that answer is an error, and an error is a refusal —
-    // a list shortened by one unreadable entry could hide the very entry that
-    // grants access.
     let mut entries = Vec::new();
     let mut read = Ok(());
     for index in 0..MAX_ENTRIES {
@@ -278,15 +209,10 @@ fn extended_entries(file: &File, me: u32, object: Object) -> io::Result<Option<I
     Ok(super::acl_refusal(&entries, object))
 }
 
-/// The six Darwin declarations the reader needs and `libc` does not provide: the five
-/// `sys/acl.h` calls, and `mbr_uuid_to_id` from `<membership.h>`, which turns an
-/// entry's UUID into a directory account. The crate takes no dependency on a binding
-/// for them: a handful of declarations are smaller than a crate that wraps them.
 #[cfg(target_os = "macos")]
 mod ffi {
     use std::ffi::{c_int, c_void};
 
-    /// `ACL_TYPE_EXTENDED` from `sys/acl.h`.
     const ACL_TYPE_EXTENDED: u32 = 0x100;
 
     #[repr(C)]
@@ -311,19 +237,12 @@ mod ffi {
     }
 
     pub(super) fn get_fd(fd: std::os::fd::RawFd) -> *mut Acl {
-        // SAFETY: a plain call with a live descriptor; the result is either null or
-        // an ACL this module frees exactly once.
+        // SAFETY: a live descriptor; the result is either null or an ACL this module frees once.
         unsafe { acl_get_fd_np(fd, ACL_TYPE_EXTENDED) }
     }
 
-    /// The entry the cursor is on, as `(tag, names the owner, grants write)`, or nothing at the
-    /// end of the list.
-    ///
-    /// Darwin's `acl_get_entry` answers 0 for an entry it found and -1 otherwise,
-    /// not the 1/0 POSIX.1e describes, so the return value is what ends the loop; the
-    /// pointer is checked too, because an answer of 0 must come with an entry. An entry
-    /// that is there but cannot be read is an error: the caller must not carry on with
-    /// a shorter list than the file's.
+    /// Darwin's `acl_get_entry` answers 0 for an entry and -1 otherwise, not the 1/0 POSIX.1e
+    /// describes; an entry that is there and unreadable is a refusal, never a shorter list.
     pub(super) fn entry(
         acl: *mut Acl,
         first: bool,
@@ -331,8 +250,7 @@ mod ffi {
     ) -> std::io::Result<Option<(u32, bool, bool)>> {
         let mut entry = std::ptr::null_mut();
         let id = if first { 0 } else { -1 };
-        // SAFETY: `acl` is held by the caller until the loop ends; the entry
-        // pointer it writes belongs to that ACL and is not freed here.
+        // SAFETY: `acl` is held by the caller until the loop ends; the entry belongs to that ACL.
         unsafe {
             if acl_get_entry(acl, id, &raw mut entry) != 0 || entry.is_null() {
                 return Ok(None);
@@ -347,13 +265,7 @@ mod ffi {
         }
     }
 
-    /// Whether the entry grants a right that can change what a directory holds.
-    ///
-    /// The numbers are `sys/acl.h`'s own: write the data or append to it — on a directory, create a
-    /// file or a subdirectory — delete an entry or a child, write the attributes, the extended
-    /// attributes or the access list, and change the owner. An entry whose rights cannot be read
-    /// is answered as a write grant: it is not known to be read-only, and refusing it costs an
-    /// operator one `chmod -N`, as every other unreadable shape does.
+    /// An entry whose rights cannot be read is answered as a write grant, costing one `chmod -N`.
     fn writes(entry: *mut AclEntry) -> bool {
         const WRITE: [c_int; 8] = [
             1 << 2,  // ACL_WRITE_DATA / ACL_ADD_FILE
@@ -366,8 +278,7 @@ mod ffi {
             1 << 13, // ACL_CHANGE_OWNER
         ];
         let mut permset = std::ptr::null_mut();
-        // SAFETY: `entry` is live and owned by an ACL the caller still holds; the permset it
-        // writes belongs to that entry.
+        // SAFETY: `entry` is live and owned by an ACL the caller holds; the permset belongs to it.
         unsafe {
             if acl_get_permset(entry, &raw mut permset) != 0 || permset.is_null() {
                 return true;
@@ -378,14 +289,7 @@ mod ffi {
         }
     }
 
-    /// Whether the entry names the account this process runs as.
-    ///
-    /// The qualifier is a UUID, and `mbr_uuid_to_id` turns it into a directory
-    /// account. An entry this cannot resolve — no qualifier, or a UUID the mapping does
-    /// not know — is not attributable to the owner either, and refusing it costs one
-    /// `chmod -N`.
     fn names_owner(entry: *mut AclEntry, me: u32) -> bool {
-        /// `ID_TYPE_UID` from `membership.h`.
         const ID_TYPE_UID: c_int = 0;
         // SAFETY: `entry` is live and owned by an ACL the caller still holds.
         unsafe {

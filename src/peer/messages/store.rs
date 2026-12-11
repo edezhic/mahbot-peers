@@ -1,55 +1,9 @@
-//! The durable queue: one file per peer under `messages/`.
+//! The durable queue: one file per peer under `messages/`, named `<64 hex>.messages`.
 //!
-//! # The bytes
-//!
-//! `mahbot-peer-messages`, one version byte, then `[tag][len u16 big-endian][body]`
-//! fields: `0x01` the next count to mint (8, big-endian, at least one, and required), `0x02` the
-//! highest count ever delivered (8, a high-water mark that is never lowered, what a gap in either
-//! direction is measured from, and required), `0x03` one queued message, repeated in count order,
-//! `0x04` one taken identifier, repeated oldest first, and `0x05` one receipt, repeated oldest
-//! first.
-//!
-//! A field this build writes at most once is refused when it appears twice, and a field it writes
-//! as a list may repeat: `0x03`, `0x04` and `0x05` are the lists here, and every other tag is a
-//! scalar. `0x01` and `0x02` are always written, so a queue without either is refused rather than
-//! read with a default.
-//!
-//! A queued message is itself a field list: `0x01` its identifier (16 bytes), `0x02` its
-//! count (8), `0x03` the moment the machine stamped it composed (8), `0x04` the moment it was
-//! queued (8, local, never sent) and `0x05` its body. A taken identifier and a receipt have one
-//! shape — `0x01` its identifier (16) and `0x02` the moment (8) — and only the outer tag says
-//! which it is.
-//!
-//! The version this build writes is the only one it reads; any other is refused, naming the file
-//! and both versions, and the file is never rewritten. A field tag this build does not know is
-//! refused the same way: there is no additivity and no forward compatibility. Tags are appended,
-//! never inserted, and a tag's meaning never changes.
-//!
-//! # What it guarantees
-//!
-//! - **Atomic publish.** A queue is written beside its own path, flushed, and published
-//!   by one rename, so a reader never sees a half-written file and a crash leaves the
-//!   previous queue in place. A publish first sheds the oldest receipts while the file would
-//!   pass its cap — a receipt is the one thing here that is safe to forget, and forgetting one
-//!   costs neither a message nor a take — and refuses a file still over the cap before the
-//!   temporary file is written, so this build never publishes a file it cannot read back. The
-//!   worst case this build's own fields produce — every message at its body cap, every taken
-//!   identifier and every receipt — fits under the cap, so this build's own file never needs a
-//!   byte shed.
-//! - **A queue is private.** The directory and every file are held to the key file's rule,
-//!   and a file reachable by another account is refused rather than read.
-//!
-//! # Blocking
-//!
-//! The waits this layer makes are its own and are bounded: another writer's lock file is
-//! never waited on at all (it answers [`MessageError::Busy`] and the write is retried), and
-//! this process's writer is waited for by every other write and is held across the whole
-//! read-modify-publish — a read, a decode, a flush and a rename. Two waits are not this
-//! layer's to bound: a caller's own delivery, and the log's cross-process lock, which every
-//! append on the root takes. Both are taken with no queue held — a drop's entry is appended
-//! between two short holdings of the queue, never inside one — so a slow caller holds this
-//! pair's receiving, and a blocked log holds every pair's entry on the root, but neither
-//! holds a queue.
+//! `mahbot-peer-messages`, one version byte, then `[tag][len u16 big-endian][body]` fields: `0x01`
+//! the next count, `0x02` the highest count delivered, `0x03` a queued message (`0x01` id 16,
+//! `0x02` count, `0x03` composed, `0x04` queued, `0x05` body), `0x04` a taken identifier, `0x05` a
+//! receipt, the last three repeating; any other version or unknown tag is refused, never rewritten.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -70,21 +24,15 @@ use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Coded, Fault};
 use crate::peer::tlv;
 
-/// The directory under a storage root that holds the queues.
 const DIR: &str = "messages";
 
-/// A queue file's extension. A file in `messages/` without it is ignored — a desktop's
-/// metadata or an operator's note is not a queue — while a file with it must be a queue.
+/// A queue file's extension; a file without it is ignored, a file with it must be a queue.
 const EXTENSION: &str = "messages";
 
-/// The bytes every queue opens with.
 const MAGIC: &[u8] = b"mahbot-peer-messages";
 
-/// The queue format this build writes. Any other version is refused, naming the file and both
-/// versions, and the file is never rewritten.
 const VERSION: u8 = 1;
 
-/// A queue file's field tags. A tag this build does not know is refused, not preserved.
 mod tag {
     pub const NEXT_COUNT: u8 = 0x01;
     pub const LAST_COUNT: u8 = 0x02;
@@ -93,7 +41,6 @@ mod tag {
     pub const RECEIPT: u8 = 0x05;
 }
 
-/// A queued message's field tags.
 mod queued_tag {
     pub const ID: u8 = 0x01;
     pub const COUNT: u8 = 0x02;
@@ -102,35 +49,24 @@ mod queued_tag {
     pub const BODY: u8 = 0x05;
 }
 
-/// A taken identifier's and a receipt's field tags.
 mod entry_tag {
     pub const ID: u8 = 0x01;
     pub const AT: u8 = 0x02;
 }
 
-/// What an acceptance did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Outcome {
-    /// The message was handed over and recorded.
     Accepted,
-    /// This machine took this identifier before: by the peer's account the message reached a
-    /// caller and is not delivered again.
     AlreadyTaken,
-    /// The caller could not take it, so nothing was recorded and nothing is answered.
     Declined,
-    /// The same message is being handed over right now, so nothing is answered and the
-    /// sender offers it again once the record has landed.
     Busy,
 }
 
-/// One peer's queue file, as it is read and rewritten.
 struct QueueFile {
     next_count: u64,
     last_count: u64,
     queued: Vec<Queued>,
-    /// The identifiers this machine took, oldest first.
     taken: Vec<Entry>,
-    /// The messages this machine sent that the far side took, oldest first.
     receipts: Vec<Entry>,
 }
 
@@ -182,10 +118,7 @@ impl store::Coded for QueueFile {
         }
     }
 
-    /// Drop the oldest receipts, enough of them to cover `over` bytes of overflow.
-    ///
-    /// What one receipt costs is measured, not re-derived from the format: the smallest of them is
-    /// a lower bound, so one call frees at least the overflow.
+    /// Drop the oldest receipts to cover `over` bytes; one receipt's cost is measured, not derived.
     fn shed(&mut self, over: u64) -> bool {
         let Some(smallest) = self
             .receipts
@@ -213,7 +146,6 @@ impl From<store::Malformed> for MessageMalformed {
     }
 }
 
-/// One queued message.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Queued {
     id: EnvelopeId,
@@ -234,24 +166,17 @@ impl Queued {
     }
 }
 
-/// One remembered identifier: one this machine took, or one it was told the far side took.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Entry {
     id: EnvelopeId,
-    /// The moment it was taken, or the moment this machine recorded the far side's take: what its
-    /// retention is measured from.
+    /// The moment it was taken, which its retention is measured from.
     at: Timestamp,
 }
 
-/// The queues of one storage root.
-///
-/// Cheap to clone: every clone names the same directory and shares the same writer.
+/// The queues of one storage root; every clone shares the same directory and writer.
 pub(crate) struct MessageStore {
     files: Arc<store::Files>,
-    /// The messages being handed to the caller right now, in this process: a second offer
-    /// of one of them is answered nothing rather than being delivered twice at once. Two
-    /// processes never race here — a connection's receiver lives in one process — and the
-    /// lock file covers the record itself.
+    /// The messages being handed over right now in this process; a second offer gets nothing.
     inflight: Arc<Mutex<BTreeSet<(PeerId, EnvelopeId)>>>,
 }
 
@@ -273,7 +198,6 @@ impl fmt::Debug for MessageStore {
 }
 
 impl MessageStore {
-    /// Open the queues under `root`, creating `messages/` on the first start.
     pub(crate) fn open(root: &Path) -> Result<Self, MessageError> {
         Ok(Self {
             files: Arc::new(store::Files::open(root, DIR).map_err(QueueFile::fault)?),
@@ -281,7 +205,6 @@ impl MessageStore {
         })
     }
 
-    /// Queue one message for `peer`, minting its identifier and count.
     pub(crate) fn enqueue(
         &self,
         peer: &PeerId,
@@ -314,12 +237,10 @@ impl MessageStore {
         })
     }
 
-    /// How many messages wait for `peer`, from the queue's own bytes.
     pub(crate) fn depth(&self, peer: &PeerId) -> Result<usize, MessageError> {
         Ok(self.read(peer)?.queued.len())
     }
 
-    /// The messages queued for `peer`, oldest first.
     pub(crate) fn pending(&self, peer: &PeerId) -> Result<Vec<Envelope>, MessageError> {
         Ok(self
             .read(peer)?
@@ -329,7 +250,6 @@ impl MessageStore {
             .collect())
     }
 
-    /// The receipts for `peer`, newest last.
     pub(crate) fn receipts(&self, peer: &PeerId) -> Result<Vec<Receipt>, MessageError> {
         Ok(self
             .read(peer)?
@@ -342,7 +262,6 @@ impl MessageStore {
             .collect())
     }
 
-    /// The oldest queued message for `peer`, with its body.
     pub(crate) fn head(&self, peer: &PeerId) -> Result<Option<Message>, MessageError> {
         let file = self.read(peer)?;
         let Some(first) = file.queued.first() else {
@@ -351,14 +270,10 @@ impl MessageStore {
         Message::new(first.envelope(), first.body.clone()).map(Some)
     }
 
-    /// Remove one message from `peer`'s queue; nothing happens when it is absent.
     pub(crate) fn remove(&self, peer: &PeerId, id: &EnvelopeId) -> Result<(), MessageError> {
         self.drop_message(peer, id, None)
     }
 
-    /// Take one message out of `peer`'s queue and write its receipt, in one write.
-    ///
-    /// An identifier that already has a receipt keeps it, so a repeated answer changes nothing.
     pub(crate) fn take(
         &self,
         peer: &PeerId,
@@ -368,13 +283,8 @@ impl MessageStore {
         self.drop_message(peer, id, Some(at))
     }
 
-    /// Remove one message from `peer`'s queue, writing `receipt` with the removal when one is
-    /// given.
-    ///
-    /// One publish because a crash between the two would leave either a message that left the
-    /// outbox with no receipt or a receipt for a message still waiting. A message the queue no
-    /// longer holds — because it expired, was dropped with its queue, or left with its receipt —
-    /// writes nothing: a dropped message never gains a receipt, and one that left already has it.
+    /// Remove one message, writing `receipt` with it when one is given: one publish, because
+    /// a crash between the two would lose one or invent the other.
     fn drop_message(
         &self,
         peer: &PeerId,
@@ -398,11 +308,7 @@ impl MessageStore {
     }
 
     /// Take one offered message: hand it to `deliver`, then record it if the caller kept it.
-    ///
-    /// `deliver` runs before the record and answers whether the message was taken: a
-    /// caller that could not keep it leaves the queue untouched and the message is offered
-    /// again, so no identifier is recorded for a message nobody has. It runs with no lock
-    /// held, so a slow caller delays that peer's later messages and nothing else.
+    /// It runs with no lock held, so a slow caller delays that peer's later messages only.
     pub(crate) fn accept(
         &self,
         sender: &PeerId,
@@ -416,18 +322,14 @@ impl MessageStore {
         let (gap, _claim) = {
             let _held = self.lock(sender)?;
             let file = self.read(sender)?;
-            // Only an identifier this machine remembers taking suppresses a message. The
-            // count orders and declares; it never decides whether a message is delivered,
-            // because a sender whose queue was lost mints fresh identifiers under counts it
-            // used before, and those are new messages.
+            // Only a remembered identifier suppresses a message; the count never decides it.
             if file.taken.iter().any(|entry| entry.id == id) {
                 return Ok(Outcome::AlreadyTaken);
             }
             let Some(claim) = self.claim(sender, id) else {
                 return Ok(Outcome::Busy);
             };
-            // A count that jumped forward names how many are missing; one that did not move
-            // forward — a count already used — is a rewind, and nothing is missing.
+            // A count that jumped forward names what is missing; one already used is a rewind.
             let gap = if count > file.last_count.saturating_add(1) {
                 Some(Gap::Missing {
                     count: count - file.last_count - 1,
@@ -445,8 +347,7 @@ impl MessageStore {
             body: message.body().to_vec(),
             gap,
         };
-        // The claim is given back when this function ends, panic or not: one left behind
-        // would answer nothing for this message for ever and hold the head of the queue.
+        // The claim is given back when this ends, panic or not: a stale one would hold the head.
         let kept = deliver(delivery);
         let recorded = if kept {
             Some(self.record(sender, id, count, now))
@@ -460,8 +361,7 @@ impl MessageStore {
         }
     }
 
-    /// Record one identifier as taken, and raise the high-water count with the count it
-    /// carried.
+    /// Record one identifier as taken, and raise the high-water count with the count it carried.
     fn record(
         &self,
         sender: &PeerId,
@@ -480,12 +380,8 @@ impl MessageStore {
         self.write(sender, &mut file)
     }
 
-    /// Drop every queued message whose retention passed at `now`.
-    ///
-    /// The log has a cross-process lock of its own, and taking it while a peer's queue is
-    /// held would let another process's log write hold every queue this machine is
-    /// dropping. It is not called when nothing expired, and it cannot refuse: a log that
-    /// will not take the entry must not keep bodies on disk.
+    /// Drop every queued message whose retention passed at `now`. The log's cross-process lock is
+    /// taken with no queue held; a log that will not take it must not keep bodies on disk.
     pub(crate) fn drop_expired(
         &self,
         peer: &PeerId,
@@ -499,7 +395,6 @@ impl MessageStore {
         )
     }
 
-    /// Drop every queued message for `peer`, recording it before the removal.
     pub(crate) fn drop_queue(
         &self,
         peer: &PeerId,
@@ -508,12 +403,8 @@ impl MessageStore {
         self.drop_where(peer, |_| false, record)
     }
 
-    /// Drop the queued messages `keep` rejects, recording them before the removal.
-    ///
-    /// The removal re-reads the queue: a message another writer queued while the entry was
-    /// being appended stays, and one it removed already costs nothing. The entry may name a
-    /// message that went in between — a recorded drop that did not happen, the direction the
-    /// log's ordering already tolerates — and never leaves a drop nobody recorded.
+    /// Drop the queued messages `keep` rejects, recording them before the removal: the removal
+    /// re-reads the queue: an entry may name a message that went in between, never a silent drop.
     fn drop_where(
         &self,
         peer: &PeerId,
@@ -546,12 +437,8 @@ impl MessageStore {
         Ok(removed)
     }
 
-    /// Forget taken identifiers and receipts past their retention, and the oldest beyond their
-    /// counts.
-    ///
-    /// The highest count ever delivered is not lowered with them: only an identifier a queue still
-    /// remembers suppresses a message, so past the retention the same message is delivered again
-    /// rather than dropped on its count.
+    /// Forget taken identifiers and receipts past retention and the oldest beyond their counts.
+    /// The high-water count is not lowered: past the retention the same message is delivered again.
     pub(crate) fn expire(&self, peer: &PeerId, now: Timestamp) -> Result<(), MessageError> {
         let _held = self.lock(peer)?;
         let mut file = self.read(peer)?;
@@ -564,11 +451,7 @@ impl MessageStore {
         self.write(peer, &mut file)
     }
 
-    /// Every peer with a queue file.
-    ///
-    /// A `.messages` file whose name is not 64 lowercase hex characters is refused: a file
-    /// that claims to be a queue and is not one is exactly what must not be silently
-    /// skipped.
+    /// Every peer with a queue file; a `.messages` name that is not 64 lowercase hex is refused.
     pub(crate) fn peers(&self) -> Result<Vec<PeerId>, MessageError> {
         let dir = self.files.dir();
         let entries = fs::read_dir(dir).map_err(|source| MessageError::Io {
@@ -604,12 +487,10 @@ impl MessageStore {
         Ok(peers.into_iter().collect())
     }
 
-    /// Read one peer's queue, or an empty one when the file is absent.
     fn read(&self, peer: &PeerId) -> Result<QueueFile, MessageError> {
         store::read_coded(&self.files.path(peer))
     }
 
-    /// Publish one peer's queue.
     fn write(&self, peer: &PeerId, file: &mut QueueFile) -> Result<(), MessageError> {
         self.files.write_coded(peer, file)
     }
@@ -618,7 +499,6 @@ impl MessageStore {
         self.files.lock(peer).map_err(QueueFile::fault)
     }
 
-    /// Take the in-flight place for `id`, or `None` when it is already taken.
     fn claim(&self, peer: &PeerId, id: EnvelopeId) -> Option<Claimed<'_>> {
         let key = (*peer, id);
         self.inflight
@@ -629,10 +509,7 @@ impl MessageStore {
     }
 }
 
-/// One in-flight place, given back when it is dropped.
-///
-/// A guard rather than a paired call: a caller's sink runs between the claim and the record,
-/// and a panic there must not leave the message claimed for ever.
+/// One in-flight place, given back when dropped, so a panicking sink claims nothing for ever.
 struct Claimed<'a> {
     store: &'a MessageStore,
     key: (PeerId, EnvelopeId),
@@ -648,7 +525,6 @@ impl Drop for Claimed<'_> {
     }
 }
 
-/// Forget entries past their retention, then the oldest beyond `cap`.
 fn trim(entries: &mut Vec<Entry>, now: Timestamp, cap: usize) {
     entries.retain(|entry| entry.at.plus(TAKEN_RETENTION) > now);
     if entries.len() > cap {
@@ -657,22 +533,18 @@ fn trim(entries: &mut Vec<Entry>, now: Timestamp, cap: usize) {
     }
 }
 
-/// The directory under `root` that holds the queues.
 pub(super) fn dir_in(root: &Path) -> PathBuf {
     root.join(DIR)
 }
 
-/// The queue file's path for `peer` inside `dir`.
 pub(super) fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
     store::path_in(dir, peer, EXTENSION)
 }
 
-/// The lock file's path for `peer` inside `dir`.
 pub(super) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
     store::lock_in(dir, peer)
 }
 
-/// The peer a queue file's stem names, or `None` when it names none.
 fn peer_of_name(name: &str) -> Option<PeerId> {
     hex::decode(name).and_then(|bytes| {
         <[u8; FINGERPRINT_LEN]>::try_from(bytes.as_slice())
@@ -681,7 +553,6 @@ fn peer_of_name(name: &str) -> Option<PeerId> {
     })
 }
 
-/// A fresh identifier.
 fn random_id() -> Result<[u8; ENVELOPE_ID_BYTES], MessageError> {
     let mut id = [0u8; ENVELOPE_ID_BYTES];
     SystemRandom::new()
@@ -690,11 +561,7 @@ fn random_id() -> Result<[u8; ENVELOPE_ID_BYTES], MessageError> {
     Ok(id)
 }
 
-/// The queue's bytes.
-///
-/// Every body here is bounded — a body is at most [`MAX_BODY_BYTES`], a nested record a few
-/// dozen bytes more, and a field read from a file was at most a `u16` — so the framing
-/// cannot refuse; the refusal exists for the type, not for a case.
+/// The queue's bytes; every body here is bounded, so the framing cannot refuse.
 fn encode(file: &QueueFile) -> Result<Vec<u8>, MessageMalformed> {
     let mut bytes = Vec::with_capacity(256);
     bytes.extend_from_slice(MAGIC);
@@ -727,7 +594,6 @@ fn encode(file: &QueueFile) -> Result<Vec<u8>, MessageMalformed> {
     Ok(bytes)
 }
 
-/// One remembered identifier's bytes.
 fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, MessageMalformed> {
     let mut body = Vec::with_capacity(32);
     put(&mut body, entry_tag::ID, entry.id.as_bytes())?;
@@ -739,9 +605,7 @@ fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, MessageMalformed> {
     Ok(body)
 }
 
-/// Read a queue from its bytes. The version must be exactly [`VERSION`]; any other is refused,
-/// as is a field tag this build does not know, a scalar field that appears twice, and a file
-/// without either count.
+/// Read a queue from its bytes; any other version, unknown tag or doubled scalar is refused.
 fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
     let rest = bytes
         .strip_prefix(MAGIC)
@@ -759,8 +623,7 @@ fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
     let mut last = None;
     for field in tlv::Fields::new(rest) {
         let (tag, body) = field.map_err(field_fault)?;
-        // The two counts are written once and the three lists may repeat; every other tag is
-        // refused below as one this build does not write.
+        // The two counts are written once and the three lists may repeat; other tags are refused.
         if !matches!(tag, tag::QUEUED | tag::TAKEN | tag::RECEIPT) && !seen.first(tag) {
             return Err(framing(FramingFault::twice(tag)));
         }
@@ -795,7 +658,6 @@ fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
     Ok(file)
 }
 
-/// Read one queued message.
 fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
     let mut seen = tlv::Seen::default();
     let mut id = None;
@@ -852,7 +714,6 @@ fn read_queued(body: &[u8]) -> Result<Queued, MessageMalformed> {
     })
 }
 
-/// Read one remembered identifier: a taken one, or a receipt.
 fn read_entry(body: &[u8]) -> Result<Entry, MessageMalformed> {
     let mut seen = tlv::Seen::default();
     let mut id = None;
@@ -888,7 +749,6 @@ fn read_entry(body: &[u8]) -> Result<Entry, MessageMalformed> {
     })
 }
 
-/// Append one field, refusing a body longer than a field can name.
 fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), MessageMalformed> {
     tlv::put(bytes, tag, body).map_err(|_| {
         framing(FramingFault::Field {
@@ -909,7 +769,6 @@ fn read_count(tag: u8, body: &[u8]) -> Result<u64, MessageMalformed> {
     Ok(count)
 }
 
-/// A framing fault, in the words a queue file's refusal uses.
 fn framing(reason: FramingFault) -> MessageMalformed {
     MessageMalformed::Framing(reason)
 }
@@ -921,7 +780,6 @@ fn field_fault(error: tlv::FieldError) -> MessageMalformed {
     })
 }
 
-/// A field tag this build does not read.
 fn unknown_field(tag: u8) -> MessageMalformed {
     framing(FramingFault::Field {
         tag,
