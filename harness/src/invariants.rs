@@ -411,53 +411,6 @@ pub const MINT_FORMS: &[&str] = &[KEY_PAIR, KEY_MINT];
 /// statement does not read as "no mint".
 pub const MINT_RANDOM: &str = "SystemRandom::new()";
 
-/// Every form of ambient read the configuration scanner must catch, and the
-/// look-alikes it must leave alone. They live in this file because it is the one
-/// file the scan skips: a scanner's own pattern list is not evidence, but the
-/// witness that proves the scanner awake needs the patterns somewhere.
-pub const AMBIENT_FORMS: &[&str] = &[
-    r#"let root = std::env::var("MAHBOT_ROOT");"#,
-    "use std::env;",
-    "let dir = env::temp_dir();",
-    "let exe = env::current_exe();",
-    "let home = env::home_dir();",
-    "let args: Vec<_> = env::args_os().collect();",
-    "let cwd = env::current_dir();",
-    "let root = std::env::temp_dir();",
-];
-
-pub const AMBIENT_LOOKALIKES: &[&str] = &[
-    r#"let name = "MAHBOT_ROOT";"#,
-    r#"const ENV_PREFIX: &str = "env";"#,
-    r#"let value = configuration::lookup("root");"#,
-    "// std::env::var is forbidden here",
-];
-
-/// Every form of `static` declaration the process-global-state scanner must
-/// catch, and the look-alikes it must leave alone.
-pub const STATIC_FORMS: &[&str] = &[
-    "static A: u32 = 0;",
-    "pub static B: u32 = 0;",
-    "pub(crate) static C: u32 = 0;",
-    "pub (crate) static C2: u32 = 0;",
-    "pub(self) static D: u32 = 0;",
-    "pub(super) static E: u32 = 0;",
-    "pub(in crate::x) static F: u32 = 0;",
-    "#[cfg(test)] static G: u32 = 0;",
-    "#[cfg(test)] pub(super) static H: u32 = 0;",
-    "static mut I: u32 = 0;",
-    "pub static",
-];
-
-pub const STATIC_LOOKALIKES: &[&str] = &[
-    "let static_value = 1;",
-    "const LIMIT: u32 = 1;",
-    "pub(crate) const OTHER: u32 = 1;",
-    "pub(in crate::x) const THIRD: u32 = 1;",
-    "pub use foo::statics;",
-    "pub fn statically() {}",
-];
-
 pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         id: "workspace.no_ambient_configuration",

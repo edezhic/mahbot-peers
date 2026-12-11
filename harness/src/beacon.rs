@@ -2,13 +2,11 @@
 //!
 //! There is no stand-in for the protocol here. The server is `mahbot-beacon`'s,
 //! served over the harness's abstract socket and driven by the harness's clock;
-//! the clients are the library's. A test can start it, stop it, kill it and
-//! restart it. A stop is the orderly one a stop signal produces: [`TestBeacon::close`]
-//! tells every connection the beacon is going away, and [`TestBeacon::stop_and_drain`]
-//! is the wait the binary makes before it exits. A kill is a process death, where
-//! nothing is told and the client learns only from its own bound. Either way a stopped
-//! beacon serves no request, so the "beacon is down" case is expressible without a
-//! network.
+//! the clients are the library's. A test can start it, stop it and restart it. A
+//! stop is the orderly one a stop signal produces: [`TestBeacon::close`] tells every
+//! connection the beacon is going away, and [`TestBeacon::stop_and_drain`] is the
+//! wait the binary makes before it exits. A stopped beacon serves no request, so the
+//! "beacon is down" case is expressible without a network.
 //!
 //! The server's whole memory is exposed as a [`Registry`] so a case can assert what
 //! the beacon does *not* hold: there is no mailbox and no payload in it, and the
@@ -16,21 +14,19 @@
 //! and never a byte.
 //!
 //! The memory the beacon is told the machine has is the case's to move, because that figure is
-//! the host's and not the library's: [`PLENTY`] is the default, and a case about the capacity rule
-//! starts its beacon with [`TestBeacon::start_with_connections`].
+//! the host's and not the library's: [`PLENTY`] is the default.
 
 use std::io;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mahbot_beacon::capacity::{CONNECTION_CHARGE, Capacity, MAX_CONNECTIONS, SHARE};
+use mahbot_beacon::capacity::{Capacity, MAX_CONNECTIONS};
 use mahbot_beacon::config::server_config;
-use mahbot_beacon::core::{Action, ConnectionId, Registry};
+use mahbot_beacon::core::Registry;
 use mahbot_beacon::server::{self, BeaconServer};
-use mahbot_peers::identity::{Fingerprint, Identity, PublicKey};
-use mahbot_peers::internals::beacon::{Beacon, Request};
-use mahbot_peers::internals::identity::SIGNATURE_LEN;
+use mahbot_peers::identity::{Fingerprint, Identity};
+use mahbot_peers::internals::beacon::Beacon;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig};
 use rustls::client::ResolvesClientCert;
 
@@ -123,22 +119,6 @@ impl TestBeacon {
         Self::build(sim, MAX_CONNECTIONS, PLENTY, Some((rate, quota)))
     }
 
-    /// Start a beacon that serves at most `max` connections at once.
-    pub fn start_with_limit(sim: &Sim, max: usize) -> io::Result<Self> {
-        Self::build(sim, max, PLENTY, None)
-    }
-
-    /// Start a beacon whose share holds exactly `connections` connections at the charge the
-    /// capacity derives: the memory a host would have to supply for that many.
-    pub fn start_with_connections(sim: &Sim, connections: u64) -> io::Result<Self> {
-        Self::build(
-            sim,
-            MAX_CONNECTIONS,
-            SHARE * CONNECTION_CHARGE * connections,
-            None,
-        )
-    }
-
     fn build(sim: &Sim, max: usize, memory: u64, tunnel: Option<(u64, u64)>) -> io::Result<Self> {
         let beacon = Self {
             identity: crate::root::detached_identity()?,
@@ -188,34 +168,6 @@ impl TestBeacon {
         )
     }
 
-    /// The connection the beacon holds `peer`'s registration on, or `None` when it holds none.
-    ///
-    /// A read of the beacon's memory, not a request: it asks the registry the question a lookup
-    /// asks and reads the connection number from the answer an introduction would be delivered
-    /// on. `now` is zero, so the lazy expiry sweep drops nothing; nothing is registered, pushed
-    /// or sent, and a probe for an unknown peer answers `None`.
-    #[must_use]
-    pub fn registration_connection(&self, peer: &PublicKey) -> Option<u64> {
-        let registry = self.registry();
-        let mut registry = registry
-            .lock()
-            .expect("the beacon registry is not poisoned");
-        match registry.handle(
-            peer,
-            ConnectionId(u64::MAX),
-            SocketAddr::from(([192, 0, 2, 1], 1)),
-            Duration::ZERO,
-            Request::Introduce {
-                to: peer.fingerprint(),
-                signature: [0u8; SIGNATURE_LEN],
-                payload: Vec::new(),
-            },
-        ) {
-            Action::Deliver { connection, .. } => Some(connection.0),
-            Action::Reply(_) | Action::Pair { .. } | Action::Wait { .. } => None,
-        }
-    }
-
     /// A client for `machine`, on the endpoint the machine also uses for peers.
     pub fn client(&self, machine: &Machine) -> Result<Beacon, String> {
         let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
@@ -251,18 +203,6 @@ impl TestBeacon {
         // handle rather than leaving it running.
         let _abort = AbortOnDrop(task.abort_handle());
         task.await.map_err(|error| error.to_string())
-    }
-
-    /// Stop as a killed process does: nothing is delivered to it any more and its
-    /// endpoint is dropped without a `CONNECTION_CLOSE`, so a client only learns
-    /// the beacon is gone from its own request bound.
-    ///
-    /// The server's connection tasks and the transport's state for them survive
-    /// until the idle timeout — a real process death would take them with it — so
-    /// a restart has to wait that out before it can take the socket back.
-    pub fn kill(&self) {
-        self.link.silence(self.address());
-        self.halt(false);
     }
 
     /// Stop and start again at the same address with the same key, as a process

@@ -24,10 +24,9 @@ use crate::machine::Machine;
 use crate::messages::{Collected, NOW, SimMoment};
 use crate::sim::Sim;
 
-/// One machine's seam, the moment it reads and the tasks a case started.
+/// One machine's seam and the tasks a case started.
 pub struct Runner {
     pub machine: Arc<Seam>,
-    pub moment: Arc<SimMoment>,
     endings: Mutex<Vec<tokio::task::JoinHandle<Option<Refusal>>>>,
     machine_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
 }
@@ -102,7 +101,7 @@ impl Runner {
         let transport = Transport::default()
             .with_idle_timeout(machine.transport.idle_timeout())
             .with_keep_alive(machine.transport.keep_alive());
-        let (config, moment) = Self::config(
+        let config = Self::config(
             sim,
             beacon,
             machine,
@@ -117,7 +116,6 @@ impl Runner {
         let machine = Seam::open(config).map_err(|error| error.to_string())?;
         Ok(Arc::new(Self {
             machine,
-            moment,
             endings: Mutex::new(Vec::new()),
             machine_task: Mutex::new(None),
         }))
@@ -129,7 +127,7 @@ impl Runner {
     /// A case that has to refuse a machine before it exists — a root another account can write, a
     /// limit no machine can run with, a transport the endpoint cannot build — builds the
     /// configuration here and calls `Machine::open` itself, because a refused machine has no
-    /// runner to hold. The moment is answered with it, for the runner a machine that opens becomes.
+    /// runner to hold.
     #[expect(
         clippy::too_many_arguments,
         reason = "one argument per machine fact a case has to vary, as MachineConfig has one per field"
@@ -145,7 +143,7 @@ impl Runner {
         limits: Limits,
         transport: Transport,
         runtime: Arc<dyn Runtime>,
-    ) -> (MachineConfig, Arc<SimMoment>) {
+    ) -> MachineConfig {
         let Supplies {
             floor,
             deliveries,
@@ -195,7 +193,7 @@ impl Runner {
         if let Some(binding) = binding {
             config = config.binding(binding);
         }
-        (config, moment)
+        config
     }
 
     /// The machine's state, read now.

@@ -1,11 +1,10 @@
 //! Two machines on one simulation, registered with one beacon, with a runner each and the
 //! ceremony between them: the scaffolding every pair-based case starts from.
 //!
-//! Both rigs that build a pair — the screen rig's [`Duo`](crate::screen::Duo) and the seam's own
-//! pair — build the same simulation, beacon, two machines, one executor and two runners, and then
-//! take the same four steps: name each machine's binding, wait for both registrations, run the
-//! ceremony and wait for both links. They are written once here, so a change to what a pair needs
-//! cannot land in one rig and not the other.
+//! The rig builds the simulation, the beacon, two machines, one executor and two runners, and then
+//! takes four steps: name each machine's binding, wait for both registrations, run the ceremony and
+//! wait for both links. It is written once here, so a change to what a pair needs cannot land in
+//! one place and not another.
 
 use std::sync::Arc;
 

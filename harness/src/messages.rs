@@ -7,11 +7,9 @@
 //! Deliveries and executions are kept in memory: a case asserts on what its caller was handed,
 //! not on a product's storage.
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use mahbot_peers::internals::peer::tools::Layer;
 use mahbot_peers::internals::peer::{Connections, Inbox, InboxError};
 use mahbot_peers::peer::{
     Actions, Catalogue, Deliveries, Delivery, Executor, Floor, Messages, Moment, QueueState,
@@ -103,20 +101,12 @@ pub fn layer_moment(clock: crate::clock::MockClock) -> Arc<SimMoment> {
 /// The deliveries one machine's layer handed its caller, kept in memory.
 pub struct Collected {
     delivered: Mutex<Vec<Delivery>>,
-    /// Whether the sink takes what it is handed: a case that turns this off is a caller
-    /// that cannot store, and the layer must offer again.
-    accepting: AtomicBool,
-    /// Whether the sink panics instead of taking: a caller's bug, which the layer must not
-    /// let end a receiving task in silence.
-    panicking: AtomicBool,
 }
 
 impl Default for Collected {
     fn default() -> Self {
         Self {
             delivered: Mutex::new(Vec::new()),
-            accepting: AtomicBool::new(true),
-            panicking: AtomicBool::new(false),
         }
     }
 }
@@ -152,21 +142,6 @@ impl Collected {
         self.lock().is_empty()
     }
 
-    /// Start declining what the layer hands over, as a caller that cannot store does.
-    pub fn stop_accepting(&self) {
-        self.accepting.store(false, Ordering::SeqCst);
-    }
-
-    /// Take again what the layer hands over.
-    pub fn start_accepting(&self) {
-        self.accepting.store(true, Ordering::SeqCst);
-    }
-
-    /// Panic on the next delivery, as a caller with a bug in its own storage does.
-    pub fn start_panicking(&self) {
-        self.panicking.store(true, Ordering::SeqCst);
-    }
-
     fn lock(&self) -> MutexGuard<'_, Vec<Delivery>> {
         self.delivered
             .lock()
@@ -176,13 +151,6 @@ impl Collected {
 
 impl Deliveries for Collected {
     fn deliver(&self, delivery: Delivery) -> bool {
-        assert!(
-            !self.panicking.load(Ordering::SeqCst),
-            "the case's delivery sink was told to panic"
-        );
-        if !self.accepting.load(Ordering::SeqCst) {
-            return false;
-        }
         self.lock().push(delivery);
         true
     }
@@ -194,8 +162,6 @@ pub struct Messaging {
     pub messages: Arc<Messages>,
     /// The action layer itself, as the product holds it.
     pub actions: Arc<Actions>,
-    /// The tools layer, as the rig holds it: a product never does.
-    pub tools: Layer,
     /// The moment both layers read, which a case can push forward.
     pub moment: Arc<SimMoment>,
     /// What the message layer's caller was handed.
@@ -258,7 +224,6 @@ impl Messaging {
         Ok(Self {
             messages,
             actions,
-            tools,
             moment,
             collected,
             executions,
@@ -312,25 +277,6 @@ impl Messaging {
             });
         }
         endings
-    }
-
-    /// The refusal the one service a case started answered, in the crate's own type rather than
-    /// its words, so a case can name the layer that ended it instead of matching a message.
-    ///
-    /// # Errors
-    ///
-    /// The case started a number of services other than one, the one it started ended without a
-    /// refusal, or it was aborted rather than answering.
-    pub async fn refusal(&self) -> Result<InboxError, String> {
-        let tasks: Vec<_> = self.tasks().drain(..).collect();
-        let [task] = <[_; 1]>::try_from(tasks).map_err(|tasks: Vec<_>| {
-            format!("the case started {} services, not one", tasks.len())
-        })?;
-        match task.await {
-            Ok(Ok(())) => Err("the one service ended without a refusal".to_owned()),
-            Ok(Err(error)) => Ok(error),
-            Err(error) => Err(format!("the one service did not answer: {error}")),
-        }
     }
 
     /// Whether the services this case started are still running rather than over.

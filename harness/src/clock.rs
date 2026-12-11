@@ -100,33 +100,6 @@ impl MockClock {
         })
     }
 
-    /// The same clock and the same timers, and a runtime that never runs a task spawned
-    /// through it.
-    ///
-    /// A manager built over it has a liveness reader that was started and never heard from
-    /// again, which is the one way a machine with a keep-alive can be unable to measure a
-    /// peer's silence.
-    #[must_use]
-    pub(crate) fn quiet_runtime(&self) -> Arc<dyn Runtime> {
-        Arc::new(TaskRuntime {
-            clock: Arc::clone(&self.inner),
-            spawn: drop_task,
-        })
-    }
-
-    /// The same clock and the same timers, and a runtime that drops every task it is handed
-    /// after one poll.
-    ///
-    /// A layer built over it is a machine that came down while its task was running: the task
-    /// never finishes, and whatever it held is released where it stands.
-    #[must_use]
-    pub(crate) fn dropping_runtime(&self) -> Arc<dyn Runtime> {
-        Arc::new(TaskRuntime {
-            clock: Arc::clone(&self.inner),
-            spawn: poll_once,
-        })
-    }
-
     /// Move time forward by `by`, firing everything due on the way in deadline
     /// order, and let the transport react. Each instant in between is processed
     /// once, so a delayed datagram lands at the moment it was scheduled for.
@@ -433,8 +406,8 @@ impl fmt::Debug for MockRuntime {
     }
 }
 
-/// The one timer both runtimes hand out: registered with the clock, so moving the clock is
-/// what fires it.
+/// The timer the runtime hands out: registered with the clock, so moving the clock is what
+/// fires it.
 fn timer(clock: &Arc<ClockInner>, instant: Instant) -> Pin<Box<dyn AsyncTimer>> {
     let inner = Arc::new(TimerInner {
         clock: Arc::downgrade(clock),
@@ -444,8 +417,8 @@ fn timer(clock: &Arc<ClockInner>, instant: Instant) -> Pin<Box<dyn AsyncTimer>> 
     Box::pin(MockTimer { inner })
 }
 
-/// The one answer both runtimes give to a socket handed to them: datagrams travel the
-/// harness's link, never a real socket.
+/// The one answer the runtime gives to a socket handed to it: datagrams travel the harness's
+/// link, never a real socket.
 fn no_udp_socket(_socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
     Err(io::Error::other(
         "the harness delivers datagrams through its link: build endpoints with an abstract socket",
@@ -468,49 +441,6 @@ impl Runtime for MockRuntime {
     fn now(&self) -> Instant {
         self.clock.state().now
     }
-}
-
-/// The same clock and the same timers, and a runtime whose `spawn` is the case's: a task that
-/// never runs, or a task dropped after one poll.
-pub(crate) struct TaskRuntime {
-    clock: Arc<ClockInner>,
-    spawn: fn(Pin<Box<dyn Future<Output = ()> + Send>>),
-}
-
-impl fmt::Debug for TaskRuntime {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("TaskRuntime")
-    }
-}
-
-impl Runtime for TaskRuntime {
-    fn new_timer(&self, instant: Instant) -> Pin<Box<dyn AsyncTimer>> {
-        timer(&self.clock, instant)
-    }
-
-    fn spawn(&self, future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-        (self.spawn)(future);
-    }
-
-    fn wrap_udp_socket(&self, socket: std::net::UdpSocket) -> io::Result<Arc<dyn AsyncUdpSocket>> {
-        no_udp_socket(socket)
-    }
-
-    fn now(&self) -> Instant {
-        self.clock.state().now
-    }
-}
-
-/// The task is dropped where it was handed in: the reader never makes a pass, so nothing is
-/// measured and the manager must not conclude anything from the silence.
-fn drop_task(_future: Pin<Box<dyn Future<Output = ()> + Send>>) {}
-
-/// The task is polled once and dropped: what it does before its first wait happens, and what it
-/// holds is released where it stood.
-fn poll_once(mut future: Pin<Box<dyn Future<Output = ()> + Send>>) {
-    let mut context = Context::from_waker(Waker::noop());
-    let _ = future.as_mut().poll(&mut context);
-    drop(future);
 }
 
 /// How many times one case's top-level future may be polled.

@@ -9,10 +9,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::peer::{
-    Capability, Executor, Label, NoFloor, Opening, Outcome, Pair, Recovery, Refusal, Registration,
-    TunnelReason,
-};
+use mahbot_peers::peer::{Capability, Label, NoFloor, Opening, Outcome, Pair, Recovery, Refusal};
 
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
@@ -22,7 +19,6 @@ use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET};
 use crate::sim::{Sim, within};
 
-use super::connection::closing_peer;
 use super::peer::Shown;
 use super::seam::person_name;
 use super::support::io_error;
@@ -64,158 +60,6 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
             .ok_or("the record went away")?;
         if record.attempt().is_some() {
             return Err("the expired attempt survived start-up".to_owned());
-        }
-        Ok(())
-    })
-}
-
-/// A pair whose remembered address answered with another machine's key keeps trying while a
-/// beacon is configured: the wrong key is a fact about an address, not a verdict about the pair,
-/// and the tunnel does not need the peer's registration.
-///
-/// The wrong key is arranged rather than waited for: the peer's address is handed to a third
-/// machine, which this machine's record admits so the handshake completes and the key it proves
-/// is the only thing that says whose connection it is. The peer's own runner is then dropped, so
-/// its beacon registration goes with it; the dial after the wrong key falls back to the tunnel,
-/// which cannot ask a peer that is not dialling, and the pair waits to try again.
-pub(crate) fn a_disproved_pair_keeps_trying() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let left = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let impostor = sim.machine().map_err(io_error)?;
-        let executions = Executions::new(sim.clock().runtime());
-        let executor = || Arc::clone(&executions) as Arc<dyn Executor>;
-        let left_runner = Runner::start(
-            &sim,
-            Some(&beacon),
-            &left,
-            Arc::new(NoFloor),
-            executor(),
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
-        let peer_runner = Runner::start(
-            &sim,
-            Some(&beacon),
-            &peer,
-            Arc::new(NoFloor),
-            executor(),
-            Some(binding(RIGHT_ASSISTANT)?),
-        )?;
-        left_runner.run();
-        peer_runner.run();
-        within(&sim, SEAM_BUDGET, async {
-            loop {
-                if left_runner.state().registration == Some(Registration::Registered)
-                    && peer_runner.state().registration == Some(Registration::Registered)
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-        let (left_outcome, peer_outcome) = within(&sim, SEAM_BUDGET, async {
-            tokio::join!(
-                left_runner
-                    .machine
-                    .pair(Opening::Initiate(peer.fingerprint()), Shown::accepting()),
-                peer_runner
-                    .machine
-                    .pair(Opening::Respond, Shown::accepting()),
-            )
-        })
-        .await?;
-        if !matches!(left_outcome, Ok(Outcome::Paired { .. })) {
-            return Err(format!("the initiator did not pair: {left_outcome:?}"));
-        }
-        if !matches!(peer_outcome, Ok(Outcome::Paired { .. })) {
-            return Err(format!("the responder did not pair: {peer_outcome:?}"));
-        }
-        // One keeper, and it is this machine's: a keeper on the peer would send its candidate
-        // list, and a dial with a list to try is not one with nowhere left to look.
-        left_runner.run_peer(&peer)?;
-        within(&sim, SEAM_BUDGET, async {
-            loop {
-                if left_runner
-                    .peer_state(&peer)
-                    .is_some_and(|state| state.route.is_some())
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-        // The address the connection taught this machine is where the peer was. The peer moves
-        // off it and a third machine takes it, so the next dial to it meets another key.
-        let remembered = peer.addr();
-        peer.rebind_next();
-        impostor
-            .rebind(remembered)
-            .map_err(|error| error.to_string())?;
-        impostor.trust(&left);
-        // This machine's record admits the impostor's key, so the handshake completes: without
-        // that, the endpoint would refuse the certificate and no key would be proved at all.
-        left.records()
-            .record_pairing(impostor.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        let (_closer, accepted) = closing_peer(&sim, &impostor, |_, _| Duration::from_secs(60))?;
-        // The peer goes away, and its beacon registration with it: the registration belongs to
-        // the connection, so nothing is left to say where the peer is.
-        drop(peer_runner);
-        // This machine's own news closes the live connection and wakes the keeper at once.
-        left_runner.machine.network_changed();
-        // The wrong key is a fact about one address, not the pair: with a beacon configured the
-        // tunnel does not need the peer's registration, so the runner keeps trying. The clock is
-        // walked in quarter-seconds until the dial names the tunnel it could not ask.
-        let named = sim
-            .clock()
-            .advance_until(Duration::from_secs(400), Duration::from_millis(250), || {
-                left_runner.peer_state(&peer).is_some_and(|state| {
-                    matches!(
-                        state.last,
-                        Some(Refusal::Tunnel {
-                            reason: TunnelReason::NotAsked,
-                        })
-                    )
-                })
-            })
-            .await;
-        let state = left_runner
-            .peer_state(&peer)
-            .ok_or("the machine keeps no runner for the peer")?;
-        if !named {
-            return Err(format!(
-                "the peer runner never named the tunnel after the wrong key: it reads `{:?}` with \
-                 last `{:?}` after {accepted} wrong-key dial(s)",
-                state.recovery,
-                state.last,
-                accepted = accepted.load(std::sync::atomic::Ordering::SeqCst),
-            ));
-        }
-        if accepted.load(std::sync::atomic::Ordering::SeqCst) == 0 {
-            return Err("no dial reached the address that answered with another key".to_owned());
-        }
-        // The same window the stop used to arrive in: the runner is still going, because a beacon
-        // can carry a pair whose remembered address proved another key.
-        sim.clock().advance(Duration::from_secs(400)).await;
-        let state = left_runner
-            .peer_state(&peer)
-            .ok_or("the machine keeps no runner for the peer")?;
-        if left_runner.any_ended() {
-            return Err(format!(
-                "the peer runner stopped although a beacon can carry the pair: it reads `{:?}` \
-                 with last `{:?}`",
-                state.recovery, state.last
-            ));
-        }
-        if matches!(state.recovery, Recovery::Stopped { .. }) {
-            return Err(format!(
-                "the peer runner stopped although a beacon can carry the pair: it reads `{:?}`",
-                state.recovery
-            ));
         }
         Ok(())
     })

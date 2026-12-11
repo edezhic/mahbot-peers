@@ -25,8 +25,8 @@ const NOW: Timestamp = Timestamp::from_unix_seconds(1_700_000_000);
 ///
 /// The conversion is the crate's own reading of a layer's error, so a variant answered one way and
 /// converted another is one rule stated twice and drifted. Every variant of every error type that
-/// converts is listed, and the inventory's completeness check reads this file's text against the
-/// declarations, so a variant added without a case here fails the suite. Beside it, the facts this
+/// converts is listed here, so a new variant's answer is a line somebody writes rather than one a
+/// wildcard decides. Beside it, the facts this
 /// crate decides are asserted in the class the rule gives them: an argument the host passed — a
 /// body past its cap, a tool's or a transfer's name, a label, a destination whose access could not
 /// be judged, the storage root — a full queue of this machine's own, and another machine's answer

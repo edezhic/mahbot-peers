@@ -6,7 +6,7 @@ rust-version = "1.99.1"
 publish = false
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/edezhic/mahbot-peers"
-description = "Test harness for mahbot-peers: machines, a scripted link, an injected clock, the beacon over a simulated link, and the witness checks."
+description = "Test harness for mahbot-peers: machines, a faulty link, an injected clock, the beacon over a simulated link, and the witness checks."
 
 [dependencies]
 mahbot-beacon = { path = "../beacon" }

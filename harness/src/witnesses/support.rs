@@ -1,15 +1,13 @@
 //! Helpers shared by the cases in this module tree.
 
-use std::future::Future;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
 use mahbot_peers::internals::beacon::Introduction;
 use mahbot_peers::internals::identity::PeerId;
+pub(crate) use mahbot_peers::internals::peer::TRANSFER_WAIT;
 #[cfg(unix)]
 pub(crate) use mahbot_peers::internals::peer::pair::PAIR_RECORD_PAUSE;
 use mahbot_peers::internals::peer::presence::open as open_presence;
@@ -18,15 +16,11 @@ pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
 use mahbot_peers::internals::peer::{
     ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Presence, Recovery, StopCause,
 };
-pub(crate) use mahbot_peers::internals::peer::{MESSAGE_RETENTION, TRANSFER_WAIT};
-use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
     Account, Act, AuditLog, Binding, Capability, Catalogue, Floor, Instance, Label, Pair, Refusal,
     RefusedReason, Registration, Step,
 };
-use quinn::crypto::rustls::QuicServerConfig;
-use quinn::udp::RecvMeta;
-use quinn::{AsyncUdpSocket, Connection, Endpoint, EndpointConfig};
+use quinn::Connection;
 
 use crate::beacon::TestBeacon;
 use crate::invariants::Source;
@@ -224,40 +218,6 @@ pub(super) async fn ready_without_tunnel(
     ready_bound(sim, beacon, false, floor, Catalogue::new(Vec::new()), false).await
 }
 
-/// The same as [`ready_with_catalogue`], with the dialling machine's manager built so the tunnel
-/// stage never runs.
-pub(super) async fn ready_with_catalogue_without_tunnel(
-    sim: &Sim,
-    beacon: &TestBeacon,
-    floor: Arc<dyn Floor>,
-    catalogue: Catalogue,
-) -> Result<Ready, String> {
-    ready_bound(sim, beacon, false, floor, catalogue, false).await
-}
-
-/// Two paired machines, connected, with a message layer on each and nothing bound.
-///
-/// `floor` is the host's own say over what it allows at all, for both machines' layers:
-/// `NoFloor` unless a case has a host that refuses. The laptop dials, so the case has one
-/// keeper and one dialling direction to reason about.
-pub(super) async fn connected(
-    sim: &Sim,
-    beacon: &TestBeacon,
-    floor: Arc<dyn Floor>,
-) -> Result<Ready, String> {
-    let (main, laptop) = paired_machines(sim)?;
-    connect(
-        sim,
-        beacon,
-        main,
-        laptop,
-        floor,
-        Catalogue::new(Vec::new()),
-        true,
-    )
-    .await
-}
-
 /// Two paired machines, connected, with a message layer on each and the main bound to the
 /// laptop.
 ///
@@ -278,17 +238,6 @@ pub(super) async fn ready(
         true,
     )
     .await
-}
-
-/// The same as [`ready`], with `catalogue` served by the main machine and an empty one by the
-/// laptop: the fixture a case asks the main for its tools through.
-pub(super) async fn ready_with_catalogue(
-    sim: &Sim,
-    beacon: &TestBeacon,
-    floor: Arc<dyn Floor>,
-    catalogue: Catalogue,
-) -> Result<Ready, String> {
-    ready_bound(sim, beacon, false, floor, catalogue, true).await
 }
 
 /// Two paired machines, connected, with a message layer on each, the main bound to the laptop,
@@ -506,96 +455,6 @@ pub(crate) fn source(path: &str, text: &str) -> Source {
 /// without a simulated world around it: the key-file cases.
 pub(crate) fn temp_root() -> Result<tempfile::TempDir, String> {
     crate::root::identity_dir().map_err(io_error)
-}
-
-/// A machine's server-side TLS configuration, pinning the peers it trusts.
-pub(crate) fn server_tls(machine: &Machine) -> Result<rustls::ServerConfig, String> {
-    let policy: Arc<dyn PeerPolicy> = Arc::clone(&machine.trust) as Arc<dyn PeerPolicy>;
-    mahbot_peers::internals::tls::server_config(
-        &machine.identity,
-        policy,
-        mahbot_peers::internals::tls::ALPN,
-    )
-    .map_err(|error| error.to_string())
-}
-
-/// An endpoint over a machine's own socket, carrying a TLS configuration the case
-/// built: the server side of a case that has to change something.
-pub(crate) fn endpoint_over(
-    sim: &Sim,
-    machine: &Machine,
-    tls: rustls::ServerConfig,
-) -> Result<Endpoint, String> {
-    let crypto = QuicServerConfig::try_from(tls)
-        .map_err(|error| format!("the case's TLS configuration was refused: {error:?}"))?;
-    Endpoint::new_with_abstract_socket(
-        EndpointConfig::default(),
-        Some(quinn::ServerConfig::with_crypto(Arc::new(crypto))),
-        Arc::clone(&machine.socket) as Arc<dyn AsyncUdpSocket>,
-        sim.clock().runtime(),
-    )
-    .map_err(|error| error.to_string())
-}
-
-/// Everything queued on a link socket, oldest first.
-///
-/// Only for a socket no transport drives: polling with a no-op waker replaces
-/// whatever waker was registered, which would strand a quinn driver task.
-pub(crate) fn drain(socket: &crate::link::LinkedSocket) -> Vec<Vec<u8>> {
-    let mut out = Vec::new();
-    loop {
-        let mut buffer = [0u8; 256];
-        let mut meta = [RecvMeta::default(); 1];
-        let len = {
-            let mut buffers = [io::IoSliceMut::new(&mut buffer)];
-            let mut context = Context::from_waker(Waker::noop());
-            match socket.poll_recv(&mut context, &mut buffers, &mut meta) {
-                Poll::Ready(Ok(1)) => meta[0].len,
-                _ => return out,
-            }
-        };
-        out.push(buffer[..len].to_vec());
-    }
-}
-
-/// A waker that counts the wakes delivered through it.
-///
-/// A future polled by hand leaves its waker in whatever it waits on, so counting wakes is how a
-/// case tells a waiter that is gone from one that is still waiting.
-#[derive(Default)]
-pub(super) struct Woken(Arc<Counter>);
-
-#[derive(Default)]
-struct Counter(AtomicUsize);
-
-impl Wake for Counter {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-impl Woken {
-    /// The waker to poll a future with: every wake through it lands in this counter.
-    pub(super) fn waker(&self) -> Waker {
-        Waker::from(Arc::clone(&self.0))
-    }
-
-    /// How many wakes have been delivered through it.
-    pub(super) fn wakes(&self) -> usize {
-        self.0.0.load(Ordering::SeqCst)
-    }
-}
-
-/// Poll `future` once with `woken`'s waker and drop it.
-pub(super) fn poll_once<F: Future>(future: F, woken: &Woken) -> Poll<F::Output> {
-    let waker = woken.waker();
-    let mut context = Context::from_waker(&waker);
-    let mut future = std::pin::pin!(future);
-    future.as_mut().poll(&mut context)
 }
 
 /// Wait for the pair's floor to refuse a message, and assert what each side's log holds: the

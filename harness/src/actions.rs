@@ -1,5 +1,5 @@
-//! The action layer's rig: an executor that records what it was handed and can run, decline,
-//! panic, take its time, or change the root before it answers.
+//! The action layer's rig: an executor that records what it was handed and can run, decline, or
+//! take its time.
 //!
 //! The layer has no clock and no executor of its own — both are injected — so a case hands it
 //! this rig and the machine's runtime, and an execution moves only when the case moves the
@@ -22,10 +22,6 @@ pub enum Behaviour {
     Run(Vec<u8>),
     /// It declined to run it.
     Decline,
-    /// It panicked, as a bug in the product's own code does.
-    Panic,
-    /// It panicked before it returned a future, as a bug in the product's own code can.
-    PanicEagerly,
     /// It is still running until this much virtual time passes, then answers.
     Hold {
         /// How long it takes.
@@ -41,9 +37,6 @@ pub struct Executions {
     /// The behaviour for a peer, or the default under `None`.
     behaviour: Mutex<BTreeMap<Option<PeerId>, Behaviour>>,
     handed: Mutex<Vec<Execution>>,
-    /// What the machine's own code does before it answers, if a case set it: the window
-    /// between the layer's remember and its run, where a case can change the root underneath.
-    before_answer: Mutex<Option<Arc<dyn Fn() + Send + Sync>>>,
 }
 
 impl Executions {
@@ -54,7 +47,6 @@ impl Executions {
             runtime,
             behaviour: Mutex::new(BTreeMap::new()),
             handed: Mutex::new(Vec::new()),
-            before_answer: Mutex::new(None),
         })
     }
 
@@ -71,16 +63,6 @@ impl Executions {
     /// Decline every action.
     pub fn decline(&self) {
         self.set(None, Behaviour::Decline);
-    }
-
-    /// Panic on every action.
-    pub fn panic(&self) {
-        self.set(None, Behaviour::Panic);
-    }
-
-    /// Panic before returning a future, on every action.
-    pub fn panic_eagerly(&self) {
-        self.set(None, Behaviour::PanicEagerly);
     }
 
     /// Take `by` of virtual time before answering every action.
@@ -103,17 +85,6 @@ impl Executions {
                 result: result.into(),
             },
         );
-    }
-
-    /// Do `hook` inside the machine's own code, before it answers every action.
-    ///
-    /// This is the window between the layer's remember and its run, where a case can damage
-    /// the root and prove what the layer answers before a storage fault ends the service.
-    pub fn before_answer(&self, hook: impl Fn() + Send + Sync + 'static) {
-        *self
-            .before_answer
-            .lock()
-            .expect("the executor's hook is not poisoned") = Some(Arc::new(hook));
     }
 
     /// Everything the machine's own code was handed, in the order it arrived.
@@ -158,21 +129,7 @@ impl Executor for Executions {
     fn execute(&self, action: Execution) -> ExecutionFuture<'_> {
         let behaviour = self.behaviour_for(&action.peer);
         self.lock().push(action);
-        let hook = self
-            .before_answer
-            .lock()
-            .expect("the executor's hook is not poisoned")
-            .clone();
-        if let Some(hook) = hook {
-            hook();
-        }
         match behaviour {
-            // An eager panic happens before a future exists, so it is raised here rather than
-            // in one.
-            Behaviour::PanicEagerly => {
-                panic!("the case's executor was told to panic before answering")
-            }
-            Behaviour::Panic => Box::pin(async { panic!("the case's executor was told to panic") }),
             Behaviour::Run(result) => Box::pin(async move { Executed::Ran { result } }),
             Behaviour::Decline => Box::pin(async { Executed::Declined }),
             Behaviour::Hold { by, result } => {

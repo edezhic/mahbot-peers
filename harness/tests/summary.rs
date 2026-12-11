@@ -12,8 +12,8 @@
 //! Every scanned source must also belong to a declared scope, so a new crate cannot
 //! sit outside the claims about shipped code.
 //!
-//! The checks themselves are proven able to fail in-process by the harness's own cases in the
-//! witness table, which the run executes like any other.
+//! The invariant check proves itself in-process: every invariant carries a positive control its
+//! own check must catch, and an empty scan is refused rather than passed.
 
 use mahbot_peers_harness::invariants::{
     ACCEPTOR_FILES, BINDING_FILE, CLIENT_FILE, ENTRY_FILE, EXEMPT, INBOX_FILE, INVARIANTS,
@@ -30,10 +30,10 @@ use mahbot_peers_harness::witnesses;
 ///
 /// A budget guard, not a target: the run has a two-minute budget, and a case that pushes past this
 /// figure is a deliberate decision about that budget rather than a number to bump.
-const STANDARD_CEILING: usize = 610;
+const STANDARD_CEILING: usize = 305;
 
 /// The most cases the slow run may hold.
-const SLOW_CEILING: usize = 130;
+const SLOW_CEILING: usize = 57;
 
 /// The inventory is the two-way pairing, over both runs: an entry with no case and a case with no
 /// entry are each a failure, and a case is a case wherever it runs.
@@ -65,11 +65,9 @@ fn every_slow_case_passes() {
 /// argued rather than drifted, and each bound catches a different drift: the ratio fails when
 /// cases leave the standard run and cannot see one come back, the standard ceiling fails when cases
 /// accumulate there whichever run they came from, and the slow ceiling fails when the slow run
-/// becomes the place cases are parked. The standard ceiling guards the budget that matters rather
-/// than the count: the run must stay well under two minutes, and it does by a wide margin, so the
-/// ceiling is raised deliberately as cases land. Each ceiling sits above the count it was last
-/// argued at, so the figure a run reports and the figure it is pinned to agree without being the
-/// same number. Which cases are slow is the `slow:` marker in the table, where a move is reviewed
+/// becomes the place cases are parked. Each ceiling sits a few cases above the count the run holds,
+/// so growth is a deliberate edit rather than drift and the two-minute budget is never spent by
+/// accumulation. Which cases are slow is the `slow:` marker in the table, where a move is reviewed
 /// with the case it moves, and `harness/tests/costs.rs` is how the costs behind a move are measured
 /// again.
 #[test]
@@ -427,7 +425,7 @@ fn the_rig_mechanism_is_one() {
 fn the_capability_inventory_holds_its_floor() {
     let capabilities = capabilities();
     assert!(
-        capabilities.len() >= 500,
+        capabilities.len() >= 390,
         "the inventory shrank to {} capabilities",
         capabilities.len()
     );

@@ -62,27 +62,6 @@ impl fmt::Display for RootId {
     }
 }
 
-/// The refusal a storage capability gives when asked for a root that is not its
-/// own. It carries both ids so a test can assert the refusal is about the right
-/// pair and not a generic failure.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct IsolationRefused {
-    pub asked: RootId,
-    pub own: RootId,
-}
-
-impl fmt::Display for IsolationRefused {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} is not reachable from {}: a storage capability opens only its own root",
-            self.asked, self.own
-        )
-    }
-}
-
-impl std::error::Error for IsolationRefused {}
-
 /// How long a restart waits for the transport to let go of the old socket.
 pub const RESTART_BUDGET: Duration = Duration::from_secs(45);
 
@@ -149,22 +128,10 @@ impl Machine {
     /// Where this machine currently appears on the link.
     ///
     /// The address it sends from, which is what [`crate::link::Link::silence`] and
-    /// [`Machine::rebind`] take. A machine behind a network sits at a private one, so
-    /// what a peer outside dials is [`crate::link::Link::external`] of this.
+    /// [`Machine::rebind`] take.
     #[must_use]
     pub fn addr(&self) -> SocketAddr {
         self.socket.addr()
-    }
-
-    /// The network this machine is behind, as a handle a second machine can join.
-    ///
-    /// Read from the address it sits at, so a machine that moved keeps the answer true:
-    /// [`Machine::rebind_next`] moves it inside the same network, and a
-    /// [`Machine::restart`] comes back behind the same one. A case uses it to put
-    /// another machine behind the same router.
-    #[must_use]
-    pub fn network(&self) -> Option<crate::link::Network> {
-        self.link.network_of(self.addr())
     }
 
     /// The capability to this machine's own storage, and to nothing else.
@@ -403,20 +370,17 @@ impl Machine {
     /// connections: everything a process restart keeps is the root, and everything it
     /// loses is in memory.
     ///
-    /// The new address is on the same side of the wire as the old one: a machine
-    /// behind a network comes back inside that network, with a new address and,
-    /// because a run's mappings went with the old one, nothing outside naming it until
-    /// it sends again. Every endpoint, connection and manager handle a case holds must
-    /// be dropped before this call: they keep the old socket alive, and the wait would
-    /// end in the budget expiring instead of a restart. A record store holds no socket
-    /// and may be kept; the restart reopens the machine's own anyway.
+    /// The new address is a fresh one on the loopback space. Every endpoint,
+    /// connection and manager handle a case holds must be dropped before this call:
+    /// they keep the old socket alive, and the wait would end in the budget expiring
+    /// instead of a restart. A record store holds no socket and may be kept; the
+    /// restart reopens the machine's own anyway.
     ///
     /// # Errors
     ///
     /// The transport did not release the socket within [`RESTART_BUDGET`], or the
     /// root no longer holds a key.
     pub async fn restart(&mut self) -> Result<SocketAddr, String> {
-        let behind = self.network();
         if let Some(endpoint) = self.endpoint_slot().take() {
             endpoint.close(0u32.into(), b"machine restarting");
         }
@@ -434,12 +398,9 @@ impl Machine {
             tokio::task::yield_now().await;
             waited += Duration::from_secs(1);
         }
-        // A new address, as a machine that came back on another network has: the
-        // remembered one is now stale, which is what the beacon is for.
-        self.socket = match behind {
-            Some(network) => self.link.attach_on(network),
-            None => self.link.attach_next(),
-        };
+        // A new address: the remembered one is now stale, which is what the beacon
+        // is for.
+        self.socket = self.link.attach_next();
         self.identity = self
             .root
             .load_identity()
@@ -495,55 +456,13 @@ impl Drop for Machine {
 /// A capability to exactly one machine's storage root.
 ///
 /// It is `Copy` and borrows the machine, so it cannot outlive it and cannot be
-/// constructed without it. Every name it takes is relative to that root;
-/// [`Storage::open`] is the one operation that names a root, and it answers only
-/// for its own.
+/// constructed without it. Every name it takes is relative to that root.
 #[derive(Clone, Copy)]
 pub struct Storage<'a> {
     root: &'a Root,
 }
 
 impl<'a> Storage<'a> {
-    /// Open the root named by `root`, if this capability is that root's.
-    ///
-    /// The check exists because a root id can arrive from outside the handle — a
-    /// stored record, a peer's claim, a configuration row — and this is the one
-    /// place such an id is resolved. A capability is a boundary, not a lookup
-    /// table.
-    ///
-    /// # Errors
-    ///
-    /// [`IsolationRefused`] for any other root.
-    pub fn open(self, root: RootId) -> Result<Self, IsolationRefused> {
-        if root == self.root.id() {
-            Ok(self)
-        } else {
-            Err(IsolationRefused {
-                asked: root,
-                own: self.root.id(),
-            })
-        }
-    }
-
-    /// Write `bytes` to `name` under this root, privately, creating the directories above
-    /// it if a case needs a file where the crate has not written one yet.
-    ///
-    /// # Errors
-    ///
-    /// The filesystem's refusal.
-    pub fn write(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
-        self.root.write(name, bytes)
-    }
-
-    /// Read the file at `name` under this root.
-    ///
-    /// # Errors
-    ///
-    /// The filesystem's refusal.
-    pub fn read(&self, name: &str) -> io::Result<Vec<u8>> {
-        self.root.read(name)
-    }
-
     /// Open this root's audit log, answering the log's own refusal.
     ///
     /// # Errors
@@ -744,25 +663,6 @@ impl<'a> Storage<'a> {
     /// The filesystem's refusal.
     pub fn write_message(&self, peer: &PeerId, bytes: &[u8]) -> io::Result<()> {
         self.root.write_message(peer, bytes)
-    }
-
-    /// The name of the file a writer locks for `peer`'s queue, as the message module spells
-    /// it: a name, not a path, so a case can compare it with what a refusal says.
-    ///
-    /// # Errors
-    ///
-    /// The filesystem's refusal.
-    pub fn message_lock_name(&self, peer: &PeerId) -> io::Result<String> {
-        self.root.message_lock_name(peer)
-    }
-
-    /// The whole `messages/` directory, removed as a cleaner or a botched restore removes it.
-    ///
-    /// # Errors
-    ///
-    /// The filesystem's refusal.
-    pub fn remove_message_dir(&self) -> io::Result<()> {
-        self.root.remove_message_dir()
     }
 
     /// `peer`'s message queue, removed as a lost or restored-over queue file is.

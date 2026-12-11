@@ -4,7 +4,6 @@
 //! public. `machine.rs` holds the handle a test is given, and that file does not
 //! name a path at all — the invariant table checks it.
 
-use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -20,7 +19,7 @@ use mahbot_peers::peer::{
 };
 use tempfile::TempDir;
 
-use crate::machine::{Machine, RootId};
+use crate::machine::RootId;
 
 /// A root directory owned by exactly one machine, removed when the last handle is dropped.
 ///
@@ -399,12 +398,6 @@ impl Root {
         self.remove_store(&MESSAGES_STORE, peer)
     }
 
-    /// The name of the file a writer locks for `peer`'s queue: beside the queue, as the
-    /// message module spells it.
-    pub(crate) fn message_lock_name(&self, peer: &PeerId) -> io::Result<String> {
-        self.store_lock_name(&MESSAGES_STORE, peer)
-    }
-
     /// Hold `peer`'s queue lock, as the self-update window's second process does for the span
     /// of one read-modify-publish.
     pub(crate) fn lock_message(&self, peer: &PeerId) -> io::Result<File> {
@@ -416,12 +409,6 @@ impl Root {
     pub(crate) fn lock_record(&self) -> io::Result<File> {
         self.ensure_alive()?;
         self.lock_named(&self.relative(&paths::record_lock(self.dir.path()))?)
-    }
-
-    /// The directory holding this root's queues, removed whole, as a cleaner or a botched
-    /// restore removes it.
-    pub(crate) fn remove_message_dir(&self) -> io::Result<()> {
-        fs::remove_dir_all(self.store_dir(&MESSAGES_STORE)?)
     }
 
     /// The mode of the messages directory.
@@ -497,11 +484,6 @@ impl Root {
         self.write_store(&ACTIONS_STORE, peer, bytes)
     }
 
-    /// Hold `peer`'s action-memory lock, as the self-update window's second process does.
-    pub(crate) fn lock_action(&self, peer: &PeerId) -> io::Result<File> {
-        self.lock_store(&ACTIONS_STORE, peer)
-    }
-
     /// The mode of the actions directory.
     #[cfg(unix)]
     pub(crate) fn action_dir_mode(&self) -> io::Result<u32> {
@@ -555,12 +537,6 @@ impl Root {
         self.ensure_alive()?;
         fs::remove_dir(path)?;
         self.write_audit(bytes)
-    }
-
-    /// Turn `peer`'s action memory into a directory, so the next read is refused: a hard fault
-    /// rather than the journal's own refusals.
-    pub(crate) fn replace_action_with_a_directory(&self, peer: &PeerId) -> io::Result<()> {
-        self.replace_with_a_directory(&self.action_name(peer)?)
     }
 
     /// Replace one of this root's files with a directory of the same name.
@@ -706,39 +682,6 @@ fn make_private(dir: &Path) -> io::Result<()> {
 /// machine behind it creates one in.
 pub(crate) fn identity_dir() -> io::Result<tempfile::TempDir> {
     tempfile::Builder::new().prefix("identity-").tempdir()
-}
-
-/// Every file under `machine`'s root, with what it holds, keyed by its name within the root.
-///
-/// The machine handle exposes no path, so this is the rig's one look at a root from outside: a
-/// case that claims a service wrote nothing has to see everything the root holds, including the
-/// files that service must not have made.
-///
-/// # Errors
-///
-/// The filesystem's refusal, as text.
-pub(crate) fn files(machine: &Machine) -> Result<BTreeMap<String, Vec<u8>>, String> {
-    let root = machine.root.path();
-    let mut found = BTreeMap::new();
-    let mut directories = vec![root.to_owned()];
-    while let Some(directory) = directories.pop() {
-        for entry in fs::read_dir(&directory).map_err(|error| error.to_string())? {
-            let entry = entry.map_err(|error| error.to_string())?;
-            let path = entry.path();
-            let kind = entry.file_type().map_err(|error| error.to_string())?;
-            if kind.is_dir() {
-                directories.push(path);
-                continue;
-            }
-            let name = path
-                .strip_prefix(root)
-                .map_err(|error| error.to_string())?
-                .to_string_lossy()
-                .into_owned();
-            found.insert(name, fs::read(&path).map_err(|error| error.to_string())?);
-        }
-    }
-    Ok(found)
 }
 
 /// An identity with no machine behind it, for a case that needs a key and not a

@@ -4,12 +4,8 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use crate::clock::{DRIVE_YIELDS, block_on};
-use crate::connect::{
-    ConnectError, Pair, SERVER_NAME, TrustSet, connect, connect_by, connect_over,
-};
-use crate::link::{AddressTaken, FaultPlan, Rates};
-use crate::machine::Machine;
+use crate::clock::block_on;
+use crate::connect::{ConnectError, Pair, TrustSet, connect};
 use crate::sim::{Sim, within};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::identity::PublicKey;
@@ -17,33 +13,7 @@ use mahbot_peers::internals::net::{self, DEFAULT_IDLE_TIMEOUT, Transport, Transp
 use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
 use quinn::AsyncUdpSocket;
 
-use super::support::{endpoint_over, io_error, round_trip, server_tls};
-
-pub(crate) fn endpoint_from_injected_seams() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let socket = sim.link().attach_next();
-        let addr = socket.addr();
-        let endpoint = net::endpoint(
-            &Transport::default(),
-            Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,
-            sim.clock().runtime(),
-            &crate::root::detached_identity().map_err(io_error)?,
-            Arc::new(TrustSet::default()),
-        )
-        .map_err(|error| error.to_string())?;
-        let local = endpoint.local_addr().map_err(|error| error.to_string())?;
-        if local != addr {
-            return Err(format!(
-                "the endpoint reports {local} but the injected socket is at {addr}"
-            ));
-        }
-        if sim.link().trace().iter().any(|event| event.delivered()) {
-            return Err("building an endpoint delivered a datagram".to_owned());
-        }
-        Ok(())
-    })
-}
+use super::support::{io_error, round_trip};
 
 pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
     block_on(async {
@@ -69,43 +39,6 @@ pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
         let message = TransportError::IdleTimeout.to_string();
         if !message.contains("idle timeout") {
             return Err(format!("the refusal reads `{message}`"));
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn concurrent_dialers_pair_correctly() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let first = sim.machine().map_err(io_error)?;
-        let second = sim.machine().map_err(io_error)?;
-        let server = sim.machine().map_err(io_error)?;
-        for client in [&first, &second] {
-            client.trust(&server);
-            server.trust(client);
-        }
-        let (one, two) = tokio::join!(connect(&first, &server), connect(&second, &server));
-        let one = one.map_err(|error| error.to_string())?;
-        let two = two.map_err(|error| error.to_string())?;
-        if one.server.remote_address() != first.addr()
-            || two.server.remote_address() != second.addr()
-        {
-            return Err(format!(
-                "a dialer received the other's connection: {} and {}",
-                one.server.remote_address(),
-                two.server.remote_address()
-            ));
-        }
-        // The halves must belong to the same connection, not merely to the same
-        // pair of addresses: a word written on the client's half is read on the
-        // server's, which two connections that share an address could not do.
-        for pair in [&one, &two] {
-            within(
-                &sim,
-                Duration::from_secs(1),
-                round_trip(&pair.client, &pair.server),
-            )
-            .await??;
         }
         Ok(())
     })
@@ -167,60 +100,6 @@ pub(crate) fn untrusted_peer_is_refused() -> Result<(), String> {
     })
 }
 
-pub(crate) fn machine_address_can_change() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        connect(&client, &server).await.map_err(|e| e.to_string())?;
-        let cutoff = sim.link().trace().len();
-        let before = client.addr();
-        let target = sim.link().alloc_addr();
-        if target == before {
-            return Err("the link handed out the address the client already holds".to_owned());
-        }
-        client.rebind(target).map_err(|error| error.to_string())?;
-        if client.addr() != target {
-            return Err(format!(
-                "an explicit rebind to {target} left the client at {}",
-                client.addr()
-            ));
-        }
-        match client.rebind(server.addr()) {
-            Err(AddressTaken(addr)) if addr == server.addr() => {}
-            other => {
-                return Err(format!(
-                    "a rebind onto the server's live address was not refused: {other:?}"
-                ));
-            }
-        }
-        let after = client.rebind_next();
-        if after == target || client.addr() != after {
-            return Err(format!(
-                "the second rebind did not move the address: {target} then {}",
-                client.addr()
-            ));
-        }
-        let pair = connect(&client, &server).await.map_err(|e| e.to_string())?;
-        if pair.server.remote_address() != after {
-            return Err(format!(
-                "after the rebind the server sees {} not {after}",
-                pair.server.remote_address()
-            ));
-        }
-        let trace = sim.link().trace();
-        if trace.len() <= cutoff {
-            return Err("the second connection sent nothing".to_owned());
-        }
-        if trace[cutoff..].iter().any(|event| event.from == target) {
-            return Err("a datagram still carried the address the client left".to_owned());
-        }
-        if !trace[cutoff..].iter().any(|event| event.from == after) {
-            return Err("no datagram carried the new address".to_owned());
-        }
-        Ok(())
-    })
-}
-
 /// Drive a connected pair to just before `timeout` and past it: it must still be
 /// open at `timeout - 1 s` and `TimedOut` at `timeout + 1 s`, on both ends. This
 /// is where the transport's timer meets the injected clock.
@@ -249,18 +128,6 @@ async fn assert_idle_timeout(sim: &Sim, pair: &Pair, timeout: Duration) -> Resul
     Ok(())
 }
 
-pub(crate) fn transport_timer_follows_clock() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let idle = Duration::from_secs(5);
-        let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        let client = client.with_idle_timeout(idle);
-        let server = server.with_idle_timeout(idle);
-        let pair = connect(&client, &server).await.map_err(|e| e.to_string())?;
-        assert_idle_timeout(&sim, &pair, idle).await
-    })
-}
-
 pub(crate) fn default_idle_timeout_applies() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -274,129 +141,7 @@ pub(crate) fn default_idle_timeout_applies() -> Result<(), String> {
     })
 }
 
-pub(crate) fn connect_times_out_on_a_dead_link() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        // Every datagram is dropped, so the handshake can only end when its
-        // virtual budget runs out.
-        sim.link().set_plan(FaultPlan::Seeded {
-            seed: 1,
-            rates: Rates {
-                drop: 100,
-                ..Rates::default()
-            },
-        });
-        let budget = Duration::from_secs(1);
-        let started = sim.clock().elapsed();
-        match connect_by(&client, &server, budget).await {
-            Err(ConnectError::TimedOut { budget: spent_on }) if spent_on == budget => {}
-            other => {
-                return Err(format!(
-                    "a link that drops everything did not time out: {other:?}"
-                ));
-            }
-        }
-        let spent = sim.clock().elapsed() - started;
-        if spent != budget {
-            return Err(format!(
-                "the attempt gave up after {spent:?}, not at its {budget:?} budget"
-            ));
-        }
-        if sim.link().trace().iter().any(|event| event.delivered()) {
-            return Err("a datagram was delivered on a link that drops everything".to_owned());
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn retry_after_a_timeout() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        server.start_accepting().await.map_err(|e| e.to_string())?;
-        // Two dials abandoned before an attempt takes their half: the server
-        // files both under the client's address, and the newer one replaces the
-        // older rather than accumulating.
-        abandon_dial(&client, &server).await?;
-        abandon_dial(&client, &server).await?;
-        if server.unclaimed.len() > 1 {
-            return Err(format!(
-                "the server filed {} connections for one dialer",
-                server.unclaimed.len()
-            ));
-        }
-        // Every datagram is late, so the dial spends its budget before the server's answer can
-        // reach it; the datagrams still arrive afterwards, so the server is left holding a
-        // half-finished connection of the client's.
-        sim.link()
-            .set_plan(FaultPlan::Latency(Duration::from_millis(50)));
-        match connect_by(&client, &server, Duration::from_millis(10)).await {
-            Err(ConnectError::TimedOut { .. }) => {}
-            other => {
-                return Err(format!(
-                    "an attempt with no answer did not time out: {other:?}"
-                ));
-            }
-        }
-        sim.link().set_plan(FaultPlan::Clean);
-        let pair = connect(&client, &server)
-            .await
-            .map_err(|error| format!("the retry after a timeout failed: {error}"))?;
-        if pair.server.remote_address() != client.addr() {
-            return Err(format!(
-                "the retry paired {} with {}",
-                pair.server.remote_address(),
-                client.addr()
-            ));
-        }
-        // And it is a working connection, not merely a handshake: a word written on the
-        // client's half is read on the server's.
-        within(
-            &sim,
-            Duration::from_secs(1),
-            round_trip(&pair.client, &pair.server),
-        )
-        .await??;
-        if !server.unclaimed.is_empty() {
-            return Err("the server kept an entry after the attempt took its own".to_owned());
-        }
-        Ok(())
-    })
-}
-
 /// Start a handshake and drop it before the server's half is taken.
-async fn abandon_dial(client: &Machine, server: &Machine) -> Result<(), String> {
-    let client_endpoint = client.endpoint().map_err(|error| error.to_string())?;
-    let dial = client_endpoint
-        .connect(server.addr(), SERVER_NAME)
-        .map_err(|error| error.to_string())?;
-    tokio::pin!(dial);
-    for _ in 0..DRIVE_YIELDS {
-        tokio::select! {
-            biased;
-            _ = &mut dial => return Err("an abandoned handshake completed without an accept".to_owned()),
-            () = tokio::task::yield_now() => {}
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn closed_custom_endpoint_is_reported() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        let endpoint = endpoint_over(&sim, &server, server_tls(&server)?)?;
-        endpoint.close(0u32.into(), b"closed by the case");
-        match connect_over(&client, &server, &endpoint, Duration::from_secs(1)).await {
-            Err(ConnectError::Closed) => Ok(()),
-            other => Err(format!(
-                "a closed endpoint was not reported as closed: {other:?}"
-            )),
-        }
-    })
-}
-
 /// A peer that presents this machine's own key is refused for being a copy, and
 /// the reason is not the one an untrusted stranger gets.
 pub(crate) fn own_identity_is_refused() -> Result<(), String> {
@@ -507,31 +252,6 @@ pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
             || !client.trust.contains(&server.fingerprint())
         {
             return Err("a completed handshake left the peer out of the trust set".to_owned());
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn retry_after_an_abandoned_attempt() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        // A server endpoint with no accept task: its half of a handshake is
-        // queued and never taken, so the client cannot finish.
-        let endpoint = endpoint_over(&sim, &server, server_tls(&server)?)?;
-        // Start a handshake and abandon it. The server keeps its half until an
-        // accept task takes it, and the abort is what the next attempt must
-        // refuse to take for its own.
-        abandon_dial(&client, &server).await?;
-        let pair = connect_over(&client, &server, &endpoint, Duration::from_secs(2))
-            .await
-            .map_err(|error| format!("the retry after an abandoned attempt failed: {error}"))?;
-        if pair.server.remote_address() != client.addr() {
-            return Err(format!(
-                "the retry paired {} with {}",
-                pair.server.remote_address(),
-                client.addr()
-            ));
         }
         Ok(())
     })

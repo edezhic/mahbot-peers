@@ -3,21 +3,12 @@
 //! This is the seam the crate will use on a real network, not a parallel one: a
 //! machine's socket implements `quinn`'s `AsyncUdpSocket`, and the endpoint is
 //! built over it exactly as it would be over a UDP socket. What the link adds is
-//! control — drop, delay, reorder, duplicate and re-address — and a trace that
-//! makes a run reproducible.
+//! control — drop, delay, reorder and duplicate — and a trace that makes a run
+//! reproducible.
 //!
-//! Faults are scripted or seeded, never probabilistic: a seed picks one
+//! Faults are seeded or fixed by the plan, never probabilistic: a seed picks one
 //! datagram's fate by arithmetic, so the same seed over the same traffic
-//! produces the same trace, and a recorded trace replays to itself.
-//!
-//! # Networks
-//!
-//! The link is also the wire between networks, so a machine can be created behind a
-//! NAT and a case can watch what that NAT does: [`Link::attach_on`] hands out an
-//! address inside the network, [`nat`] decides where every datagram the machines send
-//! goes, and [`Link::traversal`] reports the mappings, the holes and the hairpins the
-//! translation left behind. A link with no network on it translates nothing, and every
-//! address, trace and fault is exactly what it was before networks existed.
+//! produces the same trace.
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::fmt;
@@ -33,21 +24,6 @@ use quinn::{AsyncUdpSocket, UdpPoller};
 
 use crate::clock::MockClock;
 
-pub mod nat;
-
-pub use nat::{Filtering, Hairpin, Hole, Mapping, Nat, Pooling, Translation, Traversal};
-
-use nat::Nats;
-
-/// One network on the link: the thing two machines are behind when they share a
-/// router.
-///
-/// A handle, not a description: two machines are behind one network when a case asks
-/// for it once with [`Link::network`] and attaches both with [`Link::attach_on`]. Two
-/// machines behind the same [`Nat`] description are two networks that behave alike.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Network(usize);
-
 /// What the link does to one datagram.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Fault {
@@ -62,14 +38,9 @@ pub enum Fault {
     /// the trace, which records the drop with no deliveries and the held
     /// datagram's own delivery when it is finally released.
     Reorder,
-    /// Deliver to another address than the one the sender named.
-    Reroute(SocketAddr),
 }
 
 /// How often each seeded fault happens, in percent of datagrams.
-///
-/// Rerouting has no rate: a seed cannot invent a destination, so a wrong address
-/// is always an explicit script.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Rates {
     pub drop: u8,
@@ -86,8 +57,6 @@ pub enum FaultPlan {
     Clean,
     /// Arithmetic on `(seed, sequence number)`: reproducible without recording.
     Seeded { seed: u64, rates: Rates },
-    /// One list of faults per datagram, applied to datagrams 1, 2, 3, …
-    Scripted(Vec<Vec<Fault>>),
     /// Every datagram delayed by exactly this much, so a round trip is twice it.
     ///
     /// A constant latency rather than a scripted one: a case that wants to count round
@@ -96,22 +65,10 @@ pub enum FaultPlan {
 }
 
 impl FaultPlan {
-    /// The faults that produced `trace`, as an explicit script: a recorded run
-    /// can be pinned without keeping the seed.
-    #[must_use]
-    pub fn from_trace(trace: &[TraceEvent]) -> Self {
-        Self::Scripted(trace.iter().map(|event| event.faults.clone()).collect())
-    }
-
     fn faults_for(&self, seq: u64) -> Vec<Fault> {
         match self {
             Self::Clean => Vec::new(),
             Self::Latency(by) => vec![Fault::Delay(*by)],
-            Self::Scripted(script) => usize::try_from(seq.saturating_sub(1))
-                .ok()
-                .and_then(|index| script.get(index))
-                .cloned()
-                .unwrap_or_default(),
             Self::Seeded { seed, rates } => {
                 let roll = |stream: u64| {
                     mix(*seed
@@ -150,11 +107,9 @@ pub struct Delivery {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceEvent {
     pub seq: u64,
-    /// The source the datagram carried: the sender's own address, or the endpoint a
-    /// network had translated it to when it left.
+    /// The source the datagram carried.
     pub from: SocketAddr,
-    /// The destination the sender named, before any fault moved it and before any
-    /// network translated it.
+    /// The destination the sender named.
     pub to: SocketAddr,
     /// The link clock's reading when the datagram was sent.
     ///
@@ -215,8 +170,6 @@ struct LinkState {
     /// One-directional firewall rules: a datagram from the first address to the
     /// second is sent and reaches nothing.
     blocked: BTreeSet<(SocketAddr, SocketAddr)>,
-    /// The networks between the machines, and what they have done.
-    nats: Nats,
     held: Option<Datagram>,
     /// Whether `send` records what happened; see [`Link::record_trace`].
     tracing: bool,
@@ -262,7 +215,6 @@ impl Link {
                     sockets: BTreeMap::new(),
                     silenced: BTreeSet::new(),
                     blocked: BTreeSet::new(),
-                    nats: Nats::default(),
                     held: None,
                     tracing: true,
                     delivered: 0,
@@ -280,18 +232,15 @@ impl Link {
     /// numbers, the held datagram and every socket's queue are cleared, and a
     /// delivery queued by the previous run is dropped when it fires.
     ///
-    /// The networks start cold with the run: [`Link::traversal`] is emptied and so
-    /// are the mapping tables behind it, so the first datagram of a run makes its
-    /// mappings as if the network had just come up. The addresses are not touched —
-    /// a machine keeps the address it was created at — and neither are the firewall
-    /// rules: a block is a configuration, like a silenced address.
+    /// The addresses are not touched — a machine keeps the address it was created
+    /// at — and neither are the firewall rules: a block is a configuration, like a
+    /// silenced address.
     pub fn set_plan(&self, plan: FaultPlan) {
         let mut state = self.state();
         state.plan = plan;
         state.generation += 1;
         state.seq = 0;
         state.held = None;
-        state.nats.clear();
         state.trace.clear();
         let sockets: Vec<Arc<LinkedSocket>> =
             state.sockets.values().filter_map(Weak::upgrade).collect();
@@ -357,21 +306,6 @@ impl Link {
         u64::try_from(windows.len()).unwrap_or(u64::MAX)
     }
 
-    /// Register a socket at `addr`, which no live socket may hold.
-    ///
-    /// # Errors
-    ///
-    /// [`AddressTaken`] when another live socket already holds the address.
-    pub fn attach(&self, addr: SocketAddr) -> Result<Arc<LinkedSocket>, AddressTaken> {
-        let mut state = self.state();
-        if state.sockets.get(&addr).and_then(Weak::upgrade).is_some()
-            || state.silenced.contains(&addr)
-        {
-            return Err(AddressTaken(addr));
-        }
-        Ok(self.insert(&mut state, addr))
-    }
-
     /// Register a socket at the lowest free address.
     ///
     /// # Panics
@@ -379,37 +313,8 @@ impl Link {
     /// When every address the link can hand out is taken.
     pub fn attach_next(&self) -> Arc<LinkedSocket> {
         let mut state = self.state();
-        let addr = free_addr(&state, None).expect("the link has no free address");
+        let addr = free_addr(&state).expect("the link has no free address");
         self.insert(&mut state, addr)
-    }
-
-    /// Make one network of `nat`; two machines are behind it when both are attached
-    /// with [`Link::attach_on`].
-    ///
-    /// # Panics
-    ///
-    /// When the link has no room for another network.
-    #[must_use]
-    pub fn network(&self, nat: Nat) -> Network {
-        Network(self.state().nats.fresh(nat))
-    }
-
-    /// Register a socket inside an existing network, at the lowest free address there.
-    ///
-    /// # Panics
-    ///
-    /// When the network has no free address.
-    #[must_use]
-    pub fn attach_on(&self, network: Network) -> Arc<LinkedSocket> {
-        let mut state = self.state();
-        let addr = free_addr(&state, Some(network.0)).expect("the network has no free address");
-        self.insert(&mut state, addr)
-    }
-
-    /// The network a machine at `addr` is behind, by the block it lives in.
-    #[must_use]
-    pub fn network_of(&self, addr: SocketAddr) -> Option<Network> {
-        self.state().nats.network_of(addr).map(Network)
     }
 
     fn insert(&self, state: &mut LinkState, addr: SocketAddr) -> Arc<LinkedSocket> {
@@ -437,8 +342,7 @@ impl Link {
     }
 
     /// Stop delivering anything `from` sends to `to`: one firewall rule, one
-    /// direction, judged against the address the sender named before any network
-    /// translates it.
+    /// direction, judged against the address the sender named.
     ///
     /// The datagram is still sent — the trace records it with the faults the plan
     /// gave it and no deliveries — which is what a machine whose UDP is blocked
@@ -451,28 +355,6 @@ impl Link {
     /// Deliver `from`'s datagrams to `to` again, undoing one [`Link::blocks`] rule.
     pub fn unblocks(&self, from: SocketAddr, to: SocketAddr) {
         self.state().blocked.remove(&(from, to));
-    }
-
-    /// The address traffic from `addr` comes from once it has left every network the
-    /// machine is behind.
-    ///
-    /// A machine behind nothing answers with its own address, which is what a peer
-    /// dials. A machine behind a network answers with the mapping that network has
-    /// made for it — the oldest one, the address the first peer to hear from it was
-    /// told — and `None` before it has sent anything, because until then its network
-    /// has made no mapping and nothing outside can name it.
-    #[must_use]
-    pub fn external(&self, addr: SocketAddr) -> Option<SocketAddr> {
-        self.state().nats.external(addr)
-    }
-
-    /// What the networks have done since the current run began: every mapping made,
-    /// every hole a filter opened, every hairpin carried.
-    ///
-    /// [`Link::set_plan`] empties it, because it starts the run it describes.
-    #[must_use]
-    pub fn traversal(&self) -> Traversal {
-        self.state().nats.traversal()
     }
 
     /// Move a socket to a new apparent address, as a path change does.
@@ -504,17 +386,12 @@ impl Link {
     /// Move a socket to the lowest free address, allocating and moving under one
     /// lock: a concurrent caller cannot be handed the address in between.
     ///
-    /// The socket stays on the side of the wire it was on: one behind a network moves
-    /// to a free address inside that network, and one behind nothing stays on the
-    /// loopback space.
-    ///
     /// # Panics
     ///
     /// When every address the link can hand out is taken.
     pub fn rebind_next(&self, socket: &Arc<LinkedSocket>) -> SocketAddr {
         let mut state = self.state();
-        let network = state.nats.network_of(socket.addr());
-        let addr = free_addr(&state, network).expect("the link has no free address");
+        let addr = free_addr(&state).expect("the link has no free address");
         move_socket(&mut state, socket, addr);
         addr
     }
@@ -531,14 +408,13 @@ impl Link {
     /// created more machines than the link has room for.
     #[must_use]
     pub fn alloc_addr(&self) -> SocketAddr {
-        free_addr(&self.state(), None).expect("the link has no free address")
+        free_addr(&self.state()).expect("the link has no free address")
     }
 
     /// Send one datagram from one machine to another.
     ///
     /// The datagram is what the sender emitted: the faults the plan gives it are
-    /// applied to the address it named, and only then are the networks between the
-    /// two ends asked where it goes and what source it carries.
+    /// applied to the address it named.
     pub fn send(&self, from: SocketAddr, to: SocketAddr, bytes: Vec<u8>) {
         let sent_at = self.inner.clock.elapsed();
         let deliveries = {
@@ -546,7 +422,6 @@ impl Link {
             state.seq += 1;
             let seq = state.seq;
             let faults = state.plan.faults_for(seq);
-            let mut destination = to;
             let mut delay = Duration::ZERO;
             let mut copies = 1usize;
             let mut reorder = false;
@@ -559,26 +434,21 @@ impl Link {
                     Fault::Delay(by) => delay += *by,
                     Fault::Duplicate => copies += 1,
                     Fault::Reorder => reorder = true,
-                    Fault::Reroute(addr) => destination = *addr,
                 }
             }
             // A blocked datagram is sent and reaches nothing, as a dropped one is,
-            // so no network translates it: a firewall sits in front of the wire.
-            let (source, target) = if dropped || state.blocked.contains(&(from, destination)) {
-                (from, None)
+            // so it is not delivered: a firewall sits in front of the wire.
+            let target = if dropped || state.blocked.contains(&(from, to)) {
+                None
             } else {
-                // Every network between the two ends translates here, once, and the
-                // answer is frozen into the datagram: the source a socket reports is
-                // the one the sender's networks had already chosen.
-                let route = state.nats.route(from, destination);
-                (route.source, route.destination)
+                Some(to)
             };
             if state.tracing {
                 state.trace.insert(
                     seq,
                     TraceEvent {
                         seq,
-                        from: source,
+                        from,
                         to,
                         sent_at,
                         faults,
@@ -593,7 +463,7 @@ impl Link {
                     let datagram = Datagram {
                         generation,
                         seq,
-                        from: source,
+                        from,
                         to: target,
                         bytes,
                         delay,
@@ -806,21 +676,10 @@ impl AsyncUdpSocket for LinkedSocket {
 }
 
 /// The lowest address the link hands out that no live socket holds.
-///
-/// `None` asks the loopback space every machine behind nothing sits on; `Some` asks
-/// the private block of that network.
-fn free_addr(state: &LinkState, network: Option<usize>) -> Option<SocketAddr> {
-    match network {
-        None => (0..ADDRESS_SPAN)
-            .map(addr_at)
-            .find(|addr| is_free(state, addr)),
-        Some(network) => {
-            let block = state.nats.private_of(network);
-            nat::HOSTS
-                .map(|host| nat::host_at(block, host))
-                .find(|addr| is_free(state, addr))
-        }
-    }
+fn free_addr(state: &LinkState) -> Option<SocketAddr> {
+    (0..ADDRESS_SPAN)
+        .map(addr_at)
+        .find(|addr| is_free(state, addr))
 }
 
 /// Whether no live socket holds `addr` and nothing has silenced it.

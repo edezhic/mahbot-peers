@@ -14,52 +14,31 @@
 //!
 //! # Guards
 //!
-//! A guard may be pinned by more than one case, and a case may pin more than one guard; the guard
-//! lists below name the cases that pin each guard, not a census of everything a change would
-//! break. Two behaviours have no case at all and are described after them.
-//!
-//! Removing the journal's `Already` arm fails
-//! `an_action_runs_once_when_the_operation_is_offered_three_times`,
+//! A guard may be pinned by more than one case, and a case may pin more than one guard. Removing
+//! the journal's `Already` arm fails `an_action_runs_once_when_the_operation_is_offered_three_times`,
 //! `a_reused_identifier_is_a_repeat_whatever_the_body` and
 //! `a_repeat_while_the_first_runs_is_already_executed`, the last of which also pins remembering
 //! before the run; removing the decline's release fails
-//! `a_declined_action_is_not_remembered_and_answered_as_not_run`, and answering it after a hard
-//! fault fails `a_decline_is_answered_before_a_memory_fault_ends_the_service`; and removing the
-//! log's full-log answer fails `an_action_that_cannot_be_recorded_does_not_run`, while removing
-//! its hard-fault answer fails `a_log_that_cannot_be_written_is_a_fault_the_sender_hears`.
+//! `a_declined_action_is_not_remembered_and_answered_as_not_run`; and removing the log's full-log
+//! answer fails `an_action_that_cannot_be_recorded_does_not_run`.
 //!
 //! Removing the durable unknown mark fails
 //! `an_unanswered_action_is_unknown_and_never_offered_again`,
-//! `a_slow_execution_is_unknown_and_another_pair_is_unaffected`,
-//! `an_untraceable_unknown_names_both_outcomes`,
-//! `a_panicking_executor_ends_the_service` and `an_eagerly_panicking_executor_ends_the_service`;
-//! the not-sent classification fails `a_request_that_never_left_is_not_spent`, and the single
-//! total budget fails `one_request_has_one_total_budget`.
+//! `a_slow_execution_is_unknown_and_another_pair_is_unaffected` and
+//! `an_untraceable_unknown_names_both_outcomes`.
 //!
 //! Removing the inbox's dispatch fails `a_message_and_an_action_share_one_connection` and
 //! `a_malformed_action_is_answered_unreadable`, the throttle fails
-//! `a_flood_of_actions_is_throttled_and_messages_are_unaffected`, its clamp fails
-//! `a_retry_after_is_bounded`, the busy answer fails
-//! `a_second_process_on_the_root_is_busy`, the traffic rule fails
-//! `an_answered_action_is_the_pairs_traffic`,
+//! `a_flood_of_actions_is_throttled_and_messages_are_unaffected`, and the traffic rule fails
 //! `a_repeat_while_the_first_runs_is_already_executed`,
 //! `a_result_too_large_to_carry_is_answered_and_remembered` and
-//! `a_flood_of_actions_is_throttled_and_messages_are_unaffected`, and the panic guard fails
-//! `a_panicking_executor_ends_the_service` and `an_eagerly_panicking_executor_ends_the_service`.
-//!
-//! The cases about the body carried verbatim, the identifier's hex round-trip, the file of
-//! another version, the privacy mode and the beacon's silence are the only ones here whose guard
-//! is a copy, a mode or a constant.
+//! `a_flood_of_actions_is_throttled_and_messages_are_unaffected`.
 //!
 //! The release-before-answer order has no case: the window between the release and the answer is
 //! one the rig has no hook into, so the order is held structurally instead — the two answers that
 //! come after the identifier is remembered and say nothing ran, `not run` and `not recorded`,
 //! both go through `Actions::release_then_answer`, which releases, then answers, and only then
 //! hands back a hard fault.
-//!
-//! A write that does not finish is [`link::a_request_whose_write_does_not_finish_is_not_spent`]'s:
-//! one frame is smaller than the connection's window, so the case fills the window with streams
-//! the far side never reads and the request's write cannot finish.
 
 pub(crate) mod link;
 pub(crate) mod memory;
@@ -70,7 +49,7 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::actions::{self, ANSWER_BYTES};
 use mahbot_peers::internals::peer::{
-    ACTION_ID_BYTES, ActionAnswer, ActionId, Capability, Execution, Floor, Pair, Timestamp,
+    ACTION_ID_BYTES, ActionAnswer, ActionId, Capability, Execution, Floor, Timestamp,
 };
 use quinn::Connection;
 
@@ -79,7 +58,7 @@ use crate::beacon::TestBeacon;
 use crate::sim::{Sim, within};
 
 use super::rights::{label, person};
-use super::support::{Ready, main_binding, offer_frame, pair};
+use super::support::{Ready, offer_frame, pair};
 
 /// How long a case waits for something the crate does promptly.
 pub(super) const PROMPT: Duration = Duration::from_secs(10);
@@ -134,23 +113,6 @@ pub(super) async fn ready(
         )
         .map_err(|error| error.to_string())?;
     Ok(ready)
-}
-
-/// Bind the main to the laptop and grant "work on me", after a case started unbound.
-pub(super) fn bind_and_grant(ready: &Ready) -> Result<Pair, String> {
-    let admin = label("admin")?;
-    let pair = pair(&ready.laptop, &admin);
-    ready
-        .main
-        .rights()?
-        .bind(&ready.laptop.fingerprint(), main_binding(&admin)?)
-        .map_err(|error| error.to_string())?;
-    ready
-        .main
-        .rights()?
-        .grant(&pair, Capability::WORK, person("egor")?, None)
-        .map_err(|error| error.to_string())?;
-    Ok(pair)
 }
 
 /// An operation's identifier, distinct for each `n` a case uses.

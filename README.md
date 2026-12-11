@@ -1642,11 +1642,11 @@ answers, at the bound `harness/src/inventory.rs` sets, and fails the run with th
 so a case that gets stuck costs a bound and a message rather than the whole round. A case that
 costs more than that per-case budget is named the same way.
 
-A case whose cost is work at the size of what it proves — a screen driven through its lifecycle,
-a log filled to its cap and a torn tail cut before the cap is judged, a hundred mebibytes moved
-or a resume counted, minutes of virtual time walked through the keeper, the dial and the ceremony
-— is not in the standard run. It is still recorded in the inventory and still witnessed; it
-belongs to the slow run, which is started on purpose:
+A case whose cost is work at the size of what it proves — a log filled to its cap and a torn tail
+cut before the cap is judged, a hundred mebibytes moved or a resume counted, minutes of virtual time
+walked through the keeper, the dial and the ceremony — is not in the standard run. It is still
+recorded in the inventory and still witnessed; it belongs to the slow run, which is started on
+purpose:
 
 ```sh
 cargo test -p mahbot-peers-harness --test summary -- --ignored
@@ -1741,11 +1741,11 @@ published crate's dependency tree.
 
 ## How this repository proves itself
 
-Every capability is a recorded case or a declared unproducible with its reason and procedure, and
-every row of the internal dial outcome table is a recorded case or a declared gap. The inventory
-pairs every capability with its case and every case with its capability; how many there are is what
-`harness/tests/summary.rs` counts, and the ceilings it pins are where growth is a decision about the
-run's cost. `harness/` is that rig, and is never published. `harness/src/witnesses/seam.rs` is
+Every capability in the inventory is a recorded case or a declared unproducible with its reason
+and procedure. The inventory pairs every capability with its case and every case with its
+capability; how many there are is what `harness/tests/summary.rs` counts, and the ceilings it pins
+are where growth is a decision about the run's cost. `harness/` is that rig, and is never
+published. `harness/src/witnesses/seam.rs` is
 product-only: the file itself never names `mahbot_peers::internals`, and the inventory refuses that
 file if its text names the mechanism as code — `seam_rig.rs` is where states a consumer cannot
 arrange are driven. The rig's shared fixtures — its machine handle, beacon and record helpers — are
@@ -1757,10 +1757,10 @@ is the build the published crate has. The check also refuses a procedure that na
 item, so an operator's steps stay things a consumer can call.
 
 Nothing in the suite was measured on a real network: it opens no socket and starts no process, so
-the topology, the translation model and the dial order are simulated there and what a real router
-does is not observed. The real-network procedure is `## The two-host check` above, whose steps say
-which of them were run on two machines; `library.peer.connect.real_network` in
-`harness/src/inventory.rs` is its recorded statement, and the inventory still declares it
+the dial order and the connection manager's reactions to a faulty wire are simulated there, and
+what a real router does is not observed. The real-network procedure is `## The two-host check`
+above, whose steps say which of them were run on two machines; `library.peer.connect.real_network`
+in `harness/src/inventory.rs` is its recorded statement, and the inventory still declares it
 unproducible. The route is read from `PeerState.route` as the client prints it: a per-socket listing
 proves nothing, because the library carries both kinds of traffic — the beacon's and the pair's — on
 one socket. Because the tunnel is the last stage of a dial, a pair that can meet directly never uses

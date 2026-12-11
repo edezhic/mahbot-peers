@@ -4,3 +4,5 @@
 # The beacon's identity is never checked in: the README keeps a key root outside the
 # checkout, and this keeps an accidental copy from being committed.
 *.key
+# A stray rlib a build can drop at the root, never part of the tree.
+/liblib.rlib

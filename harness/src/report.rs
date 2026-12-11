@@ -27,18 +27,6 @@ impl<V> Report<V> {
         }
     }
 
-    /// How many entries the check walked: capabilities, cases asked or files, per the call above.
-    #[must_use]
-    pub fn scanned(&self) -> usize {
-        self.walked.1
-    }
-
-    /// How many things it held them to: witnesses, capabilities or invariants, per the call above.
-    #[must_use]
-    pub fn checked(&self) -> usize {
-        self.matched.1
-    }
-
     #[must_use]
     pub fn is_ok(&self) -> bool {
         self.violations.is_empty()

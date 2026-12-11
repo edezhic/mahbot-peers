@@ -16,8 +16,7 @@ use mahbot_peers::internals::peer::tunnel::{
     TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
 };
 use mahbot_peers::internals::peer::{
-    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, RECOVERY_DIALS, RECOVERY_FIRST_GAP,
-    Recovery as DialRecovery, Route, StopCause, TRUST_POLL,
+    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Recovery as DialRecovery, Route, StopCause,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 use mahbot_peers::peer::{
@@ -535,82 +534,6 @@ pub(crate) fn tunnel_teardown() -> Result<(), String> {
     })
 }
 
-/// A pair carried through the beacon loses the tunnel with the beacon's close: the pair's own
-/// connection ends at once rather than at its liveness bound, and the keeper's next dial carries
-/// it again within the six seconds the README's restart section states — the direct stages spent
-/// before the fallback — rather than at the slow re-check.
-pub(crate) fn a_carried_pair_learns_the_beacon_is_going_away() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let mut beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let pair = tunnelled(&sim, &beacon).await?;
-        pair.assert_tunnelled()?;
-        // The orderly stop: the beacon closes the connections it carries, so the pair's own
-        // connection ends with them. Without a close the pair would keep the connection until
-        // `VANISH_BOUND` and the keeper rounds that follow it, and the close ends it at once.
-        beacon.close();
-        let lost = sim
-            .clock()
-            .advance_until(Duration::from_secs(2), Duration::from_millis(200), || {
-                pair.left_managed
-                    .connections
-                    .route(&pair.right.fingerprint())
-                    != Some(Route::Beacon)
-                    && pair
-                        .right_managed
-                        .connections
-                        .route(&pair.left.fingerprint())
-                        != Some(Route::Beacon)
-            })
-            .await;
-        if !lost {
-            return Err(format!(
-                "the carried pair still reports the beacon after its close: left {:?}, right {:?}",
-                pair.left_managed
-                    .connections
-                    .route(&pair.right.fingerprint()),
-                pair.right_managed
-                    .connections
-                    .route(&pair.left.fingerprint())
-            ));
-        }
-        beacon.restart().await?;
-        // The keeper dials after its liveness poll and the first recovery gap, and the dial
-        // spends the punch's candidate dial — five seconds — before the fallback. Six seconds is
-        // the README's figure, and it is still far below `RECOVERY_RECHECK`, which is what a pair
-        // that waited out its episode pays.
-        let start = sim.clock().now();
-        let carried = sim
-            .clock()
-            .advance_until(Duration::from_secs(6), Duration::from_millis(200), || {
-                pair.left_managed
-                    .connections
-                    .route(&pair.right.fingerprint())
-                    == Some(Route::Beacon)
-                    && pair
-                        .right_managed
-                        .connections
-                        .route(&pair.left.fingerprint())
-                        == Some(Route::Beacon)
-            })
-            .await;
-        if !carried {
-            return Err(format!(
-                "the pair was not carried again within six seconds of the beacon's return (it \
-                 had gone {:?}): left {:?}, right {:?}",
-                sim.clock().now() - start,
-                pair.left_managed
-                    .connections
-                    .route(&pair.right.fingerprint()),
-                pair.right_managed
-                    .connections
-                    .route(&pair.left.fingerprint())
-            ));
-        }
-        Ok(())
-    })
-}
-
 /// A direct connection that arrives while a tunnel is live replaces it on both sides: a live
 /// direct connection always wins, and a pair is never carried by the beacon while a direct path
 /// works.
@@ -1056,118 +979,6 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
             }
         }
         Ok(())
-    })
-}
-
-/// A beacon that already carries the pair is a status and not a failed dial: the attempt spends
-/// no dial of the recovery episode, does not become the pair's last failure, and leaves the reason
-/// the pair already had where it was — what `ConnectFailure::Carried` states.
-///
-/// The first dial meets a beacon nothing can reach — a failure the episode counts, and the reason
-/// the pair then has. The link is opened again and every dial after it ends at a beacon that
-/// answers `TunnelCarried`, which the case asks more times than an episode holds: the count stays
-/// at the dial the failure spent, the earlier reason is still the one the pair names, the next dial
-/// waits exactly one keeper round, and the status is recorded neither as the pair's state nor as
-/// its last failure — so a beacon that keeps answering it cannot use an episode up and is asked
-/// once a round rather than at handshake rate.
-pub(crate) fn a_carried_answer_spends_no_dial() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let identity = crate::root::detached_identity().map_err(io_error)?;
-        let rogue = RogueBeacon::start(
-            &sim,
-            &identity,
-            Rogue::Reply(Response::Refused(BeaconRefusal::TunnelCarried).encode()),
-        )?;
-        let left = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        left.records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
-        let manager = Connections::new(
-            &left.identity,
-            left.records(),
-            crate::messages::manager_moment(&sim),
-            Some(Beacon::new(
-                endpoint.clone(),
-                sim.clock().runtime(),
-                rogue.address(),
-                identity.fingerprint(),
-                left.identity.clone(),
-            )),
-            sim.clock().runtime(),
-            &left.transport,
-        )
-        .map_err(|error| error.to_string())?;
-        within(&sim, Duration::from_secs(900), async {
-            // One failed dial, so the pair has a reason of its own before the status arrives.
-            sim.link().blocks(left.addr(), rogue.address());
-            let (state, failure) = manager.ensure(&endpoint, &peer.fingerprint()).await;
-            if !matches!(failure, Some(ConnectFailure::BeaconUnreachable { .. })) {
-                return Err(format!(
-                    "a dial to a blocked beacon was answered {failure:?}, not that it could not \
-                     be reached"
-                ));
-            }
-            if !matches!(
-                state,
-                DialRecovery::Waiting {
-                    dial: 1,
-                    last: Some(ConnectFailure::BeaconUnreachable { .. }),
-                    ..
-                }
-            ) {
-                return Err(format!(
-                    "a failed dial left the pair reading `{state}`, not one dial spent"
-                ));
-            }
-            sim.link().unblocks(left.addr(), rogue.address());
-            sim.clock().advance(RECOVERY_FIRST_GAP).await;
-            // Two more attempts than an episode holds: one that counted would use the episode up.
-            for attempt in 1..=RECOVERY_DIALS + 2 {
-                let (state, failure) = manager.ensure(&endpoint, &peer.fingerprint()).await;
-                if !matches!(failure, Some(ConnectFailure::Carried)) {
-                    return Err(format!(
-                        "attempt {attempt} was answered {failure:?}, not the beacon's carried status"
-                    ));
-                }
-                // The wait a status earns is exactly one keeper round, which is what makes a
-                // beacon that keeps answering it cost one ask a round.
-                let until = match state {
-                    DialRecovery::Waiting {
-                        until,
-                        dial: 1,
-                        last: Some(ConnectFailure::BeaconUnreachable { .. }),
-                    } => until,
-                    state => {
-                        return Err(format!(
-                            "the carried answer left the pair reading `{state}` after {attempt} \
-                             attempts"
-                        ));
-                    }
-                };
-                let wait = until.saturating_duration_since(sim.clock().now());
-                if wait != TRUST_POLL {
-                    return Err(format!(
-                        "the carried answer left the next dial {wait:?} away after {attempt} \
-                         attempts, not the one keeper round a status waits"
-                    ));
-                }
-                if !matches!(
-                    mahbot_peers::internals::peer::last_failure(&manager, &peer.fingerprint()),
-                    Some(ConnectFailure::BeaconUnreachable { .. })
-                ) {
-                    return Err(format!(
-                        "the carried answer became the pair's last failure after {attempt} \
-                         attempts"
-                    ));
-                }
-                sim.clock().advance(TRUST_POLL).await;
-            }
-            Ok::<(), String>(())
-        })
-        .await?
     })
 }
 

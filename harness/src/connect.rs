@@ -13,14 +13,7 @@
 //! connection it is offered and files it by the dialer's address; each attempt
 //! takes only the connection its own dialer made, because an accept loop that
 //! returned whichever connection came first would hand two attempts each other's
-//! halves. An endpoint the caller built serves one attempt and files anything
-//! else it is offered into the same inbox.
-//!
-//! A network between the two machines breaks the address rule: the endpoint the server
-//! sees is the one the dialer's network translated its datagram to, so nothing about the
-//! dialer's own address matches it. A case that wants that path uses the connection
-//! manager's punch (`witnesses::traverse`), which takes the connection by the handshake's
-//! own authentication — the pinned key — rather than by the address the server saw.
+//! halves.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -116,15 +109,6 @@ impl Unclaimed {
     fn take(&self, from: SocketAddr) -> Option<Incoming> {
         self.lock().remove(&from)
     }
-
-    /// How many dialers are waiting: at most one entry per address.
-    pub(crate) fn len(&self) -> usize {
-        self.lock().len()
-    }
-
-    pub(crate) fn is_empty(&self) -> bool {
-        self.lock().is_empty()
-    }
 }
 
 impl Machine {
@@ -155,8 +139,7 @@ impl Machine {
     /// Start the task that accepts connections for this machine, once.
     ///
     /// The task runs on this machine's own endpoint, which is the one `connect`
-    /// dials; an endpoint a caller builds is served by [`connect_over`] itself.
-    /// It belongs to the runtime that is current at the first connect, the same
+    /// dials. It belongs to the runtime that is current at the first connect, the same
     /// one the endpoint's driver runs on: a machine cannot be carried across two
     /// `block_on` calls. It ends when the endpoint closes, which dropping the
     /// machine does.
@@ -209,9 +192,9 @@ pub const DEFAULT_CONNECT_BUDGET: Duration = Duration::from_secs(10);
 ///
 /// The dial goes to `to`'s own address and the server takes the connection its
 /// dialer filed: that is a direct path, and it is what a case uses when the two
-/// machines can reach each other's addresses. A network between them needs the
-/// manager's punch instead, because the endpoint the server sees is the network's,
-/// not the dialer's.
+/// machines can reach each other's addresses. A network between them would need the
+/// connection manager's punch instead, which no case here drives: the endpoint the
+/// server sees would be the network's, not the dialer's.
 ///
 /// # Errors
 ///
@@ -233,52 +216,13 @@ pub async fn connect_by(
     budget: Duration,
 ) -> Result<Pair, ConnectError> {
     to.start_accepting().await?;
-    drive(from, to, Accepting::Filed, budget).await
-}
-
-/// Connect to `to` over an endpoint the caller built, for a case that has to
-/// change something about the server side — a different ALPN, a server with no
-/// accept task.
-///
-/// The clock is advanced in steps while the handshake is pending, so retransmits
-/// and timeouts happen at virtual instants the test can reason about. One
-/// attempt at a time per `(from, to)` pair: two attempts from the same machine to
-/// the same machine cannot be told apart by address, and one caller-supplied
-/// endpoint serves one attempt at a time — a connection it is offered from
-/// another machine is refused rather than paired with the wrong dialer.
-///
-/// # Errors
-///
-/// Any handshake failure, [`ConnectError::Closed`] when the endpoint closed
-/// before the handshake, or [`ConnectError::TimedOut`] once the virtual budget is
-/// spent.
-pub async fn connect_over(
-    from: &Machine,
-    to: &Machine,
-    server_endpoint: &Endpoint,
-    budget: Duration,
-) -> Result<Pair, ConnectError> {
-    drive(from, to, Accepting::Direct(server_endpoint), budget).await
-}
-
-/// Where the server's half of the handshake comes from.
-#[derive(Clone, Copy)]
-enum Accepting<'a> {
-    /// The machine's own accept task, keyed by the dialer's address.
-    Filed,
-    /// An endpoint the caller built, which serves this one attempt.
-    Direct(&'a Endpoint),
+    drive(from, to, budget).await
 }
 
 /// Dial, and wait for the other side's half of the same connection.
-async fn drive(
-    from: &Machine,
-    to: &Machine,
-    accepting: Accepting<'_>,
-    budget: Duration,
-) -> Result<Pair, ConnectError> {
+async fn drive(from: &Machine, to: &Machine, budget: Duration) -> Result<Pair, ConnectError> {
     let client_endpoint = from.endpoint()?;
-    let attempt = attempt(from, to, &client_endpoint, accepting);
+    let attempt = attempt(from, to, &client_endpoint);
     from.clock
         .drive(budget, attempt)
         .await
@@ -292,9 +236,8 @@ async fn attempt(
     from: &Machine,
     to: &Machine,
     client_endpoint: &Endpoint,
-    accepting: Accepting<'_>,
 ) -> Result<Pair, ConnectError> {
-    let accept = accept_for(to, accepting, from.addr());
+    let accept = accept_for(to, from.addr());
     let dial = async {
         client_endpoint
             .connect(to.addr(), SERVER_NAME)
@@ -306,35 +249,14 @@ async fn attempt(
     Ok(Pair { client, server })
 }
 
-/// Wait for the connection `from` dialed, from wherever the server's half comes.
-async fn accept_for(
-    to: &Machine,
-    accepting: Accepting<'_>,
-    from: SocketAddr,
-) -> Result<Connection, ConnectError> {
+/// Wait for the connection `from` dialed, from the server's own endpoint.
+async fn accept_for(to: &Machine, from: SocketAddr) -> Result<Connection, ConnectError> {
     loop {
-        let incoming = match accepting {
-            // The machine's own endpoint files every connection it is offered,
-            // so this attempt takes only its own and leaves the rest.
-            Accepting::Filed => {
-                let Some(incoming) = to.unclaimed.take(from) else {
-                    tokio::task::yield_now().await;
-                    continue;
-                };
-                incoming
-            }
-            // A caller-supplied endpoint has no task: this attempt accepts for
-            // itself, and a connection from another machine is refused because
-            // one such endpoint serves one attempt at a time.
-            Accepting::Direct(endpoint) => {
-                let Some(incoming) = endpoint.accept().await else {
-                    return Err(ConnectError::Closed);
-                };
-                if incoming.remote_address() != from {
-                    continue;
-                }
-                incoming
-            }
+        // The machine's own endpoint files every connection it is offered,
+        // so this attempt takes only its own and leaves the rest.
+        let Some(incoming) = to.unclaimed.take(from) else {
+            tokio::task::yield_now().await;
+            continue;
         };
         if let Some(server) = settle(incoming).await? {
             return Ok(server);
@@ -362,11 +284,7 @@ pub enum ConnectError {
     Transport(TransportError),
     Connect(quinn::ConnectError),
     Connection(quinn::ConnectionError),
-    /// The endpoint closed before the handshake finished.
-    Closed,
-    TimedOut {
-        budget: Duration,
-    },
+    TimedOut { budget: Duration },
 }
 
 impl fmt::Display for ConnectError {
@@ -375,7 +293,6 @@ impl fmt::Display for ConnectError {
             Self::Transport(error) => write!(f, "endpoint: {error}"),
             Self::Connect(error) => write!(f, "cannot dial: {error}"),
             Self::Connection(error) => write!(f, "handshake: {error}"),
-            Self::Closed => f.write_str("the endpoint closed before the handshake"),
             Self::TimedOut { budget } => {
                 write!(f, "no handshake within {budget:?} of virtual time")
             }

@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
 use mahbot_peers::identity::Identity;
-use mahbot_peers::internals::beacon::{FULL_CODE, FULL_REASON, Frame};
+use mahbot_peers::internals::beacon::Frame;
 use quinn::{Connection, Endpoint};
 
 use crate::beacon::TestBeacon;
@@ -73,32 +73,6 @@ impl RawClient {
 
     /// Write one request's bytes, end the stream, and read the one answer frame.
     pub async fn send(&self, bytes: &[u8]) -> Result<Frame, String> {
-        self.exchange(bytes, true).await
-    }
-
-    /// Write `bytes` on a stream and never finish it: the server must give up on
-    /// its own, and the answer it sends is what this returns.
-    pub async fn stall(&self, bytes: &[u8]) -> Result<Frame, String> {
-        self.exchange(bytes, false).await
-    }
-
-    /// The largest QUIC datagram the peer says it will accept, if it says so.
-    pub fn max_datagram_size(&self) -> Option<usize> {
-        self.connection.max_datagram_size()
-    }
-
-    /// Ask the beacon for a stream this client may write to unprompted, which is
-    /// what a peer that wants to push would ask for.
-    pub async fn open_uni(&self) -> Result<quinn::SendStream, String> {
-        self.connection
-            .open_uni()
-            .await
-            .map_err(|error| error.to_string())
-    }
-
-    /// One request frame and one answer; `finish` is the whole difference between
-    /// a complete request and a stalled one.
-    async fn exchange(&self, bytes: &[u8], finish: bool) -> Result<Frame, String> {
         let (mut send, mut recv) = self
             .connection
             .open_bi()
@@ -107,9 +81,7 @@ impl RawClient {
         send.write_all(bytes)
             .await
             .map_err(|error| error.to_string())?;
-        if finish {
-            send.finish().map_err(|error| error.to_string())?;
-        }
+        send.finish().map_err(|error| error.to_string())?;
         Frame::read(&mut recv)
             .await
             .map_err(|error| error.to_string())
@@ -131,10 +103,6 @@ pub enum Rogue {
     /// other, whatever ids they named — the compromised beacon the tunnel's own key check
     /// defends against.
     MisPair,
-    /// Complete the handshake, wait for the first request stream and then close the connection as
-    /// a beacon with no room does. The close lands after the client's `connect` has returned, so
-    /// the request the client makes is what meets it.
-    CloseFull,
 }
 
 /// A beacon at the real one's address and key that behaves as a case tells it to.
@@ -203,14 +171,6 @@ impl Rogue {
                         break;
                     }
                 }
-            }
-            Self::CloseFull => {
-                // The client's `connect` resolves on the handshake, so waiting for its first
-                // request stream is what proves it holds a session; the close is then what the
-                // request meets.
-                let _ = connection.accept_bi().await;
-                connection.close(FULL_CODE.into(), FULL_REASON);
-                let _ = connection.closed().await;
             }
             Self::MisPair => {
                 while let Ok((mut send, mut recv)) = connection.accept_bi().await {

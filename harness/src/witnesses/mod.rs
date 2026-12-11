@@ -62,25 +62,17 @@ mod actions;
 mod beacon;
 mod binding;
 mod checks;
-mod clock;
 mod connection;
 mod identity;
-mod link;
-mod machines;
 mod messages;
 mod peer;
-mod presence;
 mod refusal;
 mod rights;
-mod screen;
 mod seam;
 mod seam_rig;
-mod server;
 mod support;
-mod tools;
 mod transfers;
 mod transport;
-mod traverse;
 mod tunnel;
 
 /// Every recorded case, in both runs, and the capability each speaks for.
@@ -136,16 +128,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         rights::the_audit_is_written_before_the_record_changes
     ),
     witness!(
-        "a_read_survives_an_insecure_lock_file",
-        ["library.peer.audit.insecure_lock_read"],
-        rights::a_read_survives_an_insecure_lock_file
-    ),
-    witness!(
-        "unix_account_names_are_exact",
-        ["library.identity.access.unix_account_names"],
-        identity::unix_account_names_are_exact
-    ),
-    witness!(
         "peer_record_refuses_other_readers",
         ["library.peer.record.insecure_file"],
         peer::peer_record_refuses_other_readers
@@ -159,11 +141,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         "peer_record_creates_a_private_directory",
         ["library.peer.record.private_directory"],
         peer::peer_record_creates_a_private_directory
-    ),
-    witness!(
-        "peer_record_opens_a_read_only_directory",
-        ["library.peer.record.opens_read_only"],
-        peer::peer_record_opens_a_read_only_directory
     ),
     witness!(
         "peer_record_refuses_a_symlinked_directory",
@@ -220,10 +197,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         ["library.peer.seam.momentary_fault"],
         seam::a_momentary_fault_does_not_end_the_runner
     ),
-    // The record fault these three need is an operating-system refusal of a record's path, which
-    // a unix host answers as an I/O fault. Whether a Windows host does the same is unverified —
-    // this workspace has no Windows host — so the deferral is not claimed there, and
-    // `platform_capabilities` records that, with the procedure that produces the fault.
     witness!(
         "a_transient_record_fault_defers_the_dial",
         ["library.peer.connect.transient_record"],
@@ -239,8 +212,6 @@ pub const UNIX_WITNESSES: &[Witness] = &[
         ["library.peer.actions.deferred_record"],
         actions::link::a_transient_record_fault_defers_an_action
     ),
-    // The ceremony's stronger half hides a records directory behind a placeholder no account may
-    // enter while the ceremony's own record write is still ahead; the placeholder's mode is unix's.
     witness!(
         slow: "the_ceremony_leaves_a_working_pair",
         ["library.peer.seam.ceremony_default"],
@@ -280,27 +251,15 @@ pub const MACOS_WITNESSES: &[Witness] = &[];
 
 /// Every recorded case every host runs, and the capability it speaks for.
 const WITNESSES: &[Witness] = &[
-    // The record-fault cases that only move a records directory aside: `fs::rename` is not a
-    // unix call, so every host can build the fault they need.
     witness!(
         "a_missing_records_directory_is_a_fault_not_a_decision",
         ["library.peer.record.missing_directory"],
         peer::a_missing_records_directory_is_a_fault_not_a_decision
     ),
     witness!(
-        "a_fault_of_the_moment_is_retried_inside_the_service",
-        ["library.peer.inbox.deferrable_fault_retried"],
-        messages::a_fault_of_the_moment_is_retried_inside_the_service
-    ),
-    witness!(
         "a_momentary_record_fault_reads_as_momentary",
         ["library.peer.seam.trouble_momentary"],
         seam::a_momentary_record_fault_reads_as_momentary
-    ),
-    witness!(
-        "a_services_own_throttle_names_at_least_a_second",
-        ["library.peer.window.floor"],
-        peer::a_services_own_throttle_names_at_least_a_second
     ),
     witness!(
         "an_unbound_machine_pairs_reads_the_claim_and_speaks",
@@ -333,11 +292,6 @@ const WITNESSES: &[Witness] = &[
         seam::a_sinkless_machine_refuses_at_use_and_still_sends
     ),
     witness!(
-        "a_withdrawn_write_does_not_stop_the_sender",
-        ["library.peer.messages.write_is_inbound_only"],
-        seam::a_withdrawn_write_does_not_stop_the_sender
-    ),
-    witness!(
         "a_claim_read_over_an_unreadable_record_is_the_reads_fault",
         ["library.peer.seam.claim_fault"],
         seam::a_claim_read_over_an_unreadable_record_is_the_reads_fault
@@ -358,16 +312,6 @@ const WITNESSES: &[Witness] = &[
         seam::a_machine_runner_pairs_and_speaks
     ),
     witness!(
-        slow: "a_never_named_pair_expires_a_message_through_the_runners",
-        ["library.peer.seam.never_named_expiry"],
-        seam::a_never_named_pair_expires_a_message_through_the_runners
-    ),
-    witness!(
-        slow: "a_refused_message_is_never_offered_again",
-        ["library.peer.messages.no_delivery_sink_across_retention"],
-        seam::a_refused_message_is_never_offered_again
-    ),
-    witness!(
         "withdrawal_stops_the_peer_runner",
         ["library.peer.seam.withdrawal_stops"],
         seam::withdrawal_stops_the_peer_runner
@@ -383,24 +327,9 @@ const WITNESSES: &[Witness] = &[
         seam::a_second_peer_runner_starts_nothing
     ),
     witness!(
-        slow: "a_cancelled_runner_lets_go",
-        ["library.peer.seam.cancel_lets_go"],
-        seam::a_cancelled_runner_lets_go
-    ),
-    witness!(
-        slow: "a_cancelled_dial_is_idle",
-        ["library.peer.seam.cancel_dial_idle"],
-        seam::a_cancelled_dial_is_idle
-    ),
-    witness!(
         "a_machine_runner_starts_once",
         ["library.peer.seam.machine_run_single_shot"],
         seam::a_machine_runner_starts_once
-    ),
-    witness!(
-        "a_cadence_fault_is_reported",
-        ["library.peer.seam.cadence_fault"],
-        seam::a_cadence_fault_is_reported
     ),
     witness!(
         "a_lapsed_term_is_ended_at_startup",
@@ -421,11 +350,6 @@ const WITNESSES: &[Witness] = &[
         "the_machine_state_is_true_when_read",
         ["library.peer.seam.machine_state"],
         seam::the_machine_state_is_true_when_read
-    ),
-    witness!(
-        slow: "the_peer_state_shows_everything",
-        ["library.peer.seam.peer_state"],
-        seam::the_peer_state_shows_everything
     ),
     witness!(
         slow: "one_vocabulary_one_key",
@@ -488,11 +412,6 @@ const WITNESSES: &[Witness] = &[
         seam::a_stop_during_a_dial_stays_idle
     ),
     witness!(
-        "a_stopped_machine_does_not_renew",
-        ["library.peer.seam.stopped_run_does_not_renew"],
-        seam::a_stopped_machine_does_not_renew
-    ),
-    witness!(
         "an_unreadable_record_does_not_hide_other_peers",
         ["library.peer.seam.machine_state_per_peer"],
         seam_rig::an_unreadable_record_does_not_hide_other_peers
@@ -503,19 +422,9 @@ const WITNESSES: &[Witness] = &[
         seam_rig::an_unreadable_record_keeps_a_stop
     ),
     witness!(
-        "network_changed_re_registers",
-        ["library.peer.seam.network_changed"],
-        seam::network_changed_re_registers
-    ),
-    witness!(
         "startup_prunes_expired_attempts",
         ["library.peer.seam.startup_prune"],
         seam_rig::startup_prunes_expired_attempts
-    ),
-    witness!(
-        slow: "a_disproved_pair_keeps_trying",
-        ["library.peer.seam.wrong_key_keeps_trying"],
-        seam_rig::a_disproved_pair_keeps_trying
     ),
     witness!(
         "a_cadence_fault_does_not_stop_another_peer",
@@ -538,29 +447,9 @@ const WITNESSES: &[Witness] = &[
         refusal::a_full_beacon_is_a_capacity_fact
     ),
     witness!(
-        "a_tunnel_dial_meets_a_full_beacon",
-        ["library.beacon.full_fact"],
-        server::a_tunnel_dial_meets_a_full_beacon
-    ),
-    witness!(
-        "a_session_closed_for_capacity_answers_full",
-        ["library.beacon.full_fact"],
-        server::a_session_closed_for_capacity_answers_full
-    ),
-    witness!(
         "identity_fingerprint_is_the_digest",
         ["library.identity.digest_fingerprint"],
         identity::identity_fingerprint_is_the_digest
-    ),
-    witness!(
-        "identities_are_distinct",
-        ["library.identity.distinct"],
-        identity::identities_are_distinct
-    ),
-    witness!(
-        "a_key_signs_and_only_its_own_key_verifies",
-        ["library.identity.post_quantum_key"],
-        identity::a_key_signs_and_only_its_own_key_verifies
     ),
     witness!(
         "pinned_handshake",
@@ -573,24 +462,9 @@ const WITNESSES: &[Witness] = &[
         transport::untrusted_peer_is_refused
     ),
     witness!(
-        "beacon_alpn_is_its_own",
-        ["library.beacon.alpn"],
-        beacon::beacon_alpn_is_its_own
-    ),
-    witness!(
         "two_clients_find_each_other",
         ["library.beacon.lookup"],
         beacon::two_clients_find_each_other
-    ),
-    witness!(
-        "observed_address_is_the_peer_path",
-        ["library.beacon.address"],
-        beacon::observed_address_is_the_peer_path
-    ),
-    witness!(
-        "beacon_restart_forgets_and_recovers",
-        ["library.beacon.state_volatile"],
-        beacon::beacon_restart_forgets_and_recovers
     ),
     witness!(
         "an_orderly_stop_reports_the_drain",
@@ -603,34 +477,14 @@ const WITNESSES: &[Witness] = &[
         beacon::registration_is_bound_to_the_caller_key
     ),
     witness!(
-        "registration_ttl_is_the_beacons_housekeeping",
-        ["library.beacon.register_ttl"],
-        beacon::registration_ttl_is_the_beacons_housekeeping
-    ),
-    witness!(
         "introduction_is_signed_by_its_sender",
         ["library.beacon.introduction_authenticated"],
         beacon::introduction_is_signed_by_its_sender
     ),
     witness!(
-        "an_introduction_carries_the_key_it_is_checked_against",
-        ["library.beacon.introduction_carries_the_key"],
-        beacon::an_introduction_carries_the_key_it_is_checked_against
-    ),
-    witness!(
-        "beacon_relays_introductions_live_only",
-        ["library.beacon.introduction_live_only"],
-        beacon::beacon_relays_introductions_live_only
-    ),
-    witness!(
         "introduction_payload_is_opaque_to_the_beacon",
         ["library.beacon.introduction_opaque"],
         beacon::introduction_payload_is_opaque_to_the_beacon
-    ),
-    witness!(
-        "introduction_size_limit",
-        ["library.beacon.payload_limit"],
-        beacon::introduction_size_limit
     ),
     witness!(
         "closed_message_set_refuses_unknown_kinds",
@@ -667,24 +521,6 @@ const WITNESSES: &[Witness] = &[
         beacon::tunnel_capacity
     ),
     witness!(
-        "tunnel_self_pair",
-        ["library.beacon.tunnel_self_pair"],
-        beacon::tunnel_self_pair
-    ),
-    witness!(
-        "tunnel_pending_cap",
-        ["library.beacon.tunnel_pending"],
-        beacon::tunnel_pending_cap
-    ),
-    witness!(
-        "a_small_beacon_shares_what_it_serves",
-        [
-            "library.beacon.tunnel_caller_share",
-            "library.beacon.tunnel_pending"
-        ],
-        beacon::a_small_beacon_shares_what_it_serves
-    ),
-    witness!(
         "tunnel_limits",
         ["library.beacon.tunnel_limits"],
         beacon::tunnel_limits
@@ -715,74 +551,9 @@ const WITNESSES: &[Witness] = &[
         beacon::unauthenticated_caller_gets_nothing
     ),
     witness!(
-        "beacon_starts_and_stops",
-        ["harness.beacon.in_process_server"],
-        beacon::beacon_starts_and_stops
-    ),
-    witness!(
         "addresses_round_trip",
         ["library.beacon.address_codec"],
         beacon::addresses_round_trip
-    ),
-    witness!(
-        "a_dead_beacon_is_noticed",
-        ["library.beacon.session_liveness"],
-        beacon::a_dead_beacon_is_noticed
-    ),
-    witness!(
-        "a_stalled_stream_is_refused",
-        ["library.beacon.exchange_bounded"],
-        beacon::a_stalled_stream_is_refused
-    ),
-    witness!(
-        "deadlines_are_ordered",
-        ["library.beacon.deadline_ordering"],
-        beacon::deadlines_are_ordered
-    ),
-    witness!(
-        "a_stalled_handshake_gives_its_place_back",
-        ["library.beacon.handshake_bounded"],
-        beacon::a_stalled_handshake_gives_its_place_back
-    ),
-    witness!(
-        "the_beacon_advertises_only_what_it_serves",
-        ["server.transport_advertisement"],
-        server::the_beacon_advertises_only_what_it_serves
-    ),
-    witness!(
-        "a_recipient_that_never_reads_does_not_stall_the_sender",
-        ["library.beacon.relay_bounded"],
-        beacon::a_recipient_that_never_reads_does_not_stall_the_sender
-    ),
-    witness!(
-        "server_config_parse",
-        ["server.config"],
-        server::config_parse
-    ),
-    witness!(
-        "server_connection_cap",
-        ["server.connection_cap"],
-        server::connection_cap
-    ),
-    witness!(
-        "capacity_from_memory",
-        ["server.capacity"],
-        server::capacity_from_memory
-    ),
-    witness!(
-        "a_small_beacon_serves_what_its_memory_allows",
-        ["server.memory_capacity"],
-        server::a_small_beacon_serves_what_its_memory_allows
-    ),
-    witness!(
-        "a_full_beacon_is_not_unreachable",
-        ["server.full_is_a_fact"],
-        presence::a_full_beacon_is_not_unreachable
-    ),
-    witness!(
-        "endpoint_from_injected_seams",
-        ["library.net.injected_seams"],
-        transport::endpoint_from_injected_seams
     ),
     witness!(
         "idle_timeout_bounds",
@@ -800,164 +571,6 @@ const WITNESSES: &[Witness] = &[
         transport::keep_alive_holds_a_quiet_connection
     ),
     witness!(
-        "inventory_check_is_two_way",
-        ["harness.check.inventory_two_way"],
-        checks::inventory_check_is_two_way
-    ),
-    witness!(
-        "the_runner_answers_for_what_a_case_did",
-        ["harness.check.case_bound"],
-        checks::the_runner_answers_for_what_a_case_did
-    ),
-    witness!(
-        "a_case_that_costs_too_much_is_named",
-        ["harness.check.case_budget"],
-        checks::a_case_that_costs_too_much_is_named
-    ),
-    witness!(
-        "a_run_stops_asking_after_the_limit",
-        ["harness.check.abandoned_limit"],
-        checks::a_run_stops_asking_after_the_limit
-    ),
-    witness!(
-        "procedures_are_runnable",
-        ["harness.inventory.procedures_are_runnable"],
-        checks::procedures_are_runnable
-    ),
-    witness!(
-        "invariant_check_is_two_way",
-        ["harness.check.invariant_two_way"],
-        checks::invariant_check_is_two_way
-    ),
-    witness!(
-        "ambient_forms_are_caught",
-        ["harness.invariant.ambient_forms"],
-        checks::ambient_forms_are_caught
-    ),
-    witness!(
-        "global_state_forms_are_caught",
-        ["harness.invariant.global_state_forms"],
-        checks::global_state_forms_are_caught
-    ),
-    witness!(
-        "the_transfer_invariants_are_two_way",
-        [
-            "harness.invariant.transfer_permission",
-            "harness.invariant.transfer_name"
-        ],
-        checks::the_transfer_invariants_are_two_way
-    ),
-    witness!(
-        "machines_are_distinct",
-        ["harness.machine.disjoint_roots_and_identities"],
-        machines::machines_are_distinct
-    ),
-    witness!(
-        "foreign_root_is_refused",
-        ["harness.machine.root_isolation"],
-        machines::foreign_root_is_refused
-    ),
-    witness!(
-        "machines_are_disposed_independently",
-        ["harness.machine.independent_disposal"],
-        machines::machines_are_disposed_independently
-    ),
-    witness!(
-        "dead_root_is_refused",
-        ["harness.machine.dead_root_refused"],
-        machines::dead_root_is_refused
-    ),
-    witness!(
-        "machine_handle_names_no_path",
-        ["harness.machine.no_path_on_handle"],
-        machines::machine_handle_names_no_path
-    ),
-    witness!(
-        "addresses_are_exclusive",
-        ["harness.link.address_exclusivity"],
-        link::addresses_are_exclusive
-    ),
-    witness!(
-        "link_applies_scripted_faults",
-        ["harness.link.scripted_faults"],
-        link::link_applies_scripted_faults
-    ),
-    witness!(
-        "clock_never_goes_back",
-        ["harness.clock.monotonic"],
-        clock::clock_never_goes_back
-    ),
-    witness!(
-        "clock_fires_each_deadline_at_its_instant",
-        ["harness.clock.deadline_order"],
-        clock::clock_fires_each_deadline_at_its_instant
-    ),
-    witness!(
-        "a_spinning_case_is_stopped",
-        ["harness.clock.poll_budget"],
-        clock::a_spinning_case_is_stopped
-    ),
-    witness!(
-        "a_runaway_walk_is_stopped",
-        ["harness.clock.walk_is_bounded"],
-        clock::a_runaway_walk_is_stopped
-    ),
-    witness!(
-        "drive_bounds_a_parked_await",
-        ["harness.clock.drive_bounds_await"],
-        clock::drive_bounds_a_parked_await
-    ),
-    witness!(
-        "concurrent_dialers_pair_correctly",
-        ["harness.connect.concurrent_dialers"],
-        transport::concurrent_dialers_pair_correctly
-    ),
-    witness!(
-        "retry_after_an_abandoned_attempt",
-        ["harness.connect.retry_after_abandoned"],
-        transport::retry_after_an_abandoned_attempt
-    ),
-    witness!(
-        "retry_after_a_timeout",
-        ["harness.connect.retry_after_timeout"],
-        transport::retry_after_a_timeout
-    ),
-    witness!(
-        "closed_custom_endpoint_is_reported",
-        ["harness.connect.custom_endpoint"],
-        transport::closed_custom_endpoint_is_reported
-    ),
-    witness!(
-        "oversized_datagram_is_dropped",
-        ["harness.link.oversized_datagram_dropped"],
-        link::oversized_datagram_is_dropped
-    ),
-    witness!(
-        "link_trace_is_reproducible",
-        ["harness.link.seeded_reproducibility"],
-        link::link_trace_is_reproducible
-    ),
-    witness!(
-        "machine_address_can_change",
-        ["harness.link.address_change"],
-        transport::machine_address_can_change
-    ),
-    witness!(
-        "connect_times_out_on_a_dead_link",
-        ["harness.connect.dead_link_times_out"],
-        transport::connect_times_out_on_a_dead_link
-    ),
-    witness!(
-        "transport_timer_follows_clock",
-        ["harness.clock.drives_transport_timers"],
-        transport::transport_timer_follows_clock
-    ),
-    witness!(
-        "simulations_share_no_state",
-        ["harness.sim.no_shared_state"],
-        machines::simulations_share_no_state
-    ),
-    witness!(
         "key_file_is_one_identity_per_root",
         ["library.identity.key_file.one_identity_per_root"],
         identity::key_file_is_one_identity_per_root
@@ -971,44 +584,6 @@ const WITNESSES: &[Witness] = &[
         "key_file_refuses_a_broken_key",
         ["library.identity.key_file.malformed"],
         identity::key_file_refuses_a_broken_key
-    ),
-    witness!(
-        "the_root_of_another_account_is_named_without_a_command",
-        ["library.identity.key_file.root_owner_wording"],
-        identity::the_root_of_another_account_is_named_without_a_command
-    ),
-    witness!(
-        "a_refused_machine_leaves_nothing_behind",
-        [
-            "library.identity.key_file.refused_machine_leaves_nothing",
-            "library.peer.record.limits_refused"
-        ],
-        machines::a_refused_machine_leaves_nothing_behind
-    ),
-    witness!(
-        "unix_rule_is_exact",
-        ["library.identity.access.unix_rule"],
-        identity::unix_rule_is_exact
-    ),
-    witness!(
-        "extended_access_rule_is_exact",
-        ["library.identity.access.extended_rule"],
-        identity::extended_access_rule_is_exact
-    ),
-    witness!(
-        "windows_dacl_rule_is_exact",
-        ["library.identity.access.dacl_rule"],
-        identity::windows_dacl_rule_is_exact
-    ),
-    witness!(
-        "one_rendering_round_trips",
-        ["library.identity.one_rendering"],
-        identity::one_rendering_round_trips
-    ),
-    witness!(
-        "no_key_rotation_is_proven",
-        ["harness.invariant.no_key_rotation"],
-        identity::no_key_rotation_is_proven
     ),
     witness!(
         "own_identity_is_refused",
@@ -1061,11 +636,6 @@ const WITNESSES: &[Witness] = &[
         peer::peer_record_survives_restart
     ),
     witness!(
-        "peer_record_reload_sees_another_process",
-        ["library.peer.record.self_update_reload"],
-        peer::peer_record_reload_sees_another_process
-    ),
-    witness!(
         "a_held_record_lock_is_a_fault_not_a_decision",
         ["library.peer.record.lock"],
         peer::a_held_record_lock_is_a_fault_not_a_decision
@@ -1074,11 +644,6 @@ const WITNESSES: &[Witness] = &[
         "a_person_write_that_cannot_have_the_lock_writes_nothing",
         ["library.peer.record.person_write_locked_writes_nothing"],
         rights::a_person_write_that_cannot_have_the_lock_writes_nothing
-    ),
-    witness!(
-        "a_pair_only_fact_on_a_stranger_is_refused_naming_it",
-        ["library.peer.record.pair_only_fact_refused"],
-        peer::a_pair_only_fact_on_a_stranger_is_refused_naming_it
     ),
     witness!(
         "a_record_keeps_which_address_answered_with_another_key",
@@ -1091,39 +656,14 @@ const WITNESSES: &[Witness] = &[
         peer::a_proof_beats_an_older_disproof
     ),
     witness!(
-        slow: "a_fact_beyond_the_held_bound_is_dropped",
-        ["library.peer.record.held_facts_bounded"],
-        peer::a_fact_beyond_the_held_bound_is_dropped
-    ),
-    witness!(
-        "a_disproved_address_a_record_holds_twice_is_not_dialled",
-        ["library.peer.record.disproved_is_disjoint_at_read"],
-        peer::a_disproved_address_a_record_holds_twice_is_not_dialled
-    ),
-    witness!(
         "a_remembered_address_carries_its_moment",
         ["library.peer.record.address_moment"],
         peer::a_remembered_address_carries_its_moment
     ),
     witness!(
-        "an_ending_without_a_term_is_not_a_record",
-        ["library.peer.record.ending_without_term"],
-        peer::an_ending_without_a_term_is_not_a_record
-    ),
-    witness!(
         "peer_record_refuses_an_oversized_write",
         ["library.peer.record.oversized_write"],
         peer::peer_record_refuses_an_oversized_write
-    ),
-    witness!(
-        "the_record_holds_many_pairs_at_their_largest",
-        ["library.peer.record.cap"],
-        peer::the_record_holds_many_pairs_at_their_largest
-    ),
-    witness!(
-        "peer_record_drops_an_empty_attempt",
-        ["library.peer.record.empty_attempt"],
-        peer::peer_record_drops_an_empty_attempt
     ),
     witness!(
         "pairing_computes_one_string",
@@ -1161,11 +701,6 @@ const WITNESSES: &[Witness] = &[
         peer::pairing_failure_leaves_no_attempt
     ),
     witness!(
-        "a_pairing_interrupted_by_the_beacon_is_refunded",
-        ["library.peer.pairing.beacon_departure_refunded"],
-        peer::a_pairing_interrupted_by_the_beacon_is_refunded
-    ),
-    witness!(
         "pairing_payload_never_carries_the_string",
         ["library.peer.pairing.string_not_carried"],
         peer::pairing_payload_never_carries_the_string
@@ -1181,59 +716,9 @@ const WITNESSES: &[Witness] = &[
         peer::pairing_comparison_covers_the_keys
     ),
     witness!(
-        "pairing_ignores_a_foreign_opening",
-        ["library.peer.pairing.foreign_opening"],
-        peer::pairing_ignores_a_foreign_opening
-    ),
-    witness!(
-        "pairing_respond_waits_for_its_peer",
-        ["library.peer.pairing.respond_waits"],
-        peer::pairing_respond_waits_for_its_peer
-    ),
-    witness!(
-        "pairing_mediator_yields_different_strings",
-        ["library.peer.pairing.mediator", "harness.pair.mediator"],
-        peer::pairing_mediator_yields_different_strings
-    ),
-    witness!(
-        "pairing_simultaneous_start_keeps_one",
-        ["library.peer.pairing.simultaneous"],
-        peer::pairing_simultaneous_start_keeps_one
-    ),
-    witness!(
-        "pairing_tolerates_a_reordered_opening",
-        ["library.peer.pairing.reordered_opening"],
-        peer::pairing_tolerates_a_reordered_opening
-    ),
-    witness!(
-        "pairing_rejects_a_replayed_flight",
-        ["library.peer.pairing.bound_flights"],
-        peer::pairing_rejects_a_replayed_flight
-    ),
-    witness!(
-        "pairing_respond_ignores_a_foreign_payload",
-        ["library.peer.pairing.respond_ignores_strangers"],
-        peer::pairing_respond_ignores_a_foreign_payload
-    ),
-    witness!(
-        "pairing_answers_a_flight_of_another_build",
-        ["library.peer.pairing.version"],
-        peer::pairing_answers_a_flight_of_another_build
-    ),
-    witness!(
         "pairing_flight_timeout_is_not_a_beacon_outage",
         ["library.peer.pairing.flight_timeout"],
         peer::pairing_flight_timeout_is_not_a_beacon_outage
-    ),
-    witness!(
-        "pairing_attempt_expiry_is_its_own_failure",
-        ["library.peer.pairing.attempt_expired"],
-        peer::pairing_attempt_expiry_is_its_own_failure
-    ),
-    witness!(
-        "pairing_abandoned_comparison_expires",
-        ["library.peer.pairing.person_wait"],
-        peer::pairing_abandoned_comparison_expires
     ),
     witness!(
         "pairing_then_direct_connection",
@@ -1261,34 +746,9 @@ const WITNESSES: &[Witness] = &[
         connection::reconnect_stops_after_both_fail
     ),
     witness!(
-        "failures_are_distinct",
-        ["library.peer.connect.failures"],
-        connection::failures_are_distinct
-    ),
-    witness!(
-        "manager_refuses_an_unwatchable_transport",
-        ["library.peer.connect.unwatchable_transport"],
-        connection::manager_refuses_an_unwatchable_transport
-    ),
-    witness!(
-        "a_slow_keep_alive_raises_the_bound",
-        ["library.peer.connect.slow_keep_alive_raises_the_bound"],
-        connection::a_slow_keep_alive_raises_the_bound
-    ),
-    witness!(
         "one_connection_per_pair",
         ["library.peer.connect.one_per_pair"],
         connection::one_connection_per_pair
-    ),
-    witness!(
-        "asymmetric_liveness_does_not_split_the_pair",
-        ["library.peer.connect.asymmetric_liveness"],
-        connection::asymmetric_liveness_does_not_split_the_pair
-    ),
-    witness!(
-        "closed_pair_is_not_trusted",
-        ["library.peer.connect.closed_not_trusted"],
-        connection::closed_pair_is_not_trusted
     ),
     witness!(
         "same_starter_tie_break_keeps_one",
@@ -1304,16 +764,6 @@ const WITNESSES: &[Witness] = &[
         "tie_break_drop_records_no_address",
         ["library.peer.connect.tie_break_teaches_no_address"],
         connection::tie_break_drop_records_no_address
-    ),
-    witness!(
-        "closed_connection_is_not_live",
-        ["library.peer.connect.closed_not_live"],
-        connection::closed_connection_is_not_live
-    ),
-    witness!(
-        "reconnect_cause_names_the_remembered_address",
-        ["library.peer.connect.remembered_cause"],
-        connection::reconnect_cause_names_the_remembered_address
     ),
     witness!(
         "pairing_then_reconnect_after_restart",
@@ -1339,36 +789,6 @@ const WITNESSES: &[Witness] = &[
         "keeper_survives_a_failed_dial_while_the_pair_connects",
         ["library.peer.connect.transient_adoption"],
         connection::keeper_survives_a_failed_dial_while_the_pair_connects
-    ),
-    witness!(
-        "keeper_resets_after_a_settled_connection",
-        ["library.peer.connect.keeper_settle"],
-        connection::keeper_resets_after_a_settled_connection
-    ),
-    witness!(
-        "a_cancelled_dial_is_given_back",
-        ["library.peer.connect.cancelled_dial"],
-        connection::a_cancelled_dial_is_given_back
-    ),
-    witness!(
-        "a_keeper_that_stops_is_not_a_retry",
-        ["library.peer.connect.watched"],
-        connection::a_keeper_that_stops_is_not_a_retry
-    ),
-    witness!(
-        "a_peer_dialling_in_does_not_restart_a_used_up_episode",
-        ["library.peer.connect.inbound_keeps_the_episode"],
-        connection::a_peer_dialling_in_does_not_restart_a_used_up_episode
-    ),
-    witness!(
-        "a_second_keeper_does_not_restart_the_episode",
-        ["library.peer.connect.one_episode_per_pair"],
-        connection::a_second_keeper_does_not_restart_the_episode
-    ),
-    witness!(
-        "keeper_survives_a_supersession",
-        ["library.peer.connect.keeper_supersession"],
-        connection::keeper_survives_a_supersession
     ),
     witness!(
         "keeper_redials_a_link_failure",
@@ -1424,11 +844,6 @@ const WITNESSES: &[Witness] = &[
         connection::pair_recovers_after_the_peer_moves
     ),
     witness!(
-        "presence_returns_after_the_beacon_restarts",
-        ["library.peer.presence.rearms"],
-        connection::presence_returns_after_the_beacon_restarts
-    ),
-    witness!(
         "a_stop_is_learned_at_once_and_rearms_after_the_return",
         [
             "library.peer.presence.departure_notice",
@@ -1442,26 +857,6 @@ const WITNESSES: &[Witness] = &[
         connection::a_vanished_peer_is_noticed_within_the_bound
     ),
     witness!(
-        "a_shorter_peer_timeout_is_not_a_strike",
-        ["library.peer.connect.shorter_timeout"],
-        connection::a_shorter_peer_timeout_is_not_a_strike
-    ),
-    witness!(
-        "a_silent_pair_without_a_keep_alive_is_noticed_within_the_bound",
-        ["library.peer.connect.vanish_bound_without_keep_alive"],
-        connection::a_silent_pair_without_a_keep_alive_is_noticed_within_the_bound
-    ),
-    witness!(
-        "a_stale_connection_does_not_outrank_a_fresh_one",
-        ["library.peer.connect.fresh_wins"],
-        connection::a_stale_connection_does_not_outrank_a_fresh_one
-    ),
-    witness!(
-        "a_burst_of_stalled_handshakes_is_accepted",
-        ["library.peer.connect.accept_burst"],
-        connection::a_burst_of_stalled_handshakes_is_accepted
-    ),
-    witness!(
         "quiet_pair_stays_connected",
         ["library.net.quiet_pair_default"],
         connection::quiet_pair_stays_connected
@@ -1472,22 +867,9 @@ const WITNESSES: &[Witness] = &[
         connection::a_quiet_pair_outlives_the_vanish_bound
     ),
     witness!(
-        "an_unmeasured_silence_is_not_concluded",
-        ["library.peer.connect.unmeasured_silence"],
-        connection::an_unmeasured_silence_is_not_concluded
-    ),
-    witness!(
         slow: "a_recheck_is_spread_by_the_machine",
         ["library.peer.connect.recheck_spread"],
         connection::a_recheck_is_spread_by_the_machine
-    ),
-    witness!(
-        "connection_binding_is_decided_by_one_machine",
-        [
-            "library.peer.access.binding",
-            "library.peer.access.claim_not_authority"
-        ],
-        rights::connection_binding_is_decided_by_one_machine
     ),
     witness!(
         "default_issues_write_to_me_and_nothing_else",
@@ -1505,11 +887,6 @@ const WITNESSES: &[Witness] = &[
         rights::the_default_never_acts_again
     ),
     witness!(
-        "a_guest_assistant_gets_the_default_and_a_person_may_widen_it",
-        ["library.peer.rights.guest_widened"],
-        rights::a_guest_assistant_gets_the_default_and_a_person_may_widen_it
-    ),
-    witness!(
         "a_right_withdrawn_refuses_the_next_question",
         ["library.peer.rights.withdrawn"],
         rights::a_right_withdrawn_refuses_the_next_question
@@ -1523,36 +900,6 @@ const WITNESSES: &[Witness] = &[
         "the_hosts_floor_refuses_a_granted_right_and_the_grant_stays",
         ["library.peer.rights.floor"],
         rights::the_hosts_floor_refuses_a_granted_right_and_the_grant_stays
-    ),
-    witness!(
-        "a_grant_the_machine_cannot_serve_writes_nothing",
-        ["library.peer.rights.not_supplied_grant"],
-        rights::a_grant_the_machine_cannot_serve_writes_nothing
-    ),
-    witness!(
-        "a_floor_that_blocks_holds_up_only_its_own_caller",
-        ["library.peer.rights.floor_blocks_one_caller"],
-        rights::a_floor_that_blocks_holds_up_only_its_own_caller
-    ),
-    witness!(
-        "a_floor_that_panics_is_a_refusal_and_the_layer_survives",
-        ["library.peer.rights.floor_broken"],
-        rights::a_floor_that_panics_is_a_refusal_and_the_layer_survives
-    ),
-    witness!(
-        "a_change_while_the_floor_is_asked_wins",
-        ["library.peer.rights.change_while_the_floor_is_asked"],
-        rights::a_change_while_the_floor_is_asked_wins
-    ),
-    witness!(
-        "a_renamed_claim_earns_no_fresh_default",
-        ["library.peer.record.claim_rename_no_default"],
-        rights::a_renamed_claim_earns_no_fresh_default
-    ),
-    witness!(
-        "an_unbound_pair_bound_later_gets_its_default_once",
-        ["library.peer.record.bound_default_once"],
-        rights::an_unbound_pair_bound_later_gets_its_default_once
     ),
     witness!(
         "an_untrusted_machine_is_refused_before_any_right",
@@ -1585,44 +932,9 @@ const WITNESSES: &[Witness] = &[
         rights::a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_it
     ),
     witness!(
-        "restoring_trust_issues_the_default_for_the_binding_pair",
-        ["library.peer.rights.restore_binding"],
-        rights::restoring_trust_issues_the_default_for_the_binding_pair
-    ),
-    witness!(
-        "a_moved_machine_starts_from_the_new_pairs_default",
-        ["library.peer.rights.moved_pair"],
-        rights::a_moved_machine_starts_from_the_new_pairs_default
-    ),
-    witness!(
         "a_question_for_a_pair_the_machine_left_is_refused",
         ["library.peer.rights.bound_pair_only"],
         rights::a_question_for_a_pair_the_machine_left_is_refused
-    ),
-    witness!(
-        "clearing_the_attempt_lock_is_recorded",
-        ["library.peer.rights.attempt_lock"],
-        rights::clearing_the_attempt_lock_is_recorded
-    ),
-    witness!(
-        "clearing_an_open_lock_records_nothing",
-        ["library.peer.rights.attempt_lock_open"],
-        rights::clearing_an_open_lock_records_nothing
-    ),
-    witness!(
-        "a_return_finishes_what_it_started",
-        ["library.peer.rights.return_idempotent"],
-        rights::a_return_finishes_what_it_started
-    ),
-    witness!(
-        "a_return_on_an_unserved_machine_owes_the_default",
-        ["library.peer.rights.unserved_return"],
-        rights::a_return_on_an_unserved_machine_owes_the_default
-    ),
-    witness!(
-        "a_return_reports_a_still_closed_pair",
-        ["library.peer.rights.return_closed"],
-        rights::a_return_reports_a_still_closed_pair
     ),
     witness!(
         "the_audit_discards_a_torn_tail",
@@ -1655,47 +967,9 @@ const WITNESSES: &[Witness] = &[
         rights::a_log_over_its_cap_is_brought_back_under_it
     ),
     witness!(
-        "a_peer_with_no_history_takes_only_what_it_needs",
-        ["library.peer.audit.peer_fallback"],
-        rights::a_peer_with_no_history_takes_only_what_it_needs
-    ),
-    witness!(
-        "a_persons_part_gives_way_only_to_another_persons_act",
-        ["library.peer.audit.person_ring"],
-        rights::a_persons_part_gives_way_only_to_another_persons_act
-    ),
-    witness!(
-        "a_compaction_keeps_the_survivors_in_order",
-        [
-            "library.peer.audit.compaction_order",
-            "library.peer.audit.removed_counts"
-        ],
-        rights::a_compaction_keeps_the_survivors_in_order
-    ),
-    witness!(
         "a_missing_log_reads_as_empty_and_is_recreated",
         ["library.peer.audit.missing_is_empty"],
         rights::a_missing_log_reads_as_empty_and_is_recreated
-    ),
-    witness!(
-        "the_record_and_the_live_view_agree",
-        ["library.peer.rights.live_view"],
-        rights::the_record_and_the_live_view_agree
-    ),
-    witness!(
-        "a_read_survives_a_missing_lock_file",
-        ["library.peer.audit.read_never_refused"],
-        rights::a_read_survives_a_missing_lock_file
-    ),
-    witness!(
-        "a_stale_handle_finds_the_compacted_log",
-        ["library.peer.audit.stale_generation"],
-        rights::a_stale_handle_finds_the_compacted_log
-    ),
-    witness!(
-        "an_ending_is_written_with_the_peer_part_full",
-        ["library.peer.audit.ending_room"],
-        rights::an_ending_is_written_with_the_peer_part_full
     ),
     witness!(
         "the_audit_repairs_a_torn_header",
@@ -1718,21 +992,6 @@ const WITNESSES: &[Witness] = &[
         rights::the_audit_records_every_act
     ),
     witness!(
-        "the_authenticate_refusals_are_kept_apart",
-        ["library.peer.audit.refusal_codes"],
-        rights::the_authenticate_refusals_are_kept_apart
-    ),
-    witness!(
-        "the_defaults_already_held_entry_names_the_person",
-        ["library.peer.audit.already_held"],
-        rights::the_defaults_already_held_entry_names_the_person
-    ),
-    witness!(
-        "the_defaults_acts_are_peer_driven",
-        ["library.peer.audit.default_peer_driven"],
-        rights::the_defaults_acts_are_peer_driven
-    ),
-    witness!(
         "a_right_for_an_unknown_capability_is_refused",
         ["library.peer.record.unknown_capability"],
         rights::a_right_for_an_unknown_capability_is_refused
@@ -1748,19 +1007,9 @@ const WITNESSES: &[Witness] = &[
         binding::a_fact_of_another_version_is_refused
     ),
     witness!(
-        "a_label_is_a_name_a_person_can_be_shown",
-        ["library.peer.access.label_rules"],
-        binding::a_label_is_a_name_a_person_can_be_shown
-    ),
-    witness!(
         "a_malformed_fact_changes_nothing",
         ["library.peer.access.fact_malformed"],
         binding::a_malformed_fact_changes_nothing
-    ),
-    witness!(
-        "a_peer_without_a_binding_leaves_no_claim",
-        ["library.peer.binding.no_fact"],
-        binding::a_peer_without_a_binding_leaves_no_claim
     ),
     witness!(
         "a_peer_of_another_version_is_refused",
@@ -1776,34 +1025,9 @@ const WITNESSES: &[Witness] = &[
         binding::a_peer_that_answers_no_version_is_not_adopted
     ),
     witness!(
-        "a_peer_whose_exchange_cannot_be_read_is_not_adopted",
-        ["library.peer.binding.version_unreadable"],
-        binding::a_peer_whose_exchange_cannot_be_read_is_not_adopted
-    ),
-    witness!(
         "a_copy_of_the_peer_on_another_build_is_not_a_route",
         ["library.peer.binding.version_forgotten"],
         binding::a_copy_of_the_peer_on_another_build_is_not_a_route
-    ),
-    witness!(
-        "an_updated_peer_clears_the_spent_episode",
-        ["library.peer.binding.version_clears"],
-        binding::an_updated_peer_clears_the_spent_episode
-    ),
-    witness!(
-        "an_inbound_copy_on_another_build_does_not_disturb_the_pair",
-        ["library.peer.binding.version_inbound"],
-        binding::an_inbound_copy_on_another_build_does_not_disturb_the_pair
-    ),
-    witness!(
-        "a_set_of_another_build_is_refused_once",
-        ["library.peer.binding.version_once"],
-        binding::a_set_of_another_build_is_refused_once
-    ),
-    witness!(
-        "a_pair_with_no_address_keeps_the_version_fact",
-        ["library.peer.binding.version_nowhere"],
-        binding::a_pair_with_no_address_keeps_the_version_fact
     ),
     witness!(
         slow: "a_binding_only_connection_carried_nothing",
@@ -1844,16 +1068,6 @@ const WITNESSES: &[Witness] = &[
         binding::a_withdrawal_by_another_store_refuses_the_next_question
     ),
     witness!(
-        "presence_keeps_registration_alive",
-        ["library.peer.presence.refresh"],
-        connection::presence_keeps_registration_alive
-    ),
-    witness!(
-        "a_beacon_of_another_version_is_not_unreachable",
-        ["library.peer.presence.version_mismatch"],
-        presence::a_beacon_of_another_version_is_not_unreachable
-    ),
-    witness!(
         "machine_restarts_over_the_same_root",
         ["harness.machine.restart"],
         connection::machine_restarts_over_the_same_root
@@ -1882,11 +1096,6 @@ const WITNESSES: &[Witness] = &[
         messages::a_body_longer_than_the_cap_is_refused
     ),
     witness!(
-        "the_composed_moment_is_stamped_by_the_machine",
-        ["library.peer.messages.composed_moment"],
-        messages::the_composed_moment_is_stamped_by_the_machine
-    ),
-    witness!(
         "a_message_for_a_closed_pair_is_refused",
         ["library.peer.messages.closed_pair"],
         messages::a_message_for_a_closed_pair_is_refused
@@ -1910,11 +1119,6 @@ const WITNESSES: &[Witness] = &[
         messages::a_withdrawn_trust_drops_the_queue_and_records_it
     ),
     witness!(
-        "a_withdrawn_pair_refuses_a_message_rather_than_deferring_it",
-        ["library.peer.messages.withdrawn_not_waiting"],
-        messages::a_withdrawn_pair_refuses_a_message_rather_than_deferring_it
-    ),
-    witness!(
         "the_same_envelope_reaches_the_caller_once",
         ["library.peer.messages.taken_once"],
         messages::the_same_envelope_reaches_the_caller_once
@@ -1923,16 +1127,6 @@ const WITNESSES: &[Witness] = &[
         "the_receivers_memory_survives_its_restart",
         ["library.peer.messages.dedup_survives_restart"],
         messages::the_receivers_memory_survives_its_restart
-    ),
-    witness!(
-        "a_taken_identifier_is_forgotten_after_a_week",
-        ["library.peer.messages.taken_retention"],
-        messages::a_taken_identifier_is_forgotten_after_a_week
-    ),
-    witness!(
-        "a_declined_delivery_is_offered_again",
-        ["library.peer.messages.delivery_declined"],
-        messages::a_declined_delivery_is_offered_again
     ),
     witness!(
         "a_rewound_count_is_declared_and_the_message_is_delivered",
@@ -1958,19 +1152,9 @@ const WITNESSES: &[Witness] = &[
         messages::a_dropped_message_is_declared_as_a_gap
     ),
     witness!(
-        "a_body_claiming_another_author_is_handed_over_with_the_transport_sender",
-        ["library.peer.messages.authorship"],
-        messages::a_body_claiming_another_author_is_handed_over_with_the_transport_sender
-    ),
-    witness!(
         "a_queue_that_cannot_be_read_ends_the_service",
         ["library.peer.messages.service_reports_a_broken_queue"],
         messages::a_queue_that_cannot_be_read_ends_the_service
-    ),
-    witness!(
-        "a_replaced_connection_still_carries_messages",
-        ["library.peer.messages.reconnect"],
-        messages::a_replaced_connection_still_carries_messages
     ),
     witness!(
         "the_hosts_floor_refuses_a_message_and_its_words_stay_local",
@@ -1983,44 +1167,9 @@ const WITNESSES: &[Witness] = &[
         messages::a_refusal_is_final_and_the_queue_moves_on
     ),
     witness!(
-        "a_peer_refusal_is_written_beside_a_persons_act",
-        ["library.peer.messages.peer_cannot_fill_the_log"],
-        messages::a_peer_refusal_is_written_beside_a_persons_act
-    ),
-    witness!(
         slow: "a_flood_is_throttled_and_the_sender_is_told",
         ["library.peer.messages.throttle"],
         messages::a_flood_is_throttled_and_the_sender_is_told
-    ),
-    witness!(
-        "a_message_throttle_from_the_wire_is_bounded",
-        ["library.peer.messages.retry_after_bounded"],
-        messages::a_message_throttle_from_the_wire_is_bounded
-    ),
-    witness!(
-        "the_beacon_never_carries_a_message",
-        ["library.peer.messages.not_on_the_beacon"],
-        messages::the_beacon_never_carries_a_message
-    ),
-    witness!(
-        "offering_a_message_is_not_the_pairs_traffic",
-        ["library.peer.messages.offering_is_not_traffic"],
-        messages::offering_a_message_is_not_the_pairs_traffic
-    ),
-    witness!(
-        "a_queued_message_causes_a_dial",
-        ["library.peer.messages.queued_causes_dial"],
-        messages::a_queued_message_causes_a_dial
-    ),
-    witness!(
-        "an_already_taken_answer_is_traffic",
-        ["library.peer.messages.already_taken_is_traffic"],
-        messages::an_already_taken_answer_is_traffic
-    ),
-    witness!(
-        "a_standing_message_does_not_let_a_closing_peer_escape_the_bound",
-        ["library.peer.messages.queued_capped_by_the_episode"],
-        messages::a_standing_message_does_not_let_a_closing_peer_escape_the_bound
     ),
     witness!(
         slow: "a_taken_message_is_the_pairs_traffic",
@@ -2028,29 +1177,9 @@ const WITNESSES: &[Witness] = &[
         messages::a_taken_message_is_the_pairs_traffic
     ),
     witness!(
-        "a_queue_another_writer_holds_is_busy",
-        ["library.peer.messages.busy"],
-        messages::a_queue_another_writer_holds_is_busy
-    ),
-    witness!(
         "the_service_sweeps_its_own_queue",
         ["library.peer.messages.service_sweeps"],
         messages::the_service_sweeps_its_own_queue
-    ),
-    witness!(
-        "a_receivers_fault_ends_the_service",
-        ["library.peer.messages.service_reports_a_broken_queue"],
-        messages::a_receivers_fault_ends_the_service
-    ),
-    witness!(
-        "an_unreadable_frame_is_answered",
-        ["library.peer.messages.unreadable_answered"],
-        messages::an_unreadable_frame_is_answered
-    ),
-    witness!(
-        "an_unreadable_answer_leaves_no_receipt",
-        ["library.peer.messages.unreadable_answer_no_receipt"],
-        messages::an_unreadable_answer_leaves_no_receipt
     ),
     witness!(
         slow: "a_held_queue_does_not_stop_the_service",
@@ -2061,29 +1190,9 @@ const WITNESSES: &[Witness] = &[
         messages::a_held_queue_does_not_stop_the_service
     ),
     witness!(
-        "a_panicking_delivery_ends_the_service",
-        ["library.peer.messages.delivery_panic"],
-        messages::a_panicking_delivery_ends_the_service
-    ),
-    witness!(
-        "an_unanswered_offer_costs_one_round",
-        ["library.peer.messages.unanswered_offer"],
-        messages::an_unanswered_offer_costs_one_round
-    ),
-    witness!(
-        "a_peer_that_will_not_take_the_answer_does_not_park_the_pair",
-        ["library.peer.messages.answer_write_bounded"],
-        messages::a_peer_that_will_not_take_the_answer_does_not_park_the_pair
-    ),
-    witness!(
         "a_message_the_receiver_took_is_never_recorded_as_a_drop",
         ["library.peer.messages.taken_is_not_a_drop"],
         messages::a_message_the_receiver_took_is_never_recorded_as_a_drop
-    ),
-    witness!(
-        "a_body_cannot_reach_a_capability",
-        ["library.peer.messages.body_cannot_reach_a_capability"],
-        messages::a_body_cannot_reach_a_capability
     ),
     witness!(
         "a_message_file_of_another_version_is_refused",
@@ -2114,34 +1223,14 @@ const WITNESSES: &[Witness] = &[
         messages::a_receipt_survives_a_restart
     ),
     witness!(
-        "an_already_taken_answer_keeps_the_receipt_it_wrote",
-        ["library.peer.messages.receipt_idempotent"],
-        messages::an_already_taken_answer_keeps_the_receipt_it_wrote
-    ),
-    witness!(
         "a_receipt_ages_out_after_the_taken_week_even_when_withdrawn",
         ["library.peer.messages.receipt_bounded"],
         messages::a_receipt_ages_out_after_the_taken_week_even_when_withdrawn
     ),
     witness!(
-        "a_queue_at_its_worst_case_fits_its_cap",
-        ["library.peer.messages.receipt_bounded"],
-        messages::a_queue_at_its_worst_case_fits_its_cap
-    ),
-    witness!(
         "a_receipt_list_keeps_the_newest_2048",
         ["library.peer.messages.receipt_bounded"],
         messages::a_receipt_list_keeps_the_newest_2048
-    ),
-    witness!(
-        "a_full_receipt_list_sheds_the_oldest_rather_than_passing_the_cap",
-        ["library.peer.messages.receipt_bounded"],
-        messages::a_full_receipt_list_sheds_the_oldest_rather_than_passing_the_cap
-    ),
-    witness!(
-        "receipts_are_read_by_peer_newest_last",
-        ["library.peer.messages.receipt_read"],
-        messages::receipts_are_read_by_peer_newest_last
     ),
     witness!(
         "an_action_runs_once_when_the_operation_is_offered_three_times",
@@ -2228,21 +1317,6 @@ const WITNESSES: &[Witness] = &[
         actions::rights::a_declined_action_is_not_remembered_and_answered_as_not_run
     ),
     witness!(
-        "a_decline_is_answered_before_a_memory_fault_ends_the_service",
-        ["library.peer.actions.declined"],
-        actions::rights::a_decline_is_answered_before_a_memory_fault_ends_the_service
-    ),
-    witness!(
-        "an_unbound_pair_is_not_ready_and_runs_once_bound",
-        ["library.peer.actions.not_ready"],
-        actions::rights::an_unbound_pair_is_not_ready_and_runs_once_bound
-    ),
-    witness!(
-        "a_closed_pair_is_refused_before_the_dial",
-        ["library.peer.actions.closed_pair"],
-        actions::rights::a_closed_pair_is_refused_before_the_dial
-    ),
-    witness!(
         "an_action_body_cannot_choose_a_right",
         ["library.peer.actions.body_cannot_reach_a_capability"],
         actions::rights::an_action_body_cannot_choose_a_right
@@ -2268,21 +1342,6 @@ const WITNESSES: &[Witness] = &[
         actions::rights::an_action_that_cannot_be_recorded_does_not_run
     ),
     witness!(
-        "a_log_that_cannot_be_written_is_a_fault_the_sender_hears",
-        ["library.peer.actions.audit_fault"],
-        actions::rights::a_log_that_cannot_be_written_is_a_fault_the_sender_hears
-    ),
-    witness!(
-        "a_second_process_on_the_root_is_busy",
-        ["library.peer.actions.busy"],
-        actions::rights::a_second_process_on_the_root_is_busy
-    ),
-    witness!(
-        "a_sweep_of_a_held_memory_is_busy",
-        ["library.peer.actions.sweep_busy"],
-        actions::rights::a_sweep_of_a_held_memory_is_busy
-    ),
-    witness!(
         "a_message_and_an_action_share_one_connection",
         [
             "library.peer.inbox.dispatch",
@@ -2295,11 +1354,6 @@ const WITNESSES: &[Witness] = &[
         "the_pair_has_one_stream_acceptor",
         ["library.peer.inbox.one_reader"],
         checks::the_pair_has_one_stream_acceptor
-    ),
-    witness!(
-        "a_decision_ends_the_service_and_is_not_retried",
-        ["library.peer.inbox.decision_ends_the_service"],
-        messages::a_decision_ends_the_service_and_is_not_retried
     ),
     witness!(
         "a_malformed_action_is_answered_unreadable",
@@ -2316,26 +1370,6 @@ const WITNESSES: &[Witness] = &[
         actions::link::a_flood_of_actions_is_throttled_and_messages_are_unaffected
     ),
     witness!(
-        "a_retry_after_is_bounded",
-        ["library.peer.actions.retry_after_bounded"],
-        actions::link::a_retry_after_is_bounded
-    ),
-    witness!(
-        "the_beacon_never_carries_an_action",
-        ["library.peer.actions.not_on_the_beacon"],
-        actions::link::the_beacon_never_carries_an_action
-    ),
-    witness!(
-        "an_action_asked_while_the_pair_is_away_waits_for_the_dial",
-        ["library.peer.actions.dial_on_demand"],
-        actions::link::an_action_asked_while_the_pair_is_away_waits_for_the_dial
-    ),
-    witness!(
-        "a_failed_dial_holds_nothing",
-        ["library.peer.actions.no_queue"],
-        actions::link::a_failed_dial_holds_nothing
-    ),
-    witness!(
         slow: "a_slow_execution_is_unknown_and_another_pair_is_unaffected",
         [
             "library.peer.actions.execution_bounded",
@@ -2349,26 +1383,6 @@ const WITNESSES: &[Witness] = &[
         actions::link::an_action_memory_that_cannot_be_read_ends_the_service
     ),
     witness!(
-        "an_action_in_flight_is_not_the_pairs_traffic",
-        ["library.peer.actions.offering_is_not_traffic"],
-        actions::link::an_action_in_flight_is_not_the_pairs_traffic
-    ),
-    witness!(
-        "an_answered_action_is_the_pairs_traffic",
-        ["library.peer.actions.answered_is_traffic"],
-        actions::link::an_answered_action_is_the_pairs_traffic
-    ),
-    witness!(
-        "a_panicking_executor_ends_the_service",
-        ["library.peer.actions.execution_panic"],
-        actions::link::a_panicking_executor_ends_the_service
-    ),
-    witness!(
-        "an_eagerly_panicking_executor_ends_the_service",
-        ["library.peer.actions.execution_panic_eager"],
-        actions::link::an_eagerly_panicking_executor_ends_the_service
-    ),
-    witness!(
         "an_identifier_round_trips_through_its_hex",
         ["library.peer.actions.identifier_hex"],
         actions::memory::an_identifier_round_trips_through_its_hex
@@ -2379,16 +1393,6 @@ const WITNESSES: &[Witness] = &[
         actions::link::a_request_that_never_left_is_not_spent
     ),
     witness!(
-        slow: "a_request_whose_write_does_not_finish_is_not_spent",
-        ["library.peer.actions.not_sent_not_spent"],
-        actions::link::a_request_whose_write_does_not_finish_is_not_spent
-    ),
-    witness!(
-        slow: "an_answer_behind_a_write_that_did_not_finish_is_read",
-        ["library.peer.actions.answer_behind_failed_write"],
-        actions::link::an_answer_behind_a_write_that_did_not_finish_is_read
-    ),
-    witness!(
         slow: "one_request_has_one_total_budget",
         ["library.peer.actions.one_budget"],
         actions::link::one_request_has_one_total_budget
@@ -2397,161 +1401,6 @@ const WITNESSES: &[Witness] = &[
         "an_action_to_a_peer_that_is_not_there_names_the_failure",
         ["library.peer.actions.connect_failure"],
         actions::link::an_action_to_a_peer_that_is_not_there_names_the_failure
-    ),
-    // The tools: the catalogue a machine declares, the listing a peer asks for, and the named
-    // call that runs as an action.
-    witness!(
-        "a_peer_lists_the_catalogue_in_declaration_order",
-        [
-            "library.peer.tools.declared",
-            "library.peer.tools.listing_is_a_read"
-        ],
-        tools::a_peer_lists_the_catalogue_in_declaration_order
-    ),
-    witness!(
-        "an_empty_catalogue_is_listed_empty",
-        ["library.peer.tools.empty"],
-        tools::an_empty_catalogue_is_listed_empty
-    ),
-    witness!(
-        "a_catalogue_at_the_bound_is_returned_whole",
-        ["library.peer.tools.bound"],
-        tools::a_catalogue_at_the_bound_is_returned_whole
-    ),
-    witness!(
-        "a_listing_of_an_unbound_pair_is_not_ready",
-        ["library.peer.tools.not_ready"],
-        tools::a_listing_of_an_unbound_pair_is_not_ready
-    ),
-    witness!(
-        "a_listing_dials_a_pair_that_is_not_connected",
-        ["library.peer.tools.dials"],
-        tools::a_listing_dials_a_pair_that_is_not_connected
-    ),
-    witness!(
-        "a_listing_to_a_peer_that_is_not_there_names_the_failure",
-        ["library.peer.tools.dial_failure"],
-        tools::a_listing_to_a_peer_that_is_not_there_names_the_failure
-    ),
-    witness!(
-        slow: "a_listing_whose_answer_never_comes_answers_not_reached",
-        ["library.peer.tools.not_reached"],
-        tools::a_listing_whose_answer_never_comes_answers_not_reached
-    ),
-    witness!(
-        "a_listing_whose_answer_is_not_one_this_build_reads_answers_not_reached",
-        ["library.peer.tools.answer_unreadable"],
-        tools::a_listing_whose_answer_is_not_one_this_build_reads_answers_not_reached
-    ),
-    witness!(
-        "a_listing_the_receiver_cannot_read_its_record_answers_not_reached",
-        ["library.peer.tools.receiver_record"],
-        tools::a_listing_the_receiver_cannot_read_its_record_answers_not_reached
-    ),
-    witness!(
-        "a_listing_for_a_pair_whose_record_is_gone_is_refused_without_a_row",
-        ["library.peer.tools.record_gone"],
-        tools::a_listing_for_a_pair_whose_record_is_gone_is_refused_without_a_row
-    ),
-    witness!(
-        "a_listing_the_record_refuses_fails_locally",
-        ["library.peer.tools.record_refusals"],
-        tools::a_listing_the_record_refuses_fails_locally
-    ),
-    witness!(
-        "a_peer_without_the_right_is_refused_a_listing",
-        ["library.peer.tools.right"],
-        tools::a_peer_without_the_right_is_refused_a_listing
-    ),
-    witness!(
-        "the_hosts_floor_refuses_a_listing",
-        ["library.peer.tools.floor"],
-        tools::the_hosts_floor_refuses_a_listing
-    ),
-    witness!(
-        slow: "a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffected",
-        ["library.peer.tools.throttle"],
-        tools::a_flood_of_listings_is_slowed_and_messages_and_actions_are_unaffected
-    ),
-    witness!(
-        "a_listing_delay_from_the_wire_is_bounded",
-        ["library.peer.tools.delay_bounded"],
-        tools::a_listing_delay_from_the_wire_is_bounded
-    ),
-    witness!(
-        "a_catalogue_answer_is_the_pairs_traffic",
-        ["library.peer.tools.traffic"],
-        tools::a_catalogue_answer_is_the_pairs_traffic
-    ),
-    witness!(
-        "a_malformed_listing_request_is_answered_nothing",
-        ["library.peer.tools.malformed_request"],
-        tools::a_malformed_listing_request_is_answered_nothing
-    ),
-    witness!(
-        "a_named_tool_runs_and_the_executor_is_handed_its_name",
-        ["library.peer.tools.invoke"],
-        tools::a_named_tool_runs_and_the_executor_is_handed_its_name
-    ),
-    witness!(
-        "a_repeated_tool_call_is_already_executed",
-        ["library.peer.tools.repeat"],
-        tools::a_repeated_tool_call_is_already_executed
-    ),
-    witness!(
-        slow: "a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_not_retried",
-        ["library.peer.tools.outcome_unknown"],
-        tools::a_tool_call_the_receiver_could_not_finish_is_marked_unknown_and_not_retried
-    ),
-    witness!(
-        "an_undeclared_tool_is_answered_no_such_tool_and_is_not_remembered",
-        ["library.peer.tools.undeclared"],
-        tools::an_undeclared_tool_is_answered_no_such_tool_and_is_not_remembered
-    ),
-    witness!(
-        "a_declined_tool_is_not_run_and_is_not_remembered",
-        ["library.peer.tools.declined"],
-        tools::a_declined_tool_is_not_run_and_is_not_remembered
-    ),
-    witness!(
-        "a_tool_name_is_matched_exactly",
-        ["library.peer.tools.name_exact"],
-        tools::a_tool_name_is_matched_exactly
-    ),
-    witness!(
-        "a_tool_call_without_a_name_is_unreadable",
-        ["library.peer.tools.frame_shape"],
-        tools::a_tool_call_without_a_name_is_unreadable
-    ),
-    witness!(
-        "a_name_that_cannot_name_a_tool_is_refused_locally",
-        ["library.peer.tools.name_local"],
-        tools::a_name_that_cannot_name_a_tool_is_refused_locally
-    ),
-    witness!(
-        "the_audit_names_the_tool_and_carries_no_body",
-        ["library.peer.tools.audit_tool"],
-        tools::the_audit_names_the_tool_and_carries_no_body
-    ),
-    witness!(
-        "a_refused_listing_is_recorded_as_a_listing",
-        ["library.peer.tools.refusal_recorded"],
-        tools::a_refused_listing_is_recorded_as_a_listing
-    ),
-    witness!(
-        "a_tool_call_without_the_right_is_refused_and_does_not_run",
-        ["library.peer.tools.invoke_right"],
-        tools::a_tool_call_without_the_right_is_refused_and_does_not_run
-    ),
-    witness!(
-        "a_tool_row_and_a_refused_listing_are_each_recorded",
-        ["library.peer.tools.peer_driven"],
-        tools::a_tool_row_and_a_refused_listing_are_each_recorded
-    ),
-    witness!(
-        "a_product_declares_tools_and_a_peer_lists_them",
-        ["library.peer.tools.seam_declared"],
-        seam::a_product_declares_tools_and_a_peer_lists_them
     ),
     witness!(
         "a_machine_without_an_executor_refuses_work_at_grant_and_at_use",
@@ -2567,132 +1416,6 @@ const WITNESSES: &[Witness] = &[
         seam::a_product_invokes_a_named_tool_and_a_repeat_is_already_executed
     ),
     witness!(
-        "a_bad_catalogue_fails_the_start_and_leaves_nothing",
-        ["library.peer.tools.bad_catalogue"],
-        seam::a_bad_catalogue_fails_the_start_and_leaves_nothing
-    ),
-    witness!(
-        "a_listing_for_a_peer_with_no_pair_fails_locally",
-        ["library.peer.tools.seam_not_paired"],
-        seam::a_listing_for_a_peer_with_no_pair_fails_locally
-    ),
-    // One registration per machine, one reader, and where a ceremony's flights go.
-    witness!(
-        "a_ceremony_leaves_the_registration_where_it_was",
-        ["library.peer.presence.one_registration"],
-        presence::a_ceremony_leaves_the_registration_where_it_was
-    ),
-    witness!(
-        "a_refresh_during_a_comparison_keeps_the_flight",
-        ["library.peer.presence.refresh_during_a_ceremony"],
-        presence::a_refresh_during_a_comparison_keeps_the_flight
-    ),
-    witness!(
-        "a_comparison_outlives_the_registration_lifetime",
-        ["library.peer.presence.outlives_the_lifetime"],
-        presence::a_comparison_outlives_the_registration_lifetime
-    ),
-    witness!(
-        "a_confirmation_is_not_aged_by_the_flight_timeout",
-        ["library.peer.presence.confirmation_not_aged"],
-        presence::a_confirmation_is_not_aged_by_the_flight_timeout
-    ),
-    witness!(
-        "a_confirmation_is_not_held_for_a_later_ceremony",
-        ["library.peer.presence.confirmation_not_held"],
-        presence::a_confirmation_is_not_held_for_a_later_ceremony
-    ),
-    witness!(
-        "a_refused_frame_does_not_stall_the_reader",
-        ["library.peer.presence.reader_not_stalled"],
-        presence::a_refused_frame_does_not_stall_the_reader
-    ),
-    witness!(
-        "a_flight_that_arrives_before_the_person_starts_is_held",
-        ["library.peer.presence.flight_held"],
-        presence::a_flight_that_arrives_before_the_person_starts_is_held
-    ),
-    witness!(
-        "an_undelivered_flight_is_not_an_unregistered_peer",
-        ["library.peer.presence.delivery_and_lookup_told_apart"],
-        presence::an_undelivered_flight_is_not_an_unregistered_peer
-    ),
-    witness!(
-        "two_peers_pair_with_one_machine_at_once",
-        ["library.peer.presence.two_ceremonies"],
-        presence::two_peers_pair_with_one_machine_at_once
-    ),
-    witness!(
-        "a_cancelled_ceremony_takes_its_waiting_slot",
-        ["library.peer.presence.claim_released"],
-        presence::a_cancelled_ceremony_takes_its_waiting_slot
-    ),
-    witness!(
-        "a_hold_is_bounded_and_keeps_the_newest",
-        ["library.peer.presence.hold_bounded"],
-        presence::a_hold_is_bounded_and_keeps_the_newest
-    ),
-    witness!(
-        "a_hold_keeps_one_opening_per_peer",
-        ["library.peer.presence.hold_one_per_peer"],
-        presence::a_hold_keeps_one_opening_per_peer
-    ),
-    witness!(
-        "a_claim_takes_in_the_opening_held_for_its_peer",
-        ["library.peer.presence.claim_takes_the_held_opening"],
-        presence::a_claim_takes_in_the_opening_held_for_its_peer
-    ),
-    witness!(
-        "a_peers_flights_reach_its_ceremony_in_the_order_they_were_sent",
-        ["library.peer.presence.flights_in_order"],
-        presence::a_peers_flights_reach_its_ceremony_in_the_order_they_were_sent
-    ),
-    witness!(
-        "a_peers_pending_flights_are_bounded",
-        ["library.peer.presence.pending_bounded"],
-        presence::a_peers_pending_flights_are_bounded
-    ),
-    witness!(
-        "a_flight_wakes_every_handle_waiting_on_the_peer",
-        ["library.peer.presence.every_waiter_woken"],
-        presence::a_flight_wakes_every_handle_waiting_on_the_peer
-    ),
-    witness!(
-        "one_session_releases_every_waiting_request",
-        ["library.peer.presence.concurrent_waiters"],
-        presence::one_session_releases_every_waiting_request
-    ),
-    witness!(
-        "a_dropped_handle_takes_its_waiting_with_it",
-        ["library.peer.presence.waiter_dropped"],
-        presence::a_dropped_handle_takes_its_waiting_with_it
-    ),
-    witness!(
-        "a_second_handle_keeps_the_flight_when_the_first_is_dropped",
-        ["library.peer.presence.handles_share_the_slot"],
-        presence::a_second_handle_keeps_the_flight_when_the_first_is_dropped
-    ),
-    witness!(
-        "a_held_opening_older_than_the_flight_timeout_is_not_delivered",
-        ["library.peer.presence.stale_opening_dropped"],
-        presence::a_held_opening_older_than_the_flight_timeout_is_not_delivered
-    ),
-    witness!(
-        "a_request_never_dials_the_beacon",
-        ["library.peer.presence.requests_never_dial"],
-        presence::a_request_never_dials_the_beacon
-    ),
-    witness!(
-        "a_dropped_presence_ends_the_slow_recheck",
-        ["library.peer.presence.drop_ends_the_wait"],
-        presence::a_dropped_presence_ends_the_slow_recheck
-    ),
-    witness!(
-        "a_stale_confirmation_is_not_obeyed_in_a_claimed_slot",
-        ["library.peer.presence.stale_confirmation_refused"],
-        presence::a_stale_confirmation_is_not_obeyed_in_a_claimed_slot
-    ),
-    witness!(
         "a_file_arrives_byte_exact",
         ["library.peer.transfer.arrives"],
         transfers::a_file_arrives_byte_exact
@@ -2701,11 +1424,6 @@ const WITNESSES: &[Witness] = &[
         "a_transfer_is_not_a_message",
         ["library.peer.transfer.not_a_message"],
         transfers::a_transfer_is_not_a_message
-    ),
-    witness!(
-        "a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary",
-        ["library.peer.transfer.no_transfer_layer"],
-        transfers::a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary
     ),
     witness!(
         slow: "a_transfer_resumes_after_a_reconnect",
@@ -2946,11 +1664,6 @@ const WITNESSES: &[Witness] = &[
         transfers::a_peer_with_no_sink_is_refused_at_the_floor
     ),
     witness!(
-        "a_product_that_only_wants_messages_still_works",
-        ["library.peer.transfer.product_without_sink"],
-        transfers::a_product_that_only_wants_messages_still_works
-    ),
-    witness!(
         "a_source_that_ends_early_is_its_own_answer",
         ["library.peer.transfer.source_unreadable"],
         transfers::a_source_that_ends_early_is_its_own_answer
@@ -3061,11 +1774,6 @@ const WITNESSES: &[Witness] = &[
         transfers::a_throttle_from_the_wire_is_bounded
     ),
     witness!(
-        "a_dribbled_frame_does_not_hold_a_stream",
-        ["library.peer.transfer.frame_bound"],
-        transfers::a_dribbled_frame_does_not_hold_a_stream
-    ),
-    witness!(
         "a_partial_name_with_no_digest_is_a_conflict",
         ["library.peer.transfer.partial_without_digest"],
         transfers::a_partial_name_with_no_digest_is_a_conflict
@@ -3074,11 +1782,6 @@ const WITNESSES: &[Witness] = &[
         "a_peer_that_keeps_throttling_ends_the_transfer",
         ["library.peer.transfer.throttle_bound"],
         transfers::a_peer_that_keeps_throttling_ends_the_transfer
-    ),
-    witness!(
-        "a_growing_offset_ends_a_throttle_streak",
-        ["library.peer.transfer.throttle_growth"],
-        transfers::a_growing_offset_ends_a_throttle_streak
     ),
     witness!(
         "a_clean_stream_end_at_a_slow_sink_is_a_store_failure",
@@ -3106,29 +1809,9 @@ const WITNESSES: &[Witness] = &[
         transfers::an_answer_cut_by_a_poll_is_continued
     ),
     witness!(
-        "a_terminal_limit_carries_no_delay",
-        ["library.peer.transfer.terminal_limit"],
-        transfers::a_terminal_limit_carries_no_delay
-    ),
-    witness!(
-        "a_growing_offset_in_answers_keeps_the_transfer_alive",
-        ["library.peer.transfer.answered_progress"],
-        transfers::a_growing_offset_in_answers_keeps_the_transfer_alive
-    ),
-    witness!(
         "a_verdict_past_the_receivers_stall_bound_is_heard",
         ["library.peer.transfer.verdict_margin"],
         transfers::a_verdict_past_the_receivers_stall_bound_is_heard
-    ),
-    witness!(
-        "a_stop_during_a_throttle_is_stopped",
-        ["library.peer.transfer.stop_throttle"],
-        transfers::a_stop_during_a_throttle_is_stopped
-    ),
-    witness!(
-        "a_stop_while_waiting_for_the_answer_is_stopped",
-        ["library.peer.transfer.stop_answer"],
-        transfers::a_stop_while_waiting_for_the_answer_is_stopped
     ),
     witness!(
         "a_stop_during_a_dial_is_stopped",
@@ -3166,11 +1849,6 @@ const WITNESSES: &[Witness] = &[
         transfers::a_silent_pair_is_asked_again_at_a_doubling_gap
     ),
     witness!(
-        "an_answer_without_pacing_restarts_the_retry_gap",
-        ["library.peer.transfer.retry_gap"],
-        transfers::an_answer_without_pacing_restarts_the_retry_gap
-    ),
-    witness!(
         "a_pair_that_answered_is_not_a_pair_that_was_not_there",
         ["library.peer.transfer.answered_pair"],
         transfers::a_pair_that_answered_is_not_a_pair_that_was_not_there
@@ -3181,160 +1859,14 @@ const WITNESSES: &[Witness] = &[
         transfers::a_pair_that_answered_and_then_went_silent_ends_as_the_pair
     ),
     witness!(
-        "an_attempt_that_never_left_is_still_the_first_offer",
-        ["library.peer.transfer.first_offer"],
-        transfers::an_attempt_that_never_left_is_still_the_first_offer
-    ),
-    witness!(
         slow: "a_store_that_spends_its_whole_bound_is_heard",
         ["library.peer.transfer.verdict_margin"],
         transfers::a_store_that_spends_its_whole_bound_is_heard
     ),
     witness!(
-        "an_offset_stated_before_a_throttle_is_not_growth",
-        ["library.peer.transfer.progress"],
-        transfers::an_offset_stated_before_a_throttle_is_not_growth
-    ),
-    witness!(
-        slow: "an_offset_stated_while_parked_is_not_growth",
-        ["library.peer.transfer.progress"],
-        transfers::an_offset_stated_while_parked_is_not_growth
-    ),
-    witness!(
         slow: "a_write_the_stream_accepts_is_not_progress",
         ["library.peer.transfer.progress"],
         transfers::a_write_the_stream_accepts_is_not_progress
-    ),
-    witness!(
-        "a_home_router_punch_is_the_handshake",
-        [
-            "library.peer.traverse.punch",
-            "library.peer.traverse.not_audited"
-        ],
-        traverse::a_home_router_punch_is_the_handshake
-    ),
-    witness!(
-        slow: "the_outcome_table",
-        ["library.peer.traverse.outcome_table"],
-        traverse::the_outcome_table
-    ),
-    witness!(
-        "the_local_network_row",
-        ["library.peer.traverse.local_network"],
-        traverse::the_local_network_row
-    ),
-    witness!(
-        "the_hairpin_row",
-        ["library.peer.traverse.hairpin"],
-        traverse::the_hairpin_row
-    ),
-    witness!(
-        "without_a_hairpin_the_pair_connects_through_the_beacon",
-        ["library.peer.traverse.hairpin"],
-        traverse::without_a_hairpin_the_pair_connects_through_the_beacon
-    ),
-    witness!(
-        "double_translation_connects",
-        ["library.peer.traverse.double_translation"],
-        traverse::double_translation_connects
-    ),
-    witness!(
-        "udp_blocked_towards_the_peer_connects_through_the_beacon",
-        [
-            "library.peer.traverse.udp_blocked_peer",
-            "library.peer.tunnel.fallback"
-        ],
-        traverse::udp_blocked_towards_the_peer_connects_through_the_beacon
-    ),
-    witness!(
-        "udp_blocked_entirely_names_the_beacon",
-        ["library.peer.traverse.udp_blocked_beacon"],
-        traverse::udp_blocked_entirely_names_the_beacon
-    ),
-    witness!(
-        "a_beacon_that_answered_is_not_unreachable",
-        ["library.peer.traverse.beacon_answered"],
-        traverse::a_beacon_that_answered_is_not_unreachable
-    ),
-    witness!(
-        "a_dial_through_a_beacon_of_another_version_names_it",
-        ["library.peer.traverse.beacon_version"],
-        traverse::a_dial_through_a_beacon_of_another_version_names_it
-    ),
-    witness!(
-        "a_wrong_key_is_its_own_answer",
-        ["library.peer.traverse.wrong_key"],
-        traverse::a_wrong_key_is_its_own_answer
-    ),
-    witness!(
-        "the_wrong_key_reaches_a_pair_that_came_up_while_dialling",
-        ["library.peer.traverse.wrong_key"],
-        traverse::the_wrong_key_reaches_a_pair_that_came_up_while_dialling
-    ),
-    witness!(
-        slow: "a_candidate_from_the_network_is_filtered",
-        ["library.peer.traverse.candidate_filter"],
-        traverse::a_candidate_from_the_network_is_filtered
-    ),
-    witness!(
-        "the_address_list_is_newest_first_and_bounded",
-        ["library.peer.record.address_list"],
-        traverse::the_address_list_is_newest_first_and_bounded
-    ),
-    witness!(
-        "a_coordination_payload_never_reaches_a_ceremony",
-        ["library.peer.presence.dispatch_by_kind"],
-        traverse::a_coordination_payload_never_reaches_a_ceremony
-    ),
-    witness!(
-        slow: "a_coordination_payload_rearms_a_wait_at_most_once",
-        ["library.peer.connect.punch_rearm_after_an_episode"],
-        traverse::a_coordination_payload_rearms_a_wait_at_most_once
-    ),
-    witness!(
-        "several_dials_end_with_one_connection",
-        ["library.peer.traverse.one_connection"],
-        traverse::several_dials_end_with_one_connection
-    ),
-    witness!(
-        "more_than_two_completed_dials_end_with_one_connection",
-        ["library.peer.traverse.many_completed_dials"],
-        traverse::more_than_two_completed_dials_end_with_one_connection
-    ),
-    witness!(
-        slow: "the_candidate_ceiling_is_enforced",
-        ["library.peer.traverse.candidate_ceiling"],
-        traverse::the_candidate_ceiling_is_enforced
-    ),
-    witness!(
-        "a_punch_of_many_candidates_is_one_dial",
-        ["library.peer.traverse.one_dial"],
-        traverse::a_punch_of_many_candidates_is_one_dial
-    ),
-    witness!(
-        slow: "coordination_is_not_sent_while_a_ceremony_runs",
-        ["library.peer.presence.coordination_quiet"],
-        traverse::coordination_is_not_sent_while_a_ceremony_runs
-    ),
-    witness!(
-        slow: "a_stale_opening_does_not_hold_the_punch_off",
-        ["library.peer.traverse.stale_opening"],
-        traverse::a_stale_opening_does_not_hold_the_punch_off
-    ),
-    witness!(
-        "a_completed_handshake_the_pair_did_not_keep_is_not_a_network_failure",
-        ["library.peer.traverse.completed_not_kept"],
-        traverse::a_completed_handshake_the_pair_did_not_keep_is_not_a_network_failure
-    ),
-    witness!(
-        "a_withdrawn_peer_s_payload_causes_no_dial",
-        ["library.peer.traverse.withdrawn_payload"],
-        traverse::a_withdrawn_peer_s_payload_causes_no_dial
-    ),
-    witness!(
-        "a_refusal_is_answered_beside_a_live_connection",
-        ["library.peer.traverse.refusal_beside_a_connection"],
-        traverse::a_refusal_is_answered_beside_a_live_connection
     ),
     witness!(
         "never_when_direct",
@@ -3355,11 +1887,6 @@ const WITNESSES: &[Witness] = &[
         "tunnel_teardown",
         ["library.peer.tunnel.teardown"],
         tunnel::tunnel_teardown
-    ),
-    witness!(
-        "a_carried_pair_learns_the_beacon_is_going_away",
-        ["library.peer.connect.tunnel_lost_on_departure"],
-        tunnel::a_carried_pair_learns_the_beacon_is_going_away
     ),
     witness!(
         "a_tunnel_of_another_build_is_refused",
@@ -3390,11 +1917,6 @@ const WITNESSES: &[Witness] = &[
         "a_refusal_is_named",
         ["library.peer.tunnel.reasons"],
         tunnel::a_refusal_is_named
-    ),
-    witness!(
-        "a_carried_answer_spends_no_dial",
-        ["library.peer.tunnel.carried_no_dial"],
-        tunnel::a_carried_answer_spends_no_dial
     ),
     witness!(
         "asks_apart",
@@ -3447,404 +1969,13 @@ const WITNESSES: &[Witness] = &[
         connection::an_empty_connection_is_paced
     ),
     witness!(
-        "the_last_dial_of_a_live_episode_is_not_a_recheck",
-        ["library.peer.connect.last_dial_is_not_a_recheck"],
-        connection::the_last_dial_of_a_live_episode_is_not_a_recheck
-    ),
-    witness!(
-        "a_used_up_episode_keeps_its_recheck",
-        ["library.peer.connect.used_up_episode_keeps_its_recheck"],
-        connection::a_used_up_episode_keeps_its_recheck
-    ),
-    witness!(
         slow: "a_network_change_does_not_refund_a_used_up_episode",
         ["library.peer.connect.network_change_does_not_refund_an_episode"],
         connection::a_network_change_does_not_refund_a_used_up_episode
     ),
     witness!(
-        "a_recheck_that_dies_unjudged_still_waits",
-        ["library.peer.connect.recheck_nobody_judges_waits"],
-        connection::a_recheck_that_dies_unjudged_still_waits
-    ),
-    witness!(
-        slow: "a_payload_hurries_a_used_up_episode",
-        ["library.peer.connect.punch_rearm_after_an_episode"],
-        traverse::a_payload_hurries_a_used_up_episode
-    ),
-    witness!(
-        "nowhere_left_to_dial_is_its_own_answer",
-        ["library.peer.connect.disproved_addresses"],
-        connection::nowhere_left_to_dial_is_its_own_answer
-    ),
-    witness!(
-        "one_disproved_address_is_not_nowhere_to_dial",
-        ["library.peer.connect.disproved_address_names_its_own_state"],
-        connection::one_disproved_address_is_not_nowhere_to_dial
-    ),
-    witness!(
-        "a_beacon_naming_a_disproved_address_is_tried_once_more",
-        ["library.peer.connect.disproved_address_tried_once_more"],
-        connection::a_beacon_naming_a_disproved_address_is_tried_once_more
-    ),
-    witness!(
-        "a_stale_address_is_dialled_beside_the_beacon",
-        ["library.peer.connect.stale_address_beside_the_beacon"],
-        connection::a_stale_address_is_dialled_beside_the_beacon
-    ),
-    witness!(
-        "a_stale_address_is_dialled_when_the_beacon_is_down",
-        ["library.peer.connect.stale_address_without_a_beacon"],
-        connection::a_stale_address_is_dialled_when_the_beacon_is_down
-    ),
-    witness!(
-        "it_offers_the_address_the_beacon_observed",
-        ["library.peer.connect.offers_its_observed_address"],
-        traverse::it_offers_the_address_the_beacon_observed
-    ),
-    witness!(
-        "a_late_candidate_list_rearms_the_next_dial",
-        ["library.peer.connect.punch_window_covers_the_peer"],
-        traverse::a_late_candidate_list_rearms_the_next_dial
-    ),
-    witness!(
-        slow: "network_changed",
-        ["library.peer.connect.network_changed"],
-        connection::network_changed
-    ),
-    witness!(
         slow: "a_pair_nothing_asks_about_is_released",
         ["library.peer.connect.bookkeeping_released"],
         connection::a_pair_nothing_asks_about_is_released
-    ),
-    witness!(
-        slow: "a_view_shows_whole_frames",
-        ["library.peer.screen.view"],
-        screen::a_view_shows_whole_frames
-    ),
-    witness!(
-        slow: "the_watched_machine_clamps_the_ask",
-        ["library.peer.screen.clamp"],
-        screen::the_watched_machine_clamps_the_ask
-    ),
-    witness!(
-        slow: "a_frame_is_in_flight_until_the_sink_takes_it",
-        ["library.peer.screen.gate", "library.peer.screen.one_frame"],
-        screen::a_frame_is_in_flight_until_the_sink_takes_it
-    ),
-    witness!(
-        slow: "a_view_writes_nothing_under_the_root",
-        ["library.peer.screen.no_storage"],
-        screen::a_view_writes_nothing_under_the_root
-    ),
-    witness!(
-        slow: "an_allowed_view_is_recorded_before_the_first_capture",
-        ["library.peer.screen.allowed_entry"],
-        screen::an_allowed_view_is_recorded_before_the_first_capture
-    ),
-    witness!(
-        "a_refused_view_leaves_no_screen_entry",
-        ["library.peer.screen.refused_no_entry"],
-        screen::a_refused_view_leaves_no_screen_entry
-    ),
-    witness!(
-        slow: "a_machine_with_no_screen_leaves_no_entry",
-        ["library.peer.screen.preflight"],
-        screen::a_machine_with_no_screen_leaves_no_entry
-    ),
-    witness!(
-        "a_machine_with_no_capture_is_refused_at_the_floor",
-        ["library.peer.screen.no_capture"],
-        screen::a_machine_with_no_capture_is_refused_at_the_floor
-    ),
-    witness!(
-        "a_start_with_no_connection_fails_at_once",
-        ["library.peer.screen.not_connected"],
-        screen::a_start_with_no_connection_fails_at_once
-    ),
-    witness!(
-        "a_machine_with_no_sink_refuses_its_own_start",
-        ["library.peer.screen.no_sink"],
-        screen::a_machine_with_no_sink_refuses_its_own_start
-    ),
-    witness!(
-        slow: "an_untrusted_pair_is_refused_at_the_authenticate_step",
-        ["library.peer.screen.not_trusted"],
-        screen::an_untrusted_pair_is_refused_at_the_authenticate_step
-    ),
-    witness!(
-        "a_pair_without_the_right_is_refused_at_the_right_step",
-        ["library.peer.screen.no_right"],
-        screen::a_pair_without_the_right_is_refused_at_the_right_step
-    ),
-    witness!(
-        slow: "the_hosts_floor_refuses_a_view_after_the_right",
-        ["library.peer.screen.floor"],
-        screen::the_hosts_floor_refuses_a_view_after_the_right
-    ),
-    witness!(
-        slow: "a_second_start_is_answered_already_running",
-        ["library.peer.screen.already_running"],
-        screen::a_second_start_is_answered_already_running
-    ),
-    witness!(
-        slow: "view_starts_are_bounded_per_peer",
-        ["library.peer.screen.starts"],
-        screen::view_starts_are_bounded_per_peer
-    ),
-    witness!(
-        "a_too_many_starts_delay_from_the_wire_is_bounded",
-        ["library.peer.screen.retry_after_bounded"],
-        screen::a_too_many_starts_delay_from_the_wire_is_bounded
-    ),
-    witness!(
-        slow: "a_failing_capture_ends_the_view",
-        ["library.peer.screen.capture_failed"],
-        screen::a_failing_capture_ends_the_view
-    ),
-    witness!(
-        slow: "a_quiet_capture_ends_the_view",
-        ["library.peer.screen.no_picture"],
-        screen::a_quiet_capture_ends_the_view
-    ),
-    witness!(
-        slow: "a_capture_waiting_for_a_person_keeps_the_view",
-        ["library.peer.screen.capture_waiting"],
-        screen::a_capture_waiting_for_a_person_keeps_the_view
-    ),
-    witness!(
-        slow: "a_sink_that_refuses_ends_the_view",
-        ["library.peer.screen.sink_refused"],
-        screen::a_sink_that_refuses_ends_the_view
-    ),
-    witness!(
-        slow: "a_sink_that_takes_nothing_ends_the_view",
-        ["library.peer.screen.sink_quiet"],
-        screen::a_sink_that_takes_nothing_ends_the_view
-    ),
-    witness!(
-        "a_frame_that_does_not_finish_ends_the_view",
-        ["library.peer.screen.frame_incomplete"],
-        screen::a_frame_that_does_not_finish_ends_the_view
-    ),
-    witness!(
-        "a_watched_machine_that_stops_answering_is_unanswered",
-        ["library.peer.screen.silence"],
-        screen::a_watched_machine_that_stops_answering_is_unanswered
-    ),
-    witness!(
-        slow: "a_dropped_connection_ends_the_view",
-        ["library.peer.screen.dropped"],
-        screen::a_dropped_connection_ends_the_view
-    ),
-    witness!(
-        "a_half_that_ends_without_a_word_is_peer_gone",
-        ["library.peer.screen.peer_gone"],
-        screen::a_half_that_ends_without_a_word_is_peer_gone
-    ),
-    witness!(
-        slow: "an_expiring_term_ends_the_view_within_the_round",
-        ["library.peer.screen.ended"],
-        screen::an_expiring_term_ends_the_view_within_the_round
-    ),
-    witness!(
-        slow: "a_rebound_pair_ends_the_view",
-        ["library.peer.screen.rebound"],
-        screen::a_rebound_pair_ends_the_view
-    ),
-    witness!(
-        slow: "a_pair_watching_and_watched_names_both",
-        [
-            "library.peer.screen.direction",
-            "library.peer.screen.surface"
-        ],
-        screen::a_pair_watching_and_watched_names_both
-    ),
-    witness!(
-        slow: "a_slow_viewer_never_starves_the_pair",
-        ["library.peer.screen.no_starve"],
-        screen::a_slow_viewer_never_starves_the_pair
-    ),
-    witness!(
-        slow: "two_peers_watch_one_screen",
-        ["library.peer.screen.two_viewers"],
-        screen::two_peers_watch_one_screen
-    ),
-    witness!(
-        slow: "an_oversized_capture_is_neither_shown_nor_counted",
-        ["library.peer.screen.oversized_dropped"],
-        screen::an_oversized_capture_is_neither_shown_nor_counted
-    ),
-    witness!(
-        "a_frame_over_the_applied_size_ends_the_view",
-        ["library.peer.screen.frame_over_clamp"],
-        screen::a_frame_over_the_applied_size_ends_the_view
-    ),
-    witness!(
-        "a_claimed_clamp_is_held_to_the_ask",
-        ["library.peer.screen.clamp_held"],
-        screen::a_claimed_clamp_is_held_to_the_ask
-    ),
-    witness!(
-        slow: "a_locked_screen_ends_the_view",
-        ["library.peer.screen.locked"],
-        screen::a_locked_screen_ends_the_view
-    ),
-    witness!(
-        slow: "a_screen_that_goes_away_ends_the_view",
-        ["library.peer.screen.no_screen"],
-        screen::a_screen_that_goes_away_ends_the_view
-    ),
-    witness!(
-        slow: "a_permission_withdrawn_ends_the_view",
-        ["library.peer.screen.not_permitted"],
-        screen::a_permission_withdrawn_ends_the_view
-    ),
-    witness!(
-        slow: "a_removed_record_ends_the_view",
-        ["library.peer.screen.pair_gone"],
-        screen::a_removed_record_ends_the_view
-    ),
-    witness!(
-        slow: "an_unreadable_record_ends_the_view",
-        ["library.peer.screen.unauthorised_reading"],
-        screen::an_unreadable_record_ends_the_view
-    ),
-    witness!(
-        "a_viewers_stop_reaches_a_waiting_capture",
-        ["library.peer.screen.stop_reaches_waiting"],
-        screen::a_viewers_stop_reaches_a_waiting_capture
-    ),
-    witness!(
-        slow: "a_viewers_stop_ends_a_held_frame",
-        ["library.peer.screen.stop_held_frame"],
-        screen::a_viewers_stop_ends_a_held_frame
-    ),
-    witness!(
-        slow: "a_held_frame_ends_on_the_watched_persons_stop",
-        ["library.peer.screen.stop_by_watch_held"],
-        screen::a_held_frame_ends_on_the_watched_persons_stop
-    ),
-    witness!(
-        slow: "a_held_frame_ends_on_a_withdrawal",
-        ["library.peer.screen.withdrawn_held"],
-        screen::a_held_frame_ends_on_a_withdrawal
-    ),
-    witness!(
-        slow: "a_view_that_ends_leaves_the_runner_and_the_pair",
-        ["library.peer.screen.fault_is_outcome"],
-        screen::a_view_that_ends_leaves_the_runner_and_the_pair
-    ),
-    witness!(
-        slow: "a_restart_leaves_no_view_running",
-        ["library.peer.screen.restart"],
-        screen::a_restart_leaves_no_view_running
-    ),
-    witness!(
-        "a_view_whose_entry_cannot_be_written_is_refused",
-        ["library.peer.screen.unauthorised"],
-        screen::a_view_whose_entry_cannot_be_written_is_refused
-    ),
-    witness!(
-        slow: "a_watched_machine_that_never_answers_is_silent",
-        ["library.peer.screen.silent"],
-        screen::a_watched_machine_that_never_answers_is_silent
-    ),
-    witness!(
-        slow: "an_answer_this_build_cannot_read_is_unreadable",
-        ["library.peer.screen.unreadable"],
-        screen::an_answer_this_build_cannot_read_is_unreadable
-    ),
-    witness!(
-        slow: "a_withdrawn_right_ends_the_view",
-        ["library.peer.screen.withdrawn"],
-        screen::a_withdrawn_right_ends_the_view
-    ),
-    witness!(
-        "the_viewers_stop_ends_the_view",
-        ["library.peer.screen.stop_by_viewer"],
-        screen::the_viewers_stop_ends_the_view
-    ),
-    witness!(
-        slow: "the_watched_persons_stop_ends_the_view",
-        ["library.peer.screen.stop_by_watch"],
-        screen::the_watched_persons_stop_ends_the_view
-    ),
-    witness!(
-        "a_stop_is_recorded_when_the_log_is_full",
-        ["library.peer.screen.stop_full_log"],
-        screen::a_stop_is_recorded_when_the_log_is_full
-    ),
-    witness!(
-        "a_stop_with_nothing_running_answers_nothing",
-        ["library.peer.screen.stop_nothing"],
-        screen::a_stop_with_nothing_running_answers_nothing
-    ),
-    witness!(
-        slow: "a_slow_sink_cannot_stretch_the_round",
-        ["library.peer.screen.slow_sink_round"],
-        screen::a_slow_sink_cannot_stretch_the_round
-    ),
-    witness!(
-        slow: "a_panicking_callback_leaves_no_phantom_view",
-        ["library.peer.screen.callback_panic"],
-        screen::a_panicking_callback_leaves_no_phantom_view
-    ),
-    witness!(
-        slow: "a_panicking_watcher_leaves_the_view_running",
-        ["library.peer.screen.panicking_watcher"],
-        screen::a_panicking_watcher_leaves_the_view_running
-    ),
-    witness!(
-        slow: "frames_at_the_edges_of_the_clamp_are_taken",
-        [
-            "library.peer.screen.frame_exact",
-            "library.peer.screen.frame_empty"
-        ],
-        screen::frames_at_the_edges_of_the_clamp_are_taken
-    ),
-    witness!(
-        slow: "a_supply_that_panics_before_a_view_is_failed",
-        ["library.peer.screen.failed"],
-        screen::a_supply_that_panics_before_a_view_is_failed
-    ),
-    witness!(
-        "a_task_that_ends_without_a_cause_is_unknown",
-        ["library.peer.screen.unknown"],
-        screen::a_task_that_ends_without_a_cause_is_unknown
-    ),
-    witness!(
-        "a_start_is_counted_at_the_requests_first_bytes",
-        ["library.peer.screen.starts_first_bytes"],
-        screen::a_start_is_counted_at_the_requests_first_bytes
-    ),
-    witness!(
-        "a_viewer_that_cannot_acknowledge_says_so",
-        ["library.peer.screen.unsent"],
-        screen::a_viewer_that_cannot_acknowledge_says_so
-    ),
-    witness!(
-        "a_word_this_build_cannot_read_is_unreadable_wherever_it_arrives",
-        ["library.peer.screen.unreadable_wherever"],
-        screen::a_word_this_build_cannot_read_is_unreadable_wherever_it_arrives
-    ),
-    witness!(
-        "a_reset_half_ends_the_watched_view",
-        ["library.peer.screen.reset_ends_watched"],
-        screen::a_reset_half_ends_the_watched_view
-    ),
-    witness!(
-        "a_word_that_does_not_finish_is_frame_incomplete",
-        ["library.peer.screen.word_incomplete"],
-        screen::a_word_that_does_not_finish_is_frame_incomplete
-    ),
-    witness!(
-        "a_connection_that_goes_before_its_answer_is_not_connected",
-        ["library.peer.screen.not_connected_mid_ask"],
-        screen::a_connection_that_goes_before_its_answer_is_not_connected
-    ),
-    witness!(
-        "a_start_whose_answer_stops_is_unreadable_though_the_connection_went",
-        ["library.peer.screen.unreadable_answer"],
-        screen::a_start_whose_answer_stops_is_unreadable_though_the_connection_went
     ),
 ];

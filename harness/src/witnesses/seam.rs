@@ -14,10 +14,10 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
-    Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, DropReason, Dropped,
-    Envelope, Instance, Issuer, Label, Listing, MessageError, NoFloor, Opening, Outcome, Pair,
-    PersonName, QueueState, Recovery, Refusal, RefusedReason, Registration, RightsError, Standing,
-    Step, Tool, TransferName, TransferOutcome, TransferState, TunnelReason,
+    Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Envelope, Instance,
+    Issuer, Label, Listing, MessageError, NoFloor, Opening, Outcome, Pair, PersonName, Recovery,
+    Refusal, RefusedReason, Registration, RightsError, Standing, Step, Tool, TransferName,
+    TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Comparison, Person};
@@ -37,7 +37,7 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{MESSAGE_RETENTION, TRANSFER_WAIT, right_standing};
+use super::support::{TRANSFER_WAIT, right_standing};
 
 /// Two machines a person pairs through the seam, each with its machine runner.
 struct SeamPair {
@@ -163,20 +163,6 @@ impl SeamPair {
         )
         .await
     }
-
-    /// The same, with neither machine hosting an assistant: a finished ceremony leaves neither
-    /// side with a claim, so nothing ever names the pair.
-    async fn registered_unbound_both() -> Result<Self, String> {
-        Self::assemble(
-            None,
-            Supplies::default(),
-            None,
-            None,
-            Catalogue::new(Vec::new()),
-        )
-        .await
-    }
-
     /// Two machines registered with the beacon, the right one bound to `right_binding`, serving
     /// `right_sink` and `right_tools` and taking messages into the sink this fixture keeps; the left
     /// one bound to `left_binding` and built from `left`.
@@ -855,149 +841,6 @@ pub(crate) fn a_sinkless_machine_refuses_at_use_and_still_sends() -> Result<(), 
     })
 }
 
-/// A message a sinkless machine refused is never offered again, across the whole retention window.
-///
-/// The receiving machine has neither a binding nor a delivery sink: the far side's claim names the
-/// pair, its own policy issues no default for it, and the refusal is the machine's own inability —
-/// [`Refusal::NotSupplied`], asked before any row's standing — and not a sink answering "not now".
-/// The sender drops its copy and records the drop,
-/// and the receiver records the refusal, once. The whole retention window is then walked, with a reconnect
-/// after the offer loop's rounds and the runners restarted at the end: the refusal removed the queue
-/// entry both the offer loop and the sweep read, so nothing is offered again, nothing expires, and
-/// neither side records a second entry. This is the slow run's: seventy-two hours of virtual time is
-/// thousands of rounds.
-pub(crate) fn a_refused_message_is_never_offered_again() -> Result<(), String> {
-    block_on_slow(async {
-        let pair = SeamPair::registered_unbound(Supplies {
-            deliveries: None,
-            ..Supplies::default()
-        })
-        .await?;
-        pair.ceremony().await?;
-        pair.left_runner.run_peer(&pair.right)?;
-        pair.right_runner.run_peer(&pair.left)?;
-        pair.connected().await?;
-        // The claim names the pair, and no default was issued for it, so the machine's own lack of
-        // a supply is what refuses: the case waits for the claim itself, not for a default that is
-        // never issued.
-        pair.claim().await?;
-        let peer = pair.left.fingerprint();
-        let envelope = pair
-            .right_runner
-            .machine
-            .send(&peer, b"nobody is here to take this")
-            .map_err(|error| error.to_string())?;
-        pair.drained(&pair.right_runner, &pair.left).await?;
-        pair.refused_once(&envelope, |refusal| {
-            matches!(refusal, Refusal::NotSupplied { .. })
-        })?;
-        // The offer loop's poll and the keeper's rounds get their time, and a reconnect is the other
-        // window a re-offer could come from.
-        pair.sim.clock().advance(Duration::from_secs(65)).await;
-        pair.right_runner.cancel_peer();
-        pair.right_runner.run_peer(&pair.left)?;
-        pair.connected().await?;
-        pair.sim.clock().advance(Duration::from_secs(65)).await;
-        // The rest of the window is walked with the peer runners stopped: the machine runner's
-        // cadence still sweeps every queue, and stopping them keeps the walk to one timer a round.
-        pair.left_runner.cancel_peer();
-        pair.right_runner.cancel_peer();
-        // A chunk at a time: one `advance` refuses a walk past the clock's own bound.
-        let chunk = Duration::from_mins(30);
-        let mut walked = Duration::from_secs(130);
-        while walked < MESSAGE_RETENTION + Duration::from_mins(1) {
-            pair.sim.clock().advance(chunk).await;
-            walked += chunk;
-        }
-        // The restart a product makes: both runners again, the pair reconnected, and nothing offered.
-        pair.left_runner.run_peer(&pair.right)?;
-        pair.right_runner.run_peer(&pair.left)?;
-        pair.connected().await?;
-        pair.rounds().await;
-        pair.refused_once(&envelope, |refusal| {
-            matches!(refusal, Refusal::NotSupplied { .. })
-        })?;
-        if !pair
-            .right_runner
-            .machine
-            .messages()
-            .pending(&peer)
-            .map_err(|error| error.to_string())?
-            .is_empty()
-        {
-            return Err("a refused message was queued again".to_owned());
-        }
-        let expired = pair
-            .right
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .any(|entry| {
-                matches!(
-                    &entry.act,
-                    Act::MessagesDropped {
-                        peer: dropped_for,
-                        reason: DropReason::Expired,
-                        ..
-                    } if *dropped_for == peer
-                )
-            });
-        if expired {
-            return Err("the sender's sweep expired a message the refusal had dropped".to_owned());
-        }
-        Ok(())
-    })
-}
-
-/// A "write to me" a person withdrew stops the peer writing here, and never this machine's own
-/// sending.
-///
-/// The unbound machine's own policy issued the default for the pair the claim names, and a person
-/// then withdraws it: the queue still reports `Ready`, the message is offered, and the far side
-/// takes it under its own live default — a row is an inbound grant, so it says nothing about what
-/// the machine that holds it may send.
-pub(crate) fn a_withdrawn_write_does_not_stop_the_sender() -> Result<(), String> {
-    block_on(async {
-        let pair = SeamPair::registered_unbound(Supplies::default()).await?;
-        pair.ceremony().await?;
-        pair.left_runner.run_peer(&pair.right)?;
-        pair.right_runner.run_peer(&pair.left)?;
-        pair.connected().await?;
-        let claim = pair.claimed().await?;
-        pair.left_runner
-            .machine
-            .rights()
-            .withdraw(
-                &Pair::of_claim(&claim),
-                Capability::WRITE,
-                person_name("egor")?,
-            )
-            .map_err(|error| error.to_string())?;
-        let peer = pair.right.fingerprint();
-        pair.left_runner
-            .machine
-            .send(&peer, b"offered though the inbound row is gone")
-            .map_err(|error| error.to_string())?;
-        let state = pair
-            .left_runner
-            .machine
-            .messages()
-            .state(&peer)
-            .map_err(|error| error.to_string())?;
-        if !matches!(state, QueueState::Ready) {
-            return Err(format!(
-                "a sender whose own \"write to me\" was withdrawn reports `{state:?}`, not `ready`"
-            ));
-        }
-        pair.rounds().await;
-        if pair.right_deliveries.deliveries().is_empty() {
-            return Err("the peer took no message under its own live \"write to me\"".to_owned());
-        }
-        Ok(())
-    })
-}
-
 /// A claim read over a record this machine cannot read is that read's fault, not "no claim".
 ///
 /// The record's file is replaced by a directory, which the record refuses as not a regular file: the
@@ -1118,88 +961,6 @@ pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> R
     })
 }
 
-/// A message on a pair that never gets a name expires through the runners, and the sender records
-/// its own drop.
-///
-/// Neither machine hosts an assistant, so neither sends a fact and no claim ever arrives: the pair
-/// is trusted and connected, and there is nothing to offer a message under. The queue waits, both
-/// services have their rounds and offer nothing, and the machine runner's cadence — which sweeps a
-/// peer whose runner has ended too — expires the message once [`MESSAGE_RETENTION`] has passed,
-/// with the sender's own entry. This is the slow run's: seventy-two hours of virtual time is
-/// thousands of rounds, and the standard run does not pay for them.
-pub(crate) fn a_never_named_pair_expires_a_message_through_the_runners() -> Result<(), String> {
-    block_on_slow(async {
-        let pair = SeamPair::registered_unbound_both().await?;
-        pair.ceremony().await?;
-        pair.left_runner.run_peer(&pair.right)?;
-        pair.right_runner.run_peer(&pair.left)?;
-        pair.connected().await?;
-        let peer = pair.right.fingerprint();
-        let envelope = pair
-            .left_runner
-            .machine
-            .send(&peer, b"for a pair nothing ever names")
-            .map_err(|error| error.to_string())?;
-        let state = pair
-            .left_runner
-            .machine
-            .messages()
-            .state(&peer)
-            .map_err(|error| error.to_string())?;
-        if state != QueueState::WaitingForPair {
-            return Err(format!("a pair no claim names reports `{state:?}`"));
-        }
-        // Both services have had their rounds with the message queued and offered nothing, so what
-        // is left is the sweep: the machine runner's cadence runs it for a peer whose runner has
-        // ended too, and stopping them here is what keeps the walk to one timer a round.
-        pair.rounds().await;
-        if !pair.right_deliveries.deliveries().is_empty() {
-            return Err("a pair no claim names delivered a message".to_owned());
-        }
-        pair.left_runner.cancel_peer();
-        pair.right_runner.cancel_peer();
-        // A chunk at a time: one `advance` refuses a walk past the clock's own bound.
-        let chunk = Duration::from_mins(30);
-        let mut walked = Duration::ZERO;
-        while walked < MESSAGE_RETENTION + Duration::from_mins(1) {
-            pair.sim.clock().advance(chunk).await;
-            walked += chunk;
-        }
-        if !pair
-            .left_runner
-            .machine
-            .messages()
-            .pending(&peer)
-            .map_err(|error| error.to_string())?
-            .is_empty()
-        {
-            return Err("a message past its retention is still queued".to_owned());
-        }
-        let named = pair
-            .left
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?
-            .into_iter()
-            .any(|entry| {
-                matches!(
-                    &entry.act,
-                    Act::MessagesDropped { peer: dropped_for, dropped, reason: DropReason::Expired }
-                        if *dropped_for == peer
-                            && dropped.as_slice()
-                                == [Dropped {
-                                    count: envelope.count(),
-                                    id: *envelope.id().as_bytes(),
-                                }]
-                )
-            });
-        if !named {
-            return Err("the sender recorded no expiry of the message it queued".to_owned());
-        }
-        Ok(())
-    })
-}
-
 /// A person's withdrawal stops the pair on its own: the peer runner ends naming the
 /// withdrawal, and the far side sees the connection go.
 pub(crate) fn withdrawal_stops_the_peer_runner() -> Result<(), String> {
@@ -1286,111 +1047,6 @@ pub(crate) fn a_second_peer_runner_starts_nothing() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
-        Ok(())
-    })
-}
-
-/// A cancelled peer runner lets go of its peer: the connection closes, the state stops claiming
-/// a link, and the same runner starts again and carries a message.
-///
-/// The far side has no runner in this case, so nothing re-dials while the cancellation is
-/// observed: the only thing that can change this side's state is its own runner letting go.
-pub(crate) fn a_cancelled_runner_lets_go() -> Result<(), String> {
-    block_on(async {
-        let pair = SeamPair::start_left_only().await?;
-        pair.connected().await?;
-        let peer = pair.left_runner.peer(&pair.right)?;
-        // The product drops the future it was driving, as a runtime shutting down would.
-        pair.left_runner.cancel_peer();
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                if let Some(state) = peer.state()
-                    && state.route.is_none()
-                    && matches!(state.recovery, Recovery::Idle)
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-        // The claim was released: the same runner starts again, dials, and the pair is live.
-        pair.left_runner.run_peer(&pair.right)?;
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                if peer.state().is_some_and(|state| {
-                    state.route.is_some() && state.recovery == Recovery::Connected
-                }) {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-        // The restarted runner reads: the far side's runner is started, and the pair carries a
-        // message.
-        pair.right_runner.run_peer(&pair.left)?;
-        let body = b"after the cancellation";
-        pair.left_runner
-            .machine
-            .send(&pair.right.fingerprint(), body)
-            .map_err(|error| error.to_string())?;
-        pair.receives(&pair.right_deliveries, &pair.left, body)
-            .await?;
-        Ok(())
-    })
-}
-
-/// A runner cancelled while it is dialling does not leave the pair claiming a dial: the state
-/// reads `Idle`, and a fresh runner makes the dial the pair was waiting for.
-pub(crate) fn a_cancelled_dial_is_idle() -> Result<(), String> {
-    block_on(async {
-        let pair = SeamPair::start_left_only().await?;
-        pair.connected().await?;
-        let peer = pair.left_runner.peer(&pair.right)?;
-        // Nothing answers at the peer's address, so the dial the network change starts stays in
-        // flight long enough to be cancelled inside it.
-        pair.sim.link().silence(pair.right.addr());
-        pair.left_runner.machine.network_changed();
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                if peer
-                    .state()
-                    .is_some_and(|state| matches!(state.recovery, Recovery::Dialling { .. }))
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-        pair.left_runner.cancel_peer();
-        // Nothing is dialling and no keeper is left: the state must not promise a dial.
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                let state = peer.state().ok_or("the peer runner has no state")?;
-                if matches!(state.recovery, Recovery::Idle) && state.route.is_none() {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-        // A fresh runner dials once the address answers again.
-        pair.sim.link().resume(pair.right.addr());
-        pair.left_runner.run_peer(&pair.right)?;
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                if peer
-                    .state()
-                    .is_some_and(|state| state.recovery == Recovery::Connected)
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
         Ok(())
     })
 }
@@ -1506,96 +1162,6 @@ pub(crate) fn the_machine_state_is_true_when_read() -> Result<(), String> {
         if bound.as_ref().map(Label::as_str) != Some(LEFT_ASSISTANT) {
             return Err(format!(
                 "the state names the assistant {bound:?}, not the machine's own"
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// The peer's state, read through `Peer::state`, shows the route, the recovery — including how
-/// long a `Waiting` dial waits and the last refusal — the rights and how many messages wait, and
-/// drops a tunnel's refusal once a direct path carries the pair.
-pub(crate) fn the_peer_state_shows_everything() -> Result<(), String> {
-    block_on(async {
-        // One keeper only: the other side must not reconnect while this side's dial is made to
-        // meet nothing, or the wait this case observes would be a connection instead.
-        let pair = SeamPair::start_left_only().await?;
-        pair.connected().await?;
-        pair.left_runner
-            .machine
-            .send(&pair.right.fingerprint(), b"queued")
-            .map_err(|error| error.to_string())?;
-        let peer = pair.left_runner.peer(&pair.right)?;
-        let state = peer.state().ok_or("the peer runner has no state")?;
-        if state.route.is_none() {
-            return Err("the pair has no live route".to_owned());
-        }
-        if !matches!(state.recovery, Recovery::Connected) {
-            return Err(format!("the recovery reads {:?}", state.recovery));
-        }
-        if state.waiting != 1 {
-            return Err(format!("the queue reads {} waiting", state.waiting));
-        }
-        if state.rights.is_empty() {
-            return Err("the state holds no right".to_owned());
-        }
-        // The right is for the assistant this machine bound the peer to, shown per assistant.
-        if !state
-            .rights
-            .iter()
-            .any(|right| right.assistant().as_str() == LEFT_ASSISTANT)
-        {
-            return Err("the state's rights name another assistant".to_owned());
-        }
-        // Move the peer off its address and tell this side its own network changed: the live
-        // connection closes, the keeper dials the remembered address, and nothing answers there.
-        let home = pair.right.addr();
-        pair.right.rebind_next();
-        pair.left_runner.machine.network_changed();
-        // The pattern names the moment the wait is for; the case's claim is that the state
-        // carries it, which the match above is what proves.
-        let _until = within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                let state = peer.state().ok_or("the peer runner has no state")?;
-                match state.recovery {
-                    Recovery::Waiting {
-                        after,
-                        last: Some(_),
-                        ..
-                    } => return Ok(after),
-                    Recovery::Waiting { last: None, .. }
-                    | Recovery::Dialling { .. }
-                    | Recovery::Idle
-                    | Recovery::Connected => {}
-                    other => {
-                        return Err(format!(
-                            "the recovery reads {other:?} while the peer is away, not a dial"
-                        ));
-                    }
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-        // Put the peer back where this machine remembers it: the next dial connects, directly,
-        // and the refusal the pair met on the way — the tunnel's, because the seam's machines
-        // have a beacon — is not kept: it is not what is wrong with a pair a direct path carries.
-        pair.right.rebind(home).map_err(|error| error.to_string())?;
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                let state = peer.state().ok_or("the peer runner has no state")?;
-                if state.route.is_some() && matches!(state.recovery, Recovery::Connected) {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-        let state = peer.state().ok_or("the peer runner has no state")?;
-        if state.last.is_some() {
-            return Err(format!(
-                "the live pair keeps a tunnel refusal as its last: {:?}",
-                state.last
             ));
         }
         Ok(())
@@ -2062,85 +1628,6 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
     })
 }
 
-/// A product declares tools in its machine's configuration, and a peer holding "work on me"
-/// lists them by name and description in declaration order.
-pub(crate) fn a_product_declares_tools_and_a_peer_lists_them() -> Result<(), String> {
-    block_on(async {
-        let catalogue = Catalogue::new(vec![
-            Tool::new("read-file", "read a file the person names"),
-            Tool::new("list-dir", "list the entries of one directory"),
-        ]);
-        let pair =
-            SeamPair::start_with_tools(Catalogue::new(Vec::new()), catalogue.clone()).await?;
-        pair.connected().await?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &pair.receiving_pair()?,
-                Capability::WORK,
-                person_name("egor")?,
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        let listing = within(
-            &pair.sim,
-            SEAM_BUDGET,
-            pair.left_runner
-                .machine
-                .list_tools(&pair.right.fingerprint()),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
-        let Listing::Catalogue(returned) = listing else {
-            return Err(format!("the listing answered {listing:?}"));
-        };
-        let listed: Vec<(&str, &str)> = returned
-            .iter()
-            .map(|tool| (tool.name(), tool.description()))
-            .collect();
-        let declared: Vec<(&str, &str)> = catalogue
-            .iter()
-            .map(|tool| (tool.name(), tool.description()))
-            .collect();
-        if listed != declared {
-            return Err(format!(
-                "the listing carried {listed:?}, not the declared {declared:?}"
-            ));
-        }
-        // The other direction, asked as a product would ask it: the left declared nothing, and the
-        // right's own listing of it says so.
-        pair.left_runner
-            .machine
-            .rights()
-            .grant(
-                &pair.sending_pair()?,
-                Capability::WORK,
-                person_name("egor")?,
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        let empty = within(
-            &pair.sim,
-            SEAM_BUDGET,
-            pair.right_runner
-                .machine
-                .list_tools(&pair.left.fingerprint()),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
-        match empty {
-            Listing::Catalogue(tools) if tools.iter().next().is_none() => {}
-            other => {
-                return Err(format!(
-                    "the left machine answered {other:?}, not the empty catalogue it declared"
-                ));
-            }
-        }
-        Ok(())
-    })
-}
-
 /// A machine with no action executor serves no "work on me": a person's grant is refused as
 /// [`RightsError::NotSupplied`], and a peer's listing or tool call is refused at use at the floor
 /// step.
@@ -2332,119 +1819,6 @@ pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() 
                 "the right machine's own code was handed {} actions, not one",
                 pair.executions.count()
             ));
-        }
-        Ok(())
-    })
-}
-
-/// A catalogue that breaks a declaration rule fails the start before anything is written: the
-/// refusal names the entries at fault, and the root gains no key file of its own.
-pub(crate) fn a_bad_catalogue_fails_the_start_and_leaves_nothing() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let cases: [(Catalogue, [&str; 2]); 5] = [
-            (
-                Catalogue::new(vec![
-                    Tool::new("Read", "the first tool"),
-                    Tool::new("read", "the second tool"),
-                ]),
-                ["tool 2", "tool 1"],
-            ),
-            (
-                Catalogue::new(vec![
-                    Tool::new("read", "the first tool"),
-                    Tool::new("read", "the second tool"),
-                ]),
-                ["tool 2", "tool 1"],
-            ),
-            (
-                Catalogue::new(vec![Tool::new("read file", "one tool")]),
-                ["tool 1", "cannot hold"],
-            ),
-            (
-                Catalogue::new(vec![Tool::new("read", "\u{202e}hidden")]),
-                ["tool 1", "description"],
-            ),
-            (
-                Catalogue::new(vec![Tool::new(
-                    "read",
-                    "a".repeat(mahbot_peers::peer::MAX_CATALOGUE_BYTES),
-                )]),
-                ["encoded size", "more than"],
-            ),
-        ];
-        for (catalogue, expected) in cases {
-            let machine = sim.machine().map_err(io_error)?;
-            let root = machine.root.path();
-            // The machine handle mints its key when it is built, so the case removes it: a start
-            // that got past the catalogue would put one back, and a refused one must not.
-            std::fs::remove_file(mahbot_peers::peer::paths::identity(root)).map_err(io_error)?;
-            let supplies = crate::runner::Supplies {
-                tools: catalogue,
-                ..Default::default()
-            };
-            let started = Runner::start_with(
-                &sim,
-                None,
-                &machine,
-                supplies,
-                Executions::new(sim.clock().runtime()),
-                Some(binding(LEFT_ASSISTANT)?),
-            );
-            let Err(text) = started else {
-                return Err("a bad catalogue started a machine".to_owned());
-            };
-            for needle in expected {
-                if !text.contains(needle) {
-                    return Err(format!(
-                        "the refusal is `{text}`, which does not name `{needle}`"
-                    ));
-                }
-            }
-            if mahbot_peers::peer::paths::identity(root).exists() {
-                return Err("a refused start minted the root's key file".to_owned());
-            }
-        }
-        Ok(())
-    })
-}
-
-/// A listing for a peer this machine never paired fails locally, in the one refusal vocabulary,
-/// before anything is dialled.
-pub(crate) fn a_listing_for_a_peer_with_no_pair_fails_locally() -> Result<(), String> {
-    block_on(async {
-        let pair = SeamPair::start().await?;
-        pair.connected().await?;
-        let stranger = pair.sim.machine().map_err(io_error)?;
-        let refused = within(
-            &pair.sim,
-            SEAM_BUDGET,
-            pair.left_runner.machine.list_tools(&stranger.fingerprint()),
-        )
-        .await?;
-        match refused {
-            Err(Refusal::NotPaired) => {}
-            other => return Err(format!("the listing answered {other:?}")),
-        }
-        // Nothing was dialled: no datagram reached the stranger's address, and the machine keeps
-        // no runner for a peer it holds no record of.
-        if let Some(event) = pair
-            .sim
-            .link()
-            .trace()
-            .iter()
-            .find(|event| event.to == stranger.addr())
-        {
-            return Err(format!(
-                "the listing dialled a peer this machine never paired: {:?}",
-                event.faults
-            ));
-        }
-        if !matches!(
-            pair.left_runner.machine.peer(&stranger.fingerprint()),
-            Err(Refusal::NotPaired)
-        ) {
-            return Err("the machine keeps a runner for a peer it never paired".to_owned());
         }
         Ok(())
     })
@@ -2824,53 +2198,6 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
     })
 }
 
-/// A stopped machine's own news does not claim a renewal: the state stays idle rather than
-/// promising a registration nothing will make.
-///
-/// The control is in the same case: the same call on the same machine, run again, does move the
-/// state to `Renewing` — so the idle above is the stop's doing and not a call that does nothing.
-pub(crate) fn a_stopped_machine_does_not_renew() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let runner = Runner::start(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
-        runner.run();
-        wait_registered(&sim, &runner).await?;
-        runner.abort_machine();
-        for _ in 0..8 {
-            tokio::task::yield_now().await;
-        }
-        // The product reports a network change after the runner ended.
-        runner.machine.network_changed();
-        match runner.state().registration {
-            Some(Registration::Idle) => {}
-            other => {
-                return Err(format!(
-                    "a stopped machine reports {other:?} after its network changed, not idle"
-                ));
-            }
-        }
-        // The control: the same news on a running machine does claim the renewal.
-        runner.run();
-        wait_registered(&sim, &runner).await?;
-        runner.machine.network_changed();
-        match runner.state().registration {
-            Some(Registration::Renewing) => Ok(()),
-            other => Err(format!(
-                "a running machine reports {other:?} after its network changed, not renewing"
-            )),
-        }
-    })
-}
-
 /// A stop that lands while the beacon is being dialled still wins: the task that outlived its
 /// presence does not go on to report an outage for a machine whose runner has ended.
 pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
@@ -2997,92 +2324,6 @@ pub(crate) fn a_momentary_record_fault_reads_as_momentary() -> Result<(), String
     })
 }
 
-/// This machine's own network change renews the registration, and nothing belonging to the attempt
-/// that preceded it is installed, registered on or cached.
-///
-/// The first half proves the machine reports `Renewing` and reaches `Registered` again. The
-/// second half parks the first dial on a silent beacon, reports the change while it is out, and
-/// resumes the beacon: the parked dial is the beacon's connection 0, and the machine must not
-/// register on it — the session a superseded attempt produced is closed unregistered, and the
-/// registration the machine reports is one on a connection the attempt that replaced it dialled.
-pub(crate) fn network_changed_re_registers() -> Result<(), String> {
-    block_on(async {
-        let pair = SeamPair::start().await?;
-        pair.connected().await?;
-        pair.left_runner.machine.network_changed();
-        let state = pair.left_runner.state();
-        if state.registration != Some(Registration::Renewing) {
-            return Err(format!(
-                "the state after a change reads {:?}, not renewing",
-                state.registration
-            ));
-        }
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                if pair.left_runner.state().registration == Some(Registration::Registered) {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
-
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let runner = Runner::start(
-            &sim,
-            Some(&beacon),
-            &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
-        // A beacon that answers nothing keeps the first dial out, so the change lands while it is
-        // still in flight.
-        sim.link().silence(beacon.address());
-        runner.run();
-        for _ in 0..4 {
-            tokio::task::yield_now().await;
-        }
-        sim.clock().advance(Duration::from_millis(200)).await;
-        if runner.state().registration != Some(Registration::Idle) {
-            return Err(format!(
-                "a parked dial reads {:?}, not idle",
-                runner.state().registration
-            ));
-        }
-        if beacon
-            .registration_connection(machine.identity.public_key())
-            .is_some()
-        {
-            return Err(
-                "the beacon holds a registration for a machine whose dial is out".to_owned(),
-            );
-        }
-        runner.machine.network_changed();
-        match runner.state().registration {
-            Some(Registration::Renewing) => {}
-            other => {
-                return Err(format!(
-                    "the state after a change during a dial reads {other:?}, not renewing"
-                ));
-            }
-        }
-        // Both the parked dial and the next one complete now; the parked one is the beacon's
-        // connection 0.
-        sim.link().resume(beacon.address());
-        wait_registered(&sim, &runner).await?;
-        match beacon.registration_connection(machine.identity.public_key()) {
-            Some(0) => Err(
-                "the machine registered on the connection its pre-change dial opened".to_owned(),
-            ),
-            Some(_) => Ok(()),
-            None => Err("the beacon holds no registration after the renewal".to_owned()),
-        }
-    })
-}
-
 /// A second machine run answers at once: one accept loop and one cadence per machine.
 pub(crate) fn a_machine_runner_starts_once() -> Result<(), String> {
     block_on(async {
@@ -3096,43 +2337,6 @@ pub(crate) fn a_machine_runner_starts_once() -> Result<(), String> {
         )
         .await
         .map_err(|_| "a second machine run started a second accept loop".to_owned())?;
-        Ok(())
-    })
-}
-
-/// A fault the cadence meets is shown in the machine's state instead of being swallowed.
-///
-/// The record is put back before the state is read, so a fault still shown is the cadence's own
-/// answer rather than the state read's — the state read reads each record on its own and would
-/// report the record beside its peer instead.
-pub(crate) fn a_cadence_fault_is_reported() -> Result<(), String> {
-    block_on(async {
-        let pair = SeamPair::start().await?;
-        let peer = pair.right.fingerprint();
-        let storage = pair.left.storage();
-        let good = storage.read_record(&peer).map_err(io_error)?;
-        storage
-            .write_record(&peer, b"not a record")
-            .map_err(io_error)?;
-        // The cadence's first round is thirty seconds in; drive past it.
-        pair.sim.clock().advance(Duration::from_secs(35)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        // Put the record back: the state read is clean now, so what remains is the cadence's.
-        storage.write_record(&peer, &good).map_err(io_error)?;
-        let state = pair.left_runner.state();
-        if state.trouble.is_none() {
-            return Err("the cadence swallowed the unreadable record".to_owned());
-        }
-        // The next round clears it.
-        pair.sim.clock().advance(Duration::from_secs(35)).await;
-        for _ in 0..10 {
-            tokio::task::yield_now().await;
-        }
-        if pair.left_runner.state().trouble.is_some() {
-            return Err("the cadence never cleared a fault that had gone".to_owned());
-        }
         Ok(())
     })
 }

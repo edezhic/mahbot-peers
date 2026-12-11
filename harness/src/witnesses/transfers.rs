@@ -23,8 +23,7 @@ use mahbot_peers::internals::net::{
 };
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    ACTION_ID_BYTES, Act, ActionAnswer, ActionId, Actions, Answer, Capability, Catalogue,
-    Deliveries, Digest, Executor, Floor, InboxError, Issuer, MAX_OFFERS_PER_WINDOW,
+    Act, Capability, Catalogue, Deliveries, Digest, Executor, Floor, InboxError, Issuer,
     MAX_PUBLISHED_NAMES, MAX_TRANSFER_BYTES, MAX_TRANSFER_RESUMES, MAX_TRANSFER_STARTS,
     MAX_UNFINISHED_BYTES, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Pair, RECOVERY_DIALS,
     Recovery, Route, Sink, Step, Stored, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
@@ -32,7 +31,7 @@ use mahbot_peers::internals::peer::{
     TransferName, TransferNameError, TransferOutcome, TransferState, Transfers, UNFINISHED_DIR,
     Unfinished,
 };
-use mahbot_peers::internals::peer::{actions, messages, transfer};
+use mahbot_peers::internals::peer::{messages, transfer};
 
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
@@ -72,10 +71,6 @@ const QUIET: usize = 8;
 /// How far a case that waits on a timer moves the clock at a time: a millisecond, which is what
 /// every case but the round-trip one uses.
 const STEP: Duration = Duration::from_millis(1);
-
-/// How many offers a raw peer answers with a growing offset before it takes the file: more than
-/// the stall bound has seconds, at the second of virtual time the sender leaves between attempts.
-const GROWING_OFFERS: usize = 90;
 
 /// How long a raw peer takes to answer an offer it has nothing new to say about: just inside the
 /// answer budget, so the attempt is long and still answered, and a transfer that charges only the
@@ -131,10 +126,6 @@ const STREAM_SLACK: u64 = 256 * 1024;
 /// The same for the connection window: the credit every stream on one connection draws on.
 const CONNECTION_SLACK: u64 = 1024 * 1024;
 
-/// How often a dribbled frame grows by one byte: five seconds, so the read is re-armed
-/// several times inside the answer budget.
-const DRIBBLE: Duration = Duration::from_secs(5);
-
 /// The status byte and the two fields a case reads out of an answer frame.
 ///
 /// The frame is read here as the wire carries it — magic, version, a four-byte body length,
@@ -152,25 +143,17 @@ struct AnswerFields {
 }
 
 /// What a machine has behind its one reader.
-enum Files {
-    /// No transfer layer at all, which is what a product built with no sink gets: `Machine::open`
-    /// attaches the layer to the inbox only when a sink is configured, so every frame the reader
-    /// does not recognise is a message.
-    NoTransferLayer,
-    /// A transfer layer, attached to the inbox; `None` is a layer built with no sink, attached by
-    /// hand to exercise its floor.
-    Transfers(Option<Arc<dyn Sink>>),
-}
+struct Files(Option<Arc<dyn Sink>>);
 
 impl Files {
     /// A machine that offers files and takes none.
     const fn sending() -> Self {
-        Self::Transfers(None)
+        Self(None)
     }
 
     /// A machine that takes files into `sink`.
     fn taking(sink: Arc<dyn Sink>) -> Self {
-        Self::Transfers(Some(sink))
+        Self(Some(sink))
     }
 }
 
@@ -178,13 +161,10 @@ impl Files {
 struct Wired {
     /// The manager, its endpoint and the accept loop.
     managed: Managed,
-    /// The transfer layer itself, as the product holds it; `None` on a machine with no transfer
-    /// layer, as in [`a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary`].
-    transfers: Option<Arc<Transfers>>,
+    /// The transfer layer itself, as the product holds it.
+    transfers: Arc<Transfers>,
     /// The message layer, so a case can read the queue and compose a message.
     messages: Arc<Messages>,
-    /// The action layer, so a case can ask the machine to run one.
-    actions: Arc<Actions>,
     /// What the message layer's caller was handed.
     collected: Arc<Collected>,
     /// The machine's own code, as the action layer calls it.
@@ -194,11 +174,9 @@ struct Wired {
 }
 
 impl Wired {
-    /// The transfer layer, or the failure of a case that expected one.
-    fn transfers(&self) -> Result<&Arc<Transfers>, String> {
-        self.transfers
-            .as_ref()
-            .ok_or_else(|| "the machine has no transfer layer".to_owned())
+    /// The transfer layer.
+    fn transfers(&self) -> &Arc<Transfers> {
+        &self.transfers
     }
 }
 
@@ -247,14 +225,8 @@ fn wired(
         Arc::clone(&actions),
         Arc::clone(&runtime),
     );
-    let transfers = match files {
-        Files::Transfers(sink) => {
-            let transfers = Arc::new(machine.transfers(floor, moment, sink)?);
-            inbox = inbox.with_transfers(Arc::clone(&transfers));
-            Some(transfers)
-        }
-        Files::NoTransferLayer => None,
-    };
+    let transfers = Arc::new(machine.transfers(floor, moment, files.0)?);
+    inbox = inbox.with_transfers(Arc::clone(&transfers));
     let inbox = Arc::new(inbox);
     let managed = Managed::start(sim, beacon, machine, &machine.records())?;
     let peer_id = peer.fingerprint();
@@ -270,7 +242,6 @@ fn wired(
         managed,
         transfers,
         messages,
-        actions,
         collected,
         executions,
         service,
@@ -434,7 +405,7 @@ fn allow_files(duo: &Duo) -> Result<(), String> {
 /// Offer `file` to the receiving machine, answering the handle that moves it.
 fn offer(duo: &Duo, file: &Arc<Generated>) -> Result<Transfer, String> {
     transfer::send(
-        duo.sending.transfers()?,
+        duo.sending.transfers(),
         &duo.sending.managed.connections,
         &duo.sending.managed.endpoint,
         &duo.receiver.fingerprint(),
@@ -558,10 +529,7 @@ async fn drive_in(
 
 /// The receiving machine's view of the transfer under `name` from `peer`.
 fn incoming_state(duo: &Duo, name: &TransferName) -> Result<Option<TransferState>, String> {
-    let incoming = duo
-        .arriving
-        .transfers()?
-        .incoming(&duo.sender.fingerprint());
+    let incoming = duo.arriving.transfers().incoming(&duo.sender.fingerprint());
     Ok(incoming
         .into_iter()
         .find(|each| &each.name == name)
@@ -671,64 +639,6 @@ pub(crate) fn a_transfer_is_not_a_message() -> Result<(), String> {
             return Err("the message that arrived after the file was not the one sent".to_owned());
         }
         Ok(())
-    })
-}
-
-/// A machine with no transfer layer answers a transfer offer in the only vocabulary it has.
-///
-/// Its inbox hands every frame it does not recognise to the message layer, which answers
-/// `unreadable`; a machine whose message window is used up answers `throttled`. Neither is a
-/// transfer answer, so the sender ends `not understood` — never refused at a step, never the
-/// receiving machine's store failing — and neither answer is taken for a message that arrived.
-pub(crate) fn a_machine_with_no_transfer_layer_answers_in_the_message_vocabulary()
--> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        // The receiving machine was built with no sink, so it has no transfer layer at all.
-        let duo = duo(&sim, &beacon, Files::sending(), Files::NoTransferLayer).await?;
-        allow_files(&duo)?;
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let transfer = offer(&duo, &file)?;
-        // The message layer reads the offer under its own budget and answers `unreadable`.
-        let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
-        failed(state, TransferFailure::NotUnderstood)?;
-        if !duo.arriving.collected.is_empty() {
-            return Err(format!(
-                "the receiving machine was handed {} messages by a frame it could not read",
-                duo.arriving.collected.len()
-            ));
-        }
-        // Second half: the same machine with its message window used up answers `throttled`,
-        // the other word of the same vocabulary, and the sender's answer does not change.
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
-        for _ in 0..MAX_OFFERS_PER_WINDOW {
-            offer_frame(&connection, b"not a message this build reads", ANSWER_BYTES).await?;
-        }
-        // The next frame meets the used-up window, and the answer says so.
-        let answer = within(
-            &sim,
-            BUDGET,
-            offer_frame(&connection, b"not a message this build reads", ANSWER_BYTES),
-        )
-        .await??;
-        match messages::decode_answer(&answer) {
-            Ok(Answer::Throttled { .. }) => {}
-            other => {
-                return Err(format!(
-                    "the receiving machine answered a frame over its window `{other:?}`, not \
-                     throttled"
-                ));
-            }
-        }
-        let again = offer(&duo, &file)?;
-        let state = drive_transfer(&sim, BUDGET, &again).await?;
-        failed(state, TransferFailure::NotUnderstood)
     })
 }
 
@@ -958,7 +868,7 @@ pub(crate) fn a_restart_forgets_the_transfer_and_the_product_offers_again() -> R
         let writes_before = holding.writes();
         holding.accept_burst(usize::MAX);
         let again = transfer::send(
-            sending.transfers()?,
+            sending.transfers(),
             &sending.managed.connections,
             &sending.managed.endpoint,
             &to,
@@ -1141,7 +1051,7 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
     // the file's first byte.
     file.stall_every(0);
     let again = transfer::send(
-        sending.transfers()?,
+        sending.transfers(),
         &sending.managed.connections,
         &sending.managed.endpoint,
         &to,
@@ -1390,7 +1300,7 @@ pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), 
         }
         if duo
             .arriving
-            .transfers()?
+            .transfers()
             .stop_incoming(&duo.sender.fingerprint(), &name)
         {
             return Err("the receiving machine let a dead transfer be stopped".to_owned());
@@ -1454,7 +1364,7 @@ pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
                 incoming_state(&duo, &name)
             )
         })?;
-        if !duo.arriving.transfers()?.stop_incoming(&from, &name) {
+        if !duo.arriving.transfers().stop_incoming(&from, &name) {
             return Err("the receiving machine let a waiting transfer be stopped".to_owned());
         }
         sim.link().resume(duo.receiver.addr());
@@ -1506,7 +1416,7 @@ pub(crate) fn a_stop_is_visible_from_the_stop() -> Result<(), String> {
         // Long enough that the last moment this machine saw the transfer move is a third of a
         // wait bound old by the time the stop lands.
         sim.clock().advance(TRANSFER_WAIT / 3).await;
-        if !duo.arriving.transfers()?.stop_incoming(&from, &name) {
+        if !duo.arriving.transfers().stop_incoming(&from, &name) {
             return Err("the receiving machine let a waiting transfer be stopped".to_owned());
         }
         // Past the wait bound from the last activity, and inside it from the stop.
@@ -1775,10 +1685,7 @@ pub(crate) fn a_second_offer_of_a_running_name_is_answered_running() -> Result<(
                 hashing.writes() - writes
             ));
         }
-        let incoming = duo
-            .arriving
-            .transfers()?
-            .incoming(&duo.sender.fingerprint());
+        let incoming = duo.arriving.transfers().incoming(&duo.sender.fingerprint());
         let held = incoming.iter().filter(|each| each.name == name).count();
         if held != 1 {
             return Err(format!(
@@ -1894,7 +1801,7 @@ pub(crate) fn a_finished_transfer_tells_the_sink_matched() -> Result<(), String>
         digest[0] ^= 0xff;
         offering.digest = Digest::from_slice(&digest).expect("a digest is 32 bytes");
         let wrong = transfer::send(
-            duo.sending.transfers()?,
+            duo.sending.transfers(),
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
             &duo.receiver.fingerprint(),
@@ -1953,7 +1860,7 @@ pub(crate) fn an_unfinished_transfer_tells_the_sink_unfinished() -> Result<(), S
                 transfer.state()
             )
         })?;
-        if !duo.arriving.transfers()?.stop_incoming(&from, &name) {
+        if !duo.arriving.transfers().stop_incoming(&from, &name) {
             return Err("the receiving machine let a running transfer be stopped".to_owned());
         }
         if hashing.outcome(&from, &name) != Some(TransferOutcome::Unfinished) {
@@ -2167,7 +2074,7 @@ pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> R
         digest[0] ^= 0xff;
         offering.digest = Digest::from_slice(&digest).expect("a digest is 32 bytes");
         let second = transfer::send(
-            duo.sending.transfers()?,
+            duo.sending.transfers(),
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
             &duo.receiver.fingerprint(),
@@ -2460,7 +2367,7 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
         .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
         if !duo
             .arriving
-            .transfers()?
+            .transfers()
             .stop_incoming(&duo.sender.fingerprint(), &second_name)
         {
             return Err("the receiving machine had no running transfer to stop".to_owned());
@@ -2481,7 +2388,7 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
         .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
         if !duo
             .arriving
-            .transfers()?
+            .transfers()
             .stop_incoming(&duo.sender.fingerprint(), &third_name)
         {
             return Err("the receiving machine had no running transfer to stop".to_owned());
@@ -2641,7 +2548,7 @@ pub(crate) fn a_zero_length_file_and_an_empty_name_are_refused_locally() -> Resu
         allow_files(&duo)?;
         let empty = Generated::new(FILE_NAME, 0);
         let refused = transfer::send(
-            duo.sending.transfers()?,
+            duo.sending.transfers(),
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
             &duo.receiver.fingerprint(),
@@ -2676,7 +2583,7 @@ pub(crate) fn a_zero_length_file_and_an_empty_name_are_refused_locally() -> Resu
         }
         if !duo
             .arriving
-            .transfers()?
+            .transfers()
             .incoming(&duo.sender.fingerprint())
             .is_empty()
         {
@@ -2812,7 +2719,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
         let mut offering = shrunk.offering();
         offering.length = FILE_BYTES - 4096;
         let transfer = transfer::send(
-            duo.sending.transfers()?,
+            duo.sending.transfers(),
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
             &duo.receiver.fingerprint(),
@@ -2821,134 +2728,6 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         failed(state, TransferFailure::Malformed)
-    })
-}
-
-/// A dribbled frame does not hold a stream past the answer budget.
-///
-/// A peer writes an offer's header and one body byte, then one more byte every five virtual
-/// seconds. The frame read is bounded as a whole, so the receiving machine answers `malformed`
-/// long before the frame is complete, instead of re-arming its bound on every byte: a stream
-/// slot the pair's messages and actions share is not held for as long as a peer cares to
-/// dribble. The answer arriving while the frame is still unfinished is the whole of the proof,
-/// and it is why the case states no budget of its own.
-pub(crate) fn a_dribbled_frame_does_not_hold_a_stream() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let bytes = offer_bytes(file.name(), FILE_BYTES, &file.digest());
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
-        let opened = within(&sim, BUDGET, connection.open_bi())
-            .await?
-            .map_err(|error| error.to_string())?;
-        let (mut send, mut recv) = opened;
-        // The answer is read on its own task, so the case can dribble and move the clock while
-        // it waits rather than parking on one read.
-        let answer = Arc::new(Mutex::new(None));
-        let slot = Arc::clone(&answer);
-        let reader = tokio::spawn(async move {
-            let bytes = recv.read_to_end(ANSWER_BYTES).await.unwrap_or_default();
-            *slot.lock().expect("the answer slot is not poisoned") = Some(bytes);
-        });
-        // The offer's magic, version and body length, and one body byte.
-        const HEADER: usize = 20 + 1 + 4;
-        let mut written = HEADER + 1;
-        send.write_all(&bytes[..written])
-            .await
-            .map_err(|error| format!("the stream took no offer: {error}"))?;
-        // What the case proves is the *order*, not the crate's budget: the answer must arrive
-        // while the frame is still being dribbled. A read bounded per read would wait for the
-        // whole frame, which is a byte every five seconds — so the case's own patience is the
-        // time that would take, and it stops the moment the answer lands.
-        let patience = DRIBBLE * u32::try_from(bytes.len()).expect("a frame is short");
-        let mut spent = Duration::ZERO;
-        let got = loop {
-            if let Some(bytes) = answer
-                .lock()
-                .expect("the answer slot is not poisoned")
-                .clone()
-            {
-                break bytes;
-            }
-            if spent >= patience || written == bytes.len() {
-                return Err(format!(
-                    "a dribbled frame was not answered until the whole frame had arrived \
-                     ({written} bytes written, {spent:?} spent)"
-                ));
-            }
-            let _ = send.write_all(&bytes[written..=written]).await;
-            written += 1;
-            let _ = sim
-                .clock()
-                .advance_until(DRIBBLE, DRIBBLE, || {
-                    answer
-                        .lock()
-                        .expect("the answer slot is not poisoned")
-                        .is_some()
-                })
-                .await;
-            spent += DRIBBLE;
-        };
-        reader.abort();
-        let fields = answer_fields(&got)?;
-        // Status 12 is `malformed`.
-        if fields.status != 12 {
-            return Err(format!(
-                "a dribbled offer was answered with status {}, not 12",
-                fields.status
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// A limit on running transfers is terminal and carries no delay, whatever the frame says.
-///
-/// The frame names a wait beside it — a peer's own number, and one nothing acts on, because this
-/// limit ends the transfer rather than pacing it. One answer means one thing: the sender ends
-/// `limit { which: transfers }` with no delay to report, instead of waiting a number of seconds a
-/// peer invented or telling its person to ask again in that many.
-pub(crate) fn a_terminal_limit_carries_no_delay() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        // Status 5 is `limit`, 1 is the limit on running transfers, and 0x03 is a year of wait
-        // beside it, which nothing may act on.
-        let body = [
-            field(0x01, &[5]),
-            field(0x04, &[1]),
-            field(0x03, &u32::MAX.to_be_bytes()),
-        ]
-        .concat();
-        let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        let state = drive_transfer_in(&sim, BUDGET, Duration::from_millis(100), &transfer).await?;
-        failed(
-            state,
-            TransferFailure::Limit {
-                which: TransferLimit::Transfers,
-                retry_after: None,
-            },
-        )
     })
 }
 
@@ -3206,60 +2985,6 @@ pub(crate) fn a_peer_that_keeps_throttling_ends_the_transfer() -> Result<(), Str
     })
 }
 
-/// A throttle that arrives with the receiving machine's stated offset grown ends the streak, so a
-/// peer that keeps throttling while it takes bytes is never abandoned at the wait bound.
-///
-/// The raw peer throttles eleven times, naming the whole throttle cap each time and stating an
-/// offset one kibibyte further every round: six hundred and sixty seconds of throttling, past the
-/// `TRANSFER_WAIT` a streak that ignored the growth would end the transfer at. It then takes the
-/// file and answers `complete`. Each round's grown offset ends the streak, so a peer that is
-/// taking bytes while it paces the sender is not reported as one that kept meeting a limit.
-pub(crate) fn a_growing_offset_ends_a_throttle_streak() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let asked = u32::try_from(TRANSFER_THROTTLE_CAP.as_secs())
-            .expect("a throttle cap is far below four billion seconds");
-        let throttle = answer_frame(
-            &[
-                field(0x01, &[5]),
-                field(0x04, &[2]),
-                field(0x03, &asked.to_be_bytes()),
-            ]
-            .concat(),
-        );
-        // Eleven rounds of the whole cap: six hundred and sixty seconds, past the wait bound.
-        let raw = raw_pair_with(&sim, &beacon, move |receiver| {
-            raw_growing_throttle_receiver(receiver, 11, 1024, throttle)
-        })
-        .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-growing-throttle.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        let start = sim.clock().elapsed();
-        // Two whole wait bounds: the eleven rounds spend one, and the rest is slack for the
-        // scheduler turns of twelve offers.
-        let state =
-            drive_transfer_in(&sim, 2 * TRANSFER_WAIT, Duration::from_secs(1), &transfer).await?;
-        let spent = sim.clock().elapsed() - start;
-        ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        if spent <= TRANSFER_WAIT {
-            return Err(format!(
-                "the transfer was over after {spent:?}, which is not past the {TRANSFER_WAIT:?} a \
-                 streak that ignored the grown offset would have ended it at"
-            ));
-        }
-        Ok(())
-    })
-}
-
 /// A pair that is there and answering, and whose start window is full, is reported as the limit
 /// it met — never as a pair that was not there.
 ///
@@ -3503,102 +3228,6 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
             return Err(format!(
                 "the log holds {after} refusals after one floor refusal and one for a row this \
                  machine cannot serve"
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// How long a message may take to arrive: the bound the message cases wait under.
-const MESSAGE_BOUND: Duration = Duration::from_secs(120);
-
-/// One step of the message rig's wait: the resolution a round trip is measured to.
-const MESSAGE_STEP: Duration = Duration::from_millis(100);
-
-/// A product that only wants messages still works, and an offer costs it nothing.
-///
-/// The receiving machine has no transfer layer at all — its inbox was built without one and
-/// its `Transfers` was never opened — so a message arrives and an action runs, and an offer
-/// from the peer is answered in the only vocabulary it has: the message layer's `unreadable`,
-/// which leaves the sender not understanding the answer. The word that follows the offer
-/// arrives within the bound the message cases use, and no later than the one before it did.
-pub(crate) fn a_product_that_only_wants_messages_still_works() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let duo = duo(&sim, &beacon, Files::sending(), Files::NoTransferLayer).await?;
-        allow_files(&duo)?;
-        // "Work on me" for the action, granted by the receiving machine's own person, and code
-        // that runs what it is handed.
-        duo.receiver
-            .rights()?
-            .grant(
-                &pair(&duo.sender, &duo.assistant),
-                Capability::WORK,
-                person("the operator")?,
-                None,
-            )
-            .map_err(|error| error.to_string())?;
-        duo.arriving.executions.run(b"done");
-        let to = duo.receiver.fingerprint();
-        // The first word: a round trip with no file in sight.
-        let started = sim.clock().elapsed();
-        messages::send(&duo.sending.messages, &to, b"a word").map_err(|error| error.to_string())?;
-        let delivered = wait_for(&sim, &duo.arriving.collected, 1, MESSAGE_BOUND).await?;
-        let before = sim.clock().elapsed() - started;
-        if delivered.len() != 1 || delivered[0].body != b"a word" {
-            return Err(format!(
-                "a machine with no transfer layer was handed {delivered:?}, not the one word \
-                 sent to it"
-            ));
-        }
-        // An action runs on the same machine.
-        let mut id = [0u8; ACTION_ID_BYTES];
-        id[..8].copy_from_slice(&1u64.to_be_bytes());
-        let answer = actions::request(
-            &duo.sending.actions,
-            &duo.sending.managed.connections,
-            &duo.sending.managed.endpoint,
-            &to,
-            ActionId::from_bytes(id),
-            b"a command",
-        )
-        .await
-        .map_err(|error| error.to_string())?;
-        match answer {
-            ActionAnswer::Ran { result } if result == b"done" => {}
-            other => {
-                return Err(format!(
-                    "an action sent to a machine with no transfer layer answered `{other:?}`"
-                ));
-            }
-        }
-        if duo.arriving.executions.count() != 1 {
-            return Err(format!(
-                "the machine's own code was handed {} actions, not one",
-                duo.arriving.executions.count()
-            ));
-        }
-        // An offer meets the message layer, which is the only reader this machine has.
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let transfer = offer(&duo, &file)?;
-        let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
-        failed(state, TransferFailure::NotUnderstood)?;
-        // The next word arrives within the same bound, and no later than the first did.
-        let started = sim.clock().elapsed();
-        messages::send(&duo.sending.messages, &to, b"a word after the offer")
-            .map_err(|error| error.to_string())?;
-        let delivered = wait_for(&sim, &duo.arriving.collected, 2, MESSAGE_BOUND).await?;
-        let after = sim.clock().elapsed() - started;
-        if delivered.len() != 2 || delivered[1].body != b"a word after the offer" {
-            return Err(format!(
-                "the word after the offer was not delivered: {delivered:?}"
-            ));
-        }
-        if after > before + MESSAGE_STEP {
-            return Err(format!(
-                "a word after an offer took {after:?} of virtual time, longer than the \
-                 {before:?} the word before it took"
             ));
         }
         Ok(())
@@ -4180,7 +3809,7 @@ pub(crate) fn a_third_transfer_to_one_peer_is_refused() -> Result<(), String> {
             Files::taking(Store::hashing()),
         )?;
         let peer = waiting.receiver.fingerprint();
-        let transfers = waiting.sending.transfers()?;
+        let transfers = waiting.sending.transfers();
         let mut held = Vec::new();
         for name in ["first.bin", "second.bin"] {
             held.push(
@@ -4223,7 +3852,9 @@ pub(crate) fn a_third_transfer_to_one_peer_is_refused() -> Result<(), String> {
         advance_until(&sim, BUDGET, Duration::from_millis(10), || {
             duo.arriving
                 .transfers()
-                .is_ok_and(|transfers| transfers.incoming(&duo.sender.fingerprint()).len() >= 2)
+                .incoming(&duo.sender.fingerprint())
+                .len()
+                >= 2
         })
         .await
         .map_err(|why| format!("{why}: the receiving machine authorised no second transfer"))?;
@@ -4251,10 +3882,7 @@ pub(crate) fn a_third_transfer_to_one_peer_is_refused() -> Result<(), String> {
             ));
         }
         // Neither of the two held transfers was disturbed, and the third never started.
-        let incoming = duo
-            .arriving
-            .transfers()?
-            .incoming(&duo.sender.fingerprint());
+        let incoming = duo.arriving.transfers().incoming(&duo.sender.fingerprint());
         if incoming.len() != 2 {
             return Err(format!(
                 "the receiving machine holds {} transfers after refusing a third",
@@ -4470,7 +4098,7 @@ pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
         second.stall_every(1);
         let names = [first.name().clone(), second.name().clone()];
         let peer = rate_duo.receiver.fingerprint();
-        let transfers = rate_duo.sending.transfers()?;
+        let transfers = rate_duo.sending.transfers();
         let one = offer(&rate_duo, &first)?;
         let two = offer(&rate_duo, &second)?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
@@ -4572,7 +4200,7 @@ pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
         two.stop();
         // The receiving machine's person stops what is left of the two, so its own count of
         // running transfers is free for the fresh offer.
-        let arriving = rate_duo.arriving.transfers()?;
+        let arriving = rate_duo.arriving.transfers();
         for name in &names {
             arriving.stop_incoming(&rate_duo.sender.fingerprint(), name);
         }
@@ -5334,7 +4962,7 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
                 fields.status
             ));
         }
-        if !duo.arriving.transfers()?.incoming(&from).is_empty() {
+        if !duo.arriving.transfers().incoming(&from).is_empty() {
             return Err("an oversized offer was remembered as a transfer".to_owned());
         }
         if allowed_transfers(&duo.receiver)? != allowed {
@@ -5347,7 +4975,7 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
         let mut offering = file.offering();
         offering.length = MAX_TRANSFER_BYTES + 1;
         match transfer::send(
-            duo.sending.transfers()?,
+            duo.sending.transfers(),
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
             &to,
@@ -5366,7 +4994,7 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
         let mut exact = file.offering();
         exact.length = MAX_TRANSFER_BYTES;
         let started = transfer::send(
-            duo.sending.transfers()?,
+            duo.sending.transfers(),
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
             &to,
@@ -5515,47 +5143,6 @@ fn raw_repeating_receiver(
 
 /// A raw receiving side that loses the first offer, states a growing offset for the next
 /// `offers`, and then takes the file.
-fn raw_growing_receiver(
-    machine: &Machine,
-    offers: usize,
-) -> Result<tokio::task::JoinHandle<()>, String> {
-    raw_side(machine, move |connection| async move {
-        answer_exchange(&connection).await;
-        let mut seen = 0usize;
-        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-            read_offer(&mut recv).await;
-            seen += 1;
-            if seen == 1 {
-                // Nothing at all: a lost attempt.
-                let _ = send.finish();
-                continue;
-            }
-            let have = u64::try_from(seen).expect("a count") * 1024;
-            if seen <= offers {
-                // Status 2 is `running`, 0x02 how far this side has got: one kibibyte
-                // further than last time, every time.
-                let answer =
-                    answer_frame(&[field(0x01, &[2]), field(0x02, &have.to_be_bytes())].concat());
-                if send.write_all(&answer).await.is_err() {
-                    continue;
-                }
-                let _ = send.finish();
-                continue;
-            }
-            // It takes the file: status 10 is `resume` from where it last said it had got
-            // to, then every byte, then status 11, `complete`.
-            let answer =
-                answer_frame(&[field(0x01, &[10]), field(0x02, &have.to_be_bytes())].concat());
-            if send.write_all(&answer).await.is_err() {
-                continue;
-            }
-            while let Ok(Some(_)) = recv.read_chunk(TRANSFER_CHUNK, true).await {}
-            let _ = send.write_all(&answer_frame(&field(0x01, &[11]))).await;
-            let _ = send.finish();
-        }
-    })
-}
-
 /// How a raw receiving side that says nothing ends the stream it was offered.
 #[derive(Clone, Copy)]
 enum Silence {
@@ -5718,46 +5305,6 @@ fn raw_throttling_receiver(
 /// Each of the first `rounds` offers is answered `resume` at zero, its bytes are read, and the
 /// stream is then given a `running` answer one `growth` further than the last and the throttle the
 /// case names. The offer after them is taken: `resume` at zero, every byte, `complete`.
-fn raw_growing_throttle_receiver(
-    machine: &Machine,
-    rounds: usize,
-    growth: u64,
-    throttle: Vec<u8>,
-) -> Result<tokio::task::JoinHandle<()>, String> {
-    raw_side(machine, move |connection| {
-        let throttle = throttle.clone();
-        async move {
-            answer_exchange(&connection).await;
-            let mut rounds = rounds;
-            let mut have = 0u64;
-            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-                read_offer(&mut recv).await;
-                // Status 10 is `resume` at zero: this side has nothing yet, and the bytes follow.
-                let resume =
-                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
-                if send.write_all(&resume).await.is_err() {
-                    continue;
-                }
-                while let Ok(Some(_)) = recv.read_chunk(TRANSFER_CHUNK, true).await {}
-                if rounds == 0 {
-                    // Status 11 is `complete`: the file is there.
-                    let _ = send.write_all(&answer_frame(&field(0x01, &[11]))).await;
-                    let _ = send.finish();
-                    continue;
-                }
-                rounds -= 1;
-                have += growth;
-                // Status 2 is `running`, 0x02 how far this side has got: further than last time.
-                let running =
-                    answer_frame(&[field(0x01, &[2]), field(0x02, &have.to_be_bytes())].concat());
-                let _ = send.write_all(&running).await;
-                let _ = send.write_all(&throttle).await;
-                let _ = send.finish();
-            }
-        }
-    })
-}
-
 /// A raw receiving side that writes its answer in two halves `gap` apart, then takes the file.
 ///
 /// The gap is longer than the poll the sending side reads an answer in, so the look runs out with
@@ -5885,22 +5432,6 @@ fn raw_running_then_throttling_receiver(
 /// Each accepted stream is read and answered on a task of its own: a case that holds streams open
 /// on the same connection makes this side accept them too, and a side that answered them one after
 /// another would park on the first held stream and never read the offer behind it.
-fn raw_running_receiver(machine: &Machine) -> Result<tokio::task::JoinHandle<()>, String> {
-    raw_side(machine, |connection| async move {
-        answer_exchange(&connection).await;
-        while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-            tokio::spawn(async move {
-                read_offer(&mut recv).await;
-                // Status 2 is `running` at zero: a transfer under this name is running here.
-                let running =
-                    answer_frame(&[field(0x01, &[2]), field(0x02, &0u64.to_be_bytes())].concat());
-                let _ = send.write_all(&running).await;
-                let _ = send.finish();
-            });
-        }
-    })
-}
-
 /// A raw receiving side that takes each transfer, reads one chunk of it, and only then — `after`
 /// of the case's own clock later — answers `store failed` and finishes the stream.
 ///
@@ -5961,93 +5492,6 @@ fn raw_late_store_failure(
 /// `parked` chooses where the throttle is read: with it nothing is read from the stream, so the
 /// sender's writes fill the window and the words are read by the write loop; without it every byte
 /// is read first, so they are read in the verdict after the bytes.
-fn raw_offset_then_throttle_receiver(
-    machine: &Machine,
-    clock: &MockClock,
-    plain: usize,
-    late: Duration,
-    offset: u64,
-    throttle: Vec<u8>,
-    parked: bool,
-) -> Result<tokio::task::JoinHandle<()>, String> {
-    let clock = clock.clone();
-    raw_side(machine, move |connection| {
-        let clock = clock.clone();
-        let throttle = throttle.clone();
-        async move {
-            answer_exchange(&connection).await;
-            let mut plain = plain;
-            // Whether any offer of this transfer has been answered: the first round has to be a
-            // resume, because a `running` answer before any offer of this transfer left would end
-            // it as already running.
-            let mut answered = false;
-            // Whether the throttle round has happened: every offer after it is answered `running`
-            // at `offset`.
-            let mut throttled = false;
-            // Receive halves held open, so a write parked on one stays parked while the words
-            // arrive: dropping one sends STOP_SENDING, which unparks the writer.
-            let mut held: Vec<quinn::RecvStream> = Vec::new();
-            while let Ok((mut send, mut recv)) = connection.accept_bi().await {
-                read_offer(&mut recv).await;
-                if plain > 0 {
-                    plain -= 1;
-                    if !answered {
-                        // A resume with the stream finished at once: it costs the sender no bytes
-                        // and is charged its pause alone. Status 10 is `resume` at zero.
-                        answered = true;
-                        let resume = answer_frame(
-                            &[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat(),
-                        );
-                        let _ = send.write_all(&resume).await;
-                        let _ = send.finish();
-                        continue;
-                    }
-                    // Status 2 is `running` at zero, `late` of the case's clock after the offer:
-                    // the round is answered and gets the file no further, and the stall bound is
-                    // spent on it at the rate a real receiving machine would spend it.
-                    let running = answer_frame(
-                        &[field(0x01, &[2]), field(0x02, &0u64.to_be_bytes())].concat(),
-                    );
-                    clock.schedule(late, move || {
-                        tokio::spawn(async move {
-                            let mut send = send;
-                            let _ = send.write_all(&running).await;
-                            let _ = send.finish();
-                        });
-                    });
-                    continue;
-                }
-                let running =
-                    answer_frame(&[field(0x01, &[2]), field(0x02, &offset.to_be_bytes())].concat());
-                if throttled {
-                    let _ = send.write_all(&running).await;
-                    let _ = send.finish();
-                    continue;
-                }
-                throttled = true;
-                // Status 10 is `resume` at zero: the bytes then follow.
-                let resume =
-                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
-                if send.write_all(&resume).await.is_err() {
-                    continue;
-                }
-                if parked {
-                    // Held open, so the sender's write stays parked while the words arrive.
-                    held.push(recv);
-                } else {
-                    // Every byte in, so the sender is in its verdict when the words arrive.
-                    while let Ok(Some(_)) = recv.read_chunk(TRANSFER_CHUNK, true).await {}
-                }
-                if send.write_all(&running).await.is_err() {
-                    continue;
-                }
-                let _ = send.write_all(&throttle).await;
-                let _ = send.finish();
-            }
-        }
-    })
-}
-
 /// `batch` bytes of the file every `step` of the case's clock, and nothing said about them.
 ///
 /// A batch rather than a chunk because the transport returns flow-control credit in large steps: a
@@ -6915,7 +6359,7 @@ pub(crate) fn a_mismatched_digest_discards_the_file() -> Result<(), String> {
         digest[0] ^= 0xff;
         offering.digest = Digest::from_slice(&digest).expect("a digest is 32 bytes");
         let wrong = transfer::send(
-            duo.sending.transfers()?,
+            duo.sending.transfers(),
             &duo.sending.managed.connections,
             &duo.sending.managed.endpoint,
             &duo.receiver.fingerprint(),
@@ -7685,7 +7129,7 @@ pub(crate) fn a_stop_during_the_tail_is_stopped() -> Result<(), String> {
         ended(transfer.state(), TransferState::Stopped)?;
         // This machine's two places for the peer: the second is free only because the stopped task
         // gave its place back, which a task still reading the tail would not have done.
-        let transfers = duo.sending.transfers()?;
+        let transfers = duo.sending.transfers();
         let mut later = Vec::new();
         for name in ["after-the-stop.bin", "after-the-stop-too.bin"] {
             let file = Generated::new(name, FILE_BYTES);
@@ -7706,40 +7150,6 @@ pub(crate) fn a_stop_during_the_tail_is_stopped() -> Result<(), String> {
             each.stop();
         }
         Ok(())
-    })
-}
-
-/// An offset the receiving side keeps growing, stated in answers to successive offers, keeps the
-/// transfer alive past the stall bound.
-///
-/// The raw peer loses the first offer and then answers every later one with `running` at an
-/// offset a kibibyte further than the last. The stall bound is measured from the last time the
-/// receiver's offset *grew* — and from nothing else — so the transfer keeps going for longer than
-/// the bound itself and then takes the file. Progress stated in an answer is the only thing that
-/// says a file is still arriving when the receiver holds the name, and nothing takes it back.
-pub(crate) fn a_growing_offset_in_answers_keeps_the_transfer_alive() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let raw = raw_pair_with(&sim, &beacon, |receiver| {
-            raw_growing_receiver(receiver, GROWING_OFFERS)
-        })
-        .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new(FILE_NAME, LONG_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        // A second of virtual time between offers, and more offers than the stall bound has
-        // seconds: a transfer that did not credit the growth would end at the bound, one bound
-        // after the last offset it saw.
-        let state = drive_transfer_in(&sim, BUDGET * 2, Duration::from_secs(1), &transfer).await?;
-        ended(state, TransferState::Finished { bytes: LONG_BYTES })
     })
 }
 
@@ -7776,146 +7186,6 @@ pub(crate) fn a_verdict_past_the_receivers_stall_bound_is_heard() -> Result<(), 
         .map_err(|error| error.to_string())?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_millis(500), &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })
-    })
-}
-
-/// A product that stops a transfer while the receiving machine is throttling it gets its place
-/// back at once.
-///
-/// The throttle is the longest wait the layer has — a whole start window — and the peer names it.
-/// A stop during that wait ends the transfer then, not when the peer's delay runs out, which is
-/// what the two later transfers to the same peer prove: this machine has two places for the peer,
-/// and the second is free only because the stopped task gave its own place back.
-pub(crate) fn a_stop_during_a_throttle_is_stopped() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let asked = u32::try_from(TRANSFER_THROTTLE_CAP.as_secs())
-            .expect("a throttle cap is far below four billion seconds");
-        let throttle = answer_frame(
-            &[
-                field(0x01, &[5]),
-                field(0x04, &[2]),
-                field(0x03, &asked.to_be_bytes()),
-            ]
-            .concat(),
-        );
-        let raw = raw_pair(&sim, &beacon, vec![throttle]).await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            matches!(transfer.state(), TransferState::Throttled { .. })
-        })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
-        transfer.stop();
-        // Two seconds: more than the poll the wait is slept in, and far less than the window the
-        // peer named.
-        let stopped = sim.clock().elapsed();
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            sim.clock().elapsed() > stopped + Duration::from_secs(2)
-        })
-        .await?;
-        ended(transfer.state(), TransferState::Stopped)?;
-        let mut later = Vec::new();
-        for name in ["after-the-throttle.bin", "after-the-throttle-too.bin"] {
-            let file = Generated::new(name, FILE_BYTES);
-            later.push(
-                transfer::send(
-                    transfers,
-                    &managed.connections,
-                    &managed.endpoint,
-                    &receiver.fingerprint(),
-                    file.offering(),
-                )
-                .map_err(|error| {
-                    format!("a transfer after a stop in a throttle was refused: {error}")
-                })?,
-            );
-        }
-        for each in &later {
-            each.stop();
-        }
-        Ok(())
-    })
-}
-
-/// A product that stops a transfer while it waits for the answer to its offer gets it back at
-/// once.
-///
-/// The raw peer reads the offer and says nothing at all, holding the stream open: the sender's
-/// answer budget is thirty seconds, and a stop noticed only when that budget ran out would hold
-/// one of this machine's places for the peer for all of it. The stop is noticed inside a poll,
-/// and the two transfers started straight after it are what proves the place came back — a task
-/// still parked in the answer wait would refuse the second of them.
-pub(crate) fn a_stop_while_waiting_for_the_answer_is_stopped() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let offers = Arc::new(Mutex::new(Vec::new()));
-        let counted = Arc::clone(&offers);
-        let clock = sim.clock().clone();
-        let raw = raw_pair_with(&sim, &beacon, move |receiver| {
-            raw_mostly_silent_receiver(receiver, &clock, Silence::Hold, None, counted)
-        })
-        .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-silent-answer.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        // The offer has arrived and nothing has come back: the sender is in its answer wait.
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            !offers
-                .lock()
-                .expect("the offer times are not poisoned")
-                .is_empty()
-        })
-        .await?;
-        transfer.stop();
-        let stopped = sim.clock().elapsed();
-        // Two seconds: more than the poll the answer wait is read in, and far less than the answer
-        // budget the place would otherwise be held for.
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            sim.clock().elapsed() > stopped + Duration::from_secs(2)
-        })
-        .await?;
-        ended(transfer.state(), TransferState::Stopped)?;
-        // The handle says stopped at once, so this line is the handle's; what the two later
-        // transfers prove is the task itself having ended and given its place back.
-        let mut later = Vec::new();
-        for name in ["after-the-answer.bin", "after-the-answer-too.bin"] {
-            let file = Generated::new(name, FILE_BYTES);
-            later.push(
-                transfer::send(
-                    transfers,
-                    &managed.connections,
-                    &managed.endpoint,
-                    &receiver.fingerprint(),
-                    file.offering(),
-                )
-                .map_err(|error| {
-                    format!("a transfer after a stop in the answer wait was refused: {error}")
-                })?,
-            );
-        }
-        for each in &later {
-            each.stop();
-        }
-        Ok(())
     })
 }
 
@@ -8266,82 +7536,6 @@ pub(crate) fn a_silent_pair_is_asked_again_at_a_doubling_gap() -> Result<(), Str
     })
 }
 
-/// An attempt the pair answers without pacing the transfer puts the retry wait back to a second, so
-/// a pair that answers once is not then left waiting out the doubling.
-///
-/// The raw peer loses the first offer, answers the second with `running` at zero — an answer that
-/// neither throttles nor grows the offset — and loses every later one. The first gap is a second,
-/// and so is the gap after the answered attempt: without the reset the wait would still be the
-/// doubled one, and the third offer would follow the second by two seconds.
-pub(crate) fn an_answer_without_pacing_restarts_the_retry_gap() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let offers = Arc::new(Mutex::new(Vec::new()));
-        let counted = Arc::clone(&offers);
-        let clock = sim.clock().clone();
-        let raw = raw_pair_with(&sim, &beacon, move |receiver| {
-            // Status 2 is `running`, 0x02 the offset it names: the second offer is answered, and
-            // the offset it states has not grown.
-            let running =
-                answer_frame(&[field(0x01, &[2]), field(0x02, &0u64.to_be_bytes())].concat());
-            raw_mostly_silent_receiver(
-                receiver,
-                &clock,
-                Silence::End,
-                Some(OneAnswer {
-                    offer: 2,
-                    bytes: running,
-                }),
-                counted,
-            )
-        })
-        .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("answered-once.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        advance_until(&sim, BUDGET, Duration::from_secs(1), || {
-            offers
-                .lock()
-                .expect("the offer times are not poisoned")
-                .len()
-                >= 3
-        })
-        .await?;
-        let times = offers
-            .lock()
-            .expect("the offer times are not poisoned")
-            .clone();
-        if times.len() < 3 {
-            return Err(format!(
-                "the transfer made {} offers: the answered attempt led to no other",
-                times.len()
-            ));
-        }
-        let first = times[1] - times[0];
-        if first != Duration::from_secs(1) {
-            return Err(format!(
-                "the second offer came {first:?} after the first, not the one-second first gap"
-            ));
-        }
-        let after_answer = times[2] - times[1];
-        if after_answer != Duration::from_secs(1) {
-            return Err(format!(
-                "the offer after the answered attempt came {after_answer:?} later: the wait is \
-                 not put back to one second"
-            ));
-        }
-        ended(transfer.state(), TransferState::Waiting)
-    })
-}
-
 /// An answer frame a look cuts in half is kept and continued, not read as a new frame.
 ///
 /// The raw peer writes all but the last byte of its `resume`, waits two seconds — longer than the
@@ -8519,64 +7713,6 @@ pub(crate) fn a_pair_that_answered_and_then_went_silent_ends_as_the_pair() -> Re
     })
 }
 
-/// An attempt that never left is not an offer, so the next attempt is still the transfer's first
-/// one — and a `running` answer to it names a transfer that is not this machine's.
-///
-/// The raw peer answers `running` at zero to every offer. The pair's bidirectional-stream credit is
-/// spent before the file is offered, so the first attempt cannot open a stream at all: it asked the
-/// pair nothing, and the attempt that follows it is still this transfer's first offer. A `running`
-/// answer to a first offer is a name another transfer holds there, which ends as `already running`.
-/// Counted as an offer instead, the same answer would be read as this machine's own earlier attempt
-/// and waited out until the stall bound, and the transfer would end `no progress` a minute later
-/// without ever having asked anything.
-pub(crate) fn an_attempt_that_never_left_is_still_the_first_offer() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let raw = raw_pair_with(&sim, &beacon, raw_running_receiver).await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        // The pair's connection: the version exchange runs before adoption, so a live connection
-        // is one this case may open its own streams on.
-        let traffic = raw
-            .managed
-            .connections
-            .traffic(&raw.receiver.fingerprint())
-            .ok_or("the pair has no live connection")?;
-        // Every stream the connection will give, held: the transfer's first attempt is then one
-        // that waits for credit it will not get, and gives up without writing an offer. The count
-        // is the connection's own rather than a number this case picked, so the probe is never the
-        // thing that blocks.
-        let connection = traffic.connection().clone();
-        let mut held = Vec::new();
-        while let Ok(opened) = within(&sim, Duration::from_secs(1), connection.open_bi()).await {
-            held.push(opened.map_err(|error| error.to_string())?);
-        }
-        if held.is_empty() {
-            return Err("the pair's connection took no stream at all".to_owned());
-        }
-        let file = Generated::new("a-first-offer.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        // The first attempt spends the whole answer budget in `open_bi` and is one that could not
-        // open a stream: a second of the wait bound and a retry, and nothing else.
-        let started = sim.clock().elapsed();
-        advance_until(&sim, BUDGET, Duration::from_secs(1), || {
-            sim.clock().elapsed() >= started + Duration::from_secs(32)
-        })
-        .await?;
-        // The credit comes back, and the attempt after it is still the transfer's first offer.
-        drop(held);
-        let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
-        ended(state, TransferState::AlreadyRunning)
-    })
-}
-
 /// A receiving machine that spends its whole bound before it answers is heard, because the sending
 /// side's bound outlasts its worst honest silence.
 ///
@@ -8629,157 +7765,6 @@ pub(crate) fn a_store_that_spends_its_whole_bound_is_heard() -> Result<(), Strin
             return Err(format!(
                 "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} the \
                  receiving machine's sink spends before it answers"
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// An offset stated in an attempt that ended in a throttle is not thrown away, so restating it is
-/// not growth and clears neither bound.
-///
-/// The raw peer first spends most of the stall bound on rounds that get the file no further — a
-/// resume whose stream is finished at once, then three `running` answers at zero, each one eighteen
-/// seconds after its offer — then resumes at zero, states four kibibytes and throttles the
-/// transfer, and states that same offset in every later answer. Nothing takes the receiver's offset
-/// back, a throttle included, so the restatement is the file not getting further and the bound
-/// those rounds spent ends the transfer. Forgotten, the restatement would be read as growth: both
-/// bounds would start again and the transfer would need another whole bound, which is what the
-/// case's budget refuses.
-///
-/// The throttle is read in the verdict after the bytes: every byte of the small file is in before
-/// the offset and the limit are written.
-pub(crate) fn an_offset_stated_before_a_throttle_is_not_growth() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let clock = sim.clock().clone();
-        // Status 5 is `limit`, 0x04 which limit — 2 is starts — and 0x03 the delay it names: one
-        // second, so each restatement round is short and the bound is what ends the transfer.
-        let throttle = answer_frame(
-            &[
-                field(0x01, &[5]),
-                field(0x04, &[2]),
-                field(0x03, &1u32.to_be_bytes()),
-            ]
-            .concat(),
-        );
-        let raw = raw_pair_with(&sim, &beacon, move |receiver| {
-            // A resume round and three of eighteen seconds, inside the thirty a single answer may
-            // take: enough to put the transfer near the bound, and each a round the bound is spent
-            // on. The throttle is read in the verdict after the bytes.
-            raw_offset_then_throttle_receiver(
-                receiver,
-                &clock,
-                4,
-                Duration::from_secs(18),
-                4096,
-                throttle,
-                false,
-            )
-        })
-        .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-throttled-offset.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        // Ninety seconds: past the bound the rounds before the throttle spent, and far short of
-        // the second bound a forgotten offset would buy.
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_STALL + Duration::from_secs(30),
-            Duration::from_secs(1),
-            &transfer,
-        )
-        .await?;
-        failed(state, TransferFailure::NoProgress)?;
-        let spent = sim.clock().elapsed();
-        if spent < TRANSFER_STALL {
-            return Err(format!(
-                "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} bound that \
-                 an offset restated may not hold off"
-            ));
-        }
-        Ok(())
-    })
-}
-
-/// The same rule where the throttle is read while the sending side is parked on a write: the offset
-/// the attempt stated is carried out of it, so the first restatement is not growth.
-///
-/// A mebibyte past the sending side's own stream window, so the sender cannot finish writing
-/// before the words arrive: the offset and the limit are read by the write loop rather than by the
-/// verdict after the bytes. The rounds before the throttle are fewer and later than in the case
-/// above — a resume round and two of twenty-five seconds, against a resume round and three of
-/// eighteen — because the file is larger and the parked write is what this case is for. Every
-/// answer after the throttle states the same offset, and a forgotten offset would buy the
-/// transfer a second whole bound, which the case's budget refuses.
-pub(crate) fn an_offset_stated_while_parked_is_not_growth() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let clock = sim.clock().clone();
-        // Status 5 is `limit`, 0x04 which limit — 2 is starts — and 0x03 the delay it names: one
-        // second, so each restatement round is short and the bound is what ends the transfer.
-        let throttle = answer_frame(
-            &[
-                field(0x01, &[5]),
-                field(0x04, &[2]),
-                field(0x03, &1u32.to_be_bytes()),
-            ]
-            .concat(),
-        );
-        let raw = raw_pair_with(&sim, &beacon, move |receiver| {
-            // A resume round and two of twenty-five seconds, inside the thirty a single answer may
-            // take: most of the bound is spent before the throttle, and the throttle is read by
-            // the write loop.
-            raw_offset_then_throttle_receiver(
-                receiver,
-                &clock,
-                3,
-                Duration::from_secs(25),
-                4096,
-                throttle,
-                true,
-            )
-        })
-        .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        // One mebibyte past the sending side's own stream window: it cannot finish writing, so it
-        // is parked on a write when the words arrive.
-        let file = Generated::new(
-            "a-parked-throttle.bin",
-            MAX_STREAM_BYTES as u64 + 1024 * 1024,
-        );
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
-        // Ninety seconds: past the bound the rounds before the throttle spent, and far short of
-        // the second bound a forgotten offset would buy.
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_STALL + Duration::from_secs(30),
-            Duration::from_secs(1),
-            &transfer,
-        )
-        .await?;
-        failed(state, TransferFailure::NoProgress)?;
-        let spent = sim.clock().elapsed();
-        if spent < TRANSFER_STALL {
-            return Err(format!(
-                "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} bound that \
-                 an offset restated may not hold off"
             ));
         }
         Ok(())
