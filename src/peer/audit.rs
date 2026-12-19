@@ -95,6 +95,15 @@ mod code {
     pub const TOOL_EXECUTED: u8 = 15;
     pub const LISTING_REFUSED: u8 = 16;
     pub const VERSION_REFUSED: u8 = 17;
+    pub const STREAM_OPENED: u8 = 18;
+    pub const FOLDER_LISTED: u8 = 19;
+    pub const FILE_READ: u8 = 20;
+    pub const FILE_FETCHED: u8 = 21;
+    pub const FILE_WRITTEN: u8 = 22;
+    pub const FILE_REPLACED: u8 = 23;
+    pub const FILE_DELETED: u8 = 24;
+    pub const FILE_RENAMED: u8 = 25;
+    pub const FOLDER_WATCHED: u8 = 26;
 }
 
 /// A closed set of reason bytes. `RECORD_UNUSABLE` is only ever read back, never written.
@@ -138,6 +147,9 @@ mod field_tag {
     pub const TOOL_NAME: u8 = 0x19;
     pub const SPOKEN: u8 = 0x1a;
     pub const THEIRS: u8 = 0x1b;
+    pub const FOLDER_NAME: u8 = 0x1c;
+    pub const FOLDER_TO: u8 = 0x1d;
+    pub const OFFSET: u8 = 0x1e;
 }
 
 mod entry_tag {
@@ -260,6 +272,77 @@ pub enum Act {
         spoken: u8,
         theirs: u8,
     },
+    /// Written before the stream is handed to this machine's product.
+    StreamOpened {
+        pair: Pair,
+        capability: Capability,
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
+    FolderListed {
+        pair: Pair,
+        capability: Capability,
+        count: u64,
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
+    FileRead {
+        pair: Pair,
+        capability: Capability,
+        name: Vec<u8>,
+        offset: u64,
+        length: u64,
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
+    FileFetched {
+        pair: Pair,
+        capability: Capability,
+        name: Vec<u8>,
+        length: u64,
+        digest: [u8; 32],
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
+    FileWritten {
+        pair: Pair,
+        capability: Capability,
+        name: Vec<u8>,
+        length: u64,
+        digest: [u8; 32],
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
+    FileReplaced {
+        pair: Pair,
+        capability: Capability,
+        name: Vec<u8>,
+        length: u64,
+        digest: [u8; 32],
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
+    FileDeleted {
+        pair: Pair,
+        capability: Capability,
+        name: Vec<u8>,
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
+    FileRenamed {
+        pair: Pair,
+        capability: Capability,
+        name: Vec<u8>,
+        to: Vec<u8>,
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
+    FolderWatched {
+        pair: Pair,
+        capability: Capability,
+        issuer: Issuer,
+        expires_at: Option<Timestamp>,
+    },
 }
 
 /// A closed set: the log writes one byte, and a byte it does not know is not guessed.
@@ -344,7 +427,16 @@ impl Act {
             | Self::ToolExecuted { pair, .. }
             | Self::TransferAllowed { pair, .. }
             | Self::ScreenAllowed { pair, .. }
-            | Self::ScreenStopped { pair, .. } => *pair.peer(),
+            | Self::ScreenStopped { pair, .. }
+            | Self::StreamOpened { pair, .. }
+            | Self::FolderListed { pair, .. }
+            | Self::FileRead { pair, .. }
+            | Self::FileFetched { pair, .. }
+            | Self::FileWritten { pair, .. }
+            | Self::FileReplaced { pair, .. }
+            | Self::FileDeleted { pair, .. }
+            | Self::FileRenamed { pair, .. }
+            | Self::FolderWatched { pair, .. } => *pair.peer(),
             Self::TrustWithdrawn { peer, .. }
             | Self::TrustRestored { peer, .. }
             | Self::AttemptLockCleared { peer, .. }
@@ -1269,9 +1361,16 @@ struct Fields {
     tool_name: Option<Vec<u8>>,
     spoken: Option<u8>,
     theirs: Option<u8>,
+    folder_name: Option<Vec<u8>>,
+    folder_to: Option<Vec<u8>>,
+    offset: Option<u64>,
 }
 
 impl Fields {
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one arm per field tag: the act field table is read in one place"
+    )]
     fn decode(body: &[u8]) -> Result<Self, String> {
         let mut fields = Self::default();
         let mut seen = tlv::Seen::default();
@@ -1370,6 +1469,11 @@ impl Fields {
                 field_tag::TOOL_NAME => fields.tool_name = Some(body.to_vec()),
                 field_tag::SPOKEN => fields.spoken = Some(one_byte(tag, body)?),
                 field_tag::THEIRS => fields.theirs = Some(one_byte(tag, body)?),
+                field_tag::FOLDER_NAME => fields.folder_name = Some(body.to_vec()),
+                field_tag::FOLDER_TO => fields.folder_to = Some(body.to_vec()),
+                field_tag::OFFSET => {
+                    fields.offset = Some(tlv::u64_of(tag, body).map_err(field_error)?);
+                }
                 _ => return Err(field_detail(tag, "is not a field this build reads")),
             }
         }
@@ -1640,8 +1744,149 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             put_field(&mut bytes, field_tag::SPOKEN, &[*spoken])?;
             put_field(&mut bytes, field_tag::THEIRS, &[*theirs])?;
         }
+        Act::StreamOpened {
+            pair,
+            capability,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::STREAM_OPENED);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+        }
+        Act::FolderListed {
+            pair,
+            capability,
+            count,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::FOLDER_LISTED);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_field(&mut bytes, field_tag::COUNT, &count.to_be_bytes())?;
+        }
+        Act::FileRead {
+            pair,
+            capability,
+            name,
+            offset,
+            length,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::FILE_READ);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
+            put_field(&mut bytes, field_tag::OFFSET, &offset.to_be_bytes())?;
+            put_field(
+                &mut bytes,
+                field_tag::TRANSFER_LENGTH,
+                &length.to_be_bytes(),
+            )?;
+        }
+        Act::FileFetched {
+            pair,
+            capability,
+            name,
+            length,
+            digest,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::FILE_FETCHED);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_file(&mut bytes, name, *length, digest)?;
+        }
+        Act::FileWritten {
+            pair,
+            capability,
+            name,
+            length,
+            digest,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::FILE_WRITTEN);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_file(&mut bytes, name, *length, digest)?;
+        }
+        Act::FileReplaced {
+            pair,
+            capability,
+            name,
+            length,
+            digest,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::FILE_REPLACED);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_file(&mut bytes, name, *length, digest)?;
+        }
+        Act::FileDeleted {
+            pair,
+            capability,
+            name,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::FILE_DELETED);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
+        }
+        Act::FileRenamed {
+            pair,
+            capability,
+            name,
+            to,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::FILE_RENAMED);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
+            put_field(&mut bytes, field_tag::FOLDER_TO, to)?;
+        }
+        Act::FolderWatched {
+            pair,
+            capability,
+            issuer,
+            expires_at,
+        } => {
+            bytes.push(code::FOLDER_WATCHED);
+            put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+        }
     }
     Ok(bytes)
+}
+
+fn put_allowed(
+    act: &mut Vec<u8>,
+    pair: &Pair,
+    capability: Capability,
+    issuer: &Issuer,
+    expires_at: Option<Timestamp>,
+) -> Result<(), String> {
+    put_capability(act, pair, capability)?;
+    put_issuer(act, issuer)?;
+    if let Some(expires_at) = expires_at {
+        put_field(
+            act,
+            field_tag::EXPIRY,
+            &expires_at.unix_seconds().to_be_bytes(),
+        )?;
+    }
+    Ok(())
+}
+
+fn put_folder_file(
+    act: &mut Vec<u8>,
+    name: &[u8],
+    length: u64,
+    digest: &[u8; 32],
+) -> Result<(), String> {
+    put_field(act, field_tag::FOLDER_NAME, name)?;
+    put_field(act, field_tag::TRANSFER_LENGTH, &length.to_be_bytes())?;
+    put_field(act, field_tag::TRANSFER_DIGEST, digest)
 }
 
 fn put_screen_allowed(
@@ -2026,6 +2271,97 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             peer: fields.peer.ok_or("the act names no machine")?,
             spoken: fields.spoken.ok_or("the act names no spoken version")?,
             theirs: fields.theirs.ok_or("the act names no peer version")?,
+        }),
+        code::STREAM_OPENED => Ok(Act::StreamOpened {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::FOLDER_LISTED => Ok(Act::FolderListed {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            count: fields.count.ok_or("the act names no count")?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::FILE_READ => Ok(Act::FileRead {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            name: fields
+                .folder_name
+                .clone()
+                .ok_or("the act names no folder name")?,
+            offset: fields.offset.ok_or("the act names no offset")?,
+            length: fields.transfer_length.ok_or("the act names no length")?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::FILE_FETCHED => Ok(Act::FileFetched {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            name: fields
+                .folder_name
+                .clone()
+                .ok_or("the act names no folder name")?,
+            length: fields.transfer_length.ok_or("the act names no length")?,
+            digest: fields.transfer_digest.ok_or("the act names no digest")?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::FILE_WRITTEN => Ok(Act::FileWritten {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            name: fields
+                .folder_name
+                .clone()
+                .ok_or("the act names no folder name")?,
+            length: fields.transfer_length.ok_or("the act names no length")?,
+            digest: fields.transfer_digest.ok_or("the act names no digest")?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::FILE_REPLACED => Ok(Act::FileReplaced {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            name: fields
+                .folder_name
+                .clone()
+                .ok_or("the act names no folder name")?,
+            length: fields.transfer_length.ok_or("the act names no length")?,
+            digest: fields.transfer_digest.ok_or("the act names no digest")?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::FILE_DELETED => Ok(Act::FileDeleted {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            name: fields
+                .folder_name
+                .clone()
+                .ok_or("the act names no folder name")?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::FILE_RENAMED => Ok(Act::FileRenamed {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            name: fields
+                .folder_name
+                .clone()
+                .ok_or("the act names no folder name")?,
+            to: fields
+                .folder_to
+                .clone()
+                .ok_or("the act names no folder target")?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
+        }),
+        code::FOLDER_WATCHED => Ok(Act::FolderWatched {
+            pair: fields.pair()?,
+            capability: fields.capability()?,
+            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            expires_at: fields.expiry,
         }),
         _ => Err(format!(
             "the act code is {code}, which this build does not write"

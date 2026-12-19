@@ -4,18 +4,20 @@
 //! magic.
 
 use std::future::Future;
+use std::panic::{self, AssertUnwindSafe};
 use std::pin::pin;
 use std::time::{Duration, Instant};
 
-use quinn::{Connection, RecvStream, Runtime, SendStream};
+use quinn::{Connection, RecvStream, Runtime, SendStream, VarInt};
 
 use crate::beacon::timeout;
 use crate::identity::PeerId;
 use crate::peer::Timestamp;
+use crate::peer::transfer::{Digest, Held, Read, Settled, Stored};
 use crate::peer::window::Windows;
 
-/// The longest request magic is `mahbot-peer-transfer`; a whole prefix tells a message from an
-/// action, a listing, a transfer or a screen request.
+/// The longest request magic is `mahbot-peer-folder-request`; a whole prefix tells a message from
+/// an action, a listing, a transfer, a screen, a folder or a byte-stream request.
 pub(crate) const PREFIX_BYTES: usize = 32;
 
 /// One that writes a byte and stalls spends this bound; the layer that owns the frame spends its
@@ -26,6 +28,142 @@ const PREFIX_BUDGET: Duration = Duration::from_secs(10);
 pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(10);
 
 pub(crate) const REQUEST_DRAIN: Duration = Duration::from_secs(2);
+
+/// The form byte and the four length bytes every peer frame header carries after its magic.
+pub(crate) const FRAME_HEADER_BYTES: usize = 1 + 4;
+
+/// Why a frame could not be read whole.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameFault {
+    Malformed,
+    Lost,
+    NotReached,
+}
+
+/// Whether `bytes` still agrees with the frame's opening `magic`, as far as it goes.
+pub(crate) fn is_open_magic(magic: &[u8], bytes: &[u8]) -> bool {
+    let open = magic.len().min(bytes.len());
+    magic.get(..open) == bytes.get(..open)
+}
+
+/// The body length a frame header states; `header` is the magic plus the form and the four length
+/// bytes.
+pub(crate) fn body_length(bytes: &[u8], header: usize) -> Option<usize> {
+    if header < FRAME_HEADER_BYTES {
+        return None;
+    }
+    let form = *bytes.get(header - FRAME_HEADER_BYTES)?;
+    if form != crate::peer::FORM {
+        return None;
+    }
+    let rest = bytes.get(header - 4..header)?;
+    usize::try_from(u32::from_be_bytes(<[u8; 4]>::try_from(rest).ok()?)).ok()
+}
+
+/// Read one whole frame, its magic and header included, without taking a byte past its declared
+/// total; `bytes` holds what an earlier look left.
+pub(crate) async fn read_frame(
+    runtime: &dyn Runtime,
+    recv: &mut RecvStream,
+    magic: &[u8],
+    cap: usize,
+    mut bytes: Vec<u8>,
+    deadline: Instant,
+) -> Result<Vec<u8>, FrameFault> {
+    let left = || deadline.saturating_duration_since(runtime.now());
+    let header = magic.len() + FRAME_HEADER_BYTES;
+    if bytes.len() > cap {
+        return Err(FrameFault::Malformed);
+    }
+    if bytes.len() < magic.len() {
+        let ended = read_upto(runtime, recv, &mut bytes, magic.len(), left()).await;
+        if bytes.len() < magic.len() {
+            return Err(if ended {
+                FrameFault::Lost
+            } else {
+                FrameFault::NotReached
+            });
+        }
+    }
+    if !is_open_magic(magic, &bytes) {
+        return Err(FrameFault::Malformed);
+    }
+    if bytes.len() < header {
+        let ended = read_upto(runtime, recv, &mut bytes, header, left()).await;
+        if bytes.len() < header {
+            return Err(if ended {
+                FrameFault::Lost
+            } else {
+                FrameFault::NotReached
+            });
+        }
+    }
+    let Some(length) = body_length(&bytes, header) else {
+        return Err(FrameFault::Malformed);
+    };
+    let total = header + length;
+    if total > cap || bytes.len() > total {
+        return Err(FrameFault::Malformed);
+    }
+    if bytes.len() < total {
+        let ended = read_upto(runtime, recv, &mut bytes, total, left()).await;
+        if bytes.len() < total {
+            return Err(if ended {
+                FrameFault::Lost
+            } else {
+                FrameFault::NotReached
+            });
+        }
+    }
+    bytes.truncate(total);
+    Ok(bytes)
+}
+
+/// Write an encoded answer back under a bound and finish the send half.
+pub(crate) async fn reply(
+    runtime: &dyn Runtime,
+    send: SendStream,
+    encoded: Vec<u8>,
+    budget: Duration,
+) {
+    write_reply(runtime, send, &encoded, budget).await;
+}
+
+/// Give up a stream without answering, resetting both halves with the layer's code.
+pub(crate) fn abandon(mut send: SendStream, mut recv: RecvStream, code: u32) {
+    let _ = send.reset(VarInt::from_u32(code));
+    let _ = recv.stop(VarInt::from_u32(code));
+}
+
+/// Run one product call with a panic answered as `fallback`.
+pub(crate) fn caught<T>(call: impl FnOnce() -> T, fallback: T) -> T {
+    panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(fallback)
+}
+
+/// Ask a product's sink or folder what it holds, with a panic answered as "it cannot say".
+pub(crate) fn held_of(call: impl FnOnce() -> Held) -> Option<Held> {
+    panic::catch_unwind(AssertUnwindSafe(call)).ok()
+}
+
+/// Store one chunk through a product's sink or folder, with a panic answered as refused.
+pub(crate) fn stored_of(call: impl FnOnce() -> Stored) -> Stored {
+    panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(Stored::Refused)
+}
+
+/// Commit through a product's sink or folder, with a panic answered as no digest.
+pub(crate) fn assembled_of(call: impl FnOnce() -> Option<Digest>) -> Option<Digest> {
+    panic::catch_unwind(AssertUnwindSafe(call)).ok().flatten()
+}
+
+/// Read from a product's source or folder, with a panic answered as failed.
+pub(crate) fn read_of(call: impl FnOnce() -> Read) -> Read {
+    panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(Read::Failed)
+}
+
+/// Settle a product's sink or folder, with a panic answered as failed.
+pub(crate) fn settled_of(call: impl FnOnce() -> Settled) -> Settled {
+    panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(Settled::Failed)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReadFault {

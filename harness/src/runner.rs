@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
-    BeaconConfig, Binding, Capture, Catalogue, Deliveries, Executor, Floor, Frames, Limits,
-    Machine as Seam, MachineConfig, MachineState, Moment, Peer, PeerState, Refusal, Runtime, Sink,
-    Source, Watcher,
+    BeaconConfig, Binding, Capture, Catalogue, Deliveries, Executor, Floor, Folder, FolderSink,
+    Frames, Limits, Machine as Seam, MachineConfig, MachineState, Moment, Peer, PeerState, Refusal,
+    Runtime, Sink, Source, StreamHandler, Watcher,
 };
 use quinn::AsyncUdpSocket;
 
@@ -124,6 +124,9 @@ impl Runner {
             deliveries,
             source,
             sink,
+            folder,
+            fetch_sink,
+            streams,
             capture,
             frames,
             watcher,
@@ -155,6 +158,15 @@ impl Runner {
         }
         if let Some(sink) = sink {
             config = config.sink(sink);
+        }
+        if let Some(folder) = folder {
+            config = config.folder(folder);
+        }
+        if let Some(fetch_sink) = fetch_sink {
+            config = config.fetch_sink(fetch_sink);
+        }
+        if let Some(streams) = streams {
+            config = config.streams(streams);
         }
         if let Some(capture) = capture {
             config = config.capture(capture);
@@ -281,6 +293,9 @@ pub struct Supplies {
     pub deliveries: Option<Arc<dyn Deliveries>>,
     pub source: Option<Arc<dyn Source>>,
     pub sink: Option<Arc<dyn Sink>>,
+    pub folder: Option<Arc<dyn Folder>>,
+    pub fetch_sink: Option<Arc<dyn FolderSink>>,
+    pub streams: Option<Arc<dyn StreamHandler>>,
     pub capture: Option<Arc<dyn Capture>>,
     pub frames: Option<Arc<dyn Frames>>,
     pub watcher: Option<Arc<dyn Watcher>>,
@@ -294,6 +309,9 @@ impl Default for Supplies {
             deliveries: Some(Collected::new()),
             source: None,
             sink: None,
+            folder: None,
+            fetch_sink: None,
+            streams: None,
             capture: None,
             frames: None,
             watcher: None,

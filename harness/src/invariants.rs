@@ -443,7 +443,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "transfers.name_decides_nothing",
-        claim: "the transfer layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_take_file`, whose inputs are the transport's peer, the floor and the moment, so a transfer's name cannot select a permission or reach a grant; the module that owns the name reads no meaning into it — it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate compares two names for equality — while the shipped sink is the one place that reads a name's characters for anything else: to prove it is one path component before it becomes a path",
+        claim: "the transfer layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_put_file`, whose inputs are the transport's peer, the floor and the moment, so a transfer's name cannot select a permission or reach a grant; the module that owns the name reads no meaning into it — it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate compares two names for equality — while the shipped sink is the one place that reads a name's characters for anything else: to prove it is one path component before it becomes a path",
         scope: &["src/peer/transfer.rs", "src/peer/transfer/"],
         control: r#"let capability = Capability::WORK;"#,
         check: name_decides_nothing,
@@ -473,6 +473,34 @@ pub const INVARIANTS: &[Invariant] = &[
         id: "screen.keeps_nothing",
         claim: "a view keeps nothing on disk: the screen layer opens no file and writes no frame anywhere, so a picture exists in memory from the capture to the viewer's sink and nowhere else",
         scope: &["src/peer/screen.rs", "src/peer/screen/"],
+        control: "std::fs::write(path, bytes)?;",
+        check: no_persistent_state,
+    },
+    Invariant {
+        id: "folder.capability_from_the_layer",
+        claim: "the folder layer names no `Capability` value of its own and asks no question of its own: its decisions are the `Rights::may_*` methods for taking and putting files, whose inputs are the transport's peer, the floor and the moment, so a name or an operation's body cannot select a capability or reach a grant",
+        scope: &["src/peer/folder.rs", "src/peer/folder/"],
+        control: r#"let capability = Capability::TAKE_FILES;"#,
+        check: layer_names_no_capability,
+    },
+    Invariant {
+        id: "folder.keeps_nothing",
+        claim: "the folder layer keeps nothing on disk: it opens no file and turns no name into a path, because the product supplies the folder and the library only carries operations over it",
+        scope: &["src/peer/folder.rs", "src/peer/folder/"],
+        control: "std::fs::write(path, bytes)?;",
+        check: no_persistent_state,
+    },
+    Invariant {
+        id: "folder.name_is_not_a_path",
+        claim: "the folder layer never turns a folder name into a filesystem path and never touches a file: the product's folder supply is the only thing that decides where bytes land, and the library proves only that the name is a relative sequence of ordinary components",
+        scope: &["src/peer/folder.rs", "src/peer/folder/"],
+        control: r#"let path = std::path::Path::new(name.as_str());"#,
+        check: folder_name_is_not_a_path,
+    },
+    Invariant {
+        id: "streams.keeps_nothing",
+        claim: "a byte stream keeps nothing on disk and outlives no connection: the stream layer opens no file and writes no byte anywhere but the pair's stream",
+        scope: &["src/peer/streams.rs", "src/peer/streams/"],
         control: "std::fs::write(path, bytes)?;",
         check: no_persistent_state,
     },
@@ -1063,22 +1091,38 @@ fn name_decides_nothing(source: &Source) -> Vec<Finding> {
 /// The module that owns the transfer's decisions never turns a name into a path and never touches
 /// a file: a sink is the only thing that decides where bytes land.
 fn name_is_not_a_path(source: &Source) -> Vec<Finding> {
-    forbidden(
-        source,
-        &[
-            "std::path",
-            "Path",
-            "std::fs",
-            "fs::",
-            "File::",
-            "OpenOptions",
-            "tempfile",
-            "create_dir",
-            "remove_file",
-            ".join(",
-            "canonicalize",
-        ],
-    )
+    not_a_path(source, true)
+}
+
+/// The folder layer names components and never builds a path: the product's folder is the one
+/// place that joins a name to its directory.
+fn folder_name_is_not_a_path(source: &Source) -> Vec<Finding> {
+    not_a_path(source, false)
+}
+
+fn not_a_path(source: &Source, names_path: bool) -> Vec<Finding> {
+    const TOKENS: &[&str] = &[
+        "std::path",
+        "Path",
+        "std::fs",
+        "fs::",
+        "File::",
+        "OpenOptions",
+        "tempfile",
+        "create_dir",
+        "remove_file",
+        ".join(",
+        "canonicalize",
+    ];
+    if names_path {
+        return forbidden(source, TOKENS);
+    }
+    let tokens: Vec<&str> = TOKENS
+        .iter()
+        .copied()
+        .filter(|token| *token != "Path")
+        .collect();
+    forbidden(source, &tokens)
 }
 
 /// The shipped sink must prove a name is one path component before it builds one: it builds a

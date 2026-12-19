@@ -1,16 +1,17 @@
 //! One case: every failure a host can hold answers the one question as the refusal it converts to.
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use mahbot_peers::identity::{Fingerprint, PeerId};
 use mahbot_peers::internals::beacon::{BeaconError, Refusal as BeaconRefusal};
 use mahbot_peers::internals::identity::access::{symbolic_link, unreadable_access};
 use mahbot_peers::internals::peer::ConnectFailure;
 use mahbot_peers::peer::{
-    ActionError, ActionMalformed, AuditError, Capability, FactError, FramingFault, Label,
-    LabelError, MessageError, MessageMalformed, Pair, RecordError, RecordMalformed, Refusal,
-    RefusedReason, RightsError, SinkError, Timestamp, ToolNameError, TransferError,
-    TransferNameError, ViewOutcome,
+    ActionError, ActionMalformed, AuditError, Capability, FactError, FolderError, FramingFault,
+    Label, LabelError, MessageError, MessageMalformed, Pair, RecordError, RecordMalformed, Refusal,
+    RefusedReason, RightsError, SinkError, Step, StreamError, Timestamp, ToolNameError,
+    TransferError, TransferNameError, ViewOutcome,
 };
 
 const NOW: Timestamp = Timestamp::from_unix_seconds(1_700_000_000);
@@ -195,6 +196,75 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             TransferError::Rights(rights()),
         ],
         TransferError::person_can_help,
+    )?;
+    agrees(
+        "FolderError",
+        vec![
+            FolderError::Refused(refused()),
+            FolderError::Record(record()),
+            FolderError::Audit(audit()),
+            FolderError::Rights(rights()),
+            FolderError::RefusedByPeer { step: Step::Right },
+            FolderError::NotReached,
+            FolderError::NoFetchSink,
+            FolderError::NotFound,
+            FolderError::Conflict,
+            FolderError::EmptyRead,
+            FolderError::TooLarge {
+                bytes: Some(1 << 30),
+                limit: 1 << 30,
+            },
+            FolderError::TooLarge {
+                bytes: None,
+                limit: 1 << 30,
+            },
+            FolderError::TooManyEntries { limit: 4096 },
+            FolderError::DigestMismatch,
+            FolderError::StoreFailed,
+            FolderError::Stale,
+            FolderError::SinkTaken,
+            FolderError::SinkFull,
+            FolderError::Malformed,
+            FolderError::Lost,
+            FolderError::Ended,
+            FolderError::Busy,
+            FolderError::RightWithdrawn { at: NOW },
+            FolderError::RightEnded { at: NOW },
+            FolderError::Rebound,
+            FolderError::PairGone,
+            FolderError::Lagged,
+            FolderError::Limit {
+                retry_after: Some(Duration::from_secs(1)),
+            },
+            FolderError::Limit { retry_after: None },
+            FolderError::Unauthorised,
+        ],
+        FolderError::person_can_help,
+    )?;
+    agrees(
+        "StreamError",
+        vec![
+            StreamError::Refused(refused()),
+            StreamError::RefusedByPeer { step: Step::Right },
+            StreamError::NotReached,
+            StreamError::Lost,
+            StreamError::Stopped,
+            StreamError::RightWithdrawn { at: NOW },
+            StreamError::RightEnded { at: NOW },
+            StreamError::Rebound,
+            StreamError::PairGone,
+            StreamError::Closed,
+            StreamError::Busy,
+            StreamError::TooManyStarts {
+                retry_after: Duration::from_secs(1),
+            },
+            StreamError::Unauthorised,
+            StreamError::Malformed,
+            StreamError::Record(record()),
+            StreamError::Audit(audit()),
+            StreamError::Rights(rights()),
+        ],
+        StreamError::person_can_help,
     )?;
     agrees(
         "RightsError",

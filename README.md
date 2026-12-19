@@ -20,7 +20,8 @@ included. Every public name has exactly one public path — there are no root re
 run without — the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
 over, the `Moment` every layer records from and the host's `Floor` — and a named method adds each
 capability the product may add: `.beacon`, `.deliveries`, `.executor`, `.tools`, `.source`, `.sink`,
-`.capture`, `.frames`, `.watcher`, `.declared`, `.limits`, `.transport` and `.binding`. The fields are
+`.folder`, `.fetch_sink`, `.streams`, `.capture`, `.frames`, `.watcher`, `.declared`, `.limits`,
+`.transport` and `.binding`. The fields are
 private, so a field added later breaks nobody and no host can forget a mandatory supply; an absent
 method means the default, and `BeaconConfig`, `Limits` and `Transport` are built and read the same way.
 
@@ -37,12 +38,23 @@ wire; name a peer with `Fingerprint` and only with it. What the crate closes is 
 the beacon and its server through the non-default `internals` feature, which a consumer build must
 never enable.
 
-The verbs are `Machine::{send, request, invoke, list_tools, offer, view, audit, claim, identity,
-state, network_changed}` and, on `machine.rights()`, the person's acts `grant`, `withdraw`,
-`withdraw_trust`, `restore_trust`, `clear_attempt_lock` and `bind`. `machine.pair(opening, person)`
+The verbs are `Machine::{send, request, invoke, list_tools, offer, view, stream, list_folder,
+read_file, write_file, replace_file, delete_file, rename_file, fetch, watch_folder, folder_changed,
+audit, claim, identity, state, network_changed}` and, on `machine.rights()`, the person's acts
+`grant`, `withdraw`, `withdraw_trust`, `restore_trust`, `clear_attempt_lock` and `bind`.
+`machine.pair(opening, person)`
 runs the ceremony and needs the runner running, because a ceremony rides the machine's beacon
 registration. `machine.state()` and `peer.state()` give the two state projections the product reads;
-the layer handles are public, but the machine runner is the only way in.
+the stateful layer handles are public, but the machine runner is the only way in.
+
+The product supplies the folder it exposes (`.folder`) and the sink fetched files land in
+(`.fetch_sink`); the library ships no folder of its own and knows nothing about synchronisation,
+comparison or conflicts. Names are relative `FolderPath` values of ordinary components, and the
+product's folder is the boundary that keeps symbolic links inside it. A whole-file move keeps the
+one-gibibyte ceiling and the receiver's digest check, and a plain write never overwrites. A byte
+stream is opened under one of the five existing rights named by the product; it is raw bytes after
+its answer frame, keeps nothing and is bounded by QUIC's flow control. The stream and the watch end
+when their right is withdrawn, as a view does.
 
 ## What the product must obey
 

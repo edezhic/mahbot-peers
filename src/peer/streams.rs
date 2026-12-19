@@ -1,0 +1,1060 @@
+//! A peer asks for one bidirectional stream under the capability its product names, and after the
+//! single answer frame both sides exchange raw bytes: no framing, no meaning and nothing durable.
+//! The granting machine checks the right, the floor and the audit once before the allowed answer
+//! leaves, then re-reads the right every `TRUST_POLL`; a withdrawal, an ending, a rebind or a lost
+//! pair stops both halves, and a local stop resets the stream. Every read and write is sliced by
+//! `STREAM_POLL` so a stop or a withdrawal is noticed within it, and QUIC's flow-control window
+//! bounds what a fast writer can hold in memory.
+
+mod wire;
+
+pub(crate) use wire::REQUEST_MAGIC;
+
+use std::fmt;
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use quinn::{Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt, WriteError};
+
+use crate::beacon::{sleep, timeout};
+use crate::identity::{Fingerprint, PeerId};
+use crate::peer::MIN_THROTTLE_WAIT;
+use crate::peer::access::{Capability, Pair};
+use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
+use crate::peer::connect::{
+    Connections, DIAL_BUDGET, REQUEST_RECORD_READ, TRUST_POLL, Traffic, Unvouched,
+};
+use crate::peer::moment::Moment;
+use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
+use crate::peer::refusal::{Refusal, Step};
+use crate::peer::rights::{Admission, Floor, Recheck, Rights, RightsError, Supplies};
+use crate::peer::stream;
+use crate::peer::window::Windows;
+
+use wire::Answer;
+
+/// How many streams one peer may start on one machine in one [`STREAM_START_WINDOW`].
+pub(crate) const MAX_STREAM_STARTS: u32 = 12;
+
+/// The window [`MAX_STREAM_STARTS`] is counted over.
+pub(crate) const STREAM_START_WINDOW: Duration = Duration::from_secs(60);
+
+/// A delay longer than the window it is measured in would hold a start back longer than the peer's
+/// own limit, so a throttle is clamped to this.
+pub(crate) const STREAM_THROTTLE_CAP: Duration = STREAM_START_WINDOW;
+
+/// The whole start is bounded by it: the request and the answer share it.
+pub(crate) const STREAM_START_BUDGET: Duration = Duration::from_secs(15);
+
+/// How long reaching the pair may take: the record read and the dial share it, as an action's.
+pub const STREAM_BUDGET: Duration = Duration::from_secs(185);
+
+// The published total is the two halves: a stage added to either without re-arguing it fails here.
+const _: () = assert!(
+    STREAM_BUDGET.as_secs() == REQUEST_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs(),
+    "the stream budget is not the record read's window plus one dial"
+);
+const _: () = assert!(
+    DIAL_BUDGET.as_nanos() < STREAM_BUDGET.as_nanos(),
+    "the stream budget is not longer than the dial its record read reserves"
+);
+
+/// Slices every read, write and wait, so a stop, an ending or a due recheck is noticed within it.
+pub(crate) const STREAM_POLL: Duration = Duration::from_millis(100);
+
+/// The one reset code this layer uses; zero is not ours to send.
+pub(crate) const STREAM_STOP_CODE: u32 = 1;
+
+/// The most bytes one request frame may occupy.
+const REQUEST_CAP: usize = 64;
+
+/// The product's handler for a stream a peer opened on this machine. It is called once, after the
+/// right is checked, audited and the allowed answer is written; the handler owns the handle and
+/// dropping the handle resets the stream. A panic in `opened` is caught and stops the stream.
+pub trait StreamHandler: Send + Sync {
+    fn opened(&self, stream: Stream);
+}
+
+/// One open bidirectional byte stream, as the product holds it. Dropping the handle resets the
+/// stream; one reader and one writer may use it at a time.
+#[derive(Clone)]
+pub struct Stream {
+    inner: Arc<StreamInner>,
+}
+
+impl fmt::Debug for Stream {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Stream")
+            .field("peer", &self.inner.peer)
+            .field("capability", &self.inner.capability)
+            .field("stopped", &self.inner.stopped.load(Ordering::SeqCst))
+            .finish_non_exhaustive()
+    }
+}
+
+impl Stream {
+    #[must_use]
+    pub fn peer(&self) -> &Fingerprint {
+        &self.inner.peer
+    }
+
+    #[must_use]
+    pub fn capability(&self) -> Capability {
+        self.inner.capability
+    }
+
+    /// Read the next bytes the remote wrote; `Ok(None)` is its clean end. An empty buffer answers
+    /// `Ok(Some(0))`. Cancelling the future puts the receive half back, so the stream stays usable.
+    pub async fn read(&self, into: &mut [u8]) -> Result<Option<usize>, StreamError> {
+        self.inner.read(into).await
+    }
+
+    /// Write every byte in order; QUIC's flow-control window is the backpressure. Cancelling the
+    /// future puts the send half back without finishing it.
+    pub async fn write_all(&self, bytes: &[u8]) -> Result<(), StreamError> {
+        self.inner.write_all(bytes).await
+    }
+
+    /// End this side's writing cleanly; the remote's `read` then answers `Ok(None)`. A write in
+    /// flight answers [`StreamError::Busy`].
+    pub fn finish(&self) -> Result<(), StreamError> {
+        self.inner.finish()
+    }
+
+    /// Reset both halves and mark the stream stopped; idempotent.
+    pub fn stop(&self) {
+        self.inner.end_with(StreamError::Closed);
+    }
+}
+
+/// Why a stream could not be opened or stopped working.
+#[derive(Debug)]
+#[non_exhaustive]
+pub enum StreamError {
+    Refused(Refusal),
+    RefusedByPeer { step: Step },
+    NotReached,
+    Lost,
+    Stopped,
+    RightWithdrawn { at: Timestamp },
+    RightEnded { at: Timestamp },
+    Rebound,
+    PairGone,
+    Closed,
+    Busy,
+    TooManyStarts { retry_after: Duration },
+    Unauthorised,
+    Malformed,
+    Record(RecordError),
+    Audit(AuditError),
+    Rights(RightsError),
+}
+
+impl StreamError {
+    /// The rule is [`RecordError::deferrable`]'s; every decision this layer makes itself is not
+    /// deferrable.
+    #[must_use]
+    pub fn deferrable(&self) -> bool {
+        match self {
+            Self::Record(error) => error.deferrable(),
+            Self::Audit(error) => error.deferrable(),
+            Self::Rights(error) => error.deferrable(),
+            _ => false,
+        }
+    }
+
+    /// Whether a person's act can change this: the one question every failure answers the same way.
+    #[must_use]
+    pub fn person_can_help(&self) -> bool {
+        match self {
+            Self::Refused(refusal) => refusal.person_can_help(),
+            Self::RefusedByPeer { step } => step.person_can_help(),
+            Self::RightWithdrawn { .. }
+            | Self::RightEnded { .. }
+            | Self::Rebound
+            | Self::PairGone => true,
+            Self::Record(error) => error.person_can_help(),
+            Self::Audit(error) => error.person_can_help(),
+            Self::Rights(error) => error.person_can_help(),
+            Self::NotReached
+            | Self::Lost
+            | Self::Stopped
+            | Self::Closed
+            | Self::Busy
+            | Self::TooManyStarts { .. }
+            | Self::Unauthorised
+            | Self::Malformed => false,
+        }
+    }
+}
+
+impl fmt::Display for StreamError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Refused(refusal) => refusal.fmt(f),
+            Self::RefusedByPeer { step } => write!(f, "the peer refused the stream at {step}"),
+            Self::NotReached => f.write_str("the stream could not reach the peer"),
+            Self::Lost => f.write_str("the stream's connection was lost"),
+            Self::Stopped => f.write_str("the stream was stopped"),
+            Self::RightWithdrawn { at } => write!(
+                f,
+                "the right was withdrawn at {} and the stream ended",
+                at.unix_seconds()
+            ),
+            Self::RightEnded { at } => write!(
+                f,
+                "the right ended at {} and the stream ended",
+                at.unix_seconds()
+            ),
+            Self::Rebound => f.write_str("the pair was rebound and the stream ended"),
+            Self::PairGone => f.write_str("the pair no longer exists and the stream ended"),
+            Self::Closed => f.write_str("the stream is closed"),
+            Self::Busy => f.write_str("the stream already has a reader or a writer"),
+            Self::TooManyStarts { retry_after } => {
+                write!(f, "too many streams started; try again in {retry_after:?}")
+            }
+            Self::Unauthorised => f.write_str("the stream could not be authorised"),
+            Self::Malformed => f.write_str("the stream's frame is not one this build reads"),
+            Self::Record(error) => error.fmt(f),
+            Self::Audit(error) => error.fmt(f),
+            Self::Rights(error) => error.fmt(f),
+        }
+    }
+}
+
+impl std::error::Error for StreamError {}
+
+impl From<RecordError> for StreamError {
+    fn from(error: RecordError) -> Self {
+        Self::Record(error)
+    }
+}
+
+impl From<AuditError> for StreamError {
+    fn from(error: AuditError) -> Self {
+        Self::Audit(error)
+    }
+}
+
+impl From<RightsError> for StreamError {
+    fn from(error: RightsError) -> Self {
+        Self::Rights(error)
+    }
+}
+
+impl From<Untrusted> for StreamError {
+    fn from(why: Untrusted) -> Self {
+        match why {
+            Untrusted::Withdrawn(_) => Self::Refused(Refusal::TrustWithdrawn),
+            Untrusted::Closed(_) => Self::Refused(Refusal::Closed),
+            Untrusted::NotPaired(_) => Self::Refused(Refusal::NotPaired),
+        }
+    }
+}
+
+/// A copy of `error`'s cause, for an ending that more than one reader or writer observes. Only
+/// the cloneable causes are ever stored as an ending; the file-backed ones answer as unauthorised.
+fn repeated(error: &StreamError) -> StreamError {
+    match error {
+        StreamError::Refused(refusal) => StreamError::Refused(refusal.clone()),
+        StreamError::RefusedByPeer { step } => StreamError::RefusedByPeer { step: *step },
+        StreamError::NotReached => StreamError::NotReached,
+        StreamError::Lost => StreamError::Lost,
+        StreamError::Stopped => StreamError::Stopped,
+        StreamError::RightWithdrawn { at } => StreamError::RightWithdrawn { at: *at },
+        StreamError::RightEnded { at } => StreamError::RightEnded { at: *at },
+        StreamError::Rebound => StreamError::Rebound,
+        StreamError::PairGone => StreamError::PairGone,
+        StreamError::Closed => StreamError::Closed,
+        StreamError::Busy => StreamError::Busy,
+        StreamError::TooManyStarts { retry_after } => StreamError::TooManyStarts {
+            retry_after: *retry_after,
+        },
+        StreamError::Unauthorised => StreamError::Unauthorised,
+        StreamError::Malformed => StreamError::Malformed,
+        StreamError::Record(_) | StreamError::Audit(_) | StreamError::Rights(_) => {
+            StreamError::Unauthorised
+        }
+    }
+}
+
+/// The byte-stream layer of one machine: the right and the window that gate opens, and the handler
+/// that receives an opened stream.
+pub(crate) struct Streams {
+    rights: Rights,
+    floor: Arc<dyn Floor>,
+    moment: Arc<dyn Moment>,
+    handler: Option<Arc<dyn StreamHandler>>,
+    runtime: Arc<dyn Runtime>,
+    windows: Windows,
+}
+
+impl fmt::Debug for Streams {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Streams")
+            .field("handler", &self.handler.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Streams {
+    /// Build the layer over the records and the log; a supplied handler serves the capabilities
+    /// the machine serves, and without one every open is refused at the floor step as unsupplied.
+    pub(crate) fn open(
+        records: RecordStore,
+        audit: AuditLog,
+        floor: Arc<dyn Floor>,
+        moment: Arc<dyn Moment>,
+        handler: Option<Arc<dyn StreamHandler>>,
+        supplies: Supplies,
+        runtime: Arc<dyn Runtime>,
+    ) -> Self {
+        let supplies = if handler.is_some() {
+            supplies
+        } else {
+            Supplies::NONE
+        };
+        Self {
+            rights: Rights::new(records, audit, supplies, Arc::clone(&moment)),
+            floor,
+            moment,
+            handler,
+            runtime,
+            windows: Windows::new(),
+        }
+    }
+
+    /// Open one stream to `peer` under `capability`, answering the handle this machine drives.
+    pub(crate) async fn start(
+        &self,
+        connections: &Arc<Connections>,
+        endpoint: &Endpoint,
+        peer: &Fingerprint,
+        capability: Capability,
+    ) -> Result<Stream, StreamError> {
+        let now = self.runtime.now();
+        let deadline = now + STREAM_BUDGET;
+        let reading = now + REQUEST_RECORD_READ;
+        match connections.vouched(peer, reading).await {
+            Ok(_) => {}
+            Err(Unvouched::Unreadable(error)) => return Err(error.into()),
+            Err(Unvouched::Refused(refusal)) => return Err(StreamError::Refused(refusal)),
+        }
+        let traffic = match connections.reach(endpoint, peer, deadline).await {
+            Ok(traffic) => traffic,
+            Err(unreached) => {
+                return Err(match unreached.refusal() {
+                    Some(refusal) => StreamError::Refused(refusal),
+                    None => StreamError::NotReached,
+                });
+            }
+        };
+        let _round = traffic.round();
+        let connection = traffic.connection().clone();
+        let runtime = Arc::clone(&self.runtime);
+        let start = runtime.now() + STREAM_START_BUDGET;
+        let left = || start.saturating_duration_since(runtime.now());
+        let Some(Ok((mut send, mut recv))) = timeout(&*runtime, left(), connection.open_bi()).await
+        else {
+            return Err(StreamError::NotReached);
+        };
+        let request = wire::encode_request(capability);
+        if !stream::write_whole(&*runtime, &mut send, &request, left()).await {
+            stream::abandon(send, recv, STREAM_STOP_CODE);
+            return Err(StreamError::NotReached);
+        }
+        let frame = match stream::read_frame(
+            &*runtime,
+            &mut recv,
+            wire::ANSWER_MAGIC,
+            wire::FRAME_CAP,
+            Vec::new(),
+            start,
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(stream::FrameFault::Malformed) => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                return Err(StreamError::Malformed);
+            }
+            Err(stream::FrameFault::Lost) => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                return Err(StreamError::Lost);
+            }
+            Err(stream::FrameFault::NotReached) => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                return Err(StreamError::NotReached);
+            }
+        };
+        let Some(answer) = wire::decode_answer(&frame) else {
+            stream::abandon(send, recv, STREAM_STOP_CODE);
+            return Err(StreamError::Malformed);
+        };
+        match &answer {
+            Answer::Allowed => {
+                traffic.took();
+                let inner = Arc::new(StreamInner::caller(
+                    *peer,
+                    capability,
+                    Arc::clone(&self.runtime),
+                    Arc::clone(&self.moment),
+                    send,
+                    recv,
+                ));
+                Ok(Stream { inner })
+            }
+            Answer::Refused { step } => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                Err(StreamError::RefusedByPeer { step: *step })
+            }
+            Answer::SlowDown { retry_after } => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                Err(StreamError::TooManyStarts {
+                    retry_after: *retry_after,
+                })
+            }
+            Answer::Malformed => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                Err(StreamError::Malformed)
+            }
+            Answer::Unauthorised => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                Err(StreamError::Unauthorised)
+            }
+        }
+    }
+
+    /// Serve one request a peer opened on this machine; the handler owns the stream that follows.
+    pub(crate) async fn receive(
+        &self,
+        peer: PeerId,
+        traffic: Traffic,
+        mut send: SendStream,
+        mut recv: RecvStream,
+        prefix: Vec<u8>,
+    ) -> Result<(), StreamError> {
+        let deadline = self.runtime.now() + STREAM_START_BUDGET;
+        let left = || deadline.saturating_duration_since(self.runtime.now());
+        let now = self.moment.now();
+        if let Some(retry_after) =
+            self.windows
+                .admit(&peer, now, STREAM_START_WINDOW, MAX_STREAM_STARTS)
+        {
+            let retry_after = retry_after.clamp(MIN_THROTTLE_WAIT, STREAM_THROTTLE_CAP);
+            refuse(
+                &*self.runtime,
+                send,
+                recv,
+                &Answer::SlowDown { retry_after },
+                left(),
+            )
+            .await;
+            return Ok(());
+        }
+        let frame = match stream::read_frame(
+            &*self.runtime,
+            &mut recv,
+            wire::REQUEST_MAGIC,
+            REQUEST_CAP,
+            prefix,
+            deadline,
+        )
+        .await
+        {
+            Ok(frame) => frame,
+            Err(stream::FrameFault::Malformed) => {
+                refuse(&*self.runtime, send, recv, &Answer::Malformed, left()).await;
+                return Ok(());
+            }
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                return Ok(());
+            }
+        };
+        let Some(capability) = wire::decode_request(&frame) else {
+            refuse(&*self.runtime, send, recv, &Answer::Malformed, left()).await;
+            return Ok(());
+        };
+        let pair = match self.decide(&peer, capability) {
+            Opened::Allowed { pair } => pair,
+            Opened::Answer(answer) => {
+                refuse(&*self.runtime, send, recv, &answer, left()).await;
+                return Ok(());
+            }
+            Opened::Failed(error) => {
+                refuse(&*self.runtime, send, recv, &Answer::Unauthorised, left()).await;
+                return Err(error);
+            }
+        };
+        let allowed = wire::encode_answer(&Answer::Allowed);
+        if !stream::write_whole(&*self.runtime, &mut send, &allowed, left()).await {
+            stream::abandon(send, recv, STREAM_STOP_CODE);
+            return Ok(());
+        }
+        traffic.took();
+        let guard = StreamGuard {
+            rights: self.rights.clone(),
+            pair,
+            capability,
+            checked: Mutex::new(self.runtime.now()),
+        };
+        let inner = Arc::new(StreamInner::served(
+            peer,
+            capability,
+            Arc::clone(&self.runtime),
+            Arc::clone(&self.moment),
+            guard,
+            send,
+            recv,
+        ));
+        self.watch(&inner);
+        let stream = Stream { inner };
+        let guard_handle = stream.clone();
+        let handler = self
+            .handler
+            .as_ref()
+            .expect("a stream handler gates admission");
+        if panic::catch_unwind(AssertUnwindSafe(|| handler.opened(stream))).is_err() {
+            guard_handle.stop();
+        }
+        Ok(())
+    }
+
+    /// Decide one open, auditing the allowance once before anything is granted.
+    fn decide(&self, peer: &Fingerprint, capability: Capability) -> Opened {
+        let now = self.moment.now();
+        let (pair, right) = match self
+            .rights
+            .may_open_stream(peer, capability, &*self.floor, now)
+        {
+            Ok(Admission::Allowed { pair, right, .. }) => (pair, right),
+            Ok(Admission::Unbound) => {
+                return Opened::Answer(Answer::Refused {
+                    step: Step::Authenticate,
+                });
+            }
+            Ok(Admission::Refused(refusal)) => {
+                return Opened::Answer(Answer::Refused {
+                    step: refusal.wire_step(),
+                });
+            }
+            Err(error) => return Opened::Failed(StreamError::Rights(error)),
+        };
+        if let Err(error) = self.rights.audit().append(&Entry {
+            at: now,
+            act: Act::StreamOpened {
+                pair: pair.clone(),
+                capability: right.capability(),
+                issuer: right.issuer().clone(),
+                expires_at: right.expires_at(),
+            },
+        }) {
+            return Opened::Failed(StreamError::Audit(error));
+        }
+        Opened::Allowed { pair }
+    }
+
+    /// Re-read the served stream's right every `TRUST_POLL` until the stream ends or is dropped.
+    fn watch(&self, inner: &Arc<StreamInner>) {
+        let weak = Arc::downgrade(inner);
+        let runtime = Arc::clone(&self.runtime);
+        self.runtime.spawn(Box::pin(async move {
+            loop {
+                sleep(&*runtime, STREAM_POLL).await;
+                let Some(inner) = weak.upgrade() else {
+                    break;
+                };
+                if inner.stopped.load(Ordering::SeqCst) {
+                    break;
+                }
+                let due = match &inner.guard {
+                    Some(guard) => recheck_due(guard, runtime.now(), inner.moment.now()),
+                    None => Ok(()),
+                };
+                if let Err(reason) = due {
+                    inner.end_with(reason);
+                    break;
+                }
+            }
+        }));
+    }
+}
+
+/// What deciding one open answered, before the answer leaves or the handler is called.
+enum Opened {
+    Allowed { pair: Pair },
+    Answer(Answer),
+    Failed(StreamError),
+}
+
+/// The far side's right, re-read while its stream is live.
+struct StreamGuard {
+    rights: Rights,
+    pair: Pair,
+    capability: Capability,
+    checked: Mutex<Instant>,
+}
+
+/// Re-read the right when a `TRUST_POLL` has passed since the last read.
+fn recheck_due(
+    guard: &StreamGuard,
+    runtime_now: Instant,
+    moment_now: Timestamp,
+) -> Result<(), StreamError> {
+    {
+        let mut checked = guard
+            .checked
+            .lock()
+            .expect("a stream's check time is not poisoned");
+        if runtime_now.saturating_duration_since(*checked) < TRUST_POLL {
+            return Ok(());
+        }
+        *checked = runtime_now;
+    }
+    match guard
+        .rights
+        .recheck(guard.pair.peer(), &guard.pair, guard.capability, moment_now)
+    {
+        Ok(Recheck::Holds) => Ok(()),
+        Ok(Recheck::Withdrawn { at }) => Err(StreamError::RightWithdrawn { at }),
+        Ok(Recheck::Ended { at }) => Err(StreamError::RightEnded { at }),
+        Ok(Recheck::Rebound) => Err(StreamError::Rebound),
+        Ok(Recheck::Gone) => Err(StreamError::PairGone),
+        Err(error) if error.deferrable() => Ok(()),
+        Err(_) => Err(StreamError::Unauthorised),
+    }
+}
+
+struct StreamInner {
+    peer: Fingerprint,
+    capability: Capability,
+    runtime: Arc<dyn Runtime>,
+    moment: Arc<dyn Moment>,
+    guard: Option<StreamGuard>,
+    send: Mutex<Option<SendStream>>,
+    recv: Mutex<Option<RecvStream>>,
+    reading: AtomicBool,
+    writing: AtomicBool,
+    stopped: AtomicBool,
+    ended: Mutex<Option<StreamError>>,
+}
+
+impl StreamInner {
+    fn caller(
+        peer: Fingerprint,
+        capability: Capability,
+        runtime: Arc<dyn Runtime>,
+        moment: Arc<dyn Moment>,
+        send: SendStream,
+        recv: RecvStream,
+    ) -> Self {
+        Self {
+            peer,
+            capability,
+            runtime,
+            moment,
+            guard: None,
+            send: Mutex::new(Some(send)),
+            recv: Mutex::new(Some(recv)),
+            reading: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            ended: Mutex::new(None),
+        }
+    }
+
+    fn served(
+        peer: Fingerprint,
+        capability: Capability,
+        runtime: Arc<dyn Runtime>,
+        moment: Arc<dyn Moment>,
+        guard: StreamGuard,
+        send: SendStream,
+        recv: RecvStream,
+    ) -> Self {
+        Self {
+            peer,
+            capability,
+            runtime,
+            moment,
+            guard: Some(guard),
+            send: Mutex::new(Some(send)),
+            recv: Mutex::new(Some(recv)),
+            reading: AtomicBool::new(false),
+            writing: AtomicBool::new(false),
+            stopped: AtomicBool::new(false),
+            ended: Mutex::new(None),
+        }
+    }
+
+    fn ended_error(&self) -> Option<StreamError> {
+        self.ended
+            .lock()
+            .expect("a stream's end is not poisoned")
+            .as_ref()
+            .map(repeated)
+    }
+
+    fn stopped_error(&self) -> StreamError {
+        self.ended_error().unwrap_or(StreamError::Stopped)
+    }
+
+    fn end_with(&self, reason: StreamError) {
+        {
+            let mut ended = self.ended.lock().expect("a stream's end is not poisoned");
+            if ended.is_none() {
+                *ended = Some(reason);
+            }
+        }
+        self.stopped.store(true, Ordering::SeqCst);
+        if let Some(mut send) = self
+            .send
+            .lock()
+            .expect("a stream's send half is not poisoned")
+            .take()
+        {
+            let _ = send.reset(VarInt::from_u32(STREAM_STOP_CODE));
+        }
+        if let Some(mut recv) = self
+            .recv
+            .lock()
+            .expect("a stream's receive half is not poisoned")
+            .take()
+        {
+            let _ = recv.stop(VarInt::from_u32(STREAM_STOP_CODE));
+        }
+    }
+
+    fn store_recv(&self, mut recv: RecvStream) -> Result<(), StreamError> {
+        let mut slot = self
+            .recv
+            .lock()
+            .expect("a stream's receive half is not poisoned");
+        if self.stopped.load(Ordering::SeqCst) {
+            drop(slot);
+            let _ = recv.stop(VarInt::from_u32(STREAM_STOP_CODE));
+            return Err(self.stopped_error());
+        }
+        *slot = Some(recv);
+        Ok(())
+    }
+
+    fn store_send(&self, mut send: SendStream) -> Result<(), StreamError> {
+        let mut slot = self
+            .send
+            .lock()
+            .expect("a stream's send half is not poisoned");
+        if self.stopped.load(Ordering::SeqCst) {
+            drop(slot);
+            let _ = send.reset(VarInt::from_u32(STREAM_STOP_CODE));
+            return Err(self.stopped_error());
+        }
+        *slot = Some(send);
+        Ok(())
+    }
+
+    async fn read(&self, into: &mut [u8]) -> Result<Option<usize>, StreamError> {
+        if into.is_empty() {
+            return Ok(Some(0));
+        }
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(self.stopped_error());
+        }
+        let Some(_reading) = Claim::take(&self.reading) else {
+            return Err(StreamError::Busy);
+        };
+        let recv = {
+            let mut slot = self
+                .recv
+                .lock()
+                .expect("a stream's receive half is not poisoned");
+            match slot.take() {
+                Some(recv) => recv,
+                None if self.stopped.load(Ordering::SeqCst) => return Err(self.stopped_error()),
+                None => return Err(StreamError::Busy),
+            }
+        };
+        let mut half = RecvHalf {
+            inner: self,
+            recv: Some(recv),
+        };
+        loop {
+            if self.stopped.load(Ordering::SeqCst) {
+                let error = self.stopped_error();
+                half.stop();
+                return Err(error);
+            }
+            let due = match &self.guard {
+                Some(guard) => recheck_due(guard, self.runtime.now(), self.moment.now()),
+                None => Ok(()),
+            };
+            if let Err(reason) = due {
+                half.stop();
+                let error = repeated(&reason);
+                self.end_with(reason);
+                return Err(error);
+            }
+            match timeout(&*self.runtime, STREAM_POLL, half.recv_mut().read(into)).await {
+                Some(Ok(Some(n))) => {
+                    if let Some(recv) = half.take() {
+                        self.store_recv(recv)?;
+                    }
+                    return Ok(Some(n));
+                }
+                Some(Ok(None)) => {
+                    if let Some(recv) = half.take() {
+                        self.store_recv(recv)?;
+                    }
+                    return Ok(None);
+                }
+                Some(Err(ReadError::Reset(code))) => {
+                    half.stop();
+                    if let Some(error) = self.ended_error() {
+                        return Err(error);
+                    }
+                    let stopped = code == VarInt::from_u32(STREAM_STOP_CODE);
+                    let reason = if stopped {
+                        StreamError::Stopped
+                    } else {
+                        StreamError::Lost
+                    };
+                    let error = repeated(&reason);
+                    self.end_with(reason);
+                    return Err(error);
+                }
+                Some(Err(_)) => {
+                    half.stop();
+                    if let Some(error) = self.ended_error() {
+                        return Err(error);
+                    }
+                    self.end_with(StreamError::Lost);
+                    return Err(StreamError::Lost);
+                }
+                None => {}
+            }
+        }
+    }
+
+    async fn write_all(&self, bytes: &[u8]) -> Result<(), StreamError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(self.stopped_error());
+        }
+        let Some(_writing) = Claim::take(&self.writing) else {
+            return Err(StreamError::Busy);
+        };
+        let send = {
+            let mut slot = self
+                .send
+                .lock()
+                .expect("a stream's send half is not poisoned");
+            match slot.take() {
+                Some(send) => send,
+                None if self.stopped.load(Ordering::SeqCst) => return Err(self.stopped_error()),
+                None => return Err(StreamError::Closed),
+            }
+        };
+        let mut half = SendHalf {
+            inner: self,
+            send: Some(send),
+        };
+        let mut offset = 0;
+        while offset < bytes.len() {
+            if self.stopped.load(Ordering::SeqCst) {
+                let error = self.stopped_error();
+                half.reset();
+                return Err(error);
+            }
+            let due = match &self.guard {
+                Some(guard) => recheck_due(guard, self.runtime.now(), self.moment.now()),
+                None => Ok(()),
+            };
+            if let Err(reason) = due {
+                half.reset();
+                let error = repeated(&reason);
+                self.end_with(reason);
+                return Err(error);
+            }
+            match timeout(
+                &*self.runtime,
+                STREAM_POLL,
+                half.send_mut().write(&bytes[offset..]),
+            )
+            .await
+            {
+                Some(Ok(0)) => {
+                    half.reset();
+                    if let Some(error) = self.ended_error() {
+                        return Err(error);
+                    }
+                    self.end_with(StreamError::Lost);
+                    return Err(StreamError::Lost);
+                }
+                Some(Ok(n)) => offset += n,
+                Some(Err(WriteError::ClosedStream)) => {
+                    half.reset();
+                    if let Some(error) = self.ended_error() {
+                        return Err(error);
+                    }
+                    return Err(StreamError::Closed);
+                }
+                Some(Err(WriteError::Stopped(_))) => {
+                    half.reset();
+                    if let Some(error) = self.ended_error() {
+                        return Err(error);
+                    }
+                    self.end_with(StreamError::Stopped);
+                    return Err(StreamError::Stopped);
+                }
+                Some(Err(_)) => {
+                    half.reset();
+                    if let Some(error) = self.ended_error() {
+                        return Err(error);
+                    }
+                    self.end_with(StreamError::Lost);
+                    return Err(StreamError::Lost);
+                }
+                None => {}
+            }
+        }
+        if let Some(send) = half.take() {
+            self.store_send(send)?;
+        }
+        Ok(())
+    }
+
+    fn finish(&self) -> Result<(), StreamError> {
+        if let Some(error) = self.ended_error() {
+            return Err(error);
+        }
+        let Some(_writing) = Claim::take(&self.writing) else {
+            return Err(StreamError::Busy);
+        };
+        let taken = {
+            let mut slot = self
+                .send
+                .lock()
+                .expect("a stream's send half is not poisoned");
+            slot.take()
+        };
+        let Some(mut send) = taken else {
+            return self.ended_error().map_or(Ok(()), Err);
+        };
+        match send.finish() {
+            Ok(()) => Ok(()),
+            Err(_) => Err(self.ended_error().unwrap_or(StreamError::Closed)),
+        }
+    }
+}
+
+/// A receive half taken out of its slot; dropping it puts the half back, so cancelling a read
+/// leaves the stream usable rather than losing the half.
+struct RecvHalf<'a> {
+    inner: &'a StreamInner,
+    recv: Option<RecvStream>,
+}
+
+impl RecvHalf<'_> {
+    fn take(&mut self) -> Option<RecvStream> {
+        self.recv.take()
+    }
+
+    fn recv_mut(&mut self) -> &mut RecvStream {
+        self.recv.as_mut().expect("a read guard holds its half")
+    }
+
+    fn stop(&mut self) {
+        if let Some(mut recv) = self.take() {
+            let _ = recv.stop(VarInt::from_u32(STREAM_STOP_CODE));
+        }
+    }
+}
+
+impl Drop for RecvHalf<'_> {
+    fn drop(&mut self) {
+        if let Some(recv) = self.recv.take() {
+            let _ = self.inner.store_recv(recv);
+        }
+    }
+}
+
+/// A send half taken out of its slot; dropping it puts the half back, so cancelling a write does
+/// not finish the peer's stream mid-transfer.
+struct SendHalf<'a> {
+    inner: &'a StreamInner,
+    send: Option<SendStream>,
+}
+
+impl SendHalf<'_> {
+    fn take(&mut self) -> Option<SendStream> {
+        self.send.take()
+    }
+
+    fn send_mut(&mut self) -> &mut SendStream {
+        self.send.as_mut().expect("a write guard holds its half")
+    }
+
+    fn reset(&mut self) {
+        if let Some(mut send) = self.take() {
+            let _ = send.reset(VarInt::from_u32(STREAM_STOP_CODE));
+        }
+    }
+}
+
+impl Drop for SendHalf<'_> {
+    fn drop(&mut self) {
+        if let Some(send) = self.send.take() {
+            let _ = self.inner.store_send(send);
+        }
+    }
+}
+
+impl Drop for StreamInner {
+    fn drop(&mut self) {
+        if self.stopped.load(Ordering::SeqCst) {
+            return;
+        }
+        if let Ok(mut send) = self.send.lock()
+            && let Some(mut send) = send.take()
+        {
+            let _ = send.reset(VarInt::from_u32(STREAM_STOP_CODE));
+        }
+        if let Ok(mut recv) = self.recv.lock()
+            && let Some(mut recv) = recv.take()
+        {
+            let _ = recv.stop(VarInt::from_u32(STREAM_STOP_CODE));
+        }
+    }
+}
+
+/// One concurrent reader or writer at a time; the flag is given back when the claim drops.
+struct Claim<'a>(&'a AtomicBool);
+
+impl<'a> Claim<'a> {
+    fn take(flag: &'a AtomicBool) -> Option<Self> {
+        (!flag.swap(true, Ordering::SeqCst)).then_some(Self(flag))
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Answer a request that will not open a stream, then stop both halves with this layer's code.
+async fn refuse(
+    runtime: &dyn Runtime,
+    send: SendStream,
+    mut recv: RecvStream,
+    answer: &Answer,
+    budget: Duration,
+) {
+    stream::reply(runtime, send, wire::encode_answer(answer), budget).await;
+    let _ = recv.stop(VarInt::from_u32(STREAM_STOP_CODE));
+}

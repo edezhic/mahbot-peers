@@ -9,6 +9,7 @@ use std::time::Duration;
 pub(crate) mod access;
 pub(crate) mod actions;
 pub(crate) mod audit;
+pub(crate) mod folder;
 pub(crate) mod messages;
 pub(crate) mod moment;
 pub(crate) mod pair;
@@ -18,6 +19,7 @@ pub(crate) mod refusal;
 pub(crate) mod rights;
 pub(crate) mod runner;
 pub(crate) mod screen;
+pub(crate) mod streams;
 pub(crate) mod tools;
 pub(crate) mod transfer;
 
@@ -86,6 +88,12 @@ pub use actions::{
 pub use audit::{
     Act, AuditError, AuditLog, DropReason, Dropped, Entry, GrantKind, RefusedReason, Removed,
 };
+pub use folder::{
+    ChangeKind, FOLDER_BUDGET, Fetched, FileRead, Folder, FolderChange, FolderDone, FolderEntry,
+    FolderError, FolderPath, FolderPathError, FolderSink, FolderSource, FolderWatch,
+    MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES,
+    MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_PATH_BYTES, MAX_WATCH_QUEUE, MAX_WATCHES, OnStale,
+};
 pub use messages::{
     Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES, MAX_QUEUE,
     MessageError, MessageMalformed, Messages, QueueState, Receipt, Sweep,
@@ -106,6 +114,7 @@ pub use screen::{
     Available, Capture, Captured, Direction, Frames, MAX_FRAME_BYTES, MAX_INTERVAL, MIN_INTERVAL,
     Running, Taken, View, ViewOutcome, ViewRefusal, ViewStart, ViewState, Views, Want, Watcher,
 };
+pub use streams::{STREAM_BUDGET, Stream, StreamError, StreamHandler};
 pub use tools::{
     Catalogue, Listing, MAX_CATALOGUE_BYTES, MAX_TOOL_NAME_BYTES, Tool, ToolError, ToolNameError,
 };

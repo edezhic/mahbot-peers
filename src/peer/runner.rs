@@ -15,10 +15,14 @@ use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 use crate::identity::access::RootRefusal;
 use crate::identity::{Fingerprint, Identity};
 use crate::net::Transport;
-use crate::peer::access::{Binding, Claim, Label, Right};
+use crate::peer::access::{Binding, Capability, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
 use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE};
+use crate::peer::folder::{
+    Fetched, FileRead, Folder, FolderChange, FolderEntry, FolderError, FolderPath, FolderSink,
+    FolderSource, FolderWatch, Folders, OnStale,
+};
 use crate::peer::inbox::Inbox;
 use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages};
 use crate::peer::moment::Moment;
@@ -29,6 +33,7 @@ use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
 use crate::peer::screen::{Capture, Frames, ViewRefusal, ViewStart, Views, Want, Watcher};
+use crate::peer::streams::{Stream, StreamError, StreamHandler, Streams};
 use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
 use crate::peer::transfer::{
     Digest, Offering, Sink, Source, Transfer, TransferError, TransferName, Transfers,
@@ -74,6 +79,9 @@ pub struct MachineConfig {
     tools: Catalogue,
     source: Option<Arc<dyn Source>>,
     sink: Option<Arc<dyn Sink>>,
+    folder: Option<Arc<dyn Folder>>,
+    fetch_sink: Option<Arc<dyn FolderSink>>,
+    streams: Option<Arc<dyn StreamHandler>>,
     capture: Option<Arc<dyn Capture>>,
     frames: Option<Arc<dyn Frames>>,
     watcher: Option<Arc<dyn Watcher>>,
@@ -107,6 +115,9 @@ impl MachineConfig {
             tools: Catalogue::new(Vec::new()),
             source: None,
             sink: None,
+            folder: None,
+            fetch_sink: None,
+            streams: None,
             capture: None,
             frames: None,
             watcher: None,
@@ -153,6 +164,29 @@ impl MachineConfig {
     #[must_use]
     pub fn sink(mut self, sink: Arc<dyn Sink>) -> Self {
         self.sink = Some(sink);
+        self
+    }
+
+    /// The folder this machine exposes to peers; without one every folder operation is refused
+    /// as unsupplied.
+    #[must_use]
+    pub fn folder(mut self, folder: Arc<dyn Folder>) -> Self {
+        self.folder = Some(folder);
+        self
+    }
+
+    /// Where a file fetched from a peer lands; without one `fetch` refuses locally.
+    #[must_use]
+    pub fn fetch_sink(mut self, sink: Arc<dyn FolderSink>) -> Self {
+        self.fetch_sink = Some(sink);
+        self
+    }
+
+    /// The product's handler for streams peers open on this machine; without one every open is
+    /// refused as unsupplied.
+    #[must_use]
+    pub fn streams(mut self, handler: Arc<dyn StreamHandler>) -> Self {
+        self.streams = Some(handler);
         self
     }
 
@@ -380,6 +414,8 @@ struct Inner {
     tools: Arc<Tools>,
     transfers: Arc<Transfers>,
     views: Arc<Views>,
+    folders: Arc<Folders>,
+    streams: Arc<Streams>,
     source: Option<Arc<dyn Source>>,
     connections: Arc<Connections>,
     presence: Option<Arc<Presence>>,
@@ -448,6 +484,8 @@ struct Layers {
     tools: Arc<Tools>,
     transfers: Arc<Transfers>,
     views: Arc<Views>,
+    folders: Arc<Folders>,
+    streams: Arc<Streams>,
     inbox: Arc<Inbox>,
 }
 
@@ -456,6 +494,7 @@ fn open_layers(
     store: &RecordStore,
     audit: &AuditLog,
     catalogue: Arc<Catalogue>,
+    supplies: Supplies,
 ) -> Result<Layers, MachineError> {
     let messages = Arc::new(Messages::open(
         &config.root,
@@ -515,12 +554,34 @@ fn open_layers(
         Arc::clone(&config.runtime),
     ));
     inbox = inbox.with_screens(Arc::clone(&views));
+    let folders = Arc::new(Folders::open(
+        store.clone(),
+        audit.clone(),
+        Arc::clone(&config.floor),
+        Arc::clone(&config.moment) as Arc<dyn Moment>,
+        config.folder.clone(),
+        config.fetch_sink.clone(),
+        Arc::clone(&config.runtime),
+    ));
+    let streams = Arc::new(Streams::open(
+        store.clone(),
+        audit.clone(),
+        Arc::clone(&config.floor),
+        Arc::clone(&config.moment) as Arc<dyn Moment>,
+        config.streams.clone(),
+        supplies,
+        Arc::clone(&config.runtime),
+    ));
+    inbox = inbox.with_folders(Arc::clone(&folders));
+    inbox = inbox.with_streams(Arc::clone(&streams));
     Ok(Layers {
         messages,
         actions,
         tools,
         transfers,
         views,
+        folders,
+        streams,
         inbox: Arc::new(inbox),
     })
 }
@@ -529,6 +590,10 @@ impl Machine {
     /// Builds the machine runner over `config` and answers the handle the product keeps: the only
     /// way into a machine. Every check that reads nothing but the configuration — catalogue,
     /// limits, transport, root — comes first, so a machine refused for one leaves nothing behind.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "the one place the machine's startup order is written; splitting it would hide that order"
+    )]
     pub fn open(config: MachineConfig) -> Result<Arc<Self>, MachineError> {
         config.tools.validate()?;
         config.limits.validate()?;
@@ -547,7 +612,8 @@ impl Machine {
         let audit = AuditLog::open(&config.root)?;
         let supplies = Supplies {
             write: config.deliveries.is_some(),
-            put_files: config.sink.is_some(),
+            take_files: config.folder.is_some(),
+            put_files: config.sink.is_some() || config.folder.is_some(),
             see_screen: config.capture.is_some(),
             work: config.executor.is_some(),
         };
@@ -572,8 +638,10 @@ impl Machine {
             tools,
             transfers,
             views,
+            folders,
+            streams,
             inbox,
-        } = open_layers(&config, &store, &audit, catalogue)?;
+        } = open_layers(&config, &store, &audit, catalogue, supplies)?;
         let endpoint = config.transport.endpoint(
             Arc::clone(&config.socket),
             Arc::clone(&config.runtime),
@@ -619,6 +687,8 @@ impl Machine {
                 tools,
                 transfers,
                 views,
+                folders,
+                streams,
                 source: config.source,
                 connections,
                 presence,
@@ -940,6 +1010,163 @@ impl Machine {
             .views
             .start(&self.inner.connections, peer, want)
             .await
+    }
+
+    /// Open one bidirectional byte stream to `peer` under the capability the product names.
+    pub async fn stream(
+        &self,
+        peer: &Fingerprint,
+        capability: Capability,
+    ) -> Result<Stream, StreamError> {
+        self.inner
+            .streams
+            .start(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                peer,
+                capability,
+            )
+            .await
+    }
+
+    /// Ask `peer` for the current listing of its exposed folder.
+    pub async fn list_folder(&self, peer: &Fingerprint) -> Result<Vec<FolderEntry>, FolderError> {
+        self.inner
+            .folders
+            .list(&self.inner.connections, &self.inner.endpoint, peer)
+            .await
+    }
+
+    /// Read at most `length` bytes of `name` from `offset` in `peer`'s exposed folder.
+    pub async fn read_file(
+        &self,
+        peer: &Fingerprint,
+        name: &FolderPath,
+        offset: u64,
+        length: usize,
+    ) -> Result<FileRead, FolderError> {
+        self.inner
+            .folders
+            .read(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                peer,
+                name,
+                offset,
+                length,
+            )
+            .await
+    }
+
+    /// Push a whole file into the peer's folder; never overwrites an existing name.
+    pub async fn write_file(
+        &self,
+        peer: &Fingerprint,
+        name: FolderPath,
+        source: Arc<dyn FolderSource>,
+        length: u64,
+        digest: Digest,
+    ) -> Result<(), FolderError> {
+        self.inner
+            .folders
+            .write(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                peer,
+                name,
+                source,
+                length,
+                digest,
+                false,
+            )
+            .await
+    }
+
+    /// Push a whole file into the peer's folder, replacing an existing file of that name.
+    pub async fn replace_file(
+        &self,
+        peer: &Fingerprint,
+        name: FolderPath,
+        source: Arc<dyn FolderSource>,
+        length: u64,
+        digest: Digest,
+    ) -> Result<(), FolderError> {
+        self.inner
+            .folders
+            .write(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                peer,
+                name,
+                source,
+                length,
+                digest,
+                true,
+            )
+            .await
+    }
+
+    /// Delete `name` from `peer`'s exposed folder.
+    pub async fn delete_file(
+        &self,
+        peer: &Fingerprint,
+        name: &FolderPath,
+    ) -> Result<(), FolderError> {
+        self.inner
+            .folders
+            .delete(&self.inner.connections, &self.inner.endpoint, peer, name)
+            .await
+    }
+
+    /// Rename `from` to `to` in `peer`'s exposed folder without overwriting another name.
+    pub async fn rename_file(
+        &self,
+        peer: &Fingerprint,
+        from: &FolderPath,
+        to: &FolderPath,
+    ) -> Result<(), FolderError> {
+        self.inner
+            .folders
+            .rename(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                peer,
+                from,
+                to,
+            )
+            .await
+    }
+
+    /// Ask `peer` for a file its folder holds; the bytes land in this machine's fetch sink.
+    pub async fn fetch(
+        &self,
+        peer: &Fingerprint,
+        name: &FolderPath,
+        on_stale: OnStale,
+    ) -> Result<Fetched, FolderError> {
+        self.inner
+            .folders
+            .fetch(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                peer,
+                name,
+                on_stale,
+            )
+            .await
+    }
+
+    /// Watch `peer`'s folder while the connection lives; changes are delivered by the handle.
+    pub async fn watch_folder(&self, peer: &Fingerprint) -> Result<FolderWatch, FolderError> {
+        self.inner
+            .folders
+            .watch(&self.inner.connections, &self.inner.endpoint, peer)
+            .await
+    }
+
+    /// Report a change to this machine's exposed folder; every open watch is told.
+    pub fn folder_changed(&self, change: FolderChange) {
+        self.inner.folders.announce(change);
     }
 }
 

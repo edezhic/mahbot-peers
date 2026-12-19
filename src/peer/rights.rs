@@ -126,8 +126,8 @@ impl Floor for NoFloor {
     }
 }
 
-/// Four capabilities are served by a product's supply and one is not: `TAKE_FILES` is always
-/// served, because nothing serves it and the rule deliberately does not apply.
+/// One flag per capability a product's supplies serve: a capability with no supply behind it is
+/// refused as unsupplied before any right is read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[allow(
     clippy::struct_excessive_bools,
@@ -135,6 +135,7 @@ impl Floor for NoFloor {
 )]
 pub(crate) struct Supplies {
     pub(crate) write: bool,
+    pub(crate) take_files: bool,
     pub(crate) put_files: bool,
     pub(crate) see_screen: bool,
     pub(crate) work: bool,
@@ -145,6 +146,7 @@ impl Supplies {
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) const ALL: Self = Self {
         write: true,
+        take_files: true,
         put_files: true,
         see_screen: true,
         work: true,
@@ -152,6 +154,7 @@ impl Supplies {
 
     pub(crate) const NONE: Self = Self {
         write: false,
+        take_files: false,
         put_files: false,
         see_screen: false,
         work: false,
@@ -161,12 +164,10 @@ impl Supplies {
     pub(crate) const fn serves(self, capability: Capability) -> bool {
         match capability {
             Capability::WRITE => self.write,
+            Capability::TAKE_FILES => self.take_files,
             Capability::PUT_FILES => self.put_files,
             Capability::SEE_SCREEN => self.see_screen,
             Capability::WORK => self.work,
-            // `TAKE_FILES` is always served; the arm is a wildcard because rustc cannot tell that
-            // the constant patterns above cover a struct.
-            _ => true,
         }
     }
 }
@@ -295,9 +296,9 @@ impl Rights {
     }
 
     /// Never the default, so a pair that holds only the default learns nothing about what this
-    /// machine holds. Asked once, when a transfer is authorised: a right withdrawn while it
-    /// runs ends the next one, not this one.
-    pub(crate) fn may_take_file(
+    /// machine holds. Asked once, when a transfer or folder write is authorised: a right withdrawn
+    /// while it runs ends the next one, not this one.
+    pub(crate) fn may_put_file(
         &self,
         peer: &Fingerprint,
         floor: &dyn Floor,
@@ -314,6 +315,37 @@ impl Rights {
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
         self.admission(peer, Capability::SEE_SCREEN, floor, now, Asked::Act)
+    }
+
+    /// A byte stream is opened under the capability its product names; nothing else decides it.
+    pub(crate) fn may_open_stream(
+        &self,
+        peer: &Fingerprint,
+        capability: Capability,
+        floor: &dyn Floor,
+        now: Timestamp,
+    ) -> Result<Admission, RightsError> {
+        self.admission(peer, capability, floor, now, Asked::Act)
+    }
+
+    /// Listing, reading, fetching and watching a peer's folder are all "take files from me".
+    pub(crate) fn may_take_files(
+        &self,
+        peer: &Fingerprint,
+        floor: &dyn Floor,
+        now: Timestamp,
+    ) -> Result<Admission, RightsError> {
+        self.admission(peer, Capability::TAKE_FILES, floor, now, Asked::Act)
+    }
+
+    /// A watch is live, so it re-reads the right that allows it as a view does.
+    pub(crate) fn folder_standing(
+        &self,
+        peer: &Fingerprint,
+        pair: &Pair,
+        now: Timestamp,
+    ) -> Result<Recheck, RightsError> {
+        self.recheck(peer, pair, Capability::TAKE_FILES, now)
     }
 
     /// The screen layer asks this on the keeper's round, because a view is a live picture of a

@@ -16,7 +16,6 @@ pub(crate) use wire::OFFER_MAGIC;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -219,6 +218,8 @@ pub enum Read {
     Bytes(usize),
     NotNow,
     Ended,
+    /// The folder holds no file under this name; only [`crate::peer::Folder`] answers it.
+    Missing,
     /// The crate carries the class; the product's own reason stays its own.
     Failed,
 }
@@ -1101,8 +1102,7 @@ impl Transfers {
 
     fn tell(&self, peer: &Fingerprint, name: &TransferName, outcome: TransferOutcome) -> Settled {
         self.sink.as_ref().map_or(Settled::Done, |sink| {
-            panic::catch_unwind(AssertUnwindSafe(|| sink.ended(peer, name, outcome)))
-                .unwrap_or(Settled::Failed)
+            stream::settled_of(|| sink.ended(peer, name, outcome))
         })
     }
 
@@ -1483,12 +1483,11 @@ impl Transfers {
                 .min(TRANSFER_CHUNK);
             // A source is a product's code and can panic; its panic is a read that failed, this
             // machine's own `source unreadable`, and the transfer's task survives it.
-            let read = read_of(
-                &*offering.source,
-                &offering.name,
-                offset,
-                &mut buffer[..room],
-            );
+            let read = stream::read_of(|| {
+                offering
+                    .source
+                    .read(&offering.name, offset, &mut buffer[..room])
+            });
             match read {
                 Read::Bytes(count) if count > 0 && count <= room => {
                     let mut written = 0;
@@ -1539,7 +1538,7 @@ impl Transfers {
                 }
                 // The stream is dropped, not reset with the stop code, so the receiver does
                 // not read this machine's own source failing as a person's stop.
-                Read::Bytes(_) | Read::Ended | Read::Failed => {
+                Read::Bytes(_) | Read::Ended | Read::Missing | Read::Failed => {
                     return Sent::Over(TransferState::Failed {
                         failure: TransferFailure::SourceUnreadable,
                     });
@@ -1777,7 +1776,7 @@ impl Transfers {
                     },
                 });
             }
-            match self.rights.may_take_file(peer, &*self.floor, now)? {
+            match self.rights.may_put_file(peer, &*self.floor, now)? {
                 Admission::Allowed { pair, right, .. } => (pair, right),
                 Admission::Unbound => return Ok(Decided::Nothing),
                 Admission::Refused(refusal) => {
@@ -1796,7 +1795,7 @@ impl Transfers {
             .sink
             .clone()
             .expect("the decision refuses file ingress when the product has no sink");
-        let Some(held) = held_of(&*sink, peer, &offer.name, offer.length) else {
+        let Some(held) = stream::held_of(|| sink.held(peer, &offer.name, offer.length)) else {
             return Ok(Decided::Answered {
                 under: Some((pair, right)),
                 answer: TransferAnswer::StoreFailed,
@@ -1819,7 +1818,7 @@ impl Transfers {
         } else if held.bytes < offer.length {
             TransferAnswer::Resume { have: held.bytes }
         } else {
-            match assembled_of(&*sink, peer, &offer.name) {
+            match stream::assembled_of(|| sink.assembled(peer, &offer.name)) {
                 Some(digest) if digest == offer.digest => TransferAnswer::AlreadyComplete,
                 Some(_) => TransferAnswer::DigestMismatch,
                 // The order is the point: a name it will not publish over, or held toward another
@@ -2040,14 +2039,9 @@ impl Transfers {
                 if self.stopped(key) {
                     return Some(TransferAnswer::Stopped);
                 }
-                match stored_of(
-                    sink,
-                    &key.0,
-                    &offer.name,
-                    &offer.digest,
-                    offset,
-                    &buffer[..count],
-                ) {
+                match stream::stored_of(|| {
+                    sink.write(&key.0, &offer.name, &offer.digest, offset, &buffer[..count])
+                }) {
                     Stored::Accepted => break,
                     Stored::NotNow => {
                         waited = true;
@@ -2104,7 +2098,7 @@ impl Transfers {
                 stated = self.runtime.now();
             }
         }
-        let verdict = match assembled_of(sink, &key.0, &offer.name) {
+        let verdict = match stream::assembled_of(|| sink.assembled(&key.0, &offer.name)) {
             Some(digest) if digest == offer.digest => TransferAnswer::Complete,
             Some(_) => TransferAnswer::DigestMismatch,
             None => TransferAnswer::StoreFailed,
@@ -2158,35 +2152,6 @@ impl Transfers {
 
 fn elapsed(now: Timestamp, earlier: Timestamp) -> Duration {
     Duration::from_secs(now.unix_seconds().saturating_sub(earlier.unix_seconds()))
-}
-
-/// Ask a product's sink what it holds, with a panic in it answered as "it cannot say": a sink
-/// that panicked has not stored the file, and the crate must not guess.
-fn held_of(sink: &dyn Sink, peer: &Fingerprint, name: &TransferName, length: u64) -> Option<Held> {
-    panic::catch_unwind(AssertUnwindSafe(|| sink.held(peer, name, length))).ok()
-}
-
-fn assembled_of(sink: &dyn Sink, peer: &Fingerprint, name: &TransferName) -> Option<Digest> {
-    panic::catch_unwind(AssertUnwindSafe(|| sink.assembled(peer, name))).ok()?
-}
-
-fn stored_of(
-    sink: &dyn Sink,
-    peer: &Fingerprint,
-    name: &TransferName,
-    toward: &Digest,
-    offset: u64,
-    bytes: &[u8],
-) -> Stored {
-    panic::catch_unwind(AssertUnwindSafe(|| {
-        sink.write(peer, name, toward, offset, bytes)
-    }))
-    .unwrap_or(Stored::Refused)
-}
-
-fn read_of(source: &dyn Source, name: &TransferName, offset: u64, into: &mut [u8]) -> Read {
-    panic::catch_unwind(AssertUnwindSafe(|| source.read(name, offset, into)))
-        .unwrap_or(Read::Failed)
 }
 
 /// The limit a throttling answer names, and the delay it named, when the answer is one; a limit

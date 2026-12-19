@@ -2,7 +2,7 @@
 //! it to the layer that owns it. One bidirectional stream per service, so a message is never taken
 //! for an action. QUIC hands each stream to one `accept_bi` caller and two callers race, so the
 //! inbox owns every stream the connection carries. Every request magic starts with `mahbot-peer-`:
-//! the reader reads a short prefix, and anything that is not one of the four is a message.
+//! the reader reads a short prefix, and anything that is not one of those magics is a message.
 
 use std::convert::Infallible;
 use std::fmt;
@@ -16,10 +16,12 @@ use crate::beacon::{sleep, timeout};
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::actions::{ACTION_MAGIC, ActionError, Actions};
 use crate::peer::connect::{Connections, Traffic, presented};
+use crate::peer::folder::{self, FolderError, Folders};
 use crate::peer::messages::{MessageError, Messages, Offering};
 use crate::peer::rights::RightsError;
 use crate::peer::screen::{self, Views};
 use crate::peer::stream;
+use crate::peer::streams::{self, StreamError, Streams};
 use crate::peer::sweep::Due;
 use crate::peer::tools::{LISTING_MAGIC, Tools};
 use crate::peer::transfer::{self, TransferError, Transfers};
@@ -38,6 +40,8 @@ pub struct Inbox {
     tools: Arc<Tools>,
     transfers: Option<Arc<Transfers>>,
     screens: Option<Arc<Views>>,
+    folders: Option<Arc<Folders>>,
+    streams: Option<Arc<Streams>>,
     runtime: Arc<dyn Runtime>,
 }
 
@@ -66,6 +70,8 @@ impl Inbox {
             tools,
             transfers: None,
             screens: None,
+            folders: None,
+            streams: None,
             runtime,
         }
     }
@@ -79,6 +85,18 @@ impl Inbox {
     #[must_use]
     pub fn with_screens(mut self, screens: Arc<Views>) -> Self {
         self.screens = Some(screens);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_folders(mut self, folders: Arc<Folders>) -> Self {
+        self.folders = Some(folders);
+        self
+    }
+
+    #[must_use]
+    pub(crate) fn with_streams(mut self, streams: Arc<Streams>) -> Self {
+        self.streams = Some(streams);
         self
     }
 
@@ -211,6 +229,22 @@ impl Inbox {
                 .receive(peer, send, recv, prefix)
                 .await
                 .map_err(|error| InboxError::Transfers(Box::new(error)))
+        } else if prefix.starts_with(folder::REQUEST_MAGIC) {
+            match &self.folders {
+                Some(folders) => folders
+                    .receive(peer, traffic, send, recv, prefix)
+                    .await
+                    .map_err(|error| InboxError::Folders(Box::new(error))),
+                None => Ok(()),
+            }
+        } else if prefix.starts_with(streams::REQUEST_MAGIC) {
+            match &self.streams {
+                Some(streams) => streams
+                    .receive(peer, traffic, send, recv, prefix)
+                    .await
+                    .map_err(|error| InboxError::Streams(Box::new(error))),
+                None => Ok(()),
+            }
         } else {
             self.messages
                 .receive(peer, send, recv, prefix)
@@ -302,6 +336,8 @@ fn deferrable(error: &InboxError) -> bool {
         InboxError::Messages(error) => error.deferrable(),
         InboxError::Actions(error) => error.deferrable(),
         InboxError::Transfers(error) => error.deferrable(),
+        InboxError::Folders(error) => error.deferrable(),
+        InboxError::Streams(error) => error.deferrable(),
         InboxError::Rights(error) => error.deferrable(),
         InboxError::WrongPeer { .. } => false,
     }
@@ -315,6 +351,8 @@ pub enum InboxError {
     Messages(Box<MessageError>),
     Actions(Box<ActionError>),
     Transfers(Box<TransferError>),
+    Folders(Box<FolderError>),
+    Streams(Box<StreamError>),
     /// A layer whose only decision is the rights question — the screen layer serving a view, the
     /// tools layer answering a listing. Their own answers are answers on their streams.
     Rights(Box<RightsError>),
@@ -331,6 +369,8 @@ impl fmt::Display for InboxError {
             Self::Messages(error) => error.fmt(f),
             Self::Actions(error) => error.fmt(f),
             Self::Transfers(error) => error.fmt(f),
+            Self::Folders(error) => error.fmt(f),
+            Self::Streams(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
             Self::WrongPeer {
                 peer,
@@ -355,6 +395,8 @@ impl std::error::Error for InboxError {
             Self::Messages(error) => Some(&**error),
             Self::Actions(error) => Some(&**error),
             Self::Transfers(error) => Some(&**error),
+            Self::Folders(error) => Some(&**error),
+            Self::Streams(error) => Some(&**error),
             Self::Rights(error) => Some(&**error),
             Self::WrongPeer { .. } => None,
         }

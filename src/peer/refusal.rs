@@ -369,6 +369,8 @@ pub(crate) fn from_inbox(error: crate::peer::inbox::InboxError) -> Refusal {
         InboxError::Messages(error) => Refusal::from(*error),
         InboxError::Actions(error) => Refusal::from(*error),
         InboxError::Transfers(error) => Refusal::from(*error),
+        InboxError::Folders(error) => Refusal::from(*error),
+        InboxError::Streams(error) => Refusal::from(*error),
         InboxError::Rights(error) => Refusal::from(*error),
         InboxError::WrongPeer {
             presented: Some(presented),
@@ -444,6 +446,30 @@ impl From<crate::peer::transfer::TransferError> for Refusal {
             TransferError::Refused(refusal) => refusal,
             TransferError::Record(error) => error.into(),
             TransferError::Rights(error) => error.into(),
+            other => split(other.deferrable(), other.person_can_help(), &other),
+        }
+    }
+}
+
+impl From<crate::peer::folder::FolderError> for Refusal {
+    fn from(error: crate::peer::folder::FolderError) -> Self {
+        use crate::peer::folder::FolderError;
+        match error {
+            FolderError::Refused(refusal) => refusal,
+            FolderError::Record(error) => error.into(),
+            FolderError::Rights(error) => error.into(),
+            other => split(other.deferrable(), other.person_can_help(), &other),
+        }
+    }
+}
+
+impl From<crate::peer::streams::StreamError> for Refusal {
+    fn from(error: crate::peer::streams::StreamError) -> Self {
+        use crate::peer::streams::StreamError;
+        match error {
+            StreamError::Refused(refusal) => refusal,
+            StreamError::Record(error) => error.into(),
+            StreamError::Rights(error) => error.into(),
             other => split(other.deferrable(), other.person_can_help(), &other),
         }
     }
