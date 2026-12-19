@@ -7,6 +7,7 @@
 use std::fmt;
 use std::io;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use quinn::crypto::rustls::{QuicClientConfig, QuicServerConfig};
@@ -47,6 +48,50 @@ pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
 /// Two transfers, one request per round each way, a view each direction, and the binding's stream.
 pub const MAX_STREAMS: u32 = 16;
+
+/// The most unauthenticated connection attempts the endpoint queues at once; past it quinn drops a
+/// new Initial rather than growing the queue.
+pub const MAX_PENDING_INCOMING: usize = 64;
+
+/// The most handshake bytes one queued attempt may hold before it is accepted or refused.
+pub const INCOMING_BUFFER_BYTES: u64 = 64 * 1024;
+
+/// The most handshake bytes all queued attempts together may hold.
+pub const PENDING_BUFFER_BYTES: u64 = 2 * 1024 * 1024;
+
+const _: () = assert!(
+    PENDING_BUFFER_BYTES >= INCOMING_BUFFER_BYTES,
+    "the total pending budget must hold at least one attempt"
+);
+
+/// Apply the pre-authentication pending-queue bounds to a server configuration, so every endpoint
+/// the crate builds queues the same bounded work before authentication.
+pub fn bound_pending_queue(server: &mut quinn::ServerConfig) {
+    server.max_incoming(MAX_PENDING_INCOMING);
+    server.incoming_buffer_size(INCOMING_BUFFER_BYTES);
+    server.incoming_buffer_size_total(PENDING_BUFFER_BYTES);
+}
+
+/// One handshake's place in an in-flight cap, given back however its task ends.
+#[derive(Debug)]
+pub struct InFlight(Arc<AtomicUsize>);
+
+impl InFlight {
+    /// Take a place from `counter` if fewer than `cap` are already held.
+    pub fn take(counter: &Arc<AtomicUsize>, cap: usize) -> Option<Self> {
+        if counter.fetch_add(1, Ordering::SeqCst) >= cap {
+            counter.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self(Arc::clone(counter)))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
 
 /// Everything about an endpoint that is not a seam; the endpoint builder sets the flow control.
 #[derive(Clone, Copy, Debug)]
@@ -120,6 +165,24 @@ impl Transport {
         me: &Identity,
         policy: Arc<dyn PeerPolicy>,
     ) -> Result<Endpoint, TransportError> {
+        let transport = self.quic_transport()?;
+        let server = Self::server_with_transport(me, Arc::clone(&policy), Arc::clone(&transport))?;
+        let client_tls =
+            QuicClientConfig::try_from(Arc::new(tls::client_config(me, policy, tls::ALPN)?))
+                .expect("the crate's TLS 1.3 configuration has an initial cipher suite");
+        let mut client = quinn::ClientConfig::new(Arc::new(client_tls));
+        client.transport_config(transport);
+        let mut endpoint = Endpoint::new_with_abstract_socket(
+            EndpointConfig::default(),
+            Some(server),
+            socket,
+            runtime,
+        )?;
+        endpoint.set_default_client_config(client);
+        Ok(endpoint)
+    }
+
+    fn quic_transport(&self) -> Result<Arc<quinn::TransportConfig>, TransportError> {
         let mut transport = quinn::TransportConfig::default();
         transport.max_idle_timeout(Some(
             IdleTimeout::try_from(self.idle_timeout).map_err(|_| TransportError::IdleTimeout)?,
@@ -139,26 +202,33 @@ impl Transport {
         // Room for datagrams or unidirectional streams would reserve buffers nothing uses.
         transport.max_concurrent_uni_streams(quinn::VarInt::from_u32(0));
         transport.datagram_receive_buffer_size(None);
-        let transport = Arc::new(transport);
+        Ok(Arc::new(transport))
+    }
+
+    pub(crate) fn server_config(
+        &self,
+        me: &Identity,
+        policy: Arc<dyn PeerPolicy>,
+    ) -> Result<quinn::ServerConfig, TransportError> {
+        let transport = self.quic_transport()?;
+        Self::server_with_transport(me, policy, transport)
+    }
+
+    fn server_with_transport(
+        me: &Identity,
+        policy: Arc<dyn PeerPolicy>,
+        transport: Arc<quinn::TransportConfig>,
+    ) -> Result<quinn::ServerConfig, TransportError> {
         // TLS 1.3 only, with the aws-lc-rs provider: an initial cipher suite always exists.
-        let server_tls =
-            QuicServerConfig::try_from(tls::server_config(me, Arc::clone(&policy), tls::ALPN)?)
-                .expect("the crate's TLS 1.3 configuration has an initial cipher suite");
+        let server_tls = QuicServerConfig::try_from(tls::server_config(me, policy, tls::ALPN)?)
+            .expect("the crate's TLS 1.3 configuration has an initial cipher suite");
         let mut server = quinn::ServerConfig::with_crypto(Arc::new(server_tls));
-        server.transport_config(Arc::clone(&transport));
-        let client_tls =
-            QuicClientConfig::try_from(Arc::new(tls::client_config(me, policy, tls::ALPN)?))
-                .expect("the crate's TLS 1.3 configuration has an initial cipher suite");
-        let mut client = quinn::ClientConfig::new(Arc::new(client_tls));
-        client.transport_config(transport);
-        let mut endpoint = Endpoint::new_with_abstract_socket(
-            EndpointConfig::default(),
-            Some(server),
-            socket,
-            runtime,
-        )?;
-        endpoint.set_default_client_config(client);
-        Ok(endpoint)
+        server.transport_config(transport);
+        // Pre-authentication work is bounded before the handshake: how many attempts are queued,
+        // and what each and all of them may hold. Quinn exposes no timeout for one sitting in the
+        // queue, so the accept loop always drains it rather than leaving it there at its own cap.
+        bound_pending_queue(&mut server);
+        Ok(server)
     }
 }
 

@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::beacon::{BeaconError, Introduction, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PublicKey};
 use crate::peer::PROTOCOL_VERSION;
+use crate::peer::access::Capability;
 use crate::peer::address;
 use crate::peer::binding::version_disagreement;
 use crate::peer::moment::Moment;
@@ -35,6 +36,13 @@ const COMMITMENT_LEN: usize = 32;
 /// other machine's person is the attempt's own lifetime instead, because a human comparing six
 /// symbols may take minutes. An abandoned attempt counts against nobody and is left to expire.
 pub const PAIR_FLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How old a signed opening may be: the same order as the flight timeout, so a replayed opening is
+/// stale before it can do harm.
+pub const PAIR_OPENING_WINDOW: Duration = PAIR_FLIGHT_TIMEOUT;
+
+/// The clock skew allowed in either direction when judging an opening's moment.
+pub const PAIR_CLOCK_SKEW: Duration = Duration::from_secs(5);
 
 /// The ceremony's last write and the bind that follows it must not answer "run the ceremony again":
 /// the attempts are a `PAIR_RECORD_PAUSE` apart, and the last one's refusal is the answer.
@@ -90,6 +98,69 @@ impl fmt::Debug for Comparison {
     }
 }
 
+/// What a person is shown before accepting: the six symbols, the fingerprint of the other machine,
+/// and what accepting grants on this machine. It describes this machine's own state and never
+/// claims what the far side grants.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Confirmation {
+    comparison: Comparison,
+    other: Fingerprint,
+    grants: Option<Capability>,
+    role: Role,
+}
+
+impl Confirmation {
+    const fn new(
+        comparison: Comparison,
+        other: Fingerprint,
+        grants: Option<Capability>,
+        role: Role,
+    ) -> Self {
+        Self {
+            comparison,
+            other,
+            grants,
+            role,
+        }
+    }
+
+    #[must_use]
+    pub const fn comparison(&self) -> Comparison {
+        self.comparison
+    }
+
+    /// The other machine's fingerprint: the asker on the responder side, the machine this one
+    /// asked on the initiator side.
+    #[must_use]
+    pub const fn other(&self) -> Fingerprint {
+        self.other
+    }
+
+    /// The one right accepting grants on this machine, or `None` when it grants nothing.
+    #[must_use]
+    pub const fn grants(&self) -> Option<Capability> {
+        self.grants
+    }
+}
+
+impl fmt::Display for Confirmation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let relation = match self.role {
+            Role::Responder => "asking",
+            Role::Initiator => "pairing with",
+        };
+        write!(
+            f,
+            "compare these six symbols with the other operator: {}; {relation}: {}; accepting ",
+            self.comparison, self.other
+        )?;
+        match self.grants {
+            Some(capability) => write!(f, "grants {capability} and no other right is granted"),
+            None => f.write_str("grants nothing on this machine; no other right is granted"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Role {
@@ -108,7 +179,10 @@ struct Message {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 enum Body {
-    Commitment([u8; COMMITMENT_LEN]),
+    Commitment {
+        commitment: [u8; COMMITMENT_LEN],
+        at: Timestamp,
+    },
     Answer {
         nonce: [u8; NONCE_LEN],
         binding: [u8; COMMITMENT_LEN],
@@ -158,7 +232,7 @@ impl Kind {
 impl Body {
     const fn kind(&self) -> Kind {
         match self {
-            Self::Commitment(_) => Kind::Commit,
+            Self::Commitment { .. } => Kind::Commit,
             Self::Answer { .. } => Kind::Answer,
             Self::Nonce(_) => Kind::Reveal,
             Self::Confirmation { .. } => Kind::Confirm,
@@ -168,7 +242,10 @@ impl Body {
 
     fn encode_into(&self, bytes: &mut Vec<u8>) {
         match self {
-            Self::Commitment(commitment) => bytes.extend_from_slice(commitment),
+            Self::Commitment { commitment, at } => {
+                bytes.extend_from_slice(commitment);
+                bytes.extend_from_slice(&at.unix_seconds().to_be_bytes());
+            }
             Self::Answer { nonce, binding } => {
                 bytes.extend_from_slice(nonce);
                 bytes.extend_from_slice(binding);
@@ -184,21 +261,86 @@ impl Body {
 }
 
 /// The one question an introduction payload from the network is asked before it is allowed near a
-/// ceremony: `None` when it is not a ceremony flight, `Some(opens)` when it is.
+/// ceremony: `None` when it is not a ceremony flight, `Some(opens)` when it is. Only a commitment
+/// opens a ceremony; a foreign build's other flights are still classified by kind, so they are
+/// dropped or retired instead of being mistaken for an opening and answered with its version.
 pub(crate) fn ceremony_flight(payload: &[u8]) -> Option<bool> {
     match Message::parse(payload) {
         Ok(message) => Some(message.kind() == Kind::Commit),
-        Err(PairError::Version { .. }) if foreign_flight(payload) => Some(true),
+        Err(PairError::Version { .. }) => foreign_kind(payload).map(|kind| kind == Kind::Commit),
         Err(_) => None,
     }
 }
 
 /// The shape is this build's exactly, flags and confirmation bit included: a foreign flight that
-/// sets a reserved flag bit is an unrecognised payload, dropped like any other.
-fn foreign_flight(payload: &[u8]) -> bool {
-    match payload.split_first() {
-        Some((&version, rest)) => version != PROTOCOL_VERSION && Message::body(rest).is_ok(),
-        None => false,
+/// sets a reserved flag bit is an unrecognised payload, dropped like any other. A commitment body
+/// may also be the older 32-byte shape, so a build from before the opening carried its moment is
+/// still classified as a ceremony flight and answered with its version.
+fn foreign_kind(payload: &[u8]) -> Option<Kind> {
+    let (&version, rest) = payload.split_first()?;
+    if version == PROTOCOL_VERSION {
+        return None;
+    }
+    let outer = outer(rest).ok()?;
+    let known = body_shape(outer.kind, outer.body).is_ok()
+        || (outer.kind == Kind::Commit && outer.body.len() == COMMITMENT_LEN);
+    known.then_some(outer.kind)
+}
+
+/// The exact body shape this build writes for each kind, parsed once for both message parsing and
+/// the classification of a foreign build's flight so the two cannot drift apart. A commitment may
+/// also be the older 32-byte shape, which only a foreign build is allowed to send.
+fn body_shape(kind: Kind, body: &[u8]) -> Result<Body, &'static str> {
+    match kind {
+        Kind::Commit => {
+            let commitment = body
+                .get(..COMMITMENT_LEN)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("the commitment is not 32 bytes")?;
+            let at = body
+                .get(COMMITMENT_LEN..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("the opening has no moment")?;
+            Ok(Body::Commitment {
+                commitment,
+                at: Timestamp::from_unix_seconds(u64::from_be_bytes(at)),
+            })
+        }
+        Kind::Answer => {
+            let nonce = body
+                .get(..NONCE_LEN)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("the fresh value is not 32 bytes")?;
+            let binding = body
+                .get(NONCE_LEN..)
+                .and_then(|bytes| bytes.try_into().ok())
+                .ok_or("the binding is not 32 bytes")?;
+            Ok(Body::Answer { nonce, binding })
+        }
+        Kind::Reveal => {
+            let nonce = body
+                .try_into()
+                .map_err(|_| "the fresh value is not 32 bytes")?;
+            Ok(Body::Nonce(nonce))
+        }
+        Kind::Confirm => {
+            let (&accepted, binding) = body.split_first().ok_or("the confirmation has no bit")?;
+            let accepted = match accepted {
+                0 => false,
+                1 => true,
+                _ => return Err("the confirmation is not one this build writes"),
+            };
+            let binding = binding
+                .try_into()
+                .map_err(|_| "the confirmation binding is not 32 bytes")?;
+            Ok(Body::Confirmation { accepted, binding })
+        }
+        Kind::Paired => {
+            let binding = body
+                .try_into()
+                .map_err(|_| "the paired binding is not 32 bytes")?;
+            Ok(Body::Paired { binding })
+        }
     }
 }
 
@@ -222,60 +364,13 @@ impl Message {
     }
 
     fn body(rest: &[u8]) -> Result<Self, PairError> {
-        let (&kind, rest) = rest
-            .split_first()
-            .ok_or(PairError::Malformed("the message has no kind"))?;
-        let kind = Kind::of(kind).ok_or(PairError::Malformed("the kind is not in the set"))?;
-        let (&flags, rest) = rest
-            .split_first()
-            .ok_or(PairError::Malformed("the message has no flags"))?;
-        let already_paired = match flags {
-            0 => false,
-            1 => true,
-            _ => {
-                return Err(PairError::Malformed(
-                    "the flags are not one this build writes",
-                ));
-            }
-        };
-        let (address, body) = address::decode(rest)
-            .ok_or(PairError::Malformed("the message has no address field"))?;
-        let body = match kind {
-            Kind::Commit => Body::Commitment(array(body, "the commitment is not 32 bytes")?),
-            Kind::Answer => {
-                let nonce = body
-                    .get(..NONCE_LEN)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or(PairError::Malformed("the fresh value is not 32 bytes"))?;
-                let binding = body
-                    .get(NONCE_LEN..)
-                    .and_then(|bytes| bytes.try_into().ok())
-                    .ok_or(PairError::Malformed("the binding is not 32 bytes"))?;
-                Body::Answer { nonce, binding }
-            }
-            Kind::Reveal => Body::Nonce(array(body, "the fresh value is not 32 bytes")?),
-            Kind::Confirm => {
-                let (&accepted, binding) = body
-                    .split_first()
-                    .ok_or(PairError::Malformed("the confirmation has no bit"))?;
-                let accepted = match accepted {
-                    0 => false,
-                    1 => true,
-                    _ => {
-                        return Err(PairError::Malformed(
-                            "the confirmation is not one this build writes",
-                        ));
-                    }
-                };
-                Body::Confirmation {
-                    accepted,
-                    binding: array(binding, "the confirmation binding is not 32 bytes")?,
-                }
-            }
-            Kind::Paired => Body::Paired {
-                binding: array(body, "the paired binding is not 32 bytes")?,
-            },
-        };
+        let Outer {
+            kind,
+            already_paired,
+            address,
+            body,
+        } = outer(rest)?;
+        let body = body_shape(kind, body).map_err(PairError::Malformed)?;
         Ok(Self {
             already_paired,
             address,
@@ -284,9 +379,9 @@ impl Message {
     }
 
     fn encode(&self) -> Vec<u8> {
-        // Version, kind and flag, the longest address, and the longest body (a 32-byte nonce and a
-        // 32-byte binding).
-        let mut bytes = Vec::with_capacity(3 + 27 + 65);
+        // Version, kind and flag, the longest address, and the longest body (a 32-byte nonce and
+        // a 32-byte binding).
+        let mut bytes = Vec::with_capacity(3 + 27 + 64);
         bytes.push(PROTOCOL_VERSION);
         bytes.push(self.body.kind().byte());
         bytes.push(u8::from(self.already_paired));
@@ -300,8 +395,39 @@ impl Message {
     }
 }
 
-fn array<const N: usize>(bytes: &[u8], detail: &'static str) -> Result<[u8; N], PairError> {
-    bytes.try_into().map_err(|_| PairError::Malformed(detail))
+struct Outer<'a> {
+    kind: Kind,
+    already_paired: bool,
+    address: Option<SocketAddr>,
+    body: &'a [u8],
+}
+
+/// The version-less header shared by every ceremony message: kind, flags, address and body.
+fn outer(rest: &[u8]) -> Result<Outer<'_>, PairError> {
+    let (&kind, rest) = rest
+        .split_first()
+        .ok_or(PairError::Malformed("the message has no kind"))?;
+    let kind = Kind::of(kind).ok_or(PairError::Malformed("the kind is not in the set"))?;
+    let (&flags, rest) = rest
+        .split_first()
+        .ok_or(PairError::Malformed("the message has no flags"))?;
+    let already_paired = match flags {
+        0 => false,
+        1 => true,
+        _ => {
+            return Err(PairError::Malformed(
+                "the flags are not one this build writes",
+            ));
+        }
+    };
+    let (address, body) =
+        address::decode(rest).ok_or(PairError::Malformed("the message has no address field"))?;
+    Ok(Outer {
+        kind,
+        already_paired,
+        address,
+        body,
+    })
 }
 
 #[derive(Debug, Default)]
@@ -374,6 +500,7 @@ impl Ceremony {
         peer: Fingerprint,
         own_address: Option<SocketAddr>,
         already: bool,
+        now: Timestamp,
     ) -> Result<(Self, Vec<u8>), PairError> {
         if peer == me.fingerprint() {
             return Err(PairError::OwnIdentity);
@@ -398,7 +525,10 @@ impl Ceremony {
         let message = Message {
             already_paired: already,
             address: own_address,
-            body: Body::Commitment(own_commitment),
+            body: Body::Commitment {
+                commitment: own_commitment,
+                at: now,
+            },
         };
         Ok((ceremony, message.encode()))
     }
@@ -410,6 +540,7 @@ impl Ceremony {
         introduction: &Introduction,
         own_address: Option<SocketAddr>,
         already: bool,
+        now: Timestamp,
     ) -> Result<(Self, Turn), PairError> {
         Self::answer(
             me,
@@ -417,6 +548,7 @@ impl Ceremony {
             &Message::parse(introduction.payload())?,
             own_address,
             already,
+            now,
         )
     }
 
@@ -426,6 +558,7 @@ impl Ceremony {
         message: &Message,
         own_address: Option<SocketAddr>,
         already: bool,
+        now: Timestamp,
     ) -> Result<(Self, Turn), PairError> {
         if introduction.to() != me.fingerprint() {
             return Err(PairError::WrongAddressee {
@@ -441,11 +574,20 @@ impl Ceremony {
                 "the opening flight is not signed by the key it carries",
             ));
         }
-        let Body::Commitment(peer_commitment) = &message.body else {
+        let Body::Commitment {
+            commitment: peer_commitment,
+            at,
+        } = &message.body
+        else {
             return Err(PairError::Malformed(
                 "the opening flight is not a commitment",
             ));
         };
+        if !opening_is_fresh(*at, now) {
+            return Err(PairError::Stale {
+                peer: introduction.from(),
+            });
+        }
         let peer_commitment = *peer_commitment;
         let nonce = random_nonce()?;
         let mut ceremony = Self {
@@ -587,9 +729,10 @@ impl Ceremony {
             }
             // The peer's opening flight after the opening: a reordered or duplicated flight from a
             // simultaneous start, or a replay. The attempt it opened is not this one.
-            (State::AwaitConfirmation | State::AwaitNonce | State::Done, Body::Commitment(_)) => {
-                Ok(Turn::default())
-            }
+            (
+                State::AwaitConfirmation | State::AwaitNonce | State::Done,
+                Body::Commitment { .. },
+            ) => Ok(Turn::default()),
             _ => Err(PairError::OutOfOrder),
         }
     }
@@ -699,15 +842,15 @@ pub enum Opening {
 
 /// The ceremony awaits the answer, so a person who takes minutes does not block the reactor.
 pub trait Person: Send {
-    fn ask(&mut self, comparison: Comparison) -> impl Future<Output = bool> + Send;
+    fn ask(&mut self, confirmation: Confirmation) -> impl Future<Output = bool> + Send;
 }
 
 impl<F> Person for F
 where
-    F: FnMut(Comparison) -> bool + Send,
+    F: FnMut(Confirmation) -> bool + Send,
 {
-    fn ask(&mut self, comparison: Comparison) -> impl Future<Output = bool> + Send {
-        std::future::ready(self(comparison))
+    fn ask(&mut self, confirmation: Confirmation) -> impl Future<Output = bool> + Send {
+        std::future::ready(self(confirmation))
     }
 }
 
@@ -715,16 +858,18 @@ where
 /// registers none, because a second registration would displace the machine's. `store` is the
 /// runner's one record store and `moment` supplies every moment, because the library never reads a
 /// clock. A responder never names a cause about the peer.
-pub async fn run<P>(
+pub async fn run<P, G>(
     presence: &Presence,
     me: &Identity,
     opening: Opening,
     store: &crate::peer::record::RecordStore,
     moment: &dyn Moment,
     person: P,
+    grants: G,
 ) -> Result<Outcome, PairError>
 where
     P: Person,
+    G: Fn(&Fingerprint) -> Option<Capability>,
 {
     let mut person = person;
     let me_id = me.fingerprint();
@@ -743,7 +888,8 @@ where
             // does not stop the ceremony.
             let address = presence.observed_address().await.ok();
             let flights = presence.flights(peer);
-            let (ceremony, first) = Ceremony::initiate(me.public_key(), peer, address, already)?;
+            let (ceremony, first) =
+                Ceremony::initiate(me.public_key(), peer, address, already, moment.now())?;
             (
                 peer,
                 ceremony,
@@ -759,21 +905,35 @@ where
             loop {
                 let introduction = openings.next().await;
                 let peer_id = introduction.from();
-                if peer_id == me_id {
-                    return Err(PairError::OwnIdentity);
-                }
-                if store.is_closed(&peer_id) {
+                if peer_id == me_id || store.is_closed(&peer_id) {
                     continue;
                 }
                 let already = store.is_paired(&peer_id);
                 let address = presence.observed_address().await.ok();
-                let (ceremony, turn) =
-                    Ceremony::respond(me.public_key(), &introduction, address, already)?;
+                let (ceremony, turn) = match Ceremony::respond(
+                    me.public_key(),
+                    &introduction,
+                    address,
+                    already,
+                    moment.now(),
+                ) {
+                    Ok(answer) => answer,
+                    // A foreign build's opening is answered as a version refusal, not silently
+                    // retired. A stale, malformed, misaddressed or own-key introduction is retired
+                    // and the wait goes on: a compromised beacon cannot end a person's pending
+                    // wait with one.
+                    Err(PairError::Version { spoken, theirs }) => {
+                        return Err(PairError::Version { spoken, theirs });
+                    }
+                    Err(PairError::Entropy) => return Err(PairError::Entropy),
+                    Err(_) => continue,
+                };
                 let flights = presence.flights(peer_id);
                 break (peer_id, ceremony, turn, flights);
             }
         }
     };
+    let grants = grants(&peer);
     if let Some(outcome) = first.outcome {
         if let Some(bytes) = first.send {
             send(presence, peer, &bytes).await?;
@@ -788,6 +948,7 @@ where
         store,
         moment,
         expires_at: attempt.expires_at,
+        grants,
     };
     // Boxed: `drive` is a 16.7 KiB future that `clippy::large_futures` refuses inline.
     let outcome = Box::pin(drive(
@@ -821,6 +982,19 @@ struct Flight<'a> {
     store: &'a crate::peer::record::RecordStore,
     moment: &'a dyn Moment,
     expires_at: Timestamp,
+    grants: Option<Capability>,
+}
+
+/// A flight of any kind — opening, answer, nonce or confirmation — that is stale, malformed,
+/// misaddressed, of another build's version or a replay of an already-spent flight never ends a
+/// pending ceremony on either side: it is retired and the wait continues. Only a local failure of
+/// this machine (`Entropy`) is propagated.
+fn retired<T>(result: Result<T, PairError>) -> Result<Option<T>, PairError> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(PairError::Entropy) => Err(PairError::Entropy),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Every wait is measured from the attempt's expiry, never from the moment the last flight arrived.
@@ -859,22 +1033,28 @@ where
             }
             return Err(PairError::FlightTimeout { peer, after: bound });
         };
-        let message = Message::parse(introduction.payload())?;
+        let Some(message) = retired(Message::parse(introduction.payload()))? else {
+            continue;
+        };
         // Both sides started at once: the smaller fingerprint's attempt wins.
         if ceremony.started() && ceremony.awaits_reply() && message.kind() == Kind::Commit {
             if ceremony.me() > ceremony.peer {
-                flight
-                    .store
-                    .restart_attempt(&peer, moment.now())
-                    .map_err(PairError::Record)?;
                 let already = flight.store.is_paired(&peer);
-                let (responder, turn) = Ceremony::answer(
+                let Some((responder, turn)) = retired(Ceremony::answer(
                     &ceremony.own_key,
                     &introduction,
                     &message,
                     ceremony.own_address,
                     already,
-                )?;
+                    moment.now(),
+                ))?
+                else {
+                    continue;
+                };
+                flight
+                    .store
+                    .restart_attempt(&peer, moment.now())
+                    .map_err(PairError::Record)?;
                 *ceremony = responder;
                 if let Some(outcome) = apply(turn, ceremony, peer, person, flight).await? {
                     return Ok(outcome);
@@ -882,7 +1062,9 @@ where
             }
             continue;
         }
-        let turn = ceremony.receive_message(&introduction, message)?;
+        let Some(turn) = retired(ceremony.receive_message(&introduction, message))? else {
+            continue;
+        };
         if let Some(outcome) = apply(turn, ceremony, peer, person, flight).await? {
             return Ok(outcome);
         }
@@ -909,10 +1091,11 @@ where
         if remaining.is_zero() {
             return Err(PairError::AttemptExpired { peer });
         }
+        let confirmation = Confirmation::new(comparison, peer, flight.grants, ceremony.role);
         let Some(accepted) = timeout(
             &**flight.presence.runtime(),
             remaining,
-            person.ask(comparison),
+            person.ask(confirmation),
         )
         .await
         else {
@@ -1002,6 +1185,17 @@ pub(crate) async fn retry_record<T, E>(
     }
 }
 
+/// An opening is accepted inside the window, with a small allowance for clock skew on either side;
+/// an older one, or one dated past the allowance into the future, is stale.
+fn opening_is_fresh(at: Timestamp, now: Timestamp) -> bool {
+    let at = at.unix_seconds();
+    let now = now.unix_seconds();
+    let past = PAIR_OPENING_WINDOW
+        .as_secs()
+        .saturating_add(PAIR_CLOCK_SKEW.as_secs());
+    at <= now.saturating_add(PAIR_CLOCK_SKEW.as_secs()) && at >= now.saturating_sub(past)
+}
+
 fn random_nonce() -> Result<[u8; NONCE_LEN], PairError> {
     let mut nonce = [0u8; NONCE_LEN];
     aws_lc_rs::rand::SecureRandom::fill(&aws_lc_rs::rand::SystemRandom::new(), &mut nonce)
@@ -1063,6 +1257,11 @@ pub enum PairError {
         peer: Fingerprint,
         after: Duration,
     },
+    /// A replayed or clock-skewed opening is refused rather than shown to a person; a responder's
+    /// wait goes on.
+    Stale {
+        peer: Fingerprint,
+    },
     AttemptExpired {
         peer: Fingerprint,
     },
@@ -1109,6 +1308,10 @@ impl fmt::Display for PairError {
             Self::FlightTimeout { peer, after } => {
                 write!(f, "no ceremony flight from {peer} arrived within {after:?}")
             }
+            Self::Stale { peer } => write!(
+                f,
+                "the ceremony opening from {peer} is stale: it was made outside the allowed window"
+            ),
             Self::AttemptExpired { peer } => write!(
                 f,
                 "the attempt with {peer} expired before the ceremony reached an outcome"
@@ -1161,6 +1364,7 @@ impl PairError {
             | Self::BindingMismatch
             | Self::OutOfOrder
             | Self::FlightTimeout { .. }
+            | Self::Stale { .. }
             | Self::AttemptExpired { .. }
             | Self::WrongAddressee { .. }
             | Self::WrongSender { .. }

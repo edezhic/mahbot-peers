@@ -6,9 +6,9 @@ use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::peer::{
-    Account, Act, Binding, Capability, ConnectFailure, Connections, Entry, Fact, FactError,
-    Instance, Label, MAX_EXCHANGE_BYTES, NoFloor, NotTrustedCause, Pair, Question, RECOVERY_DIALS,
-    RecordError, Recovery, Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
+    Account, Act, Binding, Capability, ConnectFailure, Connections, Entry, FACT_VERSION, Fact,
+    FactError, Instance, Label, MAX_EXCHANGE_BYTES, NoFloor, NotTrustedCause, Pair, Question,
+    RECOVERY_DIALS, RecordError, Recovery, Refusal, Speaker, StopCause, Timestamp, fact_decided_at,
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
@@ -187,12 +187,8 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         store
             .record_claim(&stranger, &first_at_now)
             .map_err(|error| error.to_string())?;
-        let record = laptop
-            .reopen_records()?
-            .get(&stranger)
-            .ok_or("the failure count left no record")?;
-        if record.claim().is_some() {
-            return Err("a claim was filed on a record with no pairing moment".to_owned());
+        if laptop.reopen_records()?.get(&stranger).is_some() {
+            return Err("a failure or claim for a stranger wrote a record file".to_owned());
         }
         Ok(())
     })
@@ -210,13 +206,14 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
         same_fields(&decoded, &fact)?;
 
         let mut newer = bytes.clone();
-        newer[FACT_MAGIC.len()] = 2;
+        let other = FACT_VERSION.wrapping_add(1);
+        newer[FACT_MAGIC.len()] = other;
         let refused = Fact::decode(&newer)
             .err()
             .ok_or("a fact of another version was read as this build's")?;
-        if !matches!(refused, FactError::Version { found: 2 }) {
+        if !matches!(refused, FactError::Version { found } if found == other) {
             return Err(format!(
-                "a fact of another version read as {refused:?}, not a refusal of version 2"
+                "a fact of another version read as {refused:?}, not a refusal of version {other}"
             ));
         }
         if !refused.person_can_help() {

@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
@@ -18,6 +19,9 @@ use mahbot_peers::internals::beacon::{
     BeaconError, FULL_CODE, FULL_REASON, Frame, Refusal, Request, Response, TUNNEL_EXPIRED_CODE,
     TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, TUNNEL_STREAM_WINDOW, sleep,
 };
+use mahbot_peers::internals::net::InFlight;
+use mahbot_peers::internals::peer::{ACCEPT_IN_FLIGHT, handshake_rate};
+use mahbot_peers::internals::rate::Rate;
 use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 use rustls::pki_types::CertificateDer;
 
@@ -98,6 +102,10 @@ struct Shared {
     tunnel_quota: AtomicU64,
     /// The streams of tunnel requests waiting for their peer, filed under the pair.
     pending: Mutex<HashMap<(PeerId, PeerId), WaitingStreams>>,
+    /// The coarse limit on new handshakes, the same shape the machine endpoint applies.
+    handshakes: Mutex<Rate<IpAddr>>,
+    /// How many handshakes are in flight, bounded like the machine endpoint's accept loop.
+    handshakes_in_flight: Arc<AtomicUsize>,
 }
 
 impl BeaconServer {
@@ -109,6 +117,7 @@ impl BeaconServer {
         registry: Arc<Mutex<Registry>>,
         capacity: Capacity,
     ) -> Self {
+        let now = runtime.now();
         let shared = Arc::new(Shared {
             runtime,
             clock,
@@ -117,6 +126,8 @@ impl BeaconServer {
             tunnel_rate: AtomicU64::new(TUNNEL_RATE),
             tunnel_quota: AtomicU64::new(TUNNEL_QUOTA),
             pending: Mutex::new(HashMap::new()),
+            handshakes: Mutex::new(handshake_rate(now)),
+            handshakes_in_flight: Arc::new(AtomicUsize::new(0)),
         });
         Self {
             endpoint,
@@ -154,6 +165,15 @@ impl BeaconServer {
         let refusals = Arc::new(AtomicUsize::new(0));
         let mut next = 0u64;
         while let Some(incoming) = self.endpoint.accept().await {
+            let Some(place) = InFlight::take(&shared.handshakes_in_flight, ACCEPT_IN_FLIGHT) else {
+                incoming.refuse();
+                continue;
+            };
+            let now = shared.runtime.now();
+            if !lock(&shared.handshakes).admit(incoming.remote_address().ip(), now) {
+                incoming.refuse();
+                continue;
+            }
             if serving.load(Ordering::Relaxed) >= self.capacity.connections() {
                 if refusals.fetch_add(1, Ordering::Relaxed) >= REFUSALS_IN_FLIGHT {
                     refusals.fetch_sub(1, Ordering::Relaxed);
@@ -165,12 +185,12 @@ impl BeaconServer {
                 let runtime = Arc::clone(&shared.runtime);
                 runtime.spawn(Box::pin(async move {
                     let _slot = slot;
-                    let Some(Ok(connection)) =
-                        timeout(&*shared.runtime, EXCHANGE_TIMEOUT, async move {
-                            incoming.accept()?.await
-                        })
-                        .await
-                    else {
+                    let accepted = timeout(&*shared.runtime, EXCHANGE_TIMEOUT, async move {
+                        incoming.accept()?.await
+                    })
+                    .await;
+                    drop(place);
+                    let Some(Ok(connection)) = accepted else {
                         return;
                     };
                     connection.close(FULL_CODE.into(), FULL_REASON);
@@ -186,12 +206,12 @@ impl BeaconServer {
             runtime.spawn(Box::pin(async move {
                 let _slot = slot;
                 // quinn has no handshake timeout and cannot abort a half-open connection.
-                let Some(Ok(connection)) =
-                    timeout(&*shared.runtime, EXCHANGE_TIMEOUT, async move {
-                        incoming.accept()?.await
-                    })
-                    .await
-                else {
+                let accepted = timeout(&*shared.runtime, EXCHANGE_TIMEOUT, async move {
+                    incoming.accept()?.await
+                })
+                .await;
+                drop(place);
+                let Some(Ok(connection)) = accepted else {
                     return;
                 };
                 let Some(caller) = caller_of(&connection) else {

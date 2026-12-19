@@ -7,7 +7,6 @@
 use std::fmt;
 
 use crate::identity::Fingerprint;
-use crate::peer::PROTOCOL_VERSION;
 use crate::peer::record::Timestamp;
 use crate::peer::tlv;
 
@@ -16,6 +15,10 @@ use crate::peer::tlv;
 pub const MAX_LABEL_BYTES: usize = 128;
 
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
+
+/// The binding fact's own durable format version, separate from the peer protocol's version: a
+/// protocol change must not make every stored binding and claim unreadable.
+pub const FACT_VERSION: u8 = 1;
 
 mod fact_tag {
     pub const ACCOUNT: u8 = 0x01;
@@ -566,11 +569,12 @@ impl Claim {
     }
 }
 
-/// The binding as it travels: `mahbot-peer-binding`, one version byte, then `[tag][len u16
-/// big-endian][body]` fields: `0x01` the account label, `0x02` the instance label, `0x03` the
-/// assistant's name, `0x04` the decision moment (8, seconds). A label is `[len u16][bytes]`. The
-/// version byte is the peer protocol's own, not a second one; an unknown field tag is refused, as
-/// there is no additivity and no forward compatibility.
+/// The binding as it travels and as a record keeps it: `mahbot-peer-binding`, `FACT_VERSION`,
+/// then `[tag][len u16 big-endian][body]` fields: `0x01` the account label, `0x02` the instance
+/// label, `0x03` the assistant's name, `0x04` the decision moment (8, seconds). A label is
+/// `[len u16][bytes]`. The version byte is the fact format's own, separate from the peer protocol
+/// version; an unknown field tag is refused, as there is no additivity and no forward
+/// compatibility.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Fact {
     account: Account,
@@ -598,7 +602,7 @@ impl Fact {
     pub fn encode(&self) -> Result<Vec<u8>, FactError> {
         let mut bytes = Vec::with_capacity(32);
         bytes.extend_from_slice(FACT_MAGIC);
-        bytes.push(PROTOCOL_VERSION);
+        bytes.push(FACT_VERSION);
         let mut body = Vec::new();
         self.account.label().encode_into(&mut body);
         put_fact_field(&mut bytes, fact_tag::ACCOUNT, &body)?;
@@ -621,7 +625,7 @@ impl Fact {
     pub fn decode(bytes: &[u8]) -> Result<Self, FactError> {
         let rest = bytes.strip_prefix(FACT_MAGIC).ok_or(FactError::Magic)?;
         let (&version, rest) = rest.split_first().ok_or(FactError::Magic)?;
-        if version != PROTOCOL_VERSION {
+        if version != FACT_VERSION {
             return Err(FactError::Version { found: version });
         }
         let mut account = None;
@@ -730,7 +734,7 @@ impl fmt::Display for FactError {
             Self::Version { found } => {
                 write!(
                     f,
-                    "the fact's version byte is {found}; this build writes {PROTOCOL_VERSION}"
+                    "the fact's version byte is {found}; this build writes {FACT_VERSION}"
                 )
             }
             Self::Field { tag, detail } => write!(f, "fact field {tag:#04x} {detail}"),

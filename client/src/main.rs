@@ -27,7 +27,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Account, BeaconConfig, Binding, Capability, Comparison, Directory, Incoming, Instance, Label,
+    Account, BeaconConfig, Binding, Capability, Confirmation, Directory, Incoming, Instance, Label,
     Machine, MachineConfig, MachineState, Moment, NoFloor, Opening, Outcome, Pair, PairError,
     PairedPeer, PeerState, Person, PersonName, Recovery, Source, Timestamp, Transfer, TransferName,
     Unfinished,
@@ -394,9 +394,9 @@ impl Operator {
 }
 
 impl Person for &mut Operator {
-    async fn ask(&mut self, comparison: Comparison) -> bool {
+    async fn ask(&mut self, confirmation: Confirmation) -> bool {
         self.prompted = true;
-        println!("compare these six symbols with the other operator: {comparison}");
+        println!("{confirmation}");
         print!("do they match? [y/N] ");
         let _ = std::io::stdout().flush();
         match self.lines.recv().await {
@@ -551,7 +551,6 @@ impl Client<'_> {
 
     async fn wait(&mut self) {
         println!("waiting for a machine to start a pairing, for five minutes");
-        // The confirming side learns who is asking only when the ceremony ends.
         self.operator.prompted = false;
         let outcome = Box::pin(tokio::time::timeout(
             PAIR_WAIT,

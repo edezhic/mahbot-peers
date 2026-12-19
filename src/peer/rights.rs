@@ -264,7 +264,8 @@ impl Rights {
         Ok(Writing::Allowed(pair))
     }
 
-    /// A peer with no record at all is `Refusal::NotPaired`, the authenticate step's answer.
+    /// A peer with no record at all is `Refusal::NotPaired`, unless an in-memory failure count
+    /// closed it, which is `Refusal::Closed`.
     pub(crate) fn may_take_message(
         &self,
         peer: &Fingerprint,
@@ -399,7 +400,7 @@ impl Rights {
         asked: Asked,
     ) -> Result<Admission, RightsError> {
         let Some(record) = self.records.reread(peer)? else {
-            return Ok(Admission::Refused(Refusal::NotPaired));
+            return Ok(Admission::Refused(self.records.absent(peer).into()));
         };
         let pair = record.pair();
         let since = record.last_withdrawn_at();
@@ -439,7 +440,12 @@ impl Rights {
         }
         let record = self.records.reread(pair.peer())?;
         let Some(record) = record else {
-            return self.refuse(question, Refusal::NotPaired, now, asked);
+            return self.refuse(
+                question,
+                self.records.absent(pair.peer()).into(),
+                now,
+                asked,
+            );
         };
         if let Some(untrusted) = record.untrusted(&self.records.limits()) {
             return self.refuse(question, untrusted.into(), now, asked);
@@ -791,7 +797,34 @@ impl Rights {
     ) -> Result<(), RightsError> {
         let now = self.moment.now();
         let _acts = self.acts();
-        let record = self.existing(peer)?;
+        let mut record = self.records.reread(peer)?;
+        if record.is_none() {
+            let cleared = {
+                // The record lock excludes a pairing write for this key while the pending state
+                // is checked, the audit row appended and the pending entry removed.
+                let _locked = self.records.locked(peer, Locking::Bounded)?;
+                self.records.clear_pending_after(peer, || {
+                    self.audit
+                        .append(&Entry {
+                            at: now,
+                            act: Act::AttemptLockCleared {
+                                peer: *peer,
+                                by: by.clone(),
+                            },
+                        })
+                        .map_err(RightsError::from)
+                })?
+            };
+            if cleared {
+                return Ok(());
+            }
+            // A pairing that landed between the read and the pending clear is a record now, and
+            // clearing its attempt is the record path's act.
+            record = self.records.reread(peer)?;
+        }
+        let Some(record) = record else {
+            return Err(RightsError::Refused(Refusal::NotPaired));
+        };
         if record.failures() == 0 && record.attempt().is_none() {
             return Ok(());
         }

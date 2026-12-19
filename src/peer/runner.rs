@@ -659,7 +659,7 @@ impl Machine {
         });
         // Built, not started: the registration belongs to the run future, so a machine that is not
         // running is not findable at the beacon.
-        let presence = beacon.map(|beacon| Arc::new(Presence::build(beacon)));
+        let presence = beacon.map(|beacon| Arc::new(Presence::build(beacon, store.clone())));
         let manager = Connections::new(
             &identity,
             store.clone(),
@@ -762,11 +762,7 @@ impl Machine {
         if let Some(existing) = peers.get(&id).and_then(Weak::upgrade) {
             return Ok(existing);
         }
-        let record = match self.inner.store.reread(&id) {
-            Ok(record) => record.ok_or(Refusal::NotPaired)?,
-            Err(error) => return Err(Refusal::from(error)),
-        };
-        if let Some(untrusted) = record.untrusted(&self.inner.store.limits()) {
+        if let Some(untrusted) = self.inner.store.untrusted(&id).map_err(Refusal::from)? {
             return Err(untrusted.into());
         }
         let runner = Arc::new(Peer {
@@ -888,6 +884,12 @@ impl Machine {
     /// machine with no binding binds nothing and issues nothing: the far side's claim names it.
     pub async fn pair<P: Person>(&self, opening: Opening, person: P) -> Result<Outcome, PairError> {
         let presence = self.inner.presence.as_ref().ok_or(PairError::NoBeacon)?;
+        let grants = |peer: &Fingerprint| {
+            (self.inner.supplies.write
+                && self.inner.binding.is_some()
+                && self.inner.store.binding(peer).is_none())
+            .then_some(Capability::WRITE)
+        };
         let outcome = crate::peer::pair::run(
             presence,
             &self.inner.identity,
@@ -895,6 +897,7 @@ impl Machine {
             &self.inner.store,
             &*self.inner.moment,
             person,
+            grants,
         )
         .await?;
         if let Outcome::Paired { peer, .. } | Outcome::AlreadyPaired { peer } = &outcome

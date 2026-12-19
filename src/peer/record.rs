@@ -14,6 +14,7 @@ use std::fs;
 use std::io::{self, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
@@ -48,6 +49,10 @@ const _: () = assert!(MAX_REMEMBERED_ADDRESSES <= u8::MAX as usize);
 
 /// A bound on a rare, short-lived state; a fact that does not fit is dropped.
 pub const MAX_HELD_PEERS: usize = 16;
+
+/// How many unrecorded peers keep an in-memory failure count or attempt: enough for a person's
+/// ceremonies, small enough that a stranger cannot grow memory without bound.
+const MAX_PENDING_PEERS: usize = 64;
 
 /// Both directions are held: a fact the file does not carry yet must still decide what this
 /// machine dials, and a newer held fact must win when the write lands.
@@ -558,6 +563,29 @@ struct Inner {
     /// One fact per address, the newest this machine knows; `hold` keeps them and `reread` folds
     /// them in.
     unpublished: Mutex<BTreeMap<PeerId, Vec<AddressFact>>>,
+    /// Failures and attempts for a key this machine holds no record file with: a stranger's
+    /// rejection counts against it without writing a file, and the map is bounded.
+    pending: Mutex<BTreeMap<PeerId, Pending>>,
+    next_pending: AtomicU64,
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+struct Pending {
+    failures: u8,
+    attempt: Option<Attempt>,
+    order: u64,
+}
+
+fn bound_pending(pending: &mut BTreeMap<PeerId, Pending>, peer: &PeerId) {
+    if !pending.contains_key(peer) && pending.len() >= MAX_PENDING_PEERS {
+        let oldest = pending
+            .iter()
+            .min_by_key(|(_, entry)| entry.order)
+            .map(|(peer, _)| *peer);
+        if let Some(oldest) = oldest {
+            pending.remove(&oldest);
+        }
+    }
 }
 
 impl fmt::Debug for RecordStore {
@@ -597,6 +625,8 @@ impl RecordStore {
                 limits,
                 records: RwLock::new(records),
                 unpublished: Mutex::new(BTreeMap::new()),
+                pending: Mutex::new(BTreeMap::new()),
+                next_pending: AtomicU64::new(1),
             }),
         })
     }
@@ -605,6 +635,12 @@ impl RecordStore {
     /// started is kept. A record left holding nothing is removed, so `peers/` cannot grow one
     /// file per invented identity.
     pub fn prune_expired(&self, now: Timestamp) -> Result<(), RecordError> {
+        self.pending().retain(|_, entry| {
+            if entry.attempt.is_some_and(|attempt| attempt.expired(now)) {
+                entry.attempt = None;
+            }
+            entry.failures > 0 || entry.attempt.is_some()
+        });
         let peers: Vec<PeerId> = self
             .records()
             .iter()
@@ -661,9 +697,59 @@ impl RecordStore {
 
     #[must_use]
     pub fn is_closed(&self, peer: &PeerId) -> bool {
-        self.records()
+        // The record map is read first and its guard released before the pending lock: the lock
+        // order is map then pending, never the reverse.
+        {
+            let records = self.records();
+            if let Some(record) = records.get(peer) {
+                return record.is_closed(&self.inner.limits);
+            }
+        }
+        self.pending()
             .get(peer)
-            .is_some_and(|record| record.is_closed(&self.inner.limits))
+            .is_some_and(|pending| pending.failures >= self.inner.limits.max_failures)
+    }
+
+    /// Clear an unrecorded key's pending state after `before` succeeds. The caller holds the
+    /// record lock across the check, `before` and the removal, so a concurrent failure or pairing
+    /// for that key cannot land in between; the pending map itself is never held across disk I/O.
+    /// Returns false when the key has nothing pending.
+    pub(crate) fn clear_pending_after<E>(
+        &self,
+        peer: &PeerId,
+        before: impl FnOnce() -> Result<(), E>,
+    ) -> Result<bool, E> {
+        let present = {
+            let pending = self.pending();
+            pending
+                .get(peer)
+                .is_some_and(|entry| entry.failures > 0 || entry.attempt.is_some())
+        };
+        if !present {
+            return Ok(false);
+        }
+        before()?;
+        self.pending().remove(peer);
+        Ok(true)
+    }
+
+    /// The state of a key with no record file: `Closed` once its in-memory failure count reached
+    /// the limit, `NotPaired` otherwise.
+    pub(crate) fn absent(&self, peer: &PeerId) -> Untrusted {
+        if self.is_closed(peer) {
+            Untrusted::Closed(*peer)
+        } else {
+            Untrusted::NotPaired(*peer)
+        }
+    }
+
+    /// `None` for a trusted pair; a missing record is `NotPaired` unless the in-memory failure
+    /// count closed that key, in which case it is `Closed` as it would be with a file.
+    pub(crate) fn untrusted(&self, peer: &PeerId) -> Result<Option<Untrusted>, RecordError> {
+        match self.reread(peer)? {
+            Some(record) => Ok(record.untrusted(&self.inner.limits)),
+            None => Ok(Some(self.absent(peer))),
+        }
     }
 
     /// Read from the record on disk: a withdrawal written through any handle refuses the next
@@ -694,23 +780,34 @@ impl RecordStore {
     /// The peer is the key's own digest, and an existing pairing keeps the moment it was made.
     pub fn record_pairing(&self, key: &PublicKey, at: Timestamp) -> Result<(), RecordError> {
         let peer = key.fingerprint();
-        self.update(&peer, Locking::Bounded, |record, limits| {
-            if record.is_closed(limits) {
-                return Err(RecordError::Closed { peer });
-            }
-            let changed = record.paired_at.is_none() || record.attempt.is_some();
-            if record.paired_at.is_none() {
-                record.paired_at = Some(at);
-            }
-            record.public = Some(key.clone());
-            record.attempt = None;
-            Ok(if changed {
-                Change::Write
-            } else {
-                Change::Nothing
+        let mut locked = self.locked(&peer, Locking::Bounded)?;
+        let carried = {
+            let pending = self.pending();
+            pending.get(&peer).map_or(0, |pending| pending.failures)
+        };
+        locked
+            .change(Absent::Create, |record, limits| {
+                if record.is_closed(limits) || carried >= limits.max_failures {
+                    return Err(RecordError::Closed { peer });
+                }
+                let changed = record.paired_at.is_none()
+                    || record.attempt.is_some()
+                    || record.failures < carried;
+                if record.paired_at.is_none() {
+                    record.paired_at = Some(at);
+                }
+                record.public = Some(key.clone());
+                record.attempt = None;
+                record.failures = record.failures.max(carried);
+                Ok(if changed {
+                    Change::Write
+                } else {
+                    Change::Nothing
+                })
             })
-        })
-        .map(drop)
+            .map(drop)?;
+        self.pending().remove(&peer);
+        Ok(())
     }
 
     /// An address that arrived only as a hint and did not complete is never written. A handshake
@@ -750,13 +847,26 @@ impl RecordStore {
         )
     }
 
+    /// A rejection counts against the key in memory even when this machine holds no record file
+    /// with it: a stranger's refusal writes no file, and a completed ceremony is what creates one.
     pub fn record_failure(&self, peer: &PeerId) -> Result<(), RecordError> {
-        self.update(peer, Locking::Bounded, |record, limits| {
+        let mut locked = self.locked(peer, Locking::Bounded)?;
+        let updated = locked.change(Absent::Skip, |record, limits| {
             record.failures = record.failures.saturating_add(1).min(limits.max_failures);
             record.attempt = None;
             Ok(Change::Write)
-        })
-        .map(drop)
+        })?;
+        if updated.is_none() {
+            let max = self.inner.limits.max_failures;
+            let order = self.inner.next_pending.fetch_add(1, Ordering::Relaxed);
+            let mut pending = self.pending();
+            bound_pending(&mut pending, peer);
+            let entry = pending.entry(*peer).or_default();
+            entry.failures = entry.failures.saturating_add(1).min(max);
+            entry.attempt = None;
+            entry.order = order;
+        }
+        Ok(())
     }
 
     /// The refusal is still answered because the file does not have the fact yet. A disproof about
@@ -917,9 +1027,9 @@ impl RecordStore {
     }
 
     /// Refused while the pair is closed and while an unexpired attempt is recorded; an expired
-    /// one is replaced.
+    /// one is replaced. An unrecorded key's attempt is kept in memory and writes no file.
     pub fn begin_attempt(&self, peer: &PeerId, now: Timestamp) -> Result<Attempt, RecordError> {
-        self.attempt(peer, now, |record, now| match record.attempt {
+        self.attempt(peer, now, |existing, now| match existing {
             Some(live) if !live.expired(now) => Err(RecordError::AttemptInProgress {
                 peer: *peer,
                 expires_at: live.expires_at,
@@ -936,29 +1046,53 @@ impl RecordStore {
 
     fn attempt<G>(&self, peer: &PeerId, now: Timestamp, guard: G) -> Result<Attempt, RecordError>
     where
-        G: FnOnce(&PeerRecord, Timestamp) -> Result<(), RecordError>,
+        G: Fn(Option<Attempt>, Timestamp) -> Result<(), RecordError>,
     {
         let lifetime = self.inner.limits.attempt_lifetime;
         let attempt = Attempt {
             expires_at: now.plus(lifetime),
             lifetime,
         };
-        self.update(peer, Locking::Bounded, |record, limits| {
+        let mut locked = self.locked(peer, Locking::Bounded)?;
+        let updated = locked.change(Absent::Skip, |record, limits| {
             if record.is_closed(limits) {
                 return Err(RecordError::Closed { peer: *peer });
             }
-            guard(record, now)?;
+            guard(record.attempt, now)?;
             record.attempt = Some(attempt);
             Ok(Change::Write)
         })?;
+        if updated.is_none() {
+            let order = self.inner.next_pending.fetch_add(1, Ordering::Relaxed);
+            let mut pending = self.pending();
+            let existing = pending.get(peer).copied().unwrap_or_default();
+            if existing.failures >= self.inner.limits.max_failures {
+                return Err(RecordError::Closed { peer: *peer });
+            }
+            guard(existing.attempt, now)?;
+            bound_pending(&mut pending, peer);
+            let entry = pending.entry(*peer).or_default();
+            entry.attempt = Some(attempt);
+            entry.order = order;
+        }
         Ok(attempt)
     }
 
     /// An attempt that ended without a comparison counts against nobody and must not block a
     /// retry; a record left holding nothing but the attempt is removed.
     pub fn end_attempt(&self, peer: &PeerId) -> Result<(), RecordError> {
-        self.update_existing(peer, Locking::Bounded, |record, _| Ok(drop_attempt(record)))
-            .map(drop)
+        let mut locked = self.locked(peer, Locking::Bounded)?;
+        let updated = locked.change(Absent::Skip, |record, _| Ok(drop_attempt(record)))?;
+        if updated.is_none() {
+            let mut pending = self.pending();
+            if let Some(entry) = pending.get_mut(peer) {
+                entry.attempt = None;
+                if entry.failures == 0 {
+                    pending.remove(peer);
+                }
+            }
+        }
+        Ok(())
     }
 
     #[must_use]
@@ -991,16 +1125,11 @@ impl RecordStore {
             .expect("the record map is not poisoned")
     }
 
-    fn update<F>(
-        &self,
-        peer: &PeerId,
-        locking: Locking,
-        change: F,
-    ) -> Result<Option<PeerRecord>, RecordError>
-    where
-        F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
-    {
-        self.write(peer, Absent::Create, locking, change)
+    fn pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<PeerId, Pending>> {
+        self.inner
+            .pending
+            .lock()
+            .expect("the pending state is not poisoned")
     }
 
     fn update_existing<F>(

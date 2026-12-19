@@ -126,12 +126,13 @@ pub(crate) fn classify(payload: &[u8]) -> Payload {
     }
 }
 
-/// Whether a candidate the peer named is one this machine dials.
+/// Whether an address this machine did not prove by a completed handshake may be dialled or kept.
 ///
-/// Loopback, link-local, multicast, the limited broadcast, unspecified and this machine's own
-/// endpoints are refused; a private candidate needs a declaration of the same block — /8, /12, /16,
-/// the carrier-shared /10 or fc00::/7 — and an IPv4-mapped address is judged by the IPv4 rules. The
-/// socket's own address is no declaration, so a peer cannot sweep this machine's network.
+/// This filters peer candidates, the beacon's lookup answer and stored addresses alike. Loopback,
+/// link-local, multicast, the limited broadcast, unspecified and this machine's own endpoints are
+/// refused; a private address needs a declaration of the same block — /8, /12, /16, the
+/// carrier-shared /10 or fc00::/7 — and an IPv4-mapped address is judged by the IPv4 rules. The
+/// socket's own address is no declaration, so a peer or beacon cannot sweep this machine's network.
 pub(crate) fn acceptable(
     candidate: SocketAddr,
     declared: &[SocketAddr],

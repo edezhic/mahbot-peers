@@ -2,11 +2,12 @@
 
 use std::net::{Ipv6Addr, SocketAddr, SocketAddrV6};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use mahbot_beacon::core::{
-    Action, Carried, ConnectionId, MAX_CARRIED_PER_CALLER, MAX_TUNNELS, REGISTRATION_TTL, Registry,
-    TUNNEL_CONSENT, tunnel_key,
+    Action, Carried, ConnectionId, INTRODUCE_BURST, MAX_CARRIED_PER_CALLER, MAX_TUNNELS,
+    REGISTRATION_TTL, Registry, TUNNEL_CONSENT, tunnel_key,
 };
 use mahbot_beacon::server::SHUTDOWN_BOUND;
 use mahbot_peers::identity::{Identity, PeerId};
@@ -15,17 +16,24 @@ use mahbot_peers::internals::beacon::{
     Request, Response, Session, TUNNEL_LIMIT_CODE, tunnel_signature,
 };
 use mahbot_peers::internals::identity::{PublicKey, SIGNATURE_LEN};
+use mahbot_peers::internals::net::{self, Transport};
+use mahbot_peers::internals::peer::presence::coordination_generation;
+use mahbot_peers::internals::peer::{
+    ACCEPT_IN_FLIGHT, HANDSHAKE_SOURCE_BURST, PUSH_FLOOR, READ_BURST, coordination_payload,
+};
 use rustls::SignatureScheme;
 use rustls::client::ResolvesClientCert;
 use rustls::sign::CertifiedKey;
 
 use crate::beacon::{TestBeacon, client_config};
 use crate::clock::block_on;
+use crate::connect::TrustSet;
 use crate::machine::Machine;
 use crate::raw::{RawClient, Rogue, RogueBeacon};
 use crate::root::detached_identity;
 use crate::sim::{Sim, within};
 
+use super::peer::NOW;
 use super::support::{BUDGET, io_error, signed_introduction};
 
 pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
@@ -1391,4 +1399,314 @@ impl ResolvesClientCert for NoCertificate {
     fn has_certs(&self) -> bool {
         false
     }
+}
+
+/// A caller's introductions are limited to a stated burst, and another caller is unaffected.
+pub(crate) fn the_beacon_limits_one_sender_to_a_stated_rate() -> Result<(), String> {
+    let sender = detached_identity().map_err(io_error)?;
+    let other = detached_identity().map_err(io_error)?;
+    let recipient = detached_identity().map_err(io_error)?;
+    let mut registry = Registry::new();
+    registry.serve(1024);
+    let now = Duration::ZERO;
+    let observed = SocketAddr::from(([11, 0, 0, 1], 41000));
+    let registered = registry.handle(
+        recipient.public_key(),
+        ConnectionId(1),
+        observed,
+        now,
+        Request::Register,
+    );
+    if !matches!(registered, Action::Reply(Response::Registered { .. })) {
+        return Err(format!("the recipient did not register: {registered:?}"));
+    }
+    let payload = vec![1u8, 2, 3];
+    let introduce = |signature| Request::Introduce {
+        to: recipient.fingerprint(),
+        signature,
+        payload: payload.clone(),
+    };
+    let mut delivered = 0usize;
+    let mut refused = 0usize;
+    for _ in 0..=INTRODUCE_BURST {
+        match registry.handle(
+            sender.public_key(),
+            ConnectionId(2),
+            SocketAddr::from(([11, 0, 0, 2], 41001)),
+            now,
+            introduce([0u8; SIGNATURE_LEN]),
+        ) {
+            Action::Deliver { .. } => delivered += 1,
+            Action::Reply(Response::UnknownPeer(to)) if to == recipient.fingerprint() => {
+                refused += 1;
+            }
+            other => return Err(format!("an introduction past the burst answered {other:?}")),
+        }
+    }
+    if delivered != INTRODUCE_BURST as usize || refused != 1 {
+        return Err(format!(
+            "one sender got {delivered} introductions delivered and {refused} refused, not \
+             {INTRODUCE_BURST} and one"
+        ));
+    }
+    match registry.handle(
+        other.public_key(),
+        ConnectionId(3),
+        SocketAddr::from(([11, 0, 0, 3], 41002)),
+        now,
+        introduce([0u8; SIGNATURE_LEN]),
+    ) {
+        Action::Deliver { .. } => {}
+        answer => {
+            return Err(format!(
+                "another sender was refused by the burst: {answer:?}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A beacon that answers fast and closes at once cannot drive registration refreshes faster than
+/// the stated floor.
+pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let requests = Arc::new(AtomicUsize::new(0));
+        let reply = Response::Registered {
+            lifetime: Duration::ZERO,
+        }
+        .encode();
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::ReplyAndClose {
+                bytes: reply,
+                requests: Arc::clone(&requests),
+            },
+        )
+        .map_err(|error| error.to_string())?;
+        let client = Beacon::new(
+            machine.endpoint().map_err(|error| error.to_string())?,
+            sim.clock().runtime(),
+            rogue.address(),
+            beacon.key(),
+            machine.identity.clone(),
+        );
+        let presence = mahbot_peers::internals::peer::presence::open(client, machine.records());
+        within(&sim, Duration::from_secs(2), async {
+            loop {
+                if requests.load(Ordering::SeqCst) > 0 {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        sim.clock().advance(Duration::from_secs(5)).await;
+        let count = requests.load(Ordering::SeqCst);
+        drop(presence);
+        if count == 0 || count > 7 {
+            return Err(format!(
+                "a fast-closing beacon drove {count} registrations in five seconds"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The presence reader takes a burst of introductions and then waits its stated floor between
+/// reads, so a beacon pushing without pause cannot make it run faster.
+pub(crate) fn the_reader_cannot_be_pushed_faster_than_its_floor() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let recipient = sim.machine().map_err(io_error)?;
+        let store = recipient.records();
+        let senders = READ_BURST as usize + 1;
+        let mut machines = Vec::new();
+        let mut pushes = Vec::new();
+        for _ in 0..senders {
+            let sender = sim.machine().map_err(io_error)?;
+            store
+                .record_pairing(sender.identity.public_key(), NOW)
+                .map_err(|error| error.to_string())?;
+            let payload =
+                coordination_payload(&[sender.addr()]).ok_or("a candidate did not encode")?;
+            let introduction = signed_introduction(&sender, &recipient, payload)?;
+            let push = Push::Introduction {
+                public: introduction.public_key().clone(),
+                to: introduction.to(),
+                signature: *introduction.signature(),
+                payload: introduction.payload().to_vec(),
+            };
+            pushes.push(push.encode());
+            machines.push(sender);
+        }
+        let reply = Response::Registered {
+            lifetime: Duration::from_secs(120),
+        }
+        .encode();
+        let rogue = RogueBeacon::start(
+            &sim,
+            beacon.identity(),
+            Rogue::PushAfterRegister { reply, pushes },
+        )
+        .map_err(|error| error.to_string())?;
+        let client = Beacon::new(
+            recipient.endpoint().map_err(|error| error.to_string())?,
+            sim.clock().runtime(),
+            rogue.address(),
+            beacon.key(),
+            recipient.identity.clone(),
+        );
+        let presence = mahbot_peers::internals::peer::presence::open(client, store);
+        let held = |presence: &mahbot_peers::internals::peer::Presence| -> Vec<bool> {
+            machines
+                .iter()
+                .map(|sender| coordination_generation(presence, &sender.fingerprint()).is_some())
+                .collect()
+        };
+        // The reader's burst is spent inside one floor, so wait for it without letting the clock
+        // reach the floor; the condition is observable, not a fixed number of yields.
+        let ready = sim
+            .clock()
+            .advance_until(
+                PUSH_FLOOR - Duration::from_millis(1),
+                Duration::from_millis(1),
+                || held(&presence).iter().filter(|held| **held).count() == READ_BURST as usize,
+            )
+            .await;
+        let before = held(&presence);
+        let burst = before.iter().filter(|held| **held).count();
+        if !ready || burst != READ_BURST as usize {
+            return Err(format!(
+                "the reader took {burst} introductions before its floor, not {READ_BURST}"
+            ));
+        }
+        sim.clock().advance(PUSH_FLOOR).await;
+        let after_floor = sim
+            .clock()
+            .advance_until(PUSH_FLOOR, Duration::from_millis(1), || {
+                held(&presence) != before
+            })
+            .await;
+        let after = held(&presence);
+        drop(presence);
+        if !after_floor || after == before {
+            return Err("the reader took no introduction after one floor".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// The beacon endpoint sheds a flood past one source's handshake burst and still admits another
+/// source.
+pub(crate) fn the_beacon_endpoint_sheds_a_handshake_flood() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let source = sim.machine().map_err(io_error)?;
+        let other = sim.machine().map_err(io_error)?;
+        let mut kept = Vec::new();
+        for attempt in 0..=HANDSHAKE_SOURCE_BURST {
+            let connecting = RawClient::start(&source, &beacon)?;
+            let answer = within(&sim, BUDGET, connecting).await?;
+            if attempt < HANDSHAKE_SOURCE_BURST {
+                let connection = answer.map_err(|error| {
+                    format!("handshake {attempt} of the beacon burst was refused: {error}")
+                })?;
+                kept.push(connection);
+            } else if answer.is_ok() {
+                return Err("the beacon admitted a handshake past one source's burst".to_owned());
+            }
+        }
+        let connecting = RawClient::start(&other, &beacon)?;
+        let connection = within(&sim, BUDGET, connecting)
+            .await?
+            .map_err(|error| format!("another source was starved by the beacon flood: {error}"))?;
+        drop(kept);
+        drop(connection);
+        Ok(())
+    })
+}
+
+/// The beacon endpoint refuses a handshake past its in-flight cap even after the rate has refilled.
+pub(crate) fn the_beacon_endpoint_holds_the_in_flight_cap() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let source = sim.machine().map_err(io_error)?;
+        let beacon_addr = beacon.address();
+        sim.link().record_trace(true);
+        let mut sources = Vec::new();
+        let mut endpoints = Vec::new();
+        for _ in 0..ACCEPT_IN_FLIGHT {
+            let socket = sim.link().attach_next();
+            let addr = socket.addr();
+            sources.push(addr);
+            sim.link().blocks(beacon_addr, addr);
+            let endpoint = net::endpoint(
+                &Transport::default(),
+                Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>,
+                sim.clock().runtime(),
+                &source.identity,
+                Arc::new(TrustSet::default()),
+            )
+            .map_err(|error| error.to_string())?;
+            endpoints.push(endpoint);
+        }
+        let mut attempts = Vec::new();
+        for endpoint in endpoints {
+            let config =
+                mahbot_peers::internals::beacon::client_config(&source.identity, beacon.key())
+                    .map_err(|error| error.to_string())?;
+            attempts.push(tokio::spawn(async move {
+                endpoint
+                    .connect_with(
+                        config,
+                        beacon_addr,
+                        mahbot_peers::internals::beacon::SERVER_NAME,
+                    )
+                    .map_err(|error| error.to_string())?
+                    .await
+                    .map_err(|error| error.to_string())
+            }));
+        }
+        // Each distinct source has one blocked handshake; the beacon's response to every source is
+        // observable on the link and proves that its in-flight place was taken.
+        let reached = sim
+            .clock()
+            .advance_until(Duration::from_secs(1), Duration::from_millis(1), || {
+                let trace = sim.link().trace();
+                sources.iter().all(|source| {
+                    trace
+                        .iter()
+                        .any(|event| event.from == beacon_addr && event.to == *source)
+                })
+            })
+            .await;
+        if !reached {
+            for attempt in attempts {
+                attempt.abort();
+            }
+            return Err(
+                "not every unauthenticated handshake reached the beacon's in-flight cap".to_owned(),
+            );
+        }
+        // The global bucket has refilled by now and the last source has a fresh per-source burst,
+        // so only the in-flight cap can refuse it.
+        sim.clock().advance(Duration::from_secs(1)).await;
+        let last = sim.machine().map_err(io_error)?;
+        let connecting = RawClient::start(&last, &beacon)?;
+        let answer = within(&sim, BUDGET, connecting).await?;
+        for attempt in attempts {
+            attempt.abort();
+        }
+        if answer.is_ok() {
+            return Err("the beacon admitted a handshake past its in-flight cap".to_owned());
+        }
+        Ok(())
+    })
 }

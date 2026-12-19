@@ -8,6 +8,7 @@ use std::sync::Arc;
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::beacon::{ALPN, BeaconError, CONNECTION_WINDOW, transport_config};
 use mahbot_peers::internals::identity::Identity;
+use mahbot_peers::internals::net::bound_pending_queue;
 use mahbot_peers::internals::tls::{self, PeerPolicy};
 
 pub const USAGE: &str = "\
@@ -111,6 +112,8 @@ pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig, BeaconError> 
     transport.send_window(CONNECTION_WINDOW);
     let mut config = quinn::ServerConfig::with_crypto(Arc::new(crypto));
     config.transport_config(Arc::new(transport));
+    // Pre-authentication work is bounded before the handshake exactly as the machine endpoint is.
+    bound_pending_queue(&mut config);
     Ok(config)
 }
 

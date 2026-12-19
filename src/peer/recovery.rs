@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::binding::version_disagreement;
 use crate::peer::connect::TRUST_POLL;
+use crate::peer::record::Untrusted;
 
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -209,6 +210,16 @@ impl fmt::Display for NotTrustedCause {
 }
 
 impl std::error::Error for NotTrustedCause {}
+
+impl From<Untrusted> for NotTrustedCause {
+    fn from(untrusted: Untrusted) -> Self {
+        match untrusted {
+            Untrusted::Withdrawn(_) => Self::Withdrawn,
+            Untrusted::Closed(_) => Self::Closed,
+            Untrusted::NotPaired(_) => Self::NoRecord,
+        }
+    }
+}
 
 /// Each later gap in the same episode doubles — 1, 2, 4, 8 and 16 seconds — and the wait after the
 /// episode's last dial is the slow re-check.
@@ -510,12 +521,22 @@ impl Recovery {
         self.reopen(now, |cause| matches!(cause, StopCause::Nowhere));
     }
 
+    /// A coordination payload re-arms only a waiting episode, never a used-up one.
+    pub(crate) fn hurry(&mut self, now: Instant) {
+        self.pace(now, false);
+    }
+
     /// The count is kept, because a peer that keeps dropping a connection while the queue or the
     /// transfer waits must not escape the bound by having it re-armed every time.
-    pub(crate) fn hurry(&mut self, now: Instant) {
+    pub(crate) fn hurry_exhausted(&mut self, now: Instant) {
+        self.pace(now, true);
+    }
+
+    fn pace(&mut self, now: Instant, exhausted: bool) {
         match self {
-            Self::Waiting { until, .. } | Self::Exhausted { until, .. } => *until = now,
-            Self::Unwatched | Self::Connected | Self::Dialling { .. } | Self::Stopped { .. } => {}
+            Self::Waiting { until, .. } => *until = now,
+            Self::Exhausted { until, .. } if exhausted => *until = now,
+            _ => {}
         }
     }
 

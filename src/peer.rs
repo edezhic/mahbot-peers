@@ -28,6 +28,7 @@ pub(crate) mod binding;
 pub(crate) mod connect;
 pub(crate) mod inbox;
 pub(crate) mod presence;
+pub(crate) mod rate;
 pub(crate) mod recovery;
 pub(crate) mod store;
 pub(crate) mod stream;
@@ -99,7 +100,9 @@ pub use messages::{
     MessageError, MessageMalformed, Messages, QueueState, Receipt, Sweep,
 };
 pub use moment::Moment;
-pub use pair::{COMPARISON_SYMBOLS, Comparison, Opening, Outcome, PairError, Person, Role};
+pub use pair::{
+    COMPARISON_SYMBOLS, Comparison, Confirmation, Opening, Outcome, PairError, Person, Role,
+};
 pub use presence::Registration;
 pub use record::{
     Limits, LimitsError, MIN_ATTEMPT_LIFETIME, RecordError, RecordMalformed, Timestamp,

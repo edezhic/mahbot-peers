@@ -15,9 +15,13 @@ use std::time::{Duration, Instant};
 
 use quinn::Runtime;
 
-use crate::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Introduction, Session, timeout};
+use crate::beacon::{
+    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Introduction, Session, sleep, timeout,
+};
 use crate::identity::PeerId;
 use crate::peer::pair::{PAIR_FLIGHT_TIMEOUT, waits_for_the_attempt};
+use crate::peer::rate::{Bounded, Bucket, Rate};
+use crate::peer::record::RecordStore;
 use crate::peer::recovery::{RECOVERY_DIALS, after, recheck};
 use crate::peer::traverse::{self, Candidates};
 
@@ -29,12 +33,41 @@ const MIN_REFRESH: Duration = Duration::from_secs(1);
 
 const READER_IDLE: Duration = Duration::from_secs(10);
 
+/// The least time between two sustained presence reads once the burst is spent: a beacon answering
+/// fast or pushing without pause cannot make the reader run faster than this.
+pub const PUSH_FLOOR: Duration = Duration::from_millis(100);
+
+/// The presence reader's own burst and sustained rate: a pairing ceremony's few flights fit the
+/// burst, while a flood is paced by [`PUSH_FLOOR`] after it.
+pub const READ_BURST: u32 = 32;
+
+pub const READ_RATE: u32 = 10;
+
+/// A ceremony sends a handful of flights in quick succession, so a sender gets a burst; a beacon
+/// rotating keys is still held to the global stranger rate, and excess pushes are dropped. A
+/// known sender's per-sender bucket is the only push limit it meets.
+pub const STRANGER_PUSH_BURST: u32 = 64;
+
+pub const STRANGER_PUSH_RATE: u32 = 8;
+
+pub const SENDER_PUSH_BURST: u32 = 16;
+
+pub const SENDER_PUSH_RATE: u32 = 2;
+
+pub const MAX_PUSH_SENDERS: usize = 64;
+
 /// Enough for the peers a machine dials, small enough that a stranger cannot fill memory.
 const MAX_COORDINATED: usize = 32;
 
-/// Enough for the ceremonies a person starts at once, small enough that a stranger cannot fill
-/// memory.
+/// A stranger's coordination entries live in their own bounded pool.
+const MAX_STRANGER_COORDINATED: usize = 8;
+
+/// Enough for the known peers whose openings wait for a person, small enough that a stranger
+/// cannot fill memory.
 pub const MAX_HELD: usize = 4;
+
+/// A stranger's held openings live in their own bounded pool and never evict a known peer's.
+pub const MAX_STRANGER_HELD: usize = 4;
 
 /// One side of an attempt sends at most three flights, so four leaves room for one attempt plus the
 /// first flight of a peer that started again.
@@ -169,10 +202,12 @@ impl fmt::Debug for Presence {
 
 impl Presence {
     #[must_use]
-    pub(crate) fn build(beacon: Beacon) -> Self {
+    pub(crate) fn build(beacon: Beacon, store: RecordStore) -> Self {
+        let now = beacon.runtime().now();
         Self {
             inner: Arc::new(Inner {
                 beacon,
+                store,
                 attempt: Mutex::new(None),
                 next_serial: AtomicU64::new(1),
                 mail: Mutex::new(Mail::default()),
@@ -181,6 +216,18 @@ impl Presence {
                 coord_changed: Gate::default(),
                 next_coord: AtomicU64::new(1),
                 next_id: AtomicU64::new(0),
+                push_rate: Mutex::new(PushRate {
+                    known: Bounded::new(MAX_PUSH_SENDERS, SENDER_PUSH_BURST, SENDER_PUSH_RATE),
+                    strangers: Rate::new(
+                        STRANGER_PUSH_BURST,
+                        STRANGER_PUSH_RATE,
+                        MAX_PUSH_SENDERS,
+                        SENDER_PUSH_BURST,
+                        SENDER_PUSH_RATE,
+                        now,
+                    ),
+                }),
+                read_rate: Mutex::new(Bucket::new(READ_BURST, READ_RATE, now)),
             }),
         }
     }
@@ -294,6 +341,13 @@ impl Presence {
             .map(|coordinated| (coordinated.candidates.clone(), coordinated.generation))
     }
 
+    /// The rig's direct entry to the push path, so the receiver-side limits can be exercised
+    /// without a beacon in front of them.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn route_push(&self, introduction: Introduction) {
+        self.inner.route(introduction);
+    }
+
     /// Cancellable, and the gate opens for every stored payload, so a wake that finds nothing new
     /// waits again.
     pub(crate) async fn wait_for_candidates(
@@ -376,6 +430,7 @@ impl Drop for Flights<'_> {
 
 struct Inner {
     beacon: Beacon,
+    store: RecordStore,
     attempt: Mutex<Option<Attempt>>,
     next_serial: AtomicU64,
     mail: Mutex<Mail>,
@@ -386,6 +441,8 @@ struct Inner {
     coord_changed: Gate,
     next_coord: AtomicU64,
     next_id: AtomicU64,
+    push_rate: Mutex<PushRate>,
+    read_rate: Mutex<Bucket>,
 }
 
 /// A start, a renewal, a stop and a halt each move the attempt in one step, so a task's token names
@@ -424,6 +481,68 @@ struct Coordinated {
     candidates: Candidates,
     generation: u64,
     at: Instant,
+    known: bool,
+}
+
+struct PushRate {
+    known: Bounded<PeerId>,
+    strangers: Rate<PeerId>,
+}
+
+impl PushRate {
+    fn admit(&mut self, from: PeerId, now: Instant, known: bool) -> Option<bool> {
+        if known {
+            self.known.take(from, now).then_some(true)
+        } else {
+            self.strangers.admit(from, now).then_some(false)
+        }
+    }
+}
+
+/// Separate bounded pools for known peers and strangers, with the oldest entry of the incoming
+/// entry's own class evicted when its pool is full.
+#[derive(Clone, Copy)]
+struct Pools {
+    known: usize,
+    strangers: usize,
+}
+
+impl Pools {
+    const OPENINGS: Self = Self {
+        known: MAX_HELD,
+        strangers: MAX_STRANGER_HELD,
+    };
+    const COORDINATED: Self = Self {
+        known: MAX_COORDINATED,
+        strangers: MAX_STRANGER_COORDINATED,
+    };
+
+    fn displaced<T: Copy>(
+        self,
+        entries: impl Iterator<Item = (T, bool, Instant)>,
+        incoming_known: bool,
+    ) -> Option<T> {
+        let mut same = 0usize;
+        let mut oldest: Option<(T, Instant)> = None;
+        for (key, known, at) in entries {
+            if known == incoming_known {
+                same += 1;
+                if oldest.is_none_or(|(_, when)| at < when) {
+                    oldest = Some((key, at));
+                }
+            }
+        }
+        let cap = if incoming_known {
+            self.known
+        } else {
+            self.strangers
+        };
+        if same >= cap {
+            oldest.map(|(key, _)| key)
+        } else {
+            None
+        }
+    }
 }
 
 #[derive(Default)]
@@ -448,6 +567,7 @@ struct Slot {
 struct Held {
     introduction: Introduction,
     at: Instant,
+    known: bool,
 }
 
 impl Held {
@@ -468,8 +588,15 @@ impl Mail {
 
     fn hold(&mut self, held: Held) {
         let from = held.introduction.from();
-        if self.take_held(from).is_none() && self.held_openings.len() >= MAX_HELD {
-            self.held_openings.pop_front();
+        let known = held.known;
+        self.take_held(from);
+        if let Some(oldest) = Pools::OPENINGS.displaced(
+            self.held_openings
+                .iter()
+                .map(|held| (held.introduction.from(), held.known, held.at)),
+            known,
+        ) {
+            self.take_held(oldest);
         }
         self.held_openings.push_back(held);
     }
@@ -540,6 +667,26 @@ impl Inner {
         self.coord
             .lock()
             .expect("the coordination store is not poisoned")
+    }
+
+    fn push_rate(&self) -> MutexGuard<'_, PushRate> {
+        self.push_rate
+            .lock()
+            .expect("the push rate is not poisoned")
+    }
+
+    /// A sender with a trusted record is a known peer; every other key is a stranger. The record is
+    /// read outside the rate lock so no disk I/O happens under it.
+    fn admit_push(&self, from: PeerId, now: Instant) -> Option<bool> {
+        let known = self.store.trusted(&from);
+        self.push_rate().admit(from, now, known)
+    }
+
+    fn admit_read(&self, now: Instant) -> bool {
+        self.read_rate
+            .lock()
+            .expect("the read rate is not poisoned")
+            .take(now)
     }
 
     fn attempt(&self) -> MutexGuard<'_, Option<Attempt>> {
@@ -714,15 +861,24 @@ impl Inner {
     }
 
     fn route(&self, introduction: Introduction) {
+        let now = self.runtime().now();
         let from = introduction.from();
-        match traverse::classify(introduction.payload()) {
+        let payload = traverse::classify(introduction.payload());
+        if matches!(payload, traverse::Payload::Unknown) {
+            return;
+        }
+        let Some(known) = self.admit_push(from, now) else {
+            return;
+        };
+        match payload {
             traverse::Payload::Coordination(candidates) => {
-                self.store_coordination(from, candidates);
+                self.store_coordination(from, candidates, known, now);
             }
             traverse::Payload::Ceremony { opens } => {
                 let held = Held {
                     introduction,
-                    at: self.runtime().now(),
+                    at: now,
+                    known,
                 };
                 self.deliver(from, held, opens);
             }
@@ -731,19 +887,19 @@ impl Inner {
     }
 
     /// The generation is taken before the entry is written, so a waiter that read the old one sees
-    /// the new entry.
-    fn store_coordination(&self, from: PeerId, candidates: Candidates) {
-        let at = self.runtime().now();
+    /// the new entry. A stranger's entry lives in its own bounded pool and never evicts a known
+    /// peer's.
+    fn store_coordination(&self, from: PeerId, candidates: Candidates, known: bool, at: Instant) {
         let generation = self.next_coord.fetch_add(1, Ordering::Relaxed);
         let mut coord = self.coord();
-        if !coord.contains_key(&from) && coord.len() >= MAX_COORDINATED {
-            let oldest = coord
+        coord.remove(&from);
+        if let Some(oldest) = Pools::COORDINATED.displaced(
+            coord
                 .iter()
-                .min_by_key(|(_, coordinated)| coordinated.at)
-                .map(|(peer, _)| *peer);
-            if let Some(oldest) = oldest {
-                coord.remove(&oldest);
-            }
+                .map(|(peer, coordinated)| (*peer, coordinated.known, coordinated.at)),
+            known,
+        ) {
+            coord.remove(&oldest);
         }
         coord.insert(
             from,
@@ -751,6 +907,7 @@ impl Inner {
                 candidates,
                 generation,
                 at,
+                known,
             },
         );
         drop(coord);
@@ -787,11 +944,18 @@ impl Inner {
         let mut mail = self.mail();
         let peer = match flights.wait {
             Wait::Any(id) => {
-                // The newest opening a person can still act on.
-                while let Some(held) = mail.held_openings.pop_back() {
-                    if held.fresh(now) {
-                        return Poll::Ready(held.introduction);
-                    }
+                // The newest opening a person can still act on, preferring a known peer's so a
+                // stranger flood cannot take a person's attention from one.
+                mail.held_openings.retain(|held| held.fresh(now));
+                let chosen = mail
+                    .held_openings
+                    .iter()
+                    .rposition(|held| held.known)
+                    .or_else(|| mail.held_openings.len().checked_sub(1));
+                if let Some(index) = chosen
+                    && let Some(held) = mail.held_openings.remove(index)
+                {
+                    return Poll::Ready(held.introduction);
                 }
                 mail.any_openings.insert(id, context.waker().clone());
                 return Poll::Pending;
@@ -850,17 +1014,26 @@ async fn keep(inner: Arc<Inner>, run: u64) {
                 if !inner.set(token, Status::Registered) {
                     continue;
                 }
+                let refreshed_at = inner.runtime().now();
                 if let Ok(address) = session.observed_address().await {
                     inner.set_observed(token, address);
                 }
                 // A session that closes ends the wait, so the next round dials instead of
-                // refreshing it.
+                // refreshing it; the refresh minimum is a floor even then, so a beacon that
+                // closes at once cannot make registration run faster.
                 timeout(
                     &*inner.runtime(),
                     (lifetime / 3).max(MIN_REFRESH),
                     session.closed(),
                 )
                 .await;
+                let spent = inner
+                    .runtime()
+                    .now()
+                    .saturating_duration_since(refreshed_at);
+                if spent < MIN_REFRESH {
+                    sleep(&*inner.runtime(), MIN_REFRESH.saturating_sub(spent)).await;
+                }
             }
             Err(error) => {
                 // The session is what failed, not the beacon's memory of it; the current attempt
@@ -884,12 +1057,16 @@ async fn read(inner: Arc<Inner>, run: u64) {
             inner.pause(seen).await;
             continue;
         };
+        if !inner.admit_read(inner.runtime().now()) {
+            sleep(&*inner.runtime(), PUSH_FLOOR).await;
+            continue;
+        }
         match session.next_introduction_within(READER_IDLE).await {
             Ok(Some(introduction)) => inner.route(introduction),
-            // Waiting out an idle period ends at once when the registration loop replaces the
-            // session.
-            Err(BeaconError::Unavailable) => inner.pause(seen).await,
-            Ok(None) | Err(_) => {}
+            // A failed or unavailable read waits the reader's idle floor instead of spinning.
+            Err(_) => inner.pause(seen).await,
+            // The wait itself was READER_IDLE: nothing arrived in it.
+            Ok(None) => {}
         }
     }
 }

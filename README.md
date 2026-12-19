@@ -98,11 +98,13 @@ being adopted and misread. It is deliberately not in the TLS application-protoco
 mismatch fails before a byte is exchanged and can name only one side. The beacon protocol carries its
 own version in every frame; a beacon of another build is `Registration::VersionMismatch { after,
 beacon, spoken }`, a fact a person updates.
-The five durable formats each carry their own version, and a file of another version is a person's to
-mend by running the build that wrote it, while a file at this version's number but in a shape this
-build does not write is damaged and the repair is deleting the file the refusal names. Raising a
-version is the owner's decision, made together with a migration. Two numbers stay retired and are
-never reused: the screen answer's status 3 and the audit's act code 8.
+The five durable files — `identity.key`, the record, the audit, the messages file and the actions
+file — each carry their own version, and the binding fact inside a record carries one of its own
+separate from the peer protocol; a file of another version is a person's to mend by
+running the build that wrote it, while a file at this version's number but in a shape this build does
+not write is damaged and the repair is deleting the file the refusal names. Raising a version is the
+owner's decision, made together with a migration. Two numbers stay retired and are never reused: the
+screen answer's status 3 and the audit's act code 8.
 
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
 vocabulary for a pair that is not working, and `Refusal::person_can_help` says whether a person's act
@@ -155,9 +157,10 @@ one, and a wildcard address is refused because it declares nothing. `--beacon` w
 given on the command line, both or neither; with neither, the client fetches
 `https://mahbot.com/beacon.json` over HTTPS and takes both facts from it.
 
-`pair` shows six symbols and asks `do they match? [y/N]`, and three mismatches close the pair on that
-machine until a person runs `clear <fingerprint>`.
-Pairing grants only `write`, so a file offer is refused until the receiving machine grants `put-files`.
+`pair` shows the six symbols, the other machine's fingerprint and what accepting grants, then asks
+`do they match? [y/N]`, and three mismatches close the pair on that machine until a person runs
+`clear <fingerprint>`.
+Pairing grants `write` when the machine takes deliveries, has a binding, and has not already bound that peer, and grants nothing otherwise; a file offer is refused until the receiving machine grants `put-files`.
 Every word a far side can write — a message body, a refusal's wording, an audit row — is escaped before
 it is printed, so nothing a peer wrote can forge a line or move the cursor.
 

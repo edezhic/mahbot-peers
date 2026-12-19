@@ -5,6 +5,10 @@
 pub mod beacon {
     pub use crate::beacon::*;
 }
+/// The rate-limit machinery the peer and beacon share.
+pub mod rate {
+    pub use crate::peer::rate::{Bounded, Rate};
+}
 /// The access rule's machinery, which a rig case decides as data on every host.
 pub mod identity {
     pub use crate::identity::{Identity, PeerId, PublicKey};
@@ -52,6 +56,14 @@ pub mod net {
     ) -> Result<quinn::Endpoint, crate::net::TransportError> {
         transport.endpoint(socket, runtime, me, policy)
     }
+
+    pub fn server_config(
+        transport: &crate::net::Transport,
+        me: &crate::identity::Identity,
+        policy: std::sync::Arc<dyn crate::tls::PeerPolicy>,
+    ) -> Result<quinn::ServerConfig, crate::net::TransportError> {
+        transport.server_config(me, policy)
+    }
 }
 pub mod tls {
     pub use crate::tls::*;
@@ -63,21 +75,25 @@ pub mod peer {
     pub fn refusal_step(refusal: &crate::peer::Refusal) -> crate::peer::Step {
         refusal.wire_step()
     }
-    pub use crate::peer::access::MAX_LABEL_BYTES;
+    pub use crate::peer::access::{FACT_VERSION, MAX_LABEL_BYTES};
     pub use crate::peer::actions::{
         ACTION_BUDGET, ACTION_MEMORY_RETENTION, EXECUTION_BUDGET, MAX_ACTIONS_BYTES,
         MAX_ACTIONS_PER_WINDOW,
     };
     pub use crate::peer::binding::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
     pub use crate::peer::connect::{
-        Connections, DIAL_BUDGET, KEEPER_SETTLE, RECOVERY_FORGET, Started, TRUST_POLL, VANISH_BOUND,
+        ACCEPT_IN_FLIGHT, Connections, DIAL_BUDGET, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
+        KEEPER_SETTLE, RECOVERY_FORGET, Started, TRUST_POLL, VANISH_BOUND, handshake_rate,
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
     pub use crate::peer::messages::{
         Answer, MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MAX_RECEIPTS, MESSAGE_RETENTION,
         MESSAGE_WINDOW, Message, TAKEN_RETENTION,
     };
-    pub use crate::peer::presence::Presence;
+    pub use crate::peer::presence::{
+        MAX_PUSH_SENDERS, MAX_STRANGER_HELD, PUSH_FLOOR, Presence, READ_BURST, SENDER_PUSH_BURST,
+        STRANGER_PUSH_BURST,
+    };
     pub use crate::peer::record::{MAX_RECORD_BYTES, RecordStore};
     pub use crate::peer::recovery::{
         ConnectFailure, NotTrustedCause, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_RECHECK,
@@ -93,14 +109,29 @@ pub mod peer {
 
     /// The machine runner starts presence from its run future; a case starts it directly.
     pub mod presence {
-        use crate::beacon::Beacon;
+        use crate::beacon::{Beacon, Introduction};
+        use crate::identity::PeerId;
         use crate::peer::presence::Presence;
+        use crate::peer::record::RecordStore;
 
+        /// The store is the presence's trust source, so a peer with a trusted record is known.
         #[must_use]
-        pub fn open(beacon: Beacon) -> Presence {
-            let presence = Presence::build(beacon);
+        pub fn open(beacon: Beacon, store: RecordStore) -> Presence {
+            let presence = Presence::build(beacon, store);
             Presence::start(&presence);
             presence
+        }
+
+        /// Route one signed introduction as if the beacon had pushed it.
+        pub fn route(presence: &Presence, introduction: Introduction) {
+            presence.route_push(introduction);
+        }
+
+        /// The generation of the last coordination accepted from `peer`, or `None` when none is
+        /// held.
+        #[must_use]
+        pub fn coordination_generation(presence: &Presence, peer: &PeerId) -> Option<u64> {
+            presence.candidates(peer).map(|(_, generation)| generation)
         }
     }
 
@@ -111,6 +142,15 @@ pub mod peer {
         peer: &crate::identity::PeerId,
     ) -> Option<ConnectFailure> {
         connections.last_failure(peer)
+    }
+
+    /// When a coordination payload last re-armed the pair's next dial.
+    #[must_use]
+    pub fn rearmed_at(
+        connections: &Connections,
+        peer: &crate::identity::PeerId,
+    ) -> Option<std::time::Instant> {
+        connections.rearmed_at(peer)
     }
 
     #[must_use]
@@ -124,6 +164,23 @@ pub mod peer {
         comparison: &crate::peer::Comparison,
     ) -> [u8; crate::peer::COMPARISON_SYMBOLS] {
         *comparison.bytes()
+    }
+
+    /// A signed coordination payload a case sends by hand.
+    #[must_use]
+    pub fn coordination_payload(addresses: &[std::net::SocketAddr]) -> Option<Vec<u8>> {
+        crate::peer::traverse::Candidates::new(addresses.iter().copied()).encode()
+    }
+
+    /// The candidate addresses a presence currently holds for `peer`.
+    #[must_use]
+    pub fn held_candidates(
+        presence: &Presence,
+        peer: &crate::identity::PeerId,
+    ) -> Option<Vec<std::net::SocketAddr>> {
+        presence
+            .candidates(peer)
+            .map(|(candidates, _)| candidates.addresses().to_vec())
     }
 
     /// The synthetic far end a case asserts is never dialled, the three causes a tunnel closes the

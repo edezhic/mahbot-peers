@@ -5,23 +5,35 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::peer::pair::{self, Ceremony, Opening, Outcome, PairError};
+use mahbot_peers::internals::peer::pair::{
+    self, Ceremony, Opening, Outcome, PAIR_CLOCK_SKEW, PAIR_OPENING_WINDOW, PairError,
+};
+use mahbot_peers::internals::peer::presence::{coordination_generation, route as route_push};
 use mahbot_peers::internals::peer::{
-    COMPARISON_SYMBOLS, Comparison, ConnectFailure, Connections, Limits, MAX_LABEL_BYTES,
-    NotTrustedCause, Person, Presence, RecordError, RecordMalformed, RecordStore, Recovery,
-    Timestamp,
+    COMPARISON_SYMBOLS, Capability, Confirmation, ConnectFailure, FACT_VERSION, Label, Limits,
+    MAX_LABEL_BYTES, MAX_PUSH_SENDERS, MAX_STRANGER_HELD, NotTrustedCause, PROTOCOL_VERSION, Pair,
+    Person, PersonName, Presence, RecordError, RecordMalformed, RecordStore, Recovery,
+    SENDER_PUSH_BURST, STRANGER_PUSH_BURST, StopCause, Timestamp, coordination_payload,
+    held_candidates,
 };
 
 use crate::beacon::TestBeacon;
 use crate::clock::{MockClock, block_on};
 use crate::machine::Machine;
 use crate::messages::FixedMoment;
+use crate::pairing;
+use crate::runner::Supplies;
 use crate::sim::{Sim, within};
 
+use super::connection::Managed;
 use super::rights::person;
-use super::support::{BUDGET, io_error, keep_findable, signed_introduction};
+use super::support::{BUDGET, io_error, keep_findable, send_via_beacon, signed_introduction};
 
 pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
+
+fn write_grants(_: &PeerId) -> Option<Capability> {
+    Some(Capability::WRITE)
+}
 
 /// Small enough that the session's own keep-alive runs between the steps.
 const STEP: Duration = Duration::from_secs(5);
@@ -31,7 +43,7 @@ const PAIRING_BUDGET: Duration = Duration::from_secs(300);
 
 #[derive(Clone, Default)]
 pub(super) struct Shown {
-    seen: Arc<Mutex<Vec<String>>>,
+    seen: Arc<Mutex<Vec<Confirmation>>>,
     accept: bool,
     slow: Option<(MockClock, Duration)>,
 }
@@ -60,6 +72,13 @@ impl Shown {
     }
 
     pub(super) fn seen(&self) -> Vec<String> {
+        self.confirmations()
+            .into_iter()
+            .map(|confirmation| confirmation.comparison().to_string())
+            .collect()
+    }
+
+    pub(super) fn confirmations(&self) -> Vec<Confirmation> {
         self.seen
             .lock()
             .expect("the shown list is not poisoned")
@@ -68,11 +87,11 @@ impl Shown {
 }
 
 impl Person for Shown {
-    async fn ask(&mut self, comparison: Comparison) -> bool {
+    async fn ask(&mut self, confirmation: Confirmation) -> bool {
         self.seen
             .lock()
             .expect("the shown list is not poisoned")
-            .push(comparison.to_string());
+            .push(confirmation);
         if let Some((clock, by)) = &self.slow {
             let until = clock.elapsed() + *by;
             while let Some(step) = until
@@ -126,6 +145,7 @@ pub(super) async fn pair_together(
                 left_store,
                 &moment,
                 left_person,
+                write_grants,
             ),
             pair::run(
                 right_presence,
@@ -134,6 +154,7 @@ pub(super) async fn pair_together(
                 right_store,
                 &moment,
                 right_person,
+                write_grants,
             ),
         )
     })
@@ -1376,7 +1397,8 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
         stranger.extend_from_slice(&[0x7f, 0x00, 0x03, 0xde, 0xad, 0xbe]);
         let mut nested = written.clone();
         let mut fact = b"mahbot-peer-binding".to_vec();
-        fact.push(2);
+        let other_version = FACT_VERSION.wrapping_add(1);
+        fact.push(other_version);
         nested.push(0x07);
         nested.extend_from_slice(
             &u16::try_from(fact.len())
@@ -1386,7 +1408,7 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
         nested.extend_from_slice(&fact);
         let mut repeated = written.clone();
         let mut fact = b"mahbot-peer-binding".to_vec();
-        fact.push(1);
+        fact.push(FACT_VERSION);
         let label_field = |tag: u8, label: &[u8]| {
             let mut body = u16::try_from(label.len())
                 .expect("a label fits in u16")
@@ -1420,22 +1442,25 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
             (
                 "a record of another version",
                 &newer,
-                "the version byte is 2; this build writes 1",
+                "the version byte is 2; this build writes 1".to_owned(),
             ),
             (
                 "a record carrying a field this build does not write",
                 &stranger,
-                "field 0x7f is not a field this build reads",
+                "field 0x7f is not a field this build reads".to_owned(),
             ),
             (
                 "a record carrying a claim of another version",
                 &nested,
-                "field 0x07 the fact's version byte is 2; this build writes 1",
+                format!(
+                    "field 0x07 the fact's version byte is {other_version}; this build writes \
+                     {FACT_VERSION}"
+                ),
             ),
             (
                 "a record carrying a claim this build does not write",
                 &repeated,
-                "field 0x07 is not a fact this build writes",
+                "field 0x07 is not a fact this build writes".to_owned(),
             ),
         ] {
             storage
@@ -1447,7 +1472,7 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
                     reason,
                 }) => {
                     let said = reason.to_string();
-                    if !said.contains(named) {
+                    if !said.contains(named.as_str()) {
                         return Err(format!("{what} was refused as `{said}`, not `{named}`"));
                     }
                     if refused != path {
@@ -1672,20 +1697,18 @@ pub(crate) fn pairing_records_only_after_both_confirm() -> Result<(), String> {
         {
             return Err("a one-sided rejection still recorded the pair".to_owned());
         }
-        let left_record = left_store
-            .get(&right.fingerprint())
-            .ok_or("the rejecting side kept no record")?;
-        if left_record.failures() != 1 {
-            return Err(format!(
-                "the rejecting side counted {} failures, not one",
-                left_record.failures()
-            ));
+        if left_store.get(&right.fingerprint()).is_some()
+            || left
+                .storage()
+                .record_exists(&right.fingerprint())
+                .map_err(io_error)?
+        {
+            return Err("a rejected stranger ceremony left a record file".to_owned());
         }
-        let right_record = right_store.get(&left.fingerprint());
-        if right_record.as_ref().map_or(0, |record| record.failures()) != 0 {
-            return Err(format!(
-                "the confirming side counted failures: {right_record:?}"
-            ));
+        if right_store.get(&left.fingerprint()).is_some() {
+            return Err(
+                "the confirming side wrote a record before a ceremony completed".to_owned(),
+            );
         }
         Ok(())
     })
@@ -1804,6 +1827,7 @@ pub(crate) fn pairing_refuses_own_identity() -> Result<(), String> {
                 &store,
                 &moment,
                 Shown::accepting(),
+                write_grants,
             ),
         )
         .await?
@@ -1854,52 +1878,63 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         if !left_store.is_closed(&right.fingerprint()) {
             return Err("three rejections did not close the pair".to_owned());
         }
-        drop(left_store);
-        let left_store = left.reopen_records()?;
-        if !left_store.is_closed(&right.fingerprint()) {
-            return Err("a fresh open of the root cleared the closed pair".to_owned());
+        if left
+            .storage()
+            .record_exists(&right.fingerprint())
+            .map_err(io_error)?
+        {
+            return Err("a rejected stranger ceremony left a record file".to_owned());
         }
-        let moment = FixedMoment(NOW);
-        let refused = within(
-            &sim,
-            BUDGET,
-            pair::run(
-                &left_presence,
-                &left.identity,
-                Opening::Initiate(right.fingerprint()),
-                &left_store,
-                &moment,
-                Shown::accepting(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string());
-        if !matches!(refused, Err(ref error) if error.contains("closed")) {
-            return Err(format!("a closed pair started a ceremony: {refused:?}"));
-        }
-        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
-        let manager = Connections::new(
+        let moment = crate::messages::layer_moment(left.clock.clone());
+        match pair::run(
+            &left_presence,
             &left.identity,
-            left_store.clone(),
-            crate::messages::manager_moment(&sim),
-            None,
-            sim.clock().runtime(),
-            &left.transport,
+            Opening::Initiate(right.fingerprint()),
+            &left_store,
+            &*moment,
+            Shown::accepting(),
+            write_grants,
         )
-        .map_err(|error| error.to_string())?;
-        let refused = within(
+        .await
+        {
+            Err(PairError::Closed { peer }) if peer == right.fingerprint() => {}
+            other => {
+                return Err(format!(
+                    "a closed pair refused a new ceremony as `{other:?}`, not Closed"
+                ));
+            }
+        }
+        let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
+        let (state, failure) = within(
             &sim,
             BUDGET,
-            crate::connect::dial(sim.clock(), &manager, &endpoint, &right.fingerprint()),
+            managed
+                .connections
+                .ensure(&managed.endpoint, &right.fingerprint()),
         )
         .await?;
-        match refused {
-            Err(ConnectFailure::NotTrusted {
+        if !matches!(
+            failure,
+            Some(ConnectFailure::NotTrusted {
                 cause: NotTrustedCause::Closed,
                 ..
-            }) => {}
-            other => return Err(format!("a closed pair connected as {other:?}")),
+            })
+        ) {
+            return Err(format!(
+                "a dial to an in-memory closed stranger answered `{failure:?}`, not Closed"
+            ));
         }
+        if !matches!(
+            state,
+            Recovery::Stopped {
+                cause: StopCause::NotTrusted(NotTrustedCause::Closed)
+            }
+        ) {
+            return Err(format!(
+                "an in-memory closed stranger's recovery reads `{state}`, not Closed"
+            ));
+        }
+        drop(managed);
         mahbot_peers::internals::peer::rights::new(
             left_store.clone(),
             left.audit()?,
@@ -1909,6 +1944,10 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         .map_err(|error| error.to_string())?;
         if left_store.is_closed(&right.fingerprint()) {
             return Err("a person's clear did not reopen the pair".to_owned());
+        }
+        drop(left_store);
+        if left.reopen_records()?.get(&right.fingerprint()).is_some() {
+            return Err("a stranger's rejection left a record file behind".to_owned());
         }
         Ok(())
     })
@@ -1952,6 +1991,7 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
             right.fingerprint(),
             Some(left.addr()),
             false,
+            NOW,
         )
         .map_err(|error| error.to_string())?;
         sent.push(first.clone());
@@ -1961,6 +2001,7 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
             &opening,
             Some(right.addr()),
             false,
+            NOW,
         )
         .map_err(|error| error.to_string())?;
         let second = step.send.ok_or("the responder sent nothing")?;
@@ -2026,6 +2067,7 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
             right.fingerprint(),
             Some(left.addr()),
             false,
+            NOW,
         )
         .map_err(|error| error.to_string())?;
         let mut tampered = opening;
@@ -2035,6 +2077,7 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
             &signed_introduction(&left, &right, tampered)?,
             Some(right.addr()),
             false,
+            NOW,
         ) {
             Err(PairError::Malformed(said))
                 if said.contains("the flags are not one this build writes") => {}
@@ -2048,6 +2091,7 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
             right.fingerprint(),
             Some(left.addr()),
             false,
+            NOW,
         )
         .map_err(|error| error.to_string())?;
         let (mut right_ceremony, step) = Ceremony::respond(
@@ -2055,6 +2099,7 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
             &signed_introduction(&left, &right, first)?,
             Some(right.addr()),
             false,
+            NOW,
         )
         .map_err(|error| error.to_string())?;
         let second = step.send.ok_or("the responder sent nothing")?;
@@ -2178,6 +2223,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
                 &left_store,
                 &moment,
                 Shown::accepting(),
+                write_grants,
             ),
         )
         .await?
@@ -2239,6 +2285,7 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
                 &left_store,
                 &moment,
                 Shown::accepting(),
+                write_grants,
             ),
         )
         .await?
@@ -2399,63 +2446,84 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
-        let expired = sim.machine().map_err(io_error)?;
-        let live = sim.machine().map_err(io_error)?;
+        let stranger = sim.machine().map_err(io_error)?;
         let paired = sim.machine().map_err(io_error)?;
+        let durable = sim.machine().map_err(io_error)?;
+        let restarted = sim.machine().map_err(io_error)?;
         let short = machine
             .records_with(Limits::default().with_attempt_lifetime(Duration::from_secs(1)))?;
-        short
-            .begin_attempt(&expired.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
         let store = machine
             .records_with(Limits::default().with_attempt_lifetime(Duration::from_mins(15)))?;
-        store
-            .begin_attempt(&live.fingerprint(), NOW)
+
+        // A stranger's attempt lives in memory and writes no file.
+        short
+            .begin_attempt(&stranger.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
+        if machine
+            .storage()
+            .record_exists(&stranger.fingerprint())
+            .map_err(io_error)?
+        {
+            return Err("an unrecorded peer's attempt wrote a record file".to_owned());
+        }
+        match short.begin_attempt(&stranger.fingerprint(), NOW) {
+            Err(RecordError::AttemptInProgress { .. }) => {}
+            other => return Err(format!("a live attempt was not refused: {other:?}")),
+        }
+        short
+            .prune_expired(NOW.plus(Duration::from_secs(2)))
+            .map_err(|error| error.to_string())?;
+        short
+            .begin_attempt(&stranger.fingerprint(), NOW.plus(Duration::from_secs(2)))
+            .map_err(|error| error.to_string())?;
+        if machine
+            .storage()
+            .record_exists(&stranger.fingerprint())
+            .map_err(io_error)?
+        {
+            return Err("pruning an in-memory attempt wrote a record file".to_owned());
+        }
+
+        // A recorded peer's attempt is durable and survives an unexpired prune.
         store
             .record_pairing(paired.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         store
             .record_failure(&paired.fingerprint())
             .map_err(|error| error.to_string())?;
-        let expired_exists = || {
-            machine
-                .storage()
-                .record_exists(&expired.fingerprint())
-                .map_err(io_error)
-        };
-        if !expired_exists()? {
-            return Err("the attempt wrote no record".to_owned());
+        store
+            .record_pairing(durable.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .begin_attempt(&durable.fingerprint(), NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .record_pairing(restarted.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        if !machine
+            .storage()
+            .record_exists(&durable.fingerprint())
+            .map_err(io_error)?
+        {
+            return Err("a recorded peer's attempt wrote no file".to_owned());
         }
-
         store
             .prune_expired(NOW.plus(Duration::from_secs(2)))
             .map_err(|error| error.to_string())?;
-        if store.get(&expired.fingerprint()).is_some() || expired_exists()? {
-            return Err("an expired attempt-only record survived the prune".to_owned());
-        }
-        if store
-            .get(&live.fingerprint())
-            .is_none_or(|record| record.attempt().is_none())
-        {
-            return Err("the prune dropped an attempt that had not expired".to_owned());
-        }
         let kept = store
             .get(&paired.fingerprint())
             .ok_or("the prune dropped a paired record")?;
         if kept.failures() != 1 || !store.is_paired(&paired.fingerprint()) {
             return Err("the prune lost the pairing or the failure count".to_owned());
         }
-
         let reopened = machine.reopen_records()?;
         if reopened
-            .get(&live.fingerprint())
+            .get(&durable.fingerprint())
             .is_none_or(|record| record.attempt().is_none())
         {
             return Err("opening the store dropped a live attempt".to_owned());
         }
 
-        let restarted = sim.machine().map_err(io_error)?;
         short
             .begin_attempt(&restarted.fingerprint(), NOW)
             .map_err(|error| error.to_string())?;
@@ -2484,7 +2552,13 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
             (second, first)
         };
         short
+            .record_pairing(unreadable.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        short
             .begin_attempt(&unreadable.fingerprint(), NOW)
+            .map_err(|error| error.to_string())?;
+        short
+            .record_pairing(doomed.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
         short
             .begin_attempt(&doomed.fingerprint(), NOW)
@@ -2502,11 +2576,823 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         if !error.to_string().contains(&bad_name) {
             return Err(format!("the refusal does not name the file: {error}"));
         }
-        if storage
-            .record_exists(&doomed.fingerprint())
-            .map_err(io_error)?
-        {
+        let swept = short
+            .get(&doomed.fingerprint())
+            .ok_or("the sweep dropped the paired record")?;
+        if swept.attempt().is_some() {
             return Err("the sweep stopped at the unreadable record".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A stranger's opening and coordination live in their own bounded pools and never evict a known
+/// peer's.
+pub(crate) fn a_stranger_cannot_evict_a_known_peer_at_the_beacon() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let known = sim.machine().map_err(io_error)?;
+        let store = left.records();
+        store
+            .record_pairing(known.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let presence = keep_findable(&sim, &beacon, &left).await?;
+
+        let (_, opening) = Ceremony::initiate(
+            known.identity.public_key(),
+            left.fingerprint(),
+            None,
+            false,
+            NOW,
+        )
+        .map_err(|error| error.to_string())?;
+        send_via_beacon(&sim, &beacon, &known, &left, &opening).await?;
+        let coordinated =
+            coordination_payload(&[known.addr()]).ok_or("the known candidate did not encode")?;
+        send_via_beacon(&sim, &beacon, &known, &left, &coordinated).await?;
+
+        let mut strangers = Vec::new();
+        for index in 0..9 {
+            let stranger = sim.machine().map_err(io_error)?;
+            if index < 4 {
+                let (_, opening) = Ceremony::initiate(
+                    stranger.identity.public_key(),
+                    left.fingerprint(),
+                    None,
+                    false,
+                    NOW,
+                )
+                .map_err(|error| error.to_string())?;
+                send_via_beacon(&sim, &beacon, &stranger, &left, &opening).await?;
+            }
+            let coordinated = coordination_payload(&[stranger.addr()])
+                .ok_or("a stranger candidate did not encode")?;
+            send_via_beacon(&sim, &beacon, &stranger, &left, &coordinated).await?;
+            strangers.push(stranger);
+        }
+        let last = strangers.last().ok_or("no strangers were made")?;
+        within(&sim, BUDGET, async {
+            loop {
+                if held_candidates(&presence, &last.fingerprint()).is_some() {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+
+        let held = held_candidates(&presence, &known.fingerprint())
+            .ok_or("a stranger evicted the known peer's coordination")?;
+        if held != vec![known.addr()] {
+            return Err(format!(
+                "the known peer's coordination reads {held:?}, not its own address"
+            ));
+        }
+        let mut senders = Vec::new();
+        for _ in 0..5 {
+            let introduction = within(&sim, BUDGET, presence.openings().next()).await?;
+            senders.push(introduction.from());
+        }
+        if senders[0] != known.fingerprint() {
+            return Err(format!(
+                "a stranger evicted the known peer's held opening: {senders:?}"
+            ));
+        }
+        for stranger in &strangers[..4] {
+            if !senders[1..].contains(&stranger.fingerprint()) {
+                return Err("a stranger's opening was not held in its own pool".to_owned());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// One sender cannot exceed its push burst, and a known sender's push is not spent from the
+/// stranger pool's global budget.
+pub(crate) fn a_sender_cannot_exceed_its_push_burst() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let recipient = sim.machine().map_err(io_error)?;
+        let presence = keep_findable(&sim, &beacon, &recipient).await?;
+        let sender = sim.machine().map_err(io_error)?;
+        let payload = coordination_payload(&[sender.addr()]).ok_or("a candidate did not encode")?;
+        let before = coordination_generation(&presence, &sender.fingerprint()).unwrap_or(0);
+        for _ in 0..=SENDER_PUSH_BURST {
+            let introduction = signed_introduction(&sender, &recipient, payload.clone())?;
+            route_push(&presence, introduction);
+        }
+        let after = coordination_generation(&presence, &sender.fingerprint()).unwrap_or(0);
+        if after.saturating_sub(before) != u64::from(SENDER_PUSH_BURST) {
+            return Err(format!(
+                "one sender's pushes advanced coordination by {}, not {SENDER_PUSH_BURST}",
+                after.saturating_sub(before)
+            ));
+        }
+
+        let known = sim.machine().map_err(io_error)?;
+        let store = recipient.records();
+        store
+            .record_pairing(known.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let known_payload =
+            coordination_payload(&[known.addr()]).ok_or("a known candidate did not encode")?;
+        let strangers = usize::try_from(STRANGER_PUSH_BURST.div_ceil(SENDER_PUSH_BURST))
+            .expect("the push burst fits usize");
+        for _ in 0..strangers {
+            let stranger = sim.machine().map_err(io_error)?;
+            let payload = coordination_payload(&[stranger.addr()])
+                .ok_or("a stranger candidate did not encode")?;
+            for _ in 0..SENDER_PUSH_BURST {
+                let introduction = signed_introduction(&stranger, &recipient, payload.clone())?;
+                route_push(&presence, introduction);
+            }
+        }
+        let before = coordination_generation(&presence, &known.fingerprint()).unwrap_or(0);
+        let introduction = signed_introduction(&known, &recipient, known_payload.clone())?;
+        route_push(&presence, introduction);
+        let after = coordination_generation(&presence, &known.fingerprint()).unwrap_or(0);
+        if after <= before {
+            return Err("the stranger global budget dropped a known sender's push".to_owned());
+        }
+
+        // A stranger flood must not evict the known sender's own bucket and reset its allowance.
+        sim.clock().advance(Duration::from_secs(8)).await;
+        let mut accepted = 0;
+        for _ in 0..SENDER_PUSH_BURST {
+            let before = coordination_generation(&presence, &known.fingerprint()).unwrap_or(0);
+            let introduction = signed_introduction(&known, &recipient, known_payload.clone())?;
+            route_push(&presence, introduction);
+            if coordination_generation(&presence, &known.fingerprint()).unwrap_or(0) > before {
+                accepted += 1;
+            }
+        }
+        if accepted != SENDER_PUSH_BURST {
+            return Err(format!(
+                "a known sender's refilled burst accepted {accepted} pushes, not \
+                 {SENDER_PUSH_BURST}"
+            ));
+        }
+        sim.clock().advance(Duration::from_millis(1)).await;
+        for _ in 0..MAX_PUSH_SENDERS {
+            let stranger = sim.machine().map_err(io_error)?;
+            let payload = coordination_payload(&[stranger.addr()])
+                .ok_or("a stranger candidate did not encode")?;
+            let introduction = signed_introduction(&stranger, &recipient, payload)?;
+            route_push(&presence, introduction);
+        }
+        let before = coordination_generation(&presence, &known.fingerprint()).unwrap_or(0);
+        let introduction = signed_introduction(&known, &recipient, known_payload)?;
+        route_push(&presence, introduction);
+        let after = coordination_generation(&presence, &known.fingerprint()).unwrap_or(0);
+        if after > before {
+            return Err(
+                "a stranger flood evicted a known sender's bucket and reset its push allowance"
+                    .to_owned(),
+            );
+        }
+        Ok(())
+    })
+}
+
+/// A replayed or clock-skewed opening is refused as stale before a person is asked.
+pub(crate) fn a_replayed_pairing_opening_is_stale() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let stale_at = Timestamp::from_unix_seconds(
+            NOW.unix_seconds()
+                .saturating_sub(PAIR_OPENING_WINDOW.as_secs() + PAIR_CLOCK_SKEW.as_secs() + 1),
+        );
+        let (_, opening) = Ceremony::initiate(
+            left.identity.public_key(),
+            right.fingerprint(),
+            None,
+            false,
+            stale_at,
+        )
+        .map_err(|error| error.to_string())?;
+        let introduction = signed_introduction(&left, &right, opening)?;
+        if (PairError::Stale {
+            peer: left.fingerprint(),
+        })
+        .person_can_help()
+        {
+            return Err("a stale opening claimed a person's act could make it fresh".to_owned());
+        }
+        match Ceremony::respond(right.identity.public_key(), &introduction, None, false, NOW) {
+            Err(PairError::Stale { peer }) if peer == left.fingerprint() => {}
+            other => return Err(format!("a replayed opening answered {other:?}")),
+        }
+        let future_at = NOW.plus(Duration::from_secs(PAIR_CLOCK_SKEW.as_secs() + 1));
+        let (_, opening) = Ceremony::initiate(
+            left.identity.public_key(),
+            right.fingerprint(),
+            None,
+            false,
+            future_at,
+        )
+        .map_err(|error| error.to_string())?;
+        let introduction = signed_introduction(&left, &right, opening)?;
+        match Ceremony::respond(right.identity.public_key(), &introduction, None, false, NOW) {
+            Err(PairError::Stale { .. }) => {}
+            other => return Err(format!("a future-dated opening answered {other:?}")),
+        }
+        let inside = NOW.plus(Duration::from_secs(PAIR_CLOCK_SKEW.as_secs()));
+        let (_, opening) = Ceremony::initiate(
+            left.identity.public_key(),
+            right.fingerprint(),
+            None,
+            false,
+            inside,
+        )
+        .map_err(|error| error.to_string())?;
+        let introduction = signed_introduction(&left, &right, opening)?;
+        Ceremony::respond(right.identity.public_key(), &introduction, None, false, NOW)
+            .map_err(|error| format!("an opening inside the window was refused: {error}"))?;
+
+        // A build from before the opening carried its moment is another version, not a malformed
+        // flight.
+        let old_version = PROTOCOL_VERSION.wrapping_sub(1);
+        let mut old = vec![old_version, 0x01, 0x00, 0x00];
+        old.extend_from_slice(&[0u8; 32]);
+        let introduction = signed_introduction(&left, &right, old)?;
+        match Ceremony::respond(right.identity.public_key(), &introduction, None, false, NOW) {
+            Err(PairError::Version { spoken, theirs })
+                if spoken == PROTOCOL_VERSION && theirs == old_version => {}
+            other => {
+                return Err(format!(
+                    "an opening of another version answered {other:?}, not a version refusal"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// A replayed opening is retired without ending the responder's wait: a fresh opening still pairs.
+pub(crate) fn a_replayed_opening_does_not_end_the_responders_wait() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_store = left.records();
+        let right_store = right.records();
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let moment = FixedMoment(NOW);
+        let stale_at = Timestamp::from_unix_seconds(
+            NOW.unix_seconds()
+                .saturating_sub(PAIR_OPENING_WINDOW.as_secs() + PAIR_CLOCK_SKEW.as_secs() + 1),
+        );
+        let (_, stale) = Ceremony::initiate(
+            left.identity.public_key(),
+            right.fingerprint(),
+            None,
+            false,
+            stale_at,
+        )
+        .map_err(|error| error.to_string())?;
+        route_push(&right_presence, signed_introduction(&left, &right, stale)?);
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(right.fingerprint()),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Respond,
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. })) {
+            return Err(format!(
+                "a stale opening ended the responder's wait: {left_outcome:?} / {right_outcome:?}"
+            ));
+        }
+        if !matches!(right_outcome, Ok(Outcome::Paired { .. })) {
+            return Err(format!(
+                "the responder did not pair after a stale opening: {right_outcome:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// The confirmation names the other machine's fingerprint and what accepting grants on this machine.
+pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), String> {
+    block_on(async {
+        let scenarios = [
+            (
+                Some(pairing::binding("left")?),
+                Some(pairing::binding("right")?),
+                true,
+            ),
+            (None, Some(pairing::binding("right")?), true),
+            (
+                Some(pairing::binding("left")?),
+                Some(pairing::binding("right")?),
+                false,
+            ),
+        ];
+        for (left_binding, right_binding, deliveries) in scenarios {
+            let scaffold = pairing::scaffold()?;
+            let left_supplies = if deliveries {
+                Supplies::default()
+            } else {
+                Supplies {
+                    deliveries: None,
+                    ..Supplies::default()
+                }
+            };
+            let (left_runner, right_runner) = pairing::runners(
+                &scaffold,
+                left_supplies,
+                Supplies::default(),
+                left_binding.clone(),
+                right_binding.clone(),
+            )?;
+            pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
+            let left_shown = Shown::accepting();
+            let right_shown = Shown::accepting();
+            let left_capture = left_shown.clone();
+            let right_capture = right_shown.clone();
+            pairing::ceremony(
+                &scaffold.sim,
+                &left_runner,
+                &right_runner,
+                &scaffold.right,
+                left_shown,
+                right_shown,
+            )
+            .await?;
+            let left = left_capture
+                .confirmations()
+                .pop()
+                .ok_or("the initiator saw no confirmation")?;
+            let right = right_capture
+                .confirmations()
+                .pop()
+                .ok_or("the responder saw no confirmation")?;
+            if left.other() != scaffold.right.fingerprint()
+                || right.other() != scaffold.left.fingerprint()
+            {
+                return Err(format!(
+                    "the confirmation named {} and {}, not the other machine",
+                    left.other(),
+                    right.other()
+                ));
+            }
+            let left_expected = (deliveries && left_binding.is_some()).then_some(Capability::WRITE);
+            let right_expected = right_binding.is_some().then_some(Capability::WRITE);
+            if left.grants() != left_expected || right.grants() != right_expected {
+                return Err(format!(
+                    "accepting grants read {:?} and {:?}, not {left_expected:?} and \
+                     {right_expected:?}",
+                    left.grants(),
+                    right.grants()
+                ));
+            }
+            let shown = left.to_string();
+            if !shown.contains(&scaffold.right.fingerprint().to_string())
+                || !shown.contains("pairing with")
+            {
+                return Err(format!(
+                    "the initiator's confirmation does not name the other machine: {shown}"
+                ));
+            }
+            let right_shown = right.to_string();
+            if !right_shown.contains(&scaffold.left.fingerprint().to_string())
+                || !right_shown.contains("asking")
+            {
+                return Err(format!(
+                    "the responder's confirmation does not name the asker: {right_shown}"
+                ));
+            }
+            match left_expected {
+                Some(capability) => {
+                    if !shown.contains(&capability.to_string()) || !shown.contains("no other right")
+                    {
+                        return Err(format!(
+                            "the confirmation does not say what accepting grants: {shown}"
+                        ));
+                    }
+                }
+                None => {
+                    if !shown.contains("grants nothing") || !shown.contains("no other right") {
+                        return Err(format!(
+                            "the confirmation does not say accepting grants nothing: {shown}"
+                        ));
+                    }
+                }
+            }
+        }
+
+        // An existing binding and a withdrawn write mean accepting changes no right: the
+        // confirmation must not promise a grant the bind will skip.
+        let scaffold = pairing::scaffold()?;
+        let left_binding = pairing::binding("left")?;
+        let (left_runner, right_runner) = pairing::runners(
+            &scaffold,
+            Supplies::default(),
+            Supplies::default(),
+            Some(left_binding.clone()),
+            Some(pairing::binding("right")?),
+        )?;
+        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
+        let right_id = scaffold.right.fingerprint();
+        scaffold
+            .left
+            .records()
+            .record_pairing(scaffold.right.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        left_runner
+            .machine
+            .rights()
+            .bind(&right_id, left_binding)
+            .map_err(|error| error.to_string())?;
+        let pair = Pair::new(
+            right_id,
+            &Label::new("left").map_err(|error| error.to_string())?,
+        );
+        left_runner
+            .machine
+            .rights()
+            .withdraw(
+                &pair,
+                Capability::WRITE,
+                PersonName::new("egor").map_err(|error| error.to_string())?,
+            )
+            .map_err(|error| error.to_string())?;
+        let left_shown = Shown::accepting();
+        let left_capture = left_shown.clone();
+        pairing::ceremony(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.right,
+            left_shown,
+            Shown::accepting(),
+        )
+        .await?;
+        let left = left_capture
+            .confirmations()
+            .pop()
+            .ok_or("the initiator saw no confirmation")?;
+        if left.grants().is_some() {
+            return Err(format!(
+                "the confirmation promised {:?} though accepting grants nothing",
+                left.grants()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A foreign build's opening is answered as a version refusal by a responder; a pending initiator
+/// retires a foreign-version opening, and a responder drops foreign-version non-opening flights,
+/// so the real ceremony still pairs.
+pub(crate) fn a_foreign_version_opening_is_refused_as_version() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let moment = FixedMoment(NOW);
+        let old_version = PROTOCOL_VERSION.wrapping_sub(1);
+
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let (_, mut opening) = Ceremony::initiate(
+            left.identity.public_key(),
+            right.fingerprint(),
+            None,
+            false,
+            NOW,
+        )
+        .map_err(|error| error.to_string())?;
+        opening[0] = old_version;
+        route_push(
+            &right_presence,
+            signed_introduction(&left, &right, opening)?,
+        );
+        let right_store = right.records();
+        let outcome = within(
+            &sim,
+            PAIRING_BUDGET,
+            pair::run(
+                &right_presence,
+                &right.identity,
+                Opening::Respond,
+                &right_store,
+                &moment,
+                Shown::accepting(),
+                write_grants,
+            ),
+        )
+        .await?;
+        match outcome {
+            Err(PairError::Version { spoken, theirs })
+                if spoken == PROTOCOL_VERSION && theirs == old_version => {}
+            other => {
+                return Err(format!(
+                    "a responder answered a foreign-version opening as {other:?}"
+                ));
+            }
+        }
+
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let (_, mut opening) = Ceremony::initiate(
+            right.identity.public_key(),
+            left.fingerprint(),
+            None,
+            false,
+            NOW,
+        )
+        .map_err(|error| error.to_string())?;
+        opening[0] = old_version;
+        route_push(&left_presence, signed_introduction(&right, &left, opening)?);
+        let left_store = left.records();
+        let right_store = right.records();
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(right.fingerprint()),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Respond,
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "a foreign-version commitment ended a pending ceremony: {left_outcome:?} / \
+                 {right_outcome:?}"
+            ));
+        }
+
+        // A foreign build's answer, nonce and confirmation are not openings: the responder drops
+        // them instead of ending its wait with a version refusal.
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        for (kind, body_len) in [(0x02u8, 64usize), (0x03, 32), (0x04, 33)] {
+            let mut foreign = vec![old_version, kind, 0x00, 0x00];
+            foreign.resize(4 + body_len, 0);
+            route_push(
+                &right_presence,
+                signed_introduction(&left, &right, foreign)?,
+            );
+        }
+        let left_store = left.records();
+        let right_store = right.records();
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(right.fingerprint()),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Respond,
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "a foreign-version non-opening flight ended the responder's wait: \
+                 {left_outcome:?} / {right_outcome:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A replayed commitment arriving while the initiator waits for the answer is retired; the real
+/// answer still pairs both machines.
+pub(crate) fn a_replayed_commit_does_not_end_the_initiators_wait() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let first = sim.machine().map_err(io_error)?;
+        let second = sim.machine().map_err(io_error)?;
+        let (left, right) = if first.fingerprint() > second.fingerprint() {
+            (first, second)
+        } else {
+            (second, first)
+        };
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let moment = FixedMoment(NOW);
+        let stale_at = Timestamp::from_unix_seconds(
+            NOW.unix_seconds()
+                .saturating_sub(PAIR_OPENING_WINDOW.as_secs() + PAIR_CLOCK_SKEW.as_secs() + 1),
+        );
+        let (_, stale) = Ceremony::initiate(
+            right.identity.public_key(),
+            left.fingerprint(),
+            None,
+            false,
+            stale_at,
+        )
+        .map_err(|error| error.to_string())?;
+        route_push(&left_presence, signed_introduction(&right, &left, stale)?);
+        let left_store = left.records();
+        let right_store = right.records();
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(right.fingerprint()),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Respond,
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "a replayed commitment ended the initiator's wait: {left_outcome:?} / \
+                 {right_outcome:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A stale answer or nonce from an earlier exchange is retired while the initiator waits; the real
+/// answer still pairs both machines.
+pub(crate) fn a_replayed_answer_does_not_end_the_initiators_wait() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_presence = keep_findable(&sim, &beacon, &left).await?;
+        let right_presence = keep_findable(&sim, &beacon, &right).await?;
+        let moment = FixedMoment(NOW);
+        let (_, earlier) = Ceremony::initiate(
+            left.identity.public_key(),
+            right.fingerprint(),
+            None,
+            false,
+            NOW,
+        )
+        .map_err(|error| error.to_string())?;
+        let earlier = signed_introduction(&left, &right, earlier)?;
+        let (_, turn) = Ceremony::respond(right.identity.public_key(), &earlier, None, false, NOW)
+            .map_err(|error| error.to_string())?;
+        let answer = turn.send.ok_or("the responder sent no answer")?;
+        route_push(&left_presence, signed_introduction(&right, &left, answer)?);
+        let left_store = left.records();
+        let right_store = right.records();
+        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
+            tokio::join!(
+                pair::run(
+                    &left_presence,
+                    &left.identity,
+                    Opening::Initiate(right.fingerprint()),
+                    &left_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+                pair::run(
+                    &right_presence,
+                    &right.identity,
+                    Opening::Respond,
+                    &right_store,
+                    &moment,
+                    Shown::accepting(),
+                    write_grants,
+                ),
+            )
+        })
+        .await?;
+        if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
+            || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
+        {
+            return Err(format!(
+                "a replayed answer ended the initiator's wait: {left_outcome:?} / \
+                 {right_outcome:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A peer paired in this process is known for pushes even after its opening flight made a stranger
+/// bucket: its opening stays in the known pool.
+pub(crate) fn a_freshly_paired_sender_is_held_as_known() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let recipient = sim.machine().map_err(io_error)?;
+        let presence = keep_findable(&sim, &beacon, &recipient).await?;
+        let sender = sim.machine().map_err(io_error)?;
+        let payload = coordination_payload(&[sender.addr()]).ok_or("a candidate did not encode")?;
+        route_push(
+            &presence,
+            signed_introduction(&sender, &recipient, payload)?,
+        );
+        let store = recipient.records();
+        store
+            .record_pairing(sender.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let (_, opening) = Ceremony::initiate(
+            sender.identity.public_key(),
+            recipient.fingerprint(),
+            None,
+            false,
+            NOW,
+        )
+        .map_err(|error| error.to_string())?;
+        route_push(
+            &presence,
+            signed_introduction(&sender, &recipient, opening)?,
+        );
+        for _ in 0..MAX_STRANGER_HELD {
+            let stranger = sim.machine().map_err(io_error)?;
+            let (_, opening) = Ceremony::initiate(
+                stranger.identity.public_key(),
+                recipient.fingerprint(),
+                None,
+                false,
+                NOW,
+            )
+            .map_err(|error| error.to_string())?;
+            route_push(
+                &presence,
+                signed_introduction(&stranger, &recipient, opening)?,
+            );
+        }
+        let first = within(&sim, BUDGET, presence.openings().next()).await?;
+        if first.from() != sender.fingerprint() {
+            return Err(format!(
+                "a freshly paired sender's opening was held as a stranger's: {}",
+                first.from()
+            ));
         }
         Ok(())
     })

@@ -3,6 +3,7 @@
 //! make a forged introduction pass because the recipient checks the sender's signature.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mahbot_peers::identity::Identity;
@@ -81,6 +82,16 @@ type Held = (usize, quinn::SendStream, quinn::RecvStream);
 pub enum Rogue {
     Push(Vec<u8>),
     Reply(Vec<u8>),
+    /// Answer one request on each connection, count it, and close the connection at once.
+    ReplyAndClose {
+        bytes: Vec<u8>,
+        requests: Arc<AtomicUsize>,
+    },
+    /// Answer the registration request, then push every introduction without waiting.
+    PushAfterRegister {
+        reply: Vec<u8>,
+        pushes: Vec<Vec<u8>>,
+    },
     /// Pair the first two tunnel requests with each other, whatever ids they named.
     MisPair,
 }
@@ -146,6 +157,30 @@ impl Rogue {
                         break;
                     }
                 }
+            }
+            Self::ReplyAndClose { bytes, requests } => {
+                if let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let _ = Frame::read(&mut recv).await;
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let _ = send.write_all(bytes).await;
+                    let _ = send.finish();
+                    connection.close(0u32.into(), b"the rogue closed at once");
+                }
+                let _ = connection.closed().await;
+            }
+            Self::PushAfterRegister { reply, pushes } => {
+                if let Ok((mut send, mut recv)) = connection.accept_bi().await {
+                    let _ = Frame::read(&mut recv).await;
+                    let _ = send.write_all(reply).await;
+                    let _ = send.finish();
+                }
+                for bytes in pushes {
+                    if let Ok(mut send) = connection.open_uni().await {
+                        let _ = send.write_all(bytes).await;
+                        let _ = send.finish();
+                    }
+                }
+                let _ = connection.closed().await;
             }
             Self::MisPair => {
                 while let Ok((mut send, mut recv)) = connection.accept_bi().await {

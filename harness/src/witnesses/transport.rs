@@ -1,5 +1,6 @@
 //! Transport cases: the injected seams, the pinned handshake, the idle timer and the rebind.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -9,6 +10,7 @@ use crate::sim::{Sim, within};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::identity::PublicKey;
 use mahbot_peers::internals::net::{self, DEFAULT_IDLE_TIMEOUT, Transport, TransportError};
+use mahbot_peers::internals::peer::ACCEPT_IN_FLIGHT;
 use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
 use quinn::AsyncUdpSocket;
 
@@ -254,6 +256,124 @@ pub(crate) fn keep_alive_holds_a_quiet_connection() -> Result<(), String> {
     })
 }
 
+/// Both endpoints bound what they queue before authentication to the same stated figures.
+pub(crate) fn the_pending_queue_is_bounded() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let machine = sim.machine().map_err(io_error)?;
+        let store = machine.records();
+        let config = net::server_config(
+            &Transport::default(),
+            &machine.identity,
+            Arc::new(store) as Arc<dyn PeerPolicy>,
+        )
+        .map_err(|error| error.to_string())?;
+        let beacon = crate::beacon::TestBeacon::start(&sim).map_err(io_error)?;
+        let beacon_config =
+            mahbot_beacon::config::server_config(beacon.identity()).map_err(|e| e.to_string())?;
+        let expected = [
+            (
+                "max_incoming",
+                u64::try_from(net::MAX_PENDING_INCOMING).expect("the queue bound fits u64"),
+            ),
+            ("incoming_buffer_size", net::INCOMING_BUFFER_BYTES),
+            ("incoming_buffer_size_total", net::PENDING_BUFFER_BYTES),
+        ];
+        for (who, shown) in [
+            ("the machine endpoint", format!("{config:?}")),
+            ("the beacon endpoint", format!("{beacon_config:?}")),
+        ] {
+            for (field, value) in expected {
+                let needle = format!("{field}: {value}");
+                if !shown.contains(&needle) {
+                    return Err(format!(
+                        "{who}'s server config does not show `{needle}`: {shown}"
+                    ));
+                }
+            }
+        }
+        if net::MAX_PENDING_INCOMING != 64
+            || net::INCOMING_BUFFER_BYTES != 64 * 1024
+            || net::PENDING_BUFFER_BYTES != 2 * 1024 * 1024
+        {
+            return Err("the pending queue constants moved from their stated bounds".to_owned());
+        }
+        // A real server endpoint without an accept loop queues at most the stated number of
+        // unauthenticated attempts; the next Initial is dropped rather than queued.
+        let (client, server) = sim.trusting_pair().map_err(io_error)?;
+        let server_endpoint = server.endpoint().map_err(|error| error.to_string())?;
+        sim.link().record_trace(true);
+        let server_addr = server.addr();
+        let mut endpoints = Vec::new();
+        let mut sources = BTreeSet::new();
+        for _ in 0..=net::MAX_PENDING_INCOMING {
+            let socket = sim.link().attach_next();
+            sources.insert(socket.addr());
+            let endpoint = net::endpoint(
+                &Transport::default(),
+                Arc::clone(&socket) as Arc<dyn AsyncUdpSocket>,
+                sim.clock().runtime(),
+                &client.identity,
+                Arc::new(TrustSet::default()),
+            )
+            .map_err(|error| error.to_string())?;
+            endpoints.push(endpoint);
+        }
+        let mut attempts = Vec::new();
+        for endpoint in endpoints {
+            let address = server.addr();
+            attempts.push(tokio::spawn(async move {
+                endpoint
+                    .connect(address, crate::connect::SERVER_NAME)
+                    .map_err(|error| error.to_string())?
+                    .await
+                    .map_err(|error| error.to_string())
+            }));
+        }
+        // Wait for one Initial from every source to reach the server's socket before draining the
+        // queue: the observable is the link's trace, not a fixed advance or yield count.
+        let delivered = sim
+            .clock()
+            .advance_until(Duration::from_secs(1), Duration::from_millis(1), || {
+                let seen: BTreeSet<_> = sim
+                    .link()
+                    .trace()
+                    .into_iter()
+                    .filter(|event| event.to == server_addr)
+                    .map(|event| event.from)
+                    .collect();
+                sources.is_subset(&seen)
+            })
+            .await;
+        if !delivered {
+            for attempt in attempts {
+                attempt.abort();
+            }
+            return Err("not every unauthenticated Initial reached the server".to_owned());
+        }
+        let mut queued = 0usize;
+        while within(&sim, Duration::from_millis(1), server_endpoint.accept())
+            .await
+            .is_ok_and(|incoming| incoming.is_some())
+        {
+            queued += 1;
+            if queued > net::MAX_PENDING_INCOMING {
+                break;
+            }
+        }
+        for attempt in attempts {
+            attempt.abort();
+        }
+        if queued != net::MAX_PENDING_INCOMING {
+            return Err(format!(
+                "the endpoint queued {queued} unauthenticated attempts, not the {} its bound holds",
+                net::MAX_PENDING_INCOMING
+            ));
+        }
+        Ok(())
+    })
+}
+
 /// Neither configuration offers resumption and the server sends no tickets: a resumed session
 /// would never reach the pin.
 pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String> {
@@ -327,6 +447,26 @@ pub(crate) fn the_provider_offers_one_exchange_and_one_signature() -> Result<(),
     };
     if PublicKey::from_spki(&classical).is_some() {
         return Err("an ed25519 SubjectPublicKeyInfo parsed as a peer's key".to_owned());
+    }
+    Ok(())
+}
+
+/// The shared handshake guard holds the stated in-flight cap and returns a place when dropped.
+pub(crate) fn the_handshake_guard_holds_the_in_flight_cap() -> Result<(), String> {
+    let counter = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut held = Vec::new();
+    for place in 0..ACCEPT_IN_FLIGHT {
+        held.push(
+            net::InFlight::take(&counter, ACCEPT_IN_FLIGHT)
+                .ok_or_else(|| format!("place {place} was refused below the cap"))?,
+        );
+    }
+    if net::InFlight::take(&counter, ACCEPT_IN_FLIGHT).is_some() {
+        return Err("a handshake past the in-flight cap was admitted".to_owned());
+    }
+    drop(held.pop());
+    if net::InFlight::take(&counter, ACCEPT_IN_FLIGHT).is_none() {
+        return Err("a dropped handshake did not return its place".to_owned());
     }
     Ok(())
 }

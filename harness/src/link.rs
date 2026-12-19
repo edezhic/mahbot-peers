@@ -567,7 +567,16 @@ fn move_socket(state: &mut LinkState, socket: &Arc<LinkedSocket>, addr: SocketAd
 pub(crate) fn addr_at(index: u64) -> SocketAddr {
     let offset = index % ADDRESS_SPAN;
     let port = FIRST_PORT + u16::try_from(offset).unwrap_or(0);
-    SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, port))
+    // A public-range address, not loopback: the candidate filter deliberately refuses loopback,
+    // link-local and undeclared private addresses, and the simulated link must still be reachable.
+    // Each index gets its own address, so the per-source handshake limit sees distinct machines.
+    let address = std::net::Ipv4Addr::new(
+        11,
+        0,
+        u8::try_from(offset >> 8).unwrap_or(0),
+        u8::try_from(offset & 0xff).unwrap_or(0),
+    );
+    SocketAddr::from((address, port))
 }
 
 const FIRST_PORT: u16 = 41_000;

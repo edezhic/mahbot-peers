@@ -1,19 +1,20 @@
 //! Connection cases: the manager's two sources, the failures, the address rule, the tie-break,
 //! the keeper's stops and the restart that keeps only the root.
 
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError};
+use mahbot_peers::internals::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Request};
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    ActionError, ActionId, ConnectFailure, Connections, KEEPER_SETTLE, MAX_EXCHANGE_BYTES, Moment,
-    NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET,
-    RECOVERY_RECHECK, RecordStore, Recovery, Refusal, Registration, Started, StopCause, TRUST_POLL,
-    TunnelReason, VANISH_BOUND,
+    ActionError, ActionId, ConnectFailure, Connections, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
+    KEEPER_SETTLE, MAX_EXCHANGE_BYTES, Moment, NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS,
+    RECOVERY_FIRST_GAP, RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore, Recovery, Refusal,
+    Registration, Started, StopCause, TRUST_POLL, TunnelReason, VANISH_BOUND, coordination_payload,
+    handshake_rate, rearmed_at,
 };
 
 use crate::beacon::TestBeacon;
@@ -24,7 +25,8 @@ use crate::sim::{Sim, within};
 use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
-    BUDGET, carries, counted_dial, io_error, keep_findable, pair, round_trip, spawn_keeper,
+    BUDGET, carries, counted_dial, io_error, keep_findable, pair, round_trip, send_via_beacon,
+    spawn_keeper,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -61,6 +63,23 @@ impl Managed {
             sim.clock().runtime(),
             crate::messages::manager_moment(sim),
             None,
+            None,
+            machine,
+            store,
+        )
+    }
+
+    pub(super) fn start_with_presence(
+        sim: &Sim,
+        machine: &Machine,
+        store: &RecordStore,
+        presence: Arc<Presence>,
+    ) -> Result<Self, String> {
+        Self::build(
+            sim.clock().runtime(),
+            crate::messages::manager_moment(sim),
+            None,
+            Some(presence),
             machine,
             store,
         )
@@ -79,6 +98,7 @@ impl Managed {
             runtime,
             moment,
             Some(beacon.client(machine)?),
+            None,
             machine,
             store,
         )
@@ -88,6 +108,7 @@ impl Managed {
         runtime: Arc<dyn quinn::Runtime>,
         moment: Arc<dyn Moment>,
         beacon: Option<Beacon>,
+        presence: Option<Arc<Presence>>,
         machine: &Machine,
         store: &RecordStore,
     ) -> Result<Self, String> {
@@ -101,6 +122,10 @@ impl Managed {
             &machine.transport,
         )
         .map_err(|error| error.to_string())?;
+        let connections = match presence {
+            Some(presence) => connections.with_presence(presence),
+            None => connections,
+        };
         let connections = Arc::new(connections);
         mahbot_peers::internals::peer::connect::attach_rights(
             &connections,
@@ -3057,6 +3082,55 @@ pub(crate) fn an_empty_connection_is_paced() -> Result<(), String> {
     })
 }
 
+/// Replaying a genuine coordination payload does not hurry a used-up episode's slow re-check.
+pub(crate) fn a_replayed_coordination_does_not_hurry_an_exhausted_episode() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (left, right, left_store, _) = paired_machines(&sim)?;
+        let presence = Arc::new(keep_findable(&sim, &beacon, &left).await?);
+        let managed =
+            Managed::start_with_presence(&sim, &left, &left_store, Arc::clone(&presence))?;
+        let keeper = spawn_keeper(&managed, &right);
+        let Recovery::Exhausted { until, dials, .. } =
+            wait_exhausted(&sim, &managed.connections, &right.fingerprint()).await?
+        else {
+            return Err("the pair never used up its episode".to_owned());
+        };
+        let payload = coordination_payload(&[right.addr()]).ok_or("a candidate did not encode")?;
+        let before_rearm = rearmed_at(&managed.connections, &right.fingerprint());
+        send_via_beacon(&sim, &beacon, &right, &left, &payload).await?;
+        within(&sim, Duration::from_secs(10), async {
+            loop {
+                if rearmed_at(&managed.connections, &right.fingerprint()) != before_rearm {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        let state = managed.connections.recovery(&right.fingerprint());
+        let Recovery::Exhausted {
+            until: after,
+            dials: after_dials,
+            ..
+        } = state
+        else {
+            return Err(format!(
+                "a replayed coordination moved a used-up episode to `{state}`"
+            ));
+        };
+        if after != until || after_dials != dials {
+            return Err(format!(
+                "a replayed coordination hurried an exhausted episode from {until:?}/{dials} to \
+                 {after:?}/{after_dials}"
+            ));
+        }
+        keeper.abort();
+        Ok(())
+    })
+}
+
 pub(crate) fn a_network_change_does_not_refund_a_used_up_episode() -> Result<(), String> {
     block_on(async {
         {
@@ -3366,6 +3440,167 @@ pub(crate) fn a_pair_nothing_asks_about_is_released() -> Result<(), String> {
             return Err(format!(
                 "the ask after a released stop is `{state}`, not the stop the record says"
             ));
+        }
+        Ok(())
+    })
+}
+
+/// A lookup answer and a remembered address that fail the candidate filter are neither dialled
+/// nor kept.
+pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let peer = sim.machine().map_err(io_error)?;
+        let store = left.records();
+        store
+            .record_pairing(peer.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let filtered = SocketAddr::from(([127, 0, 0, 1], 4433));
+        {
+            let registry = beacon.registry();
+            let mut registry = registry
+                .lock()
+                .expect("the beacon registry is not poisoned");
+            registry.handle(
+                peer.identity.public_key(),
+                mahbot_beacon::core::ConnectionId(999),
+                filtered,
+                Duration::ZERO,
+                Request::Register,
+            );
+        }
+        let managed = Managed::start(&sim, &beacon, &left, &store)?;
+        let answer = within(
+            &sim,
+            Duration::from_secs(60),
+            crate::connect::dial(
+                sim.clock(),
+                &managed.connections,
+                &managed.endpoint,
+                &peer.fingerprint(),
+            ),
+        )
+        .await?;
+        if answer.is_ok() {
+            return Err("a filtered lookup answer connected".to_owned());
+        }
+        if sim
+            .link()
+            .trace()
+            .iter()
+            .any(|event| event.to == filtered || event.from == filtered)
+        {
+            return Err("a filtered lookup answer was dialled".to_owned());
+        }
+        if store
+            .reread(&peer.fingerprint())
+            .map_err(|error| error.to_string())?
+            .and_then(|record| record.addresses().first().copied())
+            .is_some()
+        {
+            return Err("a filtered lookup answer was remembered".to_owned());
+        }
+
+        let second = sim.machine().map_err(io_error)?;
+        let second_store = second.records();
+        second_store
+            .record_pairing(peer.identity.public_key(), NOW)
+            .map_err(|error| error.to_string())?;
+        let stored = SocketAddr::from(([127, 0, 0, 1], 4444));
+        second_store
+            .record_address(&peer.fingerprint(), stored, NOW)
+            .map_err(|error| error.to_string())?;
+        let managed = Managed::start_without_beacon(&sim, &second, &second_store)?;
+        let answer = within(
+            &sim,
+            Duration::from_secs(60),
+            crate::connect::dial(
+                sim.clock(),
+                &managed.connections,
+                &managed.endpoint,
+                &peer.fingerprint(),
+            ),
+        )
+        .await?;
+        if answer.is_ok() {
+            return Err("a stored address failing the filter connected".to_owned());
+        }
+        if sim
+            .link()
+            .trace()
+            .iter()
+            .any(|event| event.to == stored || event.from == stored)
+        {
+            return Err("a stored address failing the filter was dialled".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A flood of new handshakes from one source is shed at the coarse limit, and a connection from
+/// another source is still admitted.
+pub(crate) fn the_handshake_rate_sheds_a_flood_and_spares_another_source() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let target = sim.machine().map_err(io_error)?;
+        let source = sim.machine().map_err(io_error)?;
+        let other = sim.machine().map_err(io_error)?;
+        let target_store = target.records();
+        for machine in [&source, &other] {
+            target_store
+                .record_pairing(machine.identity.public_key(), NOW)
+                .map_err(|error| error.to_string())?;
+            machine.trust(&target);
+        }
+        let _managed = Managed::start_without_beacon(&sim, &target, &target_store)?;
+        let endpoint = source.endpoint().map_err(|error| error.to_string())?;
+        let mut kept = Vec::new();
+        for attempt in 0..=HANDSHAKE_SOURCE_BURST {
+            let connecting = endpoint
+                .connect(target.addr(), crate::connect::SERVER_NAME)
+                .map_err(|error| error.to_string())?;
+            let answer = within(&sim, BUDGET, connecting).await?;
+            if attempt < HANDSHAKE_SOURCE_BURST {
+                let connection = answer.map_err(|error| {
+                    format!("handshake {attempt} of the burst was refused: {error}")
+                })?;
+                kept.push(connection);
+            } else if answer.is_ok() {
+                return Err("a handshake past the per-source burst was admitted".to_owned());
+            }
+        }
+        let endpoint = other.endpoint().map_err(|error| error.to_string())?;
+        let connecting = endpoint
+            .connect(target.addr(), crate::connect::SERVER_NAME)
+            .map_err(|error| error.to_string())?;
+        within(&sim, BUDGET, connecting)
+            .await?
+            .map_err(|error| format!("another source was starved by the flood: {error}"))?;
+        drop(kept);
+
+        // A flood spread over many sources empties the global bucket, but a fresh source is still
+        // admitted once the global refill has produced a token.
+        let now = sim.clock().now();
+        let mut rate = handshake_rate(now);
+        for index in 0..HANDSHAKE_BURST {
+            let source = IpAddr::V4(Ipv4Addr::from(0x0a00_0000 + index));
+            if !rate.admit(source, now) {
+                return Err(format!("a distributed flood was shed at handshake {index}"));
+            }
+        }
+        let fresh = IpAddr::V4(Ipv4Addr::new(10, 1, 0, 0));
+        if rate.admit(fresh, now) {
+            return Err(
+                "a distributed flood admitted a handshake past the global burst".to_owned(),
+            );
+        }
+        sim.clock().advance(Duration::from_secs(1)).await;
+        if !rate.admit(fresh, sim.clock().now()) {
+            return Err(
+                "a distributed flood kept the global bucket empty after its refill".to_owned(),
+            );
         }
         Ok(())
     })

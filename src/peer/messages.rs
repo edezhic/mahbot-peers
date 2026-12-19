@@ -349,11 +349,7 @@ impl Messages {
     /// Compose a message for `peer` and queue it. The record is re-read first, so a forgotten,
     /// untrusted or closed peer is refused before anything is written; the queue is published.
     pub(crate) fn send(&self, peer: &Fingerprint, body: &[u8]) -> Result<Envelope, MessageError> {
-        let limits = self.rights.records().limits();
-        let Some(record) = self.rights.records().reread(peer)? else {
-            return Err(MessageError::Refused(Refusal::NotPaired));
-        };
-        if let Some(why) = record.untrusted(&limits) {
+        if let Some(why) = self.rights.records().untrusted(peer)? {
             return Err(why.into());
         }
         if body.len() > MAX_BODY_BYTES {

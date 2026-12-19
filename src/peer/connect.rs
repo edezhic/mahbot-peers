@@ -18,7 +18,7 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fmt::Write as _;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -28,10 +28,11 @@ use rustls::pki_types::CertificateDer;
 
 use crate::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Session, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PeerId, PublicKey};
-use crate::net::{SERVER_NAME, Transport, TransportError};
+use crate::net::{InFlight, SERVER_NAME, Transport, TransportError};
 use crate::peer::binding;
 use crate::peer::presence::Presence;
-use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp, Untrusted};
+use crate::peer::rate::Rate;
+use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::recovery::{ConnectFailure, NotTrustedCause, Recovery, StopCause, recheck};
 use crate::peer::refusal::Refusal;
 use crate::peer::stream::either;
@@ -93,6 +94,34 @@ pub const VANISH_BOUND: Duration = Duration::from_secs(20);
 /// half-finished handshakes costs at most this many, and the accept loop stops pulling until one
 /// finishes. It is not what throttles a punch.
 pub const ACCEPT_IN_FLIGHT: usize = 64;
+
+/// The coarse global handshake limit: this many new handshakes may start in a burst, refilled at
+/// `HANDSHAKE_RATE` per second, and one past it is shed before the handshake runs.
+pub const HANDSHAKE_BURST: u32 = 64;
+
+pub const HANDSHAKE_RATE: u32 = 16;
+
+/// One source's share of the global limit, so a flood from one address leaves tokens for another.
+pub const HANDSHAKE_SOURCE_BURST: u32 = 8;
+
+pub const HANDSHAKE_SOURCE_RATE: u32 = 2;
+
+/// How many sources keep a bucket: the table is bounded, and its oldest entry goes first.
+pub const MAX_TRACKED_SOURCES: usize = 64;
+
+/// The one handshake rate both endpoints build: a coarse global limit with a bounded per-source
+/// share.
+#[must_use]
+pub fn handshake_rate(now: Instant) -> Rate<IpAddr> {
+    Rate::new(
+        HANDSHAKE_BURST,
+        HANDSHAKE_RATE,
+        MAX_TRACKED_SOURCES,
+        HANDSHAKE_SOURCE_BURST,
+        HANDSHAKE_SOURCE_RATE,
+        now,
+    )
+}
 
 /// How often a keeper re-reads the pair's trust while a connection is up: a withdrawal leaves no
 /// trace on the wire, so the wait is cut into rounds of this length.
@@ -544,7 +573,9 @@ pub struct Connections {
     /// When the two maps were last walked for what [`RECOVERY_FORGET`] left behind.
     swept: Mutex<Option<Instant>>,
     /// How many incoming connections are in a handshake now; see [`ACCEPT_IN_FLIGHT`].
-    in_flight: AtomicUsize,
+    in_flight: Arc<AtomicUsize>,
+    /// The coarse limit on new handshakes; see [`HANDSHAKE_BURST`].
+    handshake_rate: Mutex<Rate<IpAddr>>,
     /// The seam's rights, so the binding exchange can issue the default for the pair a claim names.
     rights: Mutex<Option<Arc<crate::peer::rights::Rights>>>,
 }
@@ -579,6 +610,7 @@ impl Connections {
         transport: &Transport,
     ) -> Result<Self, TransportError> {
         transport.validate()?;
+        let now = runtime.now();
         Ok(Self {
             me: me.fingerprint(),
             identity: me.clone(),
@@ -599,7 +631,8 @@ impl Connections {
                 pass: None,
             })),
             swept: Mutex::new(None),
-            in_flight: AtomicUsize::new(0),
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            handshake_rate: Mutex::new(handshake_rate(now)),
             rights: Mutex::new(None),
         })
     }
@@ -772,7 +805,7 @@ impl Connections {
     pub(crate) fn hurry(&self, peer: &PeerId) {
         self.settle_stale(peer);
         let now = self.runtime.now();
-        self.transition(*peer, |state| state.hurry(now));
+        self.transition(*peer, |state| state.hurry_exhausted(now));
     }
 
     #[must_use]
@@ -838,9 +871,17 @@ impl Connections {
             Ok(record) => record,
             Err(failure) => return Err(failure),
         };
+        let declared = self.declared();
+        let local = local_address(endpoint);
         // One read of the record answers everything the order below asks it: the addresses and
-        // their ages.
-        let remembered = Remembered::of(&record, self.beacon().is_some(), self.moment.now());
+        // their ages, after the same filter every unproved candidate passes.
+        let remembered = Remembered::of(
+            &record,
+            self.beacon().is_some(),
+            self.moment.now(),
+            &declared,
+            local,
+        );
         let mut attempt = Dialled::default();
         let dialled = self
             .dial_known(endpoint, peer, &remembered.fresh, &mut attempt)
@@ -855,7 +896,16 @@ impl Connections {
                 } else {
                     // Boxed because the punch is the dial's largest state, not because it is
                     // optional.
-                    match Box::pin(self.punch(endpoint, peer, &remembered, &mut attempt)).await {
+                    match Box::pin(self.punch(
+                        endpoint,
+                        peer,
+                        &remembered,
+                        &declared,
+                        local,
+                        &mut attempt,
+                    ))
+                    .await
+                    {
                         Ok(connection) => Ok(connection),
                         // The fallback: the beacon carries the pair when no direct address does.
                         Err(failure) => self.tunnel_stage(peer, failure, &mut attempt).await,
@@ -928,6 +978,8 @@ impl Connections {
         endpoint: &Endpoint,
         peer: &Fingerprint,
         remembered: &Remembered,
+        declared: &[SocketAddr],
+        local: Option<SocketAddr>,
         attempt: &mut Dialled,
     ) -> Result<Connection, ConnectFailure> {
         let leg = match self.beacon_leg(peer, &attempt.tried).await {
@@ -944,11 +996,6 @@ impl Connections {
             .presence
             .as_ref()
             .is_none_or(|presence| !presence.busy_with(peer));
-        let declared = self.declared();
-        let local = endpoint
-            .local_addr()
-            .ok()
-            .filter(|address| !address.ip().is_unspecified());
         // The address the beacon last observed for this machine comes first: the list is signed,
         // and the peer dials an address this machine vouched for.
         let observed = self
@@ -1013,11 +1060,11 @@ impl Connections {
             observed_lookup,
             theirs.as_ref(),
             &remembered.stale,
-            &declared,
+            declared,
             local,
         );
         if set.is_empty() {
-            return Err(nothing_to_dial(peer, &attempt.tried));
+            return Err(nothing_to_dial(peer, &attempt.tried, observed_lookup));
         }
         match self
             .dial_and_adopt(
@@ -1403,26 +1450,39 @@ impl Connections {
     }
 
     /// Serve incoming connections on `endpoint` until it closes: each is handed to a task of its
-    /// own, so a stalled handshake never blocks the next accept.
+    /// own, so a stalled handshake never blocks the next accept. An attempt past the in-flight cap
+    /// or the coarse handshake limit is refused before its handshake runs rather than left queued.
     pub async fn serve(self: Arc<Self>, endpoint: Endpoint) {
         loop {
-            // The cap is checked before the next connection is taken, so a full machine does not
-            // pull from the endpoint.
-            while self.in_flight.load(Ordering::SeqCst) >= ACCEPT_IN_FLIGHT {
-                pause(&self, TRUST_POLL).await;
-            }
             let Some(incoming) = endpoint.accept().await else {
                 return;
             };
-            self.in_flight.fetch_add(1, Ordering::SeqCst);
+            let Some(place) = InFlight::take(&self.in_flight, ACCEPT_IN_FLIGHT) else {
+                incoming.refuse();
+                continue;
+            };
+            let now = self.runtime.now();
+            let source = incoming.remote_address().ip();
+            if !self.admit_handshake(source, now) {
+                incoming.refuse();
+                continue;
+            }
             let this = Arc::clone(&self);
-            let place = InFlight(Arc::clone(&self));
             self.runtime.spawn(Box::pin(async move {
                 // The place is given back however the task ends, including an abort.
                 let _place = place;
                 this.accept(incoming).await;
             }));
         }
+    }
+
+    /// One coarse global handshake limit with a bounded per-source share, so a flood from one
+    /// address leaves tokens for a legitimate connection that arrives after it.
+    fn admit_handshake(&self, source: IpAddr, now: Instant) -> bool {
+        self.handshake_rate
+            .lock()
+            .expect("the handshake rate is not poisoned")
+            .admit(source, now)
     }
 
     /// Keep the pair with `peer` connected until nothing can dial it again by itself. A pair that
@@ -1469,7 +1529,7 @@ impl Connections {
                 self.watch(peer, &connection, &watch).await;
                 continue;
             }
-            if !self.somewhere_to_dial(peer)
+            if !self.somewhere_to_dial(peer, endpoint)
                 && self
                     .retry()
                     .get(peer)
@@ -1547,7 +1607,7 @@ impl Connections {
         // One read of the record answers both questions: whether this machine trusts the peer, and
         // where it is.
         let standing = self.standing(peer);
-        let reachable = self.somewhere_to_dial(peer);
+        let reachable = self.somewhere_to_dial(peer, endpoint);
         match &standing {
             RecordRead::Trusted(_) => {
                 // A stop whose cause has gone is not a stop: a person restored trust, or an address
@@ -1944,19 +2004,21 @@ impl Connections {
         });
     }
 
-    /// The addresses the record remembers for `peer`, newest first, and empty when it remembers
-    /// none.
-    fn remembered(&self, peer: &PeerId) -> Vec<SocketAddr> {
+    /// The addresses the record remembers for `peer` that still pass the candidate filter, newest
+    /// first, and empty when it remembers none.
+    fn remembered(&self, peer: &PeerId, endpoint: &Endpoint) -> Vec<SocketAddr> {
+        let declared = self.declared();
+        let local = local_address(endpoint);
         self.store
             .get(peer)
-            .map(|record| record.addresses().to_vec())
+            .map(|record| accepted_addresses(&record, &declared, local).collect())
             .unwrap_or_default()
     }
 
     /// Whether this machine has anywhere to dial `peer`: a configured beacon, or an address the
-    /// record remembers.
-    fn somewhere_to_dial(&self, peer: &PeerId) -> bool {
-        self.beacon().is_some() || !self.remembered(peer).is_empty()
+    /// record remembers that still passes the candidate filter.
+    fn somewhere_to_dial(&self, peer: &PeerId, endpoint: &Endpoint) -> bool {
+        self.beacon().is_some() || !self.remembered(peer, endpoint).is_empty()
     }
 
     /// The beacon this machine can reach, if it has one: the manager's own handle, or the one the
@@ -1965,6 +2027,12 @@ impl Connections {
         self.beacon
             .as_ref()
             .or_else(|| self.presence.as_ref().map(|presence| presence.beacon()))
+    }
+
+    /// When a coordination payload last made the next dial due, for the rig's witness.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn rearmed_at(&self, peer: &PeerId) -> Option<Instant> {
+        self.retry().get(peer).and_then(|watched| watched.rearmed)
     }
 
     /// The generation of the last coordination payload from `peer`, and zero when none arrived.
@@ -2000,12 +2068,9 @@ impl Connections {
             .or_insert_with(|| Watched::unwatched(now));
         watched.touched = now;
         watched.rearmed = Some(now);
-        if matches!(
-            watched.state,
-            Recovery::Waiting { .. } | Recovery::Exhausted { .. }
-        ) {
-            watched.state.hurry(now);
-        }
+        // Replaying coordination may bring a wait forward, but only inside the episode: a used-up
+        // episode keeps its slow re-check, so replay cannot re-arm faster than recovery pacing.
+        watched.state.hurry(now);
     }
 
     /// Wait one round, or until a coordination payload from `peer` arrives, whichever is first.
@@ -2072,13 +2137,11 @@ impl Connections {
             Err(error) => return RecordRead::Unreadable(error),
         };
         let Some(record) = record else {
-            return RecordRead::Refused(NotTrustedCause::NoRecord);
+            return RecordRead::Refused(self.store.absent(peer).into());
         };
         match record.untrusted(&limits) {
             None => RecordRead::Trusted(record),
-            Some(Untrusted::Withdrawn(_)) => RecordRead::Refused(NotTrustedCause::Withdrawn),
-            Some(Untrusted::Closed(_)) => RecordRead::Refused(NotTrustedCause::Closed),
-            Some(Untrusted::NotPaired(_)) => RecordRead::Refused(NotTrustedCause::NoRecord),
+            Some(untrusted) => RecordRead::Refused(untrusted.into()),
         }
     }
 
@@ -2600,15 +2663,6 @@ impl Drop for Kept<'_> {
     }
 }
 
-/// One incoming connection's place in [`ACCEPT_IN_FLIGHT`], given back however its task ends.
-struct InFlight(Arc<Connections>);
-
-impl Drop for InFlight {
-    fn drop(&mut self) {
-        self.0.in_flight.fetch_sub(1, Ordering::SeqCst);
-    }
-}
-
 /// The public key a completed handshake proved, if it proved one.
 pub(crate) fn presented(connection: &Connection) -> Option<PublicKey> {
     let identity = connection.peer_identity()?;
@@ -2820,39 +2874,71 @@ struct Remembered {
 }
 
 impl Remembered {
-    /// What `record` says, split by the stage each address is dialled in.
-    fn of(record: &PeerRecord, beacon: bool, now: Timestamp) -> Self {
+    /// What `record` says, split by the stage each address is dialled in, after the same filter
+    /// every unproved candidate passes: a stored address that now fails it is dropped when read.
+    fn of(
+        record: &PeerRecord,
+        beacon: bool,
+        now: Timestamp,
+        declared: &[SocketAddr],
+        local: Option<SocketAddr>,
+    ) -> Self {
+        let accepted = accepted_addresses(record, declared, local);
         let (fresh, stale) = if beacon {
-            aged(record, now)
+            accepted.partition(|address| {
+                let at = record.moment_of(*address);
+                now.unix_seconds().saturating_sub(at.unix_seconds()) < ADDRESS_FRESH.as_secs()
+            })
         } else {
-            (record.addresses().to_vec(), Vec::new())
+            (accepted.collect(), Vec::new())
         };
         Self { fresh, stale }
     }
 }
 
-/// The remembered addresses of `record`, split into the ones a handshake proved within
-/// [`ADDRESS_FRESH`] and the older ones.
-fn aged(record: &PeerRecord, now: Timestamp) -> (Vec<SocketAddr>, Vec<SocketAddr>) {
-    record.addresses().iter().copied().partition(|address| {
-        let at = record.moment_of(*address);
-        now.unix_seconds().saturating_sub(at.unix_seconds()) < ADDRESS_FRESH.as_secs()
-    })
+/// The record's addresses that pass the candidate filter, in the order the record keeps them.
+fn accepted_addresses<'a>(
+    record: &'a PeerRecord,
+    declared: &'a [SocketAddr],
+    local: Option<SocketAddr>,
+) -> impl Iterator<Item = SocketAddr> + 'a {
+    record
+        .addresses()
+        .iter()
+        .copied()
+        .filter(move |address| traverse::acceptable(*address, declared, local))
 }
 
-/// The refusal a punch answers when it has nothing to dial: the beacon has no address for the peer
-/// and the record none either.
-fn nothing_to_dial(peer: &Fingerprint, tried: &[(SocketAddr, AddressError)]) -> ConnectFailure {
+/// The socket's own address, when it is one a peer could reach.
+fn local_address(endpoint: &Endpoint) -> Option<SocketAddr> {
+    endpoint
+        .local_addr()
+        .ok()
+        .filter(|address| !address.ip().is_unspecified())
+}
+
+/// The refusal a punch answers when it has nothing to dial: the beacon had no address for the peer
+/// or its answer failed this machine's filter, and the record had no acceptable address either.
+fn nothing_to_dial(
+    peer: &Fingerprint,
+    tried: &[(SocketAddr, AddressError)],
+    lookup: Option<SocketAddr>,
+) -> ConnectFailure {
+    let detail = if lookup.is_some() {
+        "the beacon's address for the peer did not pass this machine's filter"
+    } else {
+        "the beacon has no address for the peer"
+    };
     ConnectFailure::NoDirectPath {
         peer: *peer,
         candidates: tried.iter().map(|(address, _)| *address).collect(),
-        cause: cause(tried, "the beacon has no address for the peer"),
+        cause: cause(tried, detail),
     }
 }
 
-/// The set a punch dials: the beacon's observed address first and unfiltered, then the peer's
-/// candidates filtered, then the record's stale addresses last, so a dead address of this machine's
-/// own cannot take a slot from one the peer just named.
+/// The set a punch dials: the beacon's lookup answer first, then the peer's candidates, then the
+/// record's stale addresses last, all through the candidate filter, so a dead address of this
+/// machine's own or one a compromised beacon named cannot take a slot.
 fn punch_set(
     observed: Option<SocketAddr>,
     theirs: Option<&Candidates>,
@@ -2860,20 +2946,13 @@ fn punch_set(
     declared: &[SocketAddr],
     local: Option<SocketAddr>,
 ) -> Vec<SocketAddr> {
-    let accepted = theirs
+    let accepted = observed
         .into_iter()
-        .flat_map(Candidates::addresses)
-        .copied()
+        .chain(theirs.into_iter().flat_map(Candidates::addresses).copied())
+        .chain(stale.iter().copied())
         .filter(|candidate| traverse::acceptable(*candidate, declared, local));
     // The ceiling and the deduplication are [`Candidates`]'s.
-    Candidates::new(
-        observed
-            .into_iter()
-            .chain(accepted)
-            .chain(stale.iter().copied()),
-    )
-    .addresses()
-    .to_vec()
+    Candidates::new(accepted).addresses().to_vec()
 }
 
 /// The refusal a punch answers when every address of its set failed.

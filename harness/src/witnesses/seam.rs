@@ -16,7 +16,7 @@ use mahbot_peers::peer::{
     TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
-use mahbot_peers::peer::{Comparison, Person};
+use mahbot_peers::peer::{Confirmation, Person};
 
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
@@ -472,7 +472,7 @@ struct Answering(Arc<AtomicUsize>);
 
 #[cfg(unix)]
 impl Person for Answering {
-    async fn ask(&mut self, _comparison: Comparison) -> bool {
+    async fn ask(&mut self, _confirmation: Confirmation) -> bool {
         self.0.fetch_add(1, Ordering::SeqCst);
         true
     }

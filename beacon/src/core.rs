@@ -11,6 +11,7 @@ use std::time::Duration;
 
 use mahbot_peers::identity::{PeerId, PublicKey};
 use mahbot_peers::internals::beacon::{Push, Refusal, Request, Response, tunnel_consent};
+use mahbot_peers::internals::rate::Bounded;
 
 use crate::capacity::MAX_CONNECTIONS;
 
@@ -37,6 +38,16 @@ pub const MAX_PENDING_TUNNELS: usize = 512;
 pub const PENDING_SHARE: usize = 16;
 
 pub const MAX_PENDING_PER_CALLER: usize = MAX_CONNECTIONS / PENDING_SHARE;
+
+/// A caller's introduction budget: a ceremony sends a handful of flights in quick succession, so a
+/// burst is allowed; a caller past it is answered as if the addressee had no registration, so
+/// nothing is stored or relayed.
+pub const INTRODUCE_BURST: u32 = 16;
+
+pub const INTRODUCE_PER_SECOND: u32 = 4;
+
+/// How many callers keep a bucket; the oldest entry goes when a new key arrives at the cap.
+const MAX_INTRODUCE_CALLERS: usize = 64;
 
 /// The core never sees a socket, so it names connections by number and the server resolves them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -97,6 +108,7 @@ pub struct Registry {
     entries: HashMap<PeerId, Entry>,
     waiting: HashMap<(PeerId, PeerId), Waiting>,
     carried: HashMap<(PeerId, PeerId), Carried>,
+    introductions: Bounded<PeerId, Duration>,
     served: usize,
 }
 
@@ -106,6 +118,11 @@ impl Default for Registry {
             entries: HashMap::new(),
             waiting: HashMap::new(),
             carried: HashMap::new(),
+            introductions: Bounded::new(
+                MAX_INTRODUCE_CALLERS,
+                INTRODUCE_BURST,
+                INTRODUCE_PER_SECOND,
+            ),
             served: MAX_CONNECTIONS,
         }
     }
@@ -137,6 +154,12 @@ impl Registry {
 
     fn pending_share(&self) -> usize {
         (self.served / PENDING_SHARE).max(1)
+    }
+
+    /// One bounded bucket per caller, oldest evicted at the cap, so per-sender introduction
+    /// bookkeeping cannot grow with the keys a caller invents.
+    fn admit_introduction(&mut self, caller: PeerId, now: Duration) -> bool {
+        self.introductions.take(caller, now)
     }
 
     /// The caller's key and address are never taken from the request: there is no field for either.
@@ -173,6 +196,9 @@ impl Registry {
                 signature,
                 payload,
             } => {
+                if !self.admit_introduction(caller_id, now) {
+                    return Action::Reply(Response::UnknownPeer(to));
+                }
                 let Some(entry) = self.entries.get(&to) else {
                     return Action::Reply(Response::UnknownPeer(to));
                 };
@@ -313,6 +339,7 @@ impl Registry {
             entries,
             waiting,
             carried,
+            introductions: _,
             // Named here so a field added to the registry still stops this compiling.
             served: _,
         } = self;

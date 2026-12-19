@@ -964,11 +964,7 @@ impl Transfers {
         if offering.length > MAX_TRANSFER_BYTES {
             return Err(TransferError::TooLarge);
         }
-        let limits = self.rights.records().limits();
-        let Some(record) = self.rights.records().reread(peer)? else {
-            return Err(TransferError::Refused(Refusal::NotPaired));
-        };
-        if let Some(why) = record.untrusted(&limits) {
+        if let Some(why) = self.rights.records().untrusted(peer)? {
             return Err(why.into());
         }
         {

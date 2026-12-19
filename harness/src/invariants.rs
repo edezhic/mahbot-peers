@@ -527,7 +527,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "peer.one_protocol_version",
-        claim: "the peer protocol's version is one constant — `PROTOCOL_VERSION`, declared once beside the exchange that carries it and the byte a fact carries whether the fact is sent or kept — and no frame or payload module declares a `*VERSION` constant of its own; the four peer-side durable files each carry their own, and those four are the only other place a `*VERSION` constant belongs in the peer layer",
+        claim: "the peer protocol's version is one constant — `PROTOCOL_VERSION`, declared once beside the exchange that carries it — and no frame or payload module declares a `*VERSION` constant of its own; the five peer-side durable formats under `src/peer/` — record, audit, messages, actions and the binding fact — each carry their own `*VERSION` constant, alongside the identity key file's own version in `src/identity/keyfile.rs`, and those are the only other place a `*VERSION` constant belongs",
         scope: &["src/peer.rs", "src/peer/"],
         control: "const PAYLOAD_VERSION: u8 = 1;",
         check: one_peer_protocol_version,
@@ -1005,8 +1005,9 @@ fn one_beacon_registration(source: &Source) -> Vec<Finding> {
     forbidden(source, &[".register()", ".next_introduction_within("])
 }
 
-/// The four peer-side durable formats, whose version bytes are their own: disk, not wire.
+/// The five peer-side durable formats, whose version bytes are their own: disk, not wire.
 const DISK_VERSION_FILES: &[&str] = &[
+    "src/peer/access.rs",
     "src/peer/actions/store.rs",
     "src/peer/audit.rs",
     "src/peer/messages/store.rs",
@@ -1023,8 +1024,9 @@ fn declared_version(line: &str) -> Option<&str> {
 }
 
 /// Every frame and payload of the peer protocol reads one number, so a wire format with its own
-/// `*VERSION` constant would be a second number to move in step; the four durable formats carry
-/// their own under the same exact-match rule.
+/// `*VERSION` constant would be a second number to move in step; the five peer-side durable formats
+/// under `src/peer/` carry their own under the same exact-match rule, and the identity key file
+/// carries its version in `src/identity/keyfile.rs`.
 fn one_peer_protocol_version(source: &Source) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (line, text) in code_lines(&source.text) {

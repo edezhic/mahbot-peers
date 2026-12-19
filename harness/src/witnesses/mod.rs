@@ -627,7 +627,10 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "pairing_records_only_after_both_confirm",
-        ["library.peer.pairing.both_confirm"],
+        [
+            "library.peer.pairing.both_confirm",
+            "library.peer.pairing.stranger_no_file"
+        ],
         peer::pairing_records_only_after_both_confirm
     ),
     witness!(
@@ -2035,5 +2038,100 @@ const WITNESSES: &[Witness] = &[
             "library.peer.folder.watch_connection"
         ],
         folders::stream_and_watch_end_with_the_connection
+    ),
+    witness!(
+        "a_filtered_address_is_never_dialled",
+        ["library.peer.connect.lookup_filtered"],
+        connection::a_filtered_address_is_never_dialled
+    ),
+    witness!(
+        "the_handshake_rate_sheds_a_flood_and_spares_another_source",
+        ["library.peer.connect.handshake_bounds"],
+        connection::the_handshake_rate_sheds_a_flood_and_spares_another_source
+    ),
+    witness!(
+        "a_stranger_cannot_evict_a_known_peer_at_the_beacon",
+        ["library.peer.presence.stranger_pool"],
+        peer::a_stranger_cannot_evict_a_known_peer_at_the_beacon
+    ),
+    witness!(
+        "a_replayed_pairing_opening_is_stale",
+        ["library.peer.pairing.stale_opening"],
+        peer::a_replayed_pairing_opening_is_stale
+    ),
+    witness!(
+        "the_confirmation_names_the_asker_and_its_grant",
+        ["library.peer.pairing.confirmation_truthful"],
+        peer::the_confirmation_names_the_asker_and_its_grant
+    ),
+    witness!(
+        "the_beacon_limits_one_sender_to_a_stated_rate",
+        ["library.beacon.introduce_limit"],
+        beacon::the_beacon_limits_one_sender_to_a_stated_rate
+    ),
+    witness!(
+        "the_beacon_cannot_drive_refresh_faster_than_the_floor",
+        ["library.peer.presence.work_floor"],
+        beacon::the_beacon_cannot_drive_refresh_faster_than_the_floor
+    ),
+    witness!(
+        "a_sender_cannot_exceed_its_push_burst",
+        ["library.peer.presence.sender_push_limit"],
+        peer::a_sender_cannot_exceed_its_push_burst
+    ),
+    witness!(
+        "the_reader_cannot_be_pushed_faster_than_its_floor",
+        ["library.peer.presence.read_floor"],
+        beacon::the_reader_cannot_be_pushed_faster_than_its_floor
+    ),
+    witness!(
+        "a_replayed_coordination_does_not_hurry_an_exhausted_episode",
+        ["library.peer.connect.exhausted_rearm"],
+        connection::a_replayed_coordination_does_not_hurry_an_exhausted_episode
+    ),
+    witness!(
+        "the_pending_queue_is_bounded",
+        ["library.peer.connect.pending_bounds"],
+        transport::the_pending_queue_is_bounded
+    ),
+    witness!(
+        "the_beacon_endpoint_sheds_a_handshake_flood",
+        ["library.peer.connect.handshake_bounds"],
+        beacon::the_beacon_endpoint_sheds_a_handshake_flood
+    ),
+    witness!(
+        "the_handshake_guard_holds_the_in_flight_cap",
+        ["library.peer.connect.handshake_bounds"],
+        transport::the_handshake_guard_holds_the_in_flight_cap
+    ),
+    witness!(
+        "the_beacon_endpoint_holds_the_in_flight_cap",
+        ["library.peer.connect.handshake_bounds"],
+        beacon::the_beacon_endpoint_holds_the_in_flight_cap
+    ),
+    witness!(
+        "a_replayed_opening_does_not_end_the_responders_wait",
+        ["library.peer.pairing.stale_opening"],
+        peer::a_replayed_opening_does_not_end_the_responders_wait
+    ),
+    witness!(
+        "a_foreign_version_opening_is_refused_as_version",
+        ["library.peer.pairing.stale_opening"],
+        peer::a_foreign_version_opening_is_refused_as_version
+    ),
+    witness!(
+        "a_replayed_commit_does_not_end_the_initiators_wait",
+        ["library.peer.pairing.stale_opening"],
+        peer::a_replayed_commit_does_not_end_the_initiators_wait
+    ),
+    witness!(
+        "a_replayed_answer_does_not_end_the_initiators_wait",
+        ["library.peer.pairing.stale_opening"],
+        peer::a_replayed_answer_does_not_end_the_initiators_wait
+    ),
+    witness!(
+        "a_freshly_paired_sender_is_held_as_known",
+        ["library.peer.presence.stranger_pool"],
+        peer::a_freshly_paired_sender_is_held_as_known
     ),
 ];

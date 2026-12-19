@@ -61,7 +61,7 @@ pub(super) async fn keep_findable(
     beacon: &TestBeacon,
     machine: &Machine,
 ) -> Result<Presence, String> {
-    let presence = open_presence(beacon.client(machine)?);
+    let presence = open_presence(beacon.client(machine)?, machine.records());
     let registry = beacon.registry();
     let peer = machine.fingerprint();
     within(sim, Duration::from_secs(120), async {
@@ -370,7 +370,7 @@ pub(super) async fn offer_frame(
 pub(crate) const BUDGET: Duration = Duration::from_secs(10);
 
 pub(crate) fn socket(port: u16) -> SocketAddr {
-    SocketAddr::from((Ipv4Addr::LOCALHOST, port))
+    SocketAddr::from((Ipv4Addr::new(11, 0, 0, 1), port))
 }
 
 pub(crate) fn source(path: &str, text: &str) -> Source {
@@ -445,5 +445,21 @@ pub(crate) fn signed_introduction(
     payload: Vec<u8>,
 ) -> Result<Introduction, String> {
     Introduction::signed(&from.identity, to.fingerprint(), payload)
+        .map_err(|error| error.to_string())
+}
+
+pub(crate) async fn send_via_beacon(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    from: &Machine,
+    to: &Machine,
+    payload: &[u8],
+) -> Result<(), String> {
+    let client = beacon.client(from)?;
+    let session = within(sim, BUDGET, client.connect())
+        .await?
+        .map_err(|error| error.to_string())?;
+    within(sim, BUDGET, session.introduce(to.fingerprint(), payload))
+        .await?
         .map_err(|error| error.to_string())
 }
