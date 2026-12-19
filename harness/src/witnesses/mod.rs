@@ -32,6 +32,7 @@ mod folders;
 mod identity;
 mod messages;
 mod peer;
+mod privacy;
 mod refusal;
 mod rights;
 mod seam;
@@ -427,9 +428,9 @@ const WITNESSES: &[Witness] = &[
         beacon::an_orderly_stop_reports_the_drain
     ),
     witness!(
-        "registration_is_bound_to_the_caller_key",
-        ["library.beacon.register_identity"],
-        beacon::registration_is_bound_to_the_caller_key
+        "registration_is_bound_to_its_handle",
+        ["library.beacon.register_handle"],
+        beacon::registration_is_bound_to_its_handle
     ),
     witness!(
         "introduction_is_signed_by_its_sender",
@@ -470,7 +471,7 @@ const WITNESSES: &[Witness] = &[
         "tunnel_capacity",
         [
             "library.beacon.tunnel_capacity",
-            "library.beacon.tunnel_caller_share",
+            "library.beacon.tunnel_connection_share",
             "library.beacon.tunnel_share_residual"
         ],
         beacon::tunnel_capacity
@@ -491,6 +492,26 @@ const WITNESSES: &[Witness] = &[
         beacon::tunnel_abandoned
     ),
     witness!(
+        "abandoned_tunnel_wait_releases_at_once",
+        ["library.beacon.tunnel_abandoned_release"],
+        beacon::abandoned_tunnel_wait_releases_at_once
+    ),
+    witness!(
+        "stale_tunnel_wait_cannot_steal_a_newer_wait",
+        ["library.beacon.tunnel_wait_token"],
+        beacon::stale_tunnel_wait_cannot_steal_a_newer_wait
+    ),
+    witness!(
+        "tunnel_handles_are_a_separate_domain",
+        ["library.beacon.tunnel_handle_domain"],
+        privacy::tunnel_handles_are_a_separate_domain
+    ),
+    witness!(
+        "lookup_is_bounded_to_one_request_timeout",
+        ["library.beacon.lookup_budget"],
+        privacy::lookup_is_bounded_to_one_request_timeout
+    ),
+    witness!(
         "tunnel_nothing_stored",
         ["library.beacon.tunnel_nothing_stored"],
         beacon::tunnel_nothing_stored
@@ -501,14 +522,79 @@ const WITNESSES: &[Witness] = &[
         beacon::impostor_beacon_gives_no_answers
     ),
     witness!(
-        "unauthenticated_caller_gets_nothing",
-        ["library.beacon.auth"],
-        beacon::unauthenticated_caller_gets_nothing
+        "the_beacon_asks_no_caller_for_a_key",
+        ["library.beacon.no_caller_key"],
+        beacon::the_beacon_asks_no_caller_for_a_key
     ),
     witness!(
         "addresses_round_trip",
         ["library.beacon.address_codec"],
         beacon::addresses_round_trip
+    ),
+    witness!(
+        "handles_are_one_way_and_rotate",
+        ["library.beacon.handle_pseudonymous"],
+        privacy::handles_are_one_way_and_rotate
+    ),
+    witness!(
+        "handle_cap_evicts_oldest",
+        ["library.beacon.handle_cap"],
+        beacon::handle_cap_evicts_oldest
+    ),
+    witness!(
+        "global_handle_cap_evicts_the_oldest",
+        ["library.beacon.global_handle_cap"],
+        beacon::global_handle_cap_evicts_the_oldest
+    ),
+    witness!(
+        "registrations_rotate_across_an_epoch",
+        ["library.beacon.epoch_rollover"],
+        privacy::registrations_rotate_across_an_epoch
+    ),
+    witness!(
+        "beacon_serves_verified_key_material",
+        ["library.beacon.key_material_verified"],
+        privacy::beacon_serves_verified_key_material
+    ),
+    witness!(
+        "repeated_registrations_are_unlinkable",
+        ["library.beacon.registration_unlinkable"],
+        privacy::repeated_registrations_are_unlinkable
+    ),
+    witness!(
+        "consecutive_registrations_share_no_handle",
+        ["library.beacon.cross_epoch_unlinkable"],
+        privacy::consecutive_registrations_share_no_handle
+    ),
+    witness!(
+        "introduction_delivery_names_the_peer",
+        ["library.beacon.delivery_named"],
+        privacy::introduction_delivery_names_the_peer
+    ),
+    witness!(
+        "lookup_meets_a_clock_one_epoch_apart",
+        ["library.beacon.lookup_skew"],
+        privacy::lookup_meets_a_clock_one_epoch_apart
+    ),
+    witness!(
+        "introduction_meets_a_clock_one_epoch_apart",
+        ["library.beacon.introduction_skew"],
+        privacy::introduction_meets_a_clock_one_epoch_apart
+    ),
+    witness!(
+        "beacon_cannot_compute_the_pairing_symbols",
+        ["library.beacon.pairing_symbols_hidden"],
+        privacy::beacon_cannot_compute_the_pairing_symbols
+    ),
+    witness!(
+        "beacon_frames_name_handles_only",
+        ["library.beacon.frames_name_handles_only"],
+        privacy::beacon_frames_name_handles_only
+    ),
+    witness!(
+        "fingerprint_covers_the_encryption_key",
+        ["library.identity.encryption_key_covered"],
+        privacy::fingerprint_covers_the_encryption_key
     ),
     witness!(
         "idle_timeout_bounds",
@@ -1845,6 +1931,11 @@ const WITNESSES: &[Witness] = &[
         "a_tunnel_of_another_build_is_refused",
         ["library.peer.tunnel.version"],
         tunnel::a_tunnel_of_another_build_is_refused
+    ),
+    witness!(
+        "tunnel_pairs_across_a_clock_skew",
+        ["library.peer.tunnel.epoch_skew"],
+        tunnel::tunnel_pairs_across_a_clock_skew
     ),
     witness!(
         "direct_wins",

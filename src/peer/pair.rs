@@ -936,7 +936,14 @@ where
     let grants = grants(&peer);
     if let Some(outcome) = first.outcome {
         if let Some(bytes) = first.send {
-            send(presence, peer, &bytes).await?;
+            send(
+                presence,
+                peer,
+                ceremony.peer_key.as_ref(),
+                &bytes,
+                moment.now().unix_seconds(),
+            )
+            .await?;
         }
         return finish(presence, store, moment, &ceremony, outcome).await;
     }
@@ -967,14 +974,21 @@ where
     outcome
 }
 
-/// The beacon's one answer about a delivery is `BeaconError::UnknownPeer`, which says what became
-/// of the flight and nothing about the peer: it covers both a peer the beacon holds no registration
-/// for and a connection that could not take the frame.
-async fn send(presence: &Presence, peer: Fingerprint, bytes: &[u8]) -> Result<(), PairError> {
-    presence
-        .introduce(peer, bytes)
-        .await
-        .map_err(|error| PairError::Beacon(error.into()))
+/// The beacon's one answer about a delivery is `BeaconError::UnknownPeer`, which the sealed
+/// introduction maps to `NotDelivered` naming the peer: it covers both a peer the beacon holds no
+/// registration for and a connection that could not take the frame.
+async fn send(
+    presence: &Presence,
+    peer: Fingerprint,
+    key: Option<&PublicKey>,
+    bytes: &[u8],
+    now: u64,
+) -> Result<(), PairError> {
+    let delivered = match key {
+        Some(key) => presence.introduce_to(peer, key, bytes, now).await,
+        None => presence.introduce(peer, bytes).await,
+    };
+    delivered.map_err(|error| PairError::Beacon(error.into()))
 }
 
 struct Flight<'a> {
@@ -1084,7 +1098,14 @@ where
     P: Person,
 {
     if let Some(bytes) = turn.send {
-        send(flight.presence, peer, &bytes).await?;
+        send(
+            flight.presence,
+            peer,
+            ceremony.peer_key.as_ref(),
+            &bytes,
+            flight.moment.now().unix_seconds(),
+        )
+        .await?;
     }
     if let Some(comparison) = turn.show {
         let remaining = flight.expires_at.remaining(flight.moment.now());
@@ -1103,7 +1124,14 @@ where
         };
         let answer = ceremony.confirm(accepted)?;
         if let Some(bytes) = answer.send {
-            send(flight.presence, peer, &bytes).await?;
+            send(
+                flight.presence,
+                peer,
+                ceremony.peer_key.as_ref(),
+                &bytes,
+                flight.moment.now().unix_seconds(),
+            )
+            .await?;
         }
         if let Some(outcome) = answer.outcome {
             return finish(

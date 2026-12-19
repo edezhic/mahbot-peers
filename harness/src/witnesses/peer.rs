@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use mahbot_peers::identity::PeerId;
+use mahbot_peers::internals::beacon::handles_for;
 use mahbot_peers::internals::peer::pair::{
     self, Ceremony, Opening, Outcome, PAIR_CLOCK_SKEW, PAIR_OPENING_WINDOW, PairError,
 };
@@ -27,7 +28,9 @@ use crate::sim::{Sim, within};
 
 use super::connection::Managed;
 use super::rights::person;
-use super::support::{BUDGET, io_error, keep_findable, send_via_beacon, signed_introduction};
+use super::support::{
+    BUDGET, io_error, keep_findable, moment_now, send_via_beacon, signed_introduction,
+};
 
 pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
 
@@ -169,14 +172,15 @@ pub(super) fn paired(outcome: &Result<Outcome, String>) -> bool {
     matches!(outcome, Ok(Outcome::Paired { .. }))
 }
 
-fn held(beacon: &TestBeacon, expected: &[(PeerId, SocketAddr)]) -> Result<(), String> {
+fn held(beacon: &TestBeacon, expected: &[(PeerId, SocketAddr)], now: u64) -> Result<(), String> {
     let snapshot = beacon
         .registry()
         .lock()
         .expect("the beacon registry is not poisoned")
         .snapshot();
     for (peer, address) in expected {
-        match snapshot.iter().find(|(id, _)| id == peer) {
+        let handles = handles_for(peer, now);
+        match snapshot.iter().find(|(id, _)| handles.contains(id)) {
             Some((_, found)) if found == address => {}
             Some((_, found)) => {
                 return Err(format!(
@@ -209,7 +213,7 @@ pub(super) async fn pair_with_delay(
         (left.fingerprint(), left.addr()),
         (right.fingerprint(), right.addr()),
     ];
-    held(beacon, &expected)?;
+    held(beacon, &expected, moment_now(sim))?;
     let (left_outcome, right_outcome) = pair_together(
         sim,
         Pairing {
@@ -232,7 +236,7 @@ pub(super) async fn pair_with_delay(
         ));
     }
     sim.clock().advance(Duration::from_secs(2)).await;
-    held(beacon, &expected)?;
+    held(beacon, &expected, moment_now(sim))?;
     Ok((left, right, left_presence, right_presence))
 }
 
@@ -1036,7 +1040,7 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         }
         let older = SocketAddr::from(([10, 0, 0, 13], 4113));
         let mut bytes = b"mahbot-peer-record".to_vec();
-        bytes.push(1);
+        bytes.push(2);
         record_field(&mut bytes, 0x01, peer.fingerprint().as_bytes());
         record_field(&mut bytes, 0x03, &[0]);
         let mut list = vec![1];
@@ -1143,7 +1147,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a body with no name",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     bytes
                 },
                 |reason| matches!(reason, RecordMalformed::NoName),
@@ -1152,7 +1156,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a field this build does not write",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x7f, &[0xde, 0xad, 0xbe]);
                     bytes
@@ -1163,7 +1167,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a name that is not the file's",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, &[0x22; 32]);
                     bytes
                 },
@@ -1173,7 +1177,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a pairing with no public key",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     bytes
@@ -1184,7 +1188,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a field only a pair holds, with no pairing moment",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
@@ -1196,7 +1200,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a withdrawal with no last-withdrawal moment",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
@@ -1210,7 +1214,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a withdrawal beside a default",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
@@ -1226,7 +1230,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a withdrawal beside a right",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
@@ -1246,7 +1250,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a last-withdrawal moment earlier than the withdrawal",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
@@ -1262,7 +1266,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a record with no failure count",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     bytes
                 },
@@ -1272,7 +1276,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a field this build writes once, twice",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     record_field(&mut bytes, 0x03, &[1]);
@@ -1284,7 +1288,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a repeated address",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     let mut list = vec![2];
@@ -1299,7 +1303,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "an address with no moment",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     let mut list = vec![1];
@@ -1313,7 +1317,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a moment for an address the record does not list",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     let mut list = vec![1];
@@ -1333,7 +1337,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 "a disproved address still in the address list",
                 {
                     let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(1);
+                    bytes.push(2);
                     record_field(&mut bytes, 0x01, peer.as_bytes());
                     record_field(&mut bytes, 0x03, &[0]);
                     let mut list = vec![1];
@@ -1392,7 +1396,7 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
         let written = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
         let mut newer = written.clone();
-        newer[b"mahbot-peer-record".len()] = 2;
+        newer[b"mahbot-peer-record".len()] = 3;
         let mut stranger = written.clone();
         stranger.extend_from_slice(&[0x7f, 0x00, 0x03, 0xde, 0xad, 0xbe]);
         let mut nested = written.clone();
@@ -1442,7 +1446,7 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
             (
                 "a record of another version",
                 &newer,
-                "the version byte is 2; this build writes 1".to_owned(),
+                "the version byte is 3; this build writes 2".to_owned(),
             ),
             (
                 "a record carrying a field this build does not write",

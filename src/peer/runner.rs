@@ -659,7 +659,13 @@ impl Machine {
         });
         // Built, not started: the registration belongs to the run future, so a machine that is not
         // running is not findable at the beacon.
-        let presence = beacon.map(|beacon| Arc::new(Presence::build(beacon, store.clone())));
+        let presence = beacon.map(|beacon| {
+            Arc::new(Presence::build(
+                beacon,
+                store.clone(),
+                Arc::clone(&config.moment) as Arc<dyn Moment>,
+            ))
+        });
         let manager = Connections::new(
             &identity,
             store.clone(),

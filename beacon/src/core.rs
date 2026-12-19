@@ -1,16 +1,16 @@
-//! What the beacon remembers: one map of registrations (id → address, live connection, expiry), one
-//! of tunnel requests waiting for the other machine, and one of the tunnels being carried. Nothing
-//! else — no payload, no pending introduction, no bytes: the beacon never holds what it relays, and
-//! a tunnel is a pair of streams carrying the pair's own encrypted connection. The shares are per
-//! identity, so one machine cannot take every place with the one key it has.
+//! What the beacon remembers: one map of registrations (handle → address, live connection, expiry,
+//! sealed key material), one of tunnel requests waiting for the other machine, and one of the
+//! tunnels being carried. Nothing else — no payload, no pending introduction, no bytes: the beacon
+//! never holds what it relays, and a tunnel is a pair of streams carrying the pair's own encrypted
+//! connection. It knows nobody behind a handle; its shares are per connection and its capacity is
+//! global.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 use std::time::Duration;
 
-use mahbot_peers::identity::{PeerId, PublicKey};
-use mahbot_peers::internals::beacon::{Push, Refusal, Request, Response, tunnel_consent};
+use mahbot_peers::internals::beacon::{Found, Handle, Push, Refusal, Request, Response};
 use mahbot_peers::internals::rate::Bounded;
 
 use crate::capacity::MAX_CONNECTIONS;
@@ -26,36 +26,44 @@ pub const TUNNEL_CONSENT: Duration = Duration::from_secs(5);
 /// this.
 pub const MAX_TUNNELS: usize = 128;
 
-/// One part in this of what the beacon serves, charged to both identities the place joins.
+/// One part in this of what the beacon serves, charged to each connection the place joins.
 pub const CARRIED_SHARE: usize = 64;
 
-pub const MAX_CARRIED_PER_CALLER: usize = MAX_CONNECTIONS / CARRIED_SHARE;
+pub const MAX_CARRIED_PER_CONNECTION: usize = MAX_CONNECTIONS / CARRIED_SHARE;
 
 pub const MAX_PENDING_TUNNELS: usize = 512;
 
-/// One part in this of what the beacon serves, so one identity can never take the whole waiting
+/// One part in this of what the beacon serves, so one connection can never take the whole waiting
 /// room.
 pub const PENDING_SHARE: usize = 16;
 
-pub const MAX_PENDING_PER_CALLER: usize = MAX_CONNECTIONS / PENDING_SHARE;
+pub const MAX_PENDING_PER_CONNECTION: usize = MAX_CONNECTIONS / PENDING_SHARE;
 
-/// A caller's introduction budget: a ceremony sends a handful of flights in quick succession, so a
-/// burst is allowed; a caller past it is answered as if the addressee had no registration, so
+/// A connection holds at most this many registration handles: a few epochs' handles while older
+/// ones expire. A machine that mints more replaces its oldest place rather than growing memory.
+pub const MAX_HANDLES_PER_CONNECTION: usize = 4;
+
+/// The whole registry, so a bookkeeping fault cannot grow the entries map past what the
+/// connections' shares account for.
+pub const MAX_HANDLES: usize = MAX_CONNECTIONS * MAX_HANDLES_PER_CONNECTION;
+
+/// A connection's introduction budget: a ceremony sends a handful of flights in quick succession, so
+/// a burst is allowed; a connection past it is answered as if the addressee had no registration, so
 /// nothing is stored or relayed.
 pub const INTRODUCE_BURST: u32 = 16;
 
 pub const INTRODUCE_PER_SECOND: u32 = 4;
 
-/// How many callers keep a bucket; the oldest entry goes when a new key arrives at the cap.
-const MAX_INTRODUCE_CALLERS: usize = 64;
+/// How many connections keep a bucket; the oldest entry goes when a new one arrives at the cap.
+const MAX_INTRODUCE_CONNECTIONS: usize = 64;
 
 /// The core never sees a socket, so it names connections by number and the server resolves them.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct ConnectionId(pub u64);
 
 /// The pair in one order, so both sides of a request name the same entry.
 #[must_use]
-pub fn tunnel_key(a: PeerId, b: PeerId) -> (PeerId, PeerId) {
+pub fn tunnel_key(a: Handle, b: Handle) -> (Handle, Handle) {
     if a < b { (a, b) } else { (b, a) }
 }
 
@@ -64,15 +72,19 @@ struct Entry {
     address: SocketAddr,
     connection: ConnectionId,
     expires: Duration,
+    key: Vec<u8>,
 }
 
 /// A tunnel request waiting for the other machine to ask for the same pair.
 #[derive(Debug)]
 struct Waiting {
-    /// So a second request from the same machine is refused rather than paired with its own first
-    /// one.
-    peer: PeerId,
+    /// The handle the requester named as its own, so a second request from the same connection is
+    /// refused rather than paired with its own first one.
+    peer: Handle,
     connection: ConnectionId,
+    /// Identifies this wait, so an older task waking after a newer request on the same connection
+    /// and pair cannot take the newer request's place.
+    token: u64,
 }
 
 /// Handed around whole, so a swapped pair cannot free another tunnel's place.
@@ -87,31 +99,33 @@ pub enum Action {
     Reply(Response),
     Deliver {
         connection: ConnectionId,
-        peer: PeerId,
+        peer: Handle,
         frame: Vec<u8>,
     },
     /// The first side's streams are the ones the caller takes.
     Pair {
-        key: (PeerId, PeerId),
+        key: (Handle, Handle),
         carried: Carried,
+        token: u64,
     },
     /// The caller keeps its own streams and answers `TunnelNotAsked` when [`TUNNEL_CONSENT`]
     /// passes.
     Wait {
-        key: (PeerId, PeerId),
+        key: (Handle, Handle),
+        token: u64,
     },
 }
 
 /// The streams of a waiting request are the server's and live beside it.
 #[derive(Debug)]
 pub struct Registry {
-    entries: HashMap<PeerId, Entry>,
-    waiting: HashMap<(PeerId, PeerId), Waiting>,
-    carried: HashMap<(PeerId, PeerId), Carried>,
-    introductions: Bounded<PeerId, Duration>,
+    entries: HashMap<Handle, Entry>,
+    waiting: HashMap<(Handle, Handle), Waiting>,
+    carried: HashMap<(Handle, Handle), Carried>,
+    introductions: Bounded<ConnectionId, Duration>,
     served: usize,
+    next_wait: u64,
 }
-
 impl Default for Registry {
     fn default() -> Self {
         Self {
@@ -119,11 +133,12 @@ impl Default for Registry {
             waiting: HashMap::new(),
             carried: HashMap::new(),
             introductions: Bounded::new(
-                MAX_INTRODUCE_CALLERS,
+                MAX_INTRODUCE_CONNECTIONS,
                 INTRODUCE_BURST,
                 INTRODUCE_PER_SECOND,
             ),
             served: MAX_CONNECTIONS,
+            next_wait: 0,
         }
     }
 }
@@ -134,7 +149,8 @@ impl Registry {
         Self::default()
     }
 
-    /// So the shares it hands one identity are proportions of what the host's memory really allows.
+    /// So the shares it hands one connection are proportions of what the host's memory really
+    /// allows.
     pub fn serve(&mut self, connections: usize) {
         self.served = connections;
     }
@@ -156,79 +172,73 @@ impl Registry {
         (self.served / PENDING_SHARE).max(1)
     }
 
-    /// One bounded bucket per caller, oldest evicted at the cap, so per-sender introduction
-    /// bookkeeping cannot grow with the keys a caller invents.
-    fn admit_introduction(&mut self, caller: PeerId, now: Duration) -> bool {
-        self.introductions.take(caller, now)
+    /// One bounded bucket per connection, oldest evicted at the cap, so per-sender introduction
+    /// bookkeeping cannot grow with the connections a caller opens.
+    fn admit_introduction(&mut self, connection: ConnectionId, now: Duration) -> bool {
+        self.introductions.take(connection, now)
     }
 
-    /// The caller's key and address are never taken from the request: there is no field for either.
+    /// The address is never taken from the request: there is no field for it.
     pub fn handle(
         &mut self,
-        caller: &PublicKey,
         connection: ConnectionId,
         observed: SocketAddr,
         now: Duration,
         request: Request,
     ) -> Action {
         self.expire(now);
-        let caller_id = caller.fingerprint();
         match request {
-            Request::Register => {
-                self.entries.insert(
-                    caller_id,
-                    Entry {
-                        address: observed,
-                        connection,
-                        expires: now.saturating_add(REGISTRATION_TTL),
-                    },
-                );
+            Request::Register { handle, key } => {
+                self.register(connection, observed, now, handle, key);
                 Action::Reply(Response::Registered {
                     lifetime: REGISTRATION_TTL,
                 })
             }
-            Request::Lookup(id) => Action::Reply(Response::Address(
-                self.entries.get(&id).map(|entry| entry.address),
-            )),
+            Request::Lookup(handle) => {
+                Action::Reply(Response::Address(self.entries.get(&handle).map(|entry| {
+                    Found {
+                        address: entry.address,
+                        key: entry.key.clone(),
+                    }
+                })))
+            }
             Request::ObservedAddress => Action::Reply(Response::Observed(observed)),
-            Request::Introduce {
-                to,
-                signature,
-                payload,
-            } => {
-                if !self.admit_introduction(caller_id, now) {
-                    return Action::Reply(Response::UnknownPeer(to));
-                }
-                let Some(entry) = self.entries.get(&to) else {
+            Request::Introduce { to, blob } => {
+                // An unknown handle spends no admission, so walking the neighbouring epochs for one
+                // recipient is charged once.
+                let Some(target) = self.entries.get(&to).map(|entry| entry.connection) else {
                     return Action::Reply(Response::UnknownPeer(to));
                 };
+                if !self.admit_introduction(connection, now) {
+                    return Action::Reply(Response::UnknownPeer(to));
+                }
                 Action::Deliver {
-                    connection: entry.connection,
+                    connection: target,
                     peer: to,
-                    frame: Push::Introduction {
-                        public: caller.clone(),
-                        to,
-                        signature,
-                        payload,
-                    }
-                    .encode(),
+                    frame: Push::Introduction { blob }.encode(),
                 }
             }
-            Request::Tunnel { to, signature } => {
-                if !tunnel_consent(caller, to, &signature) {
-                    return Action::Reply(Response::Refused(Refusal::TunnelSignature));
-                }
+            Request::Tunnel { from, to } => {
                 // A machine cannot ask for itself: refusing keeps one from taking slots for a loop.
-                if caller_id == to {
+                if from == to {
                     return Action::Reply(Response::Refused(Refusal::TunnelNotAsked));
                 }
-                let key = tunnel_key(caller_id, to);
+                let key = tunnel_key(from, to);
                 match self.waiting.get(&key) {
-                    Some(waiting) if waiting.peer != caller_id => {
+                    Some(waiting) if waiting.connection != connection => {
+                        // One carried tunnel per pair of connections: the three epoch asks race,
+                        // and only the first pair to meet is carried.
+                        if self.carried.values().any(|carried| {
+                            (carried.first == waiting.connection && carried.second == connection)
+                                || (carried.first == connection
+                                    && carried.second == waiting.connection)
+                        }) {
+                            return Action::Reply(Response::Refused(Refusal::TunnelCarried));
+                        }
                         // Both sides are charged, so asking first is not a way around the share.
                         if self.carried.len() >= self.carried_limit()
-                            || self.carrying(caller_id) >= self.carried_share()
-                            || self.carrying(waiting.peer) >= self.carried_share()
+                            || self.carrying(connection) >= self.carried_share()
+                            || self.carrying(waiting.connection) >= self.carried_share()
                         {
                             return Action::Reply(Response::Refused(Refusal::TunnelFull));
                         }
@@ -236,11 +246,16 @@ impl Registry {
                             first: waiting.connection,
                             second: connection,
                         };
+                        let token = waiting.token;
                         self.waiting.remove(&key);
                         self.carried.insert(key, carried);
-                        Action::Pair { key, carried }
+                        Action::Pair {
+                            key,
+                            carried,
+                            token,
+                        }
                     }
-                    // The first request keeps its place, so a machine cannot pair with itself.
+                    // The first request keeps its place, so a connection cannot pair with itself.
                     Some(_) => Action::Reply(Response::Refused(Refusal::TunnelNotAsked)),
                     // A second request has nothing to pair with, and that is not the same fact as
                     // full.
@@ -248,36 +263,86 @@ impl Registry {
                         Action::Reply(Response::Refused(Refusal::TunnelCarried))
                     }
                     None if self.waiting.len() >= self.pending_limit()
-                        || self.asking(caller_id) >= self.pending_share() =>
+                        || self.asking(connection) >= self.pending_share() =>
                     {
                         Action::Reply(Response::Refused(Refusal::TunnelFull))
                     }
                     None => {
+                        let token = self.next_wait;
+                        self.next_wait = self.next_wait.wrapping_add(1);
                         self.waiting.insert(
                             key,
                             Waiting {
-                                peer: caller_id,
+                                peer: from,
                                 connection,
+                                token,
                             },
                         );
-                        Action::Wait { key }
+                        Action::Wait { key, token }
                     }
                 }
             }
         }
     }
 
-    fn asking(&self, caller: PeerId) -> usize {
+    /// One connection owns at most [`MAX_HANDLES_PER_CONNECTION`] places, whether it mints a new
+    /// handle or takes over one another connection registered; the whole map is capped too.
+    fn register(
+        &mut self,
+        connection: ConnectionId,
+        observed: SocketAddr,
+        now: Duration,
+        handle: Handle,
+        key: Vec<u8>,
+    ) {
+        let mut held = 0;
+        let mut oldest: Option<(Handle, Duration)> = None;
+        for (existing, entry) in &self.entries {
+            if entry.connection != connection || *existing == handle {
+                continue;
+            }
+            held += 1;
+            if oldest.is_none_or(|(_, expires)| entry.expires < expires) {
+                oldest = Some((*existing, entry.expires));
+            }
+        }
+        if held >= MAX_HANDLES_PER_CONNECTION
+            && let Some((victim, _)) = oldest
+        {
+            self.entries.remove(&victim);
+        }
+        if !self.entries.contains_key(&handle) && self.entries.len() >= MAX_HANDLES {
+            let oldest = self
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.expires)
+                .map(|(handle, _)| *handle);
+            if let Some(victim) = oldest {
+                self.entries.remove(&victim);
+            }
+        }
+        self.entries.insert(
+            handle,
+            Entry {
+                address: observed,
+                connection,
+                expires: now.saturating_add(REGISTRATION_TTL),
+                key,
+            },
+        );
+    }
+
+    fn asking(&self, connection: ConnectionId) -> usize {
         self.waiting
             .values()
-            .filter(|waiting| waiting.peer == caller)
+            .filter(|waiting| waiting.connection == connection)
             .count()
     }
 
-    fn carrying(&self, caller: PeerId) -> usize {
+    fn carrying(&self, connection: ConnectionId) -> usize {
         self.carried
-            .keys()
-            .filter(|(first, second)| *first == caller || *second == caller)
+            .values()
+            .filter(|carried| carried.first == connection || carried.second == connection)
             .count()
     }
 
@@ -292,15 +357,16 @@ impl Registry {
 
     /// An entry that is gone means the peer asked in the instant before.
     #[must_use]
-    pub fn waiting(&self, key: (PeerId, PeerId), connection: ConnectionId) -> bool {
+    pub fn waiting(&self, key: (Handle, Handle), connection: ConnectionId, token: u64) -> bool {
         self.waiting
             .get(&key)
-            .is_some_and(|waiting| waiting.connection == connection)
+            .is_some_and(|waiting| waiting.connection == connection && waiting.token == token)
     }
 
-    /// `false` means the peer asked and the tunnel is already carried, or the connection went away.
-    pub fn give_up(&mut self, key: (PeerId, PeerId), connection: ConnectionId) -> bool {
-        if self.waiting(key, connection) {
+    /// `false` means the peer asked and the tunnel is already carried, the connection went away,
+    /// or a newer request on the same pair has taken this wait's place.
+    pub fn give_up(&mut self, key: (Handle, Handle), connection: ConnectionId, token: u64) -> bool {
+        if self.waiting(key, connection, token) {
             self.waiting.remove(&key);
             return true;
         }
@@ -308,7 +374,7 @@ impl Registry {
     }
 
     /// Exact, so a task whose tunnel ended after [`Self::disconnect`] cannot free a newer one.
-    pub fn tunnel_ended(&mut self, key: (PeerId, PeerId), carried: Carried) {
+    pub fn tunnel_ended(&mut self, key: (Handle, Handle), carried: Carried) {
         if self.carried.get(&key) == Some(&carried) {
             self.carried.remove(&key);
         }
@@ -321,13 +387,13 @@ impl Registry {
     }
 
     #[must_use]
-    pub fn snapshot(&self) -> Vec<(PeerId, SocketAddr)> {
-        let mut entries: Vec<(PeerId, SocketAddr)> = self
+    pub fn snapshot(&self) -> Vec<(Handle, SocketAddr)> {
+        let mut entries: Vec<(Handle, SocketAddr)> = self
             .entries
             .iter()
-            .map(|(id, entry)| (*id, entry.address))
+            .map(|(handle, entry)| (*handle, entry.address))
             .collect();
-        entries.sort_by_key(|(id, _)| *id);
+        entries.sort_by_key(|(handle, _)| *handle);
         entries
     }
 
@@ -342,29 +408,36 @@ impl Registry {
             introductions: _,
             // Named here so a field added to the registry still stops this compiling.
             served: _,
+            next_wait: _,
         } = self;
-        let mut registrations: Vec<(&PeerId, &Entry)> = entries.iter().collect();
-        registrations.sort_by_key(|(id, _)| **id);
+        let mut registrations: Vec<(&Handle, &Entry)> = entries.iter().collect();
+        registrations.sort_by_key(|(handle, _)| **handle);
         let mut rendered = String::new();
-        for (id, entry) in registrations {
+        for (handle, entry) in registrations {
             let Entry {
                 address,
                 connection,
                 expires,
+                key: _,
             } = entry;
             let liveness = if *expires > now { "live" } else { "expired" };
-            let _ = writeln!(rendered, "{id:?} at {address} on {connection:?} {liveness}");
-        }
-        let mut requests: Vec<(&(PeerId, PeerId), &Waiting)> = waiting.iter().collect();
-        requests.sort_by_key(|(key, _)| **key);
-        for (key, waiting) in requests {
-            let Waiting { peer, connection } = waiting;
             let _ = writeln!(
                 rendered,
-                "tunnel {key:?} waiting on {connection:?} asked by {peer:?}"
+                "{handle} at {address} on {connection:?} {liveness}"
             );
         }
-        let mut tunnels: Vec<(&(PeerId, PeerId), &Carried)> = carried.iter().collect();
+        let mut requests: Vec<(&(Handle, Handle), &Waiting)> = waiting.iter().collect();
+        requests.sort_by_key(|(key, _)| **key);
+        for (key, waiting) in requests {
+            let Waiting {
+                peer, connection, ..
+            } = waiting;
+            let _ = writeln!(
+                rendered,
+                "tunnel {key:?} waiting on {connection:?} asked by {peer}"
+            );
+        }
+        let mut tunnels: Vec<(&(Handle, Handle), &Carried)> = carried.iter().collect();
         tunnels.sort_by_key(|(key, _)| **key);
         for (key, carried) in tunnels {
             let Carried { first, second } = carried;

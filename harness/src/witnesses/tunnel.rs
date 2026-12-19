@@ -4,7 +4,9 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::internals::beacon::{Beacon, Refusal as BeaconRefusal, Response};
+use mahbot_peers::internals::beacon::{
+    Beacon, HANDLE_EPOCH_SECS, Refusal as BeaconRefusal, Response,
+};
 use mahbot_peers::internals::peer::tunnel::{
     TUNNEL_EXPIRED_CAUSE, TUNNEL_GONE_CAUSE, TUNNEL_LIMIT_CAUSE, TUNNEL_PEER,
 };
@@ -229,6 +231,79 @@ pub(crate) fn never_when_direct() -> Result<(), String> {
     })
 }
 
+/// The two machines' clocks sit in adjacent epochs: each side asks for the three tunnel handles
+/// around its own clock, so an epoch the two windows share pairs them.
+pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        for (store, key) in [
+            (left.records(), right.identity.public_key()),
+            (right.records(), left.identity.public_key()),
+        ] {
+            store
+                .record_pairing(key, NOW)
+                .map_err(|error| error.to_string())?;
+        }
+        let left_moment = crate::messages::layer_moment(sim.clock().clone());
+        let right_moment = crate::messages::layer_moment(sim.clock().clone());
+        right_moment.shift(Duration::from_secs(HANDLE_EPOCH_SECS + 17));
+        let runtime = sim.clock().runtime();
+        let left_client = beacon.client(&left).map_err(|error| error.to_string())?;
+        let right_client = beacon.client(&right).map_err(|error| error.to_string())?;
+        let left_id = left.fingerprint();
+        let right_id = right.fingerprint();
+        let left_identity = left.identity.clone();
+        let right_identity = right.identity.clone();
+        let left_policy: Arc<dyn PeerPolicy> = Arc::new(left.records());
+        let right_policy: Arc<dyn PeerPolicy> = Arc::new(right.records());
+        let left_transport = left.transport;
+        let right_transport = right.transport;
+        let (left_outcome, right_outcome) = within(&sim, Duration::from_secs(60), async {
+            tokio::join!(
+                mahbot_peers::internals::peer::tunnel::open(
+                    &left_client,
+                    &right_id,
+                    &left_identity,
+                    &runtime,
+                    Arc::clone(&left_policy),
+                    &left_transport,
+                    &*left_moment,
+                ),
+                mahbot_peers::internals::peer::tunnel::open(
+                    &right_client,
+                    &left_id,
+                    &right_identity,
+                    &runtime,
+                    Arc::clone(&right_policy),
+                    &right_transport,
+                    &*right_moment,
+                ),
+            )
+        })
+        .await?;
+        let left_outcome =
+            left_outcome.map_err(|error| format!("the left machine's tunnel failed: {error:?}"))?;
+        let right_outcome = right_outcome
+            .map_err(|error| format!("the right machine's tunnel failed: {error:?}"))?;
+        let _held = (left_outcome, right_outcome);
+        let render = beacon
+            .registry()
+            .lock()
+            .expect("the beacon registry is not poisoned")
+            .render(sim.clock().elapsed());
+        let carried = render.matches("carried between").count();
+        if carried != 1 {
+            return Err(format!(
+                "the beacon carries {carried} tunnels for the pair, not one: {render:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
 pub(crate) fn teaches_no_address() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -329,6 +404,7 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
         let policy: Arc<dyn PeerPolicy> = Arc::new(laptop.records());
         let identity = laptop.identity.clone();
         let transport = laptop.transport;
+        let moment = crate::messages::layer_moment(sim.clock().clone());
         let asking = tokio::spawn(async move {
             let mut last = String::from("the beacon never answered");
             for _ in 0..120 {
@@ -339,6 +415,7 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
                     &runtime,
                     Arc::clone(&policy),
                     &transport,
+                    &*moment,
                 )
                 .await
                 {
@@ -832,7 +909,6 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
             (BeaconRefusal::TunnelNotAsked, Some(TunnelReason::NotAsked)),
             (BeaconRefusal::TunnelFull, Some(TunnelReason::AtCapacity)),
             (BeaconRefusal::TunnelCarried, None),
-            (BeaconRefusal::TunnelSignature, Some(TunnelReason::Refused)),
         ] {
             let rogue = RogueBeacon::start(
                 &sim,
@@ -1196,7 +1272,7 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
                 {
                     return Ok::<(), String>(());
                 }
-                tokio::task::yield_now().await;
+                sim.clock().advance(Duration::from_millis(100)).await;
             }
         })
         .await
@@ -1261,7 +1337,7 @@ pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String
                 {
                     return Ok::<(), String>(());
                 }
-                tokio::task::yield_now().await;
+                sim.clock().advance(Duration::from_millis(100)).await;
             }
         })
         .await

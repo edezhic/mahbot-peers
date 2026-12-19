@@ -10,13 +10,14 @@ use std::time::Duration;
 
 use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 
-use crate::identity::{Fingerprint, Identity, PeerId};
+use crate::beacon::Handle;
+use crate::identity::{Fingerprint, Identity, PeerId, seal};
 
 use super::time::timeout;
 use super::wire::write_open;
 use super::{
-    BEACON_REQUEST_TIMEOUT, BeaconError, FULL_CODE, Frame, Introduction, Push, Request, Response,
-    SERVER_NAME, client_config,
+    BEACON_REQUEST_TIMEOUT, BeaconError, FULL_CODE, Found, Frame, Introduction, Push, Request,
+    Response, SERVER_NAME, client_config, handles_for,
 };
 
 #[derive(Clone, Debug)]
@@ -61,7 +62,7 @@ impl Beacon {
     /// A beacon with no room closes the connection it will not serve, so `Full` may arrive with the
     /// first request on the session rather than here.
     pub async fn connect(&self) -> Result<Session, BeaconError> {
-        let config = client_config(&self.me, self.key)?;
+        let config = client_config(self.key)?;
         let connecting = self
             .endpoint
             .connect_with(config, self.address, SERVER_NAME)
@@ -116,6 +117,10 @@ pub struct Session {
 }
 
 impl Session {
+    pub(crate) fn runtime(&self) -> &Arc<dyn Runtime> {
+        &self.runtime
+    }
+
     pub(crate) fn handle(&self) -> Self {
         Self {
             connection: self.connection.clone(),
@@ -137,19 +142,21 @@ impl Session {
         self.connection.close(0u32.into(), reason);
     }
 
-    /// The beacon records the caller's key and the address it observes on this connection, never
-    /// what the frame says. The latest registration wins, so a session that registers itself
-    /// displaces the one `Presence` keeps until its next refresh.
-    pub async fn register(&self) -> Result<Duration, BeaconError> {
-        match self.request(Request::Register).await? {
+    /// The beacon records the handle and the address it observes on this connection, never what
+    /// the frame says. The latest registration of a handle wins, so a session that registers
+    /// itself displaces the one `Presence` keeps until its next refresh.
+    pub async fn register(&self, handle: Handle) -> Result<Duration, BeaconError> {
+        let key = seal::seal_public(&self.me.fingerprint(), self.me.public_key())
+            .ok_or(BeaconError::SealFailed)?;
+        match self.request(Request::Register { handle, key }).await? {
             Response::Registered { lifetime } => Ok(lifetime),
             other => Err(unexpected(&other)),
         }
     }
 
-    pub async fn lookup(&self, id: &PeerId) -> Result<Option<SocketAddr>, BeaconError> {
-        match self.request(Request::Lookup(*id)).await? {
-            Response::Address(address) => Ok(address),
+    pub async fn lookup(&self, handle: Handle) -> Result<Option<Found>, BeaconError> {
+        match self.request(Request::Lookup(handle)).await? {
+            Response::Address(found) => Ok(found),
             other => Err(unexpected(&other)),
         }
     }
@@ -163,11 +170,37 @@ impl Session {
         }
     }
 
-    pub async fn introduce(&self, to: PeerId, payload: &[u8]) -> Result<(), BeaconError> {
-        let introduction = Introduction::signed(&self.me, to, payload.to_vec())?;
-        match self.request(Request::introduce(introduction)).await? {
+    /// Seal a payload to `recipient` and hand the beacon only the addressee's handle and the blob.
+    /// The handles of the neighbouring epochs are tried too, so a small clock difference across a
+    /// boundary still meets the one handle the recipient registered.
+    pub async fn introduce_sealed(
+        &self,
+        to: PeerId,
+        recipient: &crate::identity::PublicKey,
+        payload: &[u8],
+        now: u64,
+    ) -> Result<(), BeaconError> {
+        let blob = Introduction::sealed(&self.me, to, recipient, payload.to_vec())?;
+        for handle in handles_for(&to, now) {
+            match self.introduce(handle, &blob).await {
+                Ok(()) => return Ok(()),
+                Err(BeaconError::UnknownPeer(_)) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Err(BeaconError::NotDelivered(to))
+    }
+
+    pub async fn introduce(&self, to: Handle, blob: &[u8]) -> Result<(), BeaconError> {
+        match self
+            .request(Request::Introduce {
+                to,
+                blob: blob.to_vec(),
+            })
+            .await?
+        {
             Response::Delivered => Ok(()),
-            Response::UnknownPeer(id) => Err(BeaconError::UnknownPeer(id)),
+            Response::UnknownPeer(handle) => Err(BeaconError::UnknownPeer(handle)),
             other => Err(unexpected(&other)),
         }
     }
@@ -177,14 +210,15 @@ impl Session {
     /// beacon silent: the caller's own deadline, not a dead beacon.
     pub async fn tunnel_within(
         &self,
-        to: PeerId,
+        from: Handle,
+        to: Handle,
         after: Duration,
     ) -> Result<Option<Tunnel>, BeaconError> {
         if let Some(error) = self.unusable() {
             return Err(error);
         }
         let Some((frame, send, recv)) = self
-            .tunnel_on(to, after)
+            .tunnel_on(from, to, after)
             .await
             .map_err(|error| self.unusable().unwrap_or(error))?
         else {
@@ -204,7 +238,8 @@ impl Session {
 
     async fn tunnel_on(
         &self,
-        to: PeerId,
+        from: Handle,
+        to: Handle,
         after: Duration,
     ) -> Result<Option<(Frame, SendStream, RecvStream)>, BeaconError> {
         let deadline = self.runtime.now() + after;
@@ -217,10 +252,7 @@ impl Session {
                 Some(Err(_)) => return Err(BeaconError::Unavailable),
                 None => return Ok(None),
             };
-        let request = Request::Tunnel {
-            to,
-            signature: super::tunnel_signature(&self.me, to),
-        };
+        let request = Request::Tunnel { from, to };
         // The stream stays open after the request: the answer is a frame, and the pair's bytes
         // follow.
         match timeout(
@@ -268,25 +300,8 @@ impl Session {
             None => return Err(BeaconError::Unavailable),
         };
         frame.require_version()?;
-        let Push::Introduction {
-            public,
-            to,
-            signature,
-            payload,
-        } = Push::decode(&frame)?;
-        let introduction = Introduction::new(public, to, &signature, payload)?;
-        if !introduction.is_authentic() {
-            return Err(BeaconError::UnauthenticatedIntroduction {
-                from: introduction.from(),
-            });
-        }
-        if to != self.me.fingerprint() {
-            return Err(BeaconError::NotForThisMachine {
-                intended: to,
-                me: self.me.fingerprint(),
-            });
-        }
-        Ok(introduction)
+        let Push::Introduction { blob } = Push::decode(&frame)?;
+        Introduction::open(&self.me, &blob)
     }
 
     async fn request(&self, request: Request) -> Result<Response, BeaconError> {

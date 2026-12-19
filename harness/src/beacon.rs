@@ -16,10 +16,8 @@ use mahbot_beacon::server::{self, BeaconServer};
 use mahbot_peers::identity::{Fingerprint, Identity};
 use mahbot_peers::internals::beacon::Beacon;
 use quinn::{AsyncUdpSocket, Endpoint, EndpointConfig};
-use rustls::client::ResolvesClientCert;
 
 use crate::clock::MockClock;
-use crate::connect::TrustSet;
 use crate::link::{Link, LinkedSocket};
 use crate::machine::Machine;
 use crate::sim::Sim;
@@ -37,36 +35,6 @@ pub(crate) fn endpoint(
         Arc::clone(socket) as Arc<dyn AsyncUdpSocket>,
         runtime,
     )
-}
-
-/// `None` presents the machine's own key, `Some` the case's own; the pinned key and transport
-/// settings are the client's own.
-pub(crate) fn client_config(
-    machine: &Machine,
-    key: Fingerprint,
-    alpn: &[u8],
-    resolver: Option<Arc<dyn ResolvesClientCert>>,
-) -> Result<quinn::ClientConfig, String> {
-    let trust = TrustSet::default();
-    trust.insert(key);
-    let policy: Arc<dyn mahbot_peers::internals::tls::PeerPolicy> = Arc::new(trust);
-    let tls = match resolver {
-        Some(resolver) => mahbot_peers::internals::tls::client_config_with_resolver(
-            &machine.identity,
-            resolver,
-            policy,
-            alpn,
-        ),
-        None => mahbot_peers::internals::tls::client_config(&machine.identity, policy, alpn),
-    }
-    .map_err(|error| error.to_string())?;
-    let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))
-        .map_err(|error| format!("{error:?}"))?;
-    let mut config = quinn::ClientConfig::new(Arc::new(crypto));
-    config.transport_config(Arc::new(
-        mahbot_peers::internals::beacon::transport_config().map_err(|error| error.to_string())?,
-    ));
-    Ok(config)
 }
 
 pub struct TestBeacon {

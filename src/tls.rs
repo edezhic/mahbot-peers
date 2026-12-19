@@ -1,6 +1,7 @@
 //! TLS 1.3 with raw public keys (RFC 7250) and a pin, not a certificate chain: both sides present
-//! their ML-DSA-44 SubjectPublicKeyInfo and check the peer's against the policy they were given.
-//! The provider is closed: the hybrid X25519MLKEM768 and ML-DSA-44, with nothing to fall back to.
+//! their composite public key (the ML-DSA-44 signing SPKI and the encryption key) and check its
+//! digest against the policy they were given. The provider is closed: the hybrid X25519MLKEM768
+//! and ML-DSA-44, with nothing to fall back to.
 
 // The rig pins and inspects a handshake, and the beacon library builds its endpoint through it; a
 // default build reaches TLS through the machine.
@@ -52,62 +53,69 @@ pub fn provider() -> CryptoProvider {
     provider
 }
 
-/// The machine's own key is decided first: a restored backup is a copy of a running machine.
-pub(crate) fn refusal(
-    me: &PublicKey,
-    presented: &PublicKey,
-    policy: &dyn PeerPolicy,
-) -> Option<Refusal> {
-    if presented == me {
-        Some(Refusal::OwnIdentity)
-    } else if policy.trusts(&presented.fingerprint()) {
-        None
-    } else {
-        Some(Refusal::Untrusted)
-    }
-}
-
 pub trait PeerPolicy: fmt::Debug + Send + Sync {
     fn trusts(&self, peer: &Fingerprint) -> bool;
 }
 
+/// The provider and the pin every config carries; `me` is the key the pin compares against, absent
+/// when the caller presents none.
+fn pinning(
+    me: Option<&Identity>,
+    policy: Arc<dyn PeerPolicy>,
+) -> (Arc<CryptoProvider>, Arc<Pinned>) {
+    let provider = Arc::new(provider());
+    let pinned = Arc::new(Pinned {
+        me: me.map(|me| me.public_key().clone()),
+        policy,
+        provider: Arc::clone(&provider),
+    });
+    (provider, pinned)
+}
+
+fn finish_client(mut config: rustls::ClientConfig, alpn: &[u8]) -> rustls::ClientConfig {
+    config.alpn_protocols = vec![alpn.to_vec()];
+    config.resumption = rustls::client::Resumption::disabled();
+    config
+}
+
+fn finish_server(mut config: rustls::ServerConfig, alpn: &[u8]) -> rustls::ServerConfig {
+    config.alpn_protocols = vec![alpn.to_vec()];
+    config.send_tls13_tickets = 0;
+    config
+}
+
 /// `alpn` keeps the peer layer and the beacon apart: one must not complete on the other's name.
+/// The pin is `verify_server_cert`, which rustls does not call on a resumed session: a machine that
+/// completed a handshake before its trust was withdrawn could resume it and never reach the pin.
 pub fn client_config(
     me: &Identity,
     policy: Arc<dyn PeerPolicy>,
     alpn: &[u8],
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    client_config_with_resolver(
-        me,
-        Arc::new(rustls::client::AlwaysResolvesClientRawPublicKeys::new(
-            me.certified_key(),
-        )),
-        policy,
-        alpn,
-    )
+    let (provider, pinned) = pinning(Some(me), policy);
+    let config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .dangerous()
+        .with_custom_certificate_verifier(pinned)
+        .with_client_cert_resolver(Arc::new(
+            rustls::client::AlwaysResolvesClientRawPublicKeys::new(me.certified_key()),
+        ));
+    Ok(finish_client(config, alpn))
 }
 
-/// The pin is `verify_server_cert`, which rustls does not call on a resumed session: a machine that
-/// completed a handshake before its trust was withdrawn could resume it and never reach the pin.
-pub fn client_config_with_resolver(
-    me: &Identity,
-    resolver: Arc<dyn rustls::client::ResolvesClientCert>,
+/// A client that presents no key at all: the beacon authenticates nobody, so the connection shows
+/// it no identity. The pin on the beacon's own key is unchanged.
+pub fn client_config_anonymous(
     policy: Arc<dyn PeerPolicy>,
     alpn: &[u8],
 ) -> Result<rustls::ClientConfig, rustls::Error> {
-    let provider = Arc::new(provider());
-    let mut config = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+    let (provider, pinned) = pinning(None, policy);
+    let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
         .dangerous()
-        .with_custom_certificate_verifier(Arc::new(Pinned {
-            me: me.public_key().clone(),
-            policy,
-            provider,
-        }))
-        .with_client_cert_resolver(resolver);
-    config.alpn_protocols = vec![alpn.to_vec()];
-    config.resumption = rustls::client::Resumption::disabled();
-    Ok(config)
+        .with_custom_certificate_verifier(pinned)
+        .with_no_client_auth();
+    Ok(finish_client(config, alpn))
 }
 
 /// Sends no session tickets: a resumed session never reaches the pin.
@@ -116,26 +124,35 @@ pub fn server_config(
     policy: Arc<dyn PeerPolicy>,
     alpn: &[u8],
 ) -> Result<rustls::ServerConfig, rustls::Error> {
-    let provider = Arc::new(provider());
-    let mut config = rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+    let (provider, pinned) = pinning(Some(me), policy);
+    let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])?
-        .with_client_cert_verifier(Arc::new(Pinned {
-            me: me.public_key().clone(),
-            policy,
-            provider,
-        }))
+        .with_client_cert_verifier(pinned)
         .with_cert_resolver(Arc::new(
             rustls::server::AlwaysResolvesServerRawPublicKeys::new(me.certified_key()),
         ));
-    config.alpn_protocols = vec![alpn.to_vec()];
-    config.send_tls13_tickets = 0;
-    Ok(config)
+    Ok(finish_server(config, alpn))
+}
+
+/// A server that asks the caller for no key: the beacon knows nobody who connects to it.
+pub fn server_config_anonymous(
+    me: &Identity,
+    alpn: &[u8],
+) -> Result<rustls::ServerConfig, rustls::Error> {
+    let provider = Arc::new(provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_cert_resolver(Arc::new(
+            rustls::server::AlwaysResolvesServerRawPublicKeys::new(me.certified_key()),
+        ));
+    Ok(finish_server(config, alpn))
 }
 
 /// TLS 1.2 refused; TLS 1.3 signatures checked against the raw key with the one scheme offered.
 #[derive(Debug)]
 struct Pinned {
-    me: PublicKey,
+    me: Option<PublicKey>,
     policy: Arc<dyn PeerPolicy>,
     provider: Arc<CryptoProvider>,
 }
@@ -151,9 +168,12 @@ impl Pinned {
         cert: &CertificateDer<'_>,
         dss: &DigitallySignedStruct,
     ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        let public = PublicKey::from_bytes(cert.as_ref()).ok_or_else(|| {
+            rustls::Error::General("peer presented a key this build does not read".into())
+        })?;
         rustls::crypto::verify_tls13_signature_with_raw_key(
             message,
-            &SubjectPublicKeyInfoDer::from(cert.as_ref()),
+            &SubjectPublicKeyInfoDer::from(public.signing_spki()),
             dss,
             &self.provider.signature_verification_algorithms,
         )
@@ -173,7 +193,7 @@ impl ServerCertVerifier for Pinned {
         _ocsp_response: &[u8],
         _now: UnixTime,
     ) -> Result<ServerCertVerified, rustls::Error> {
-        pin(&self.me, &self.policy, end_entity)?;
+        pin(self.me.as_ref(), &self.policy, end_entity)?;
         Ok(ServerCertVerified::assertion())
     }
 
@@ -215,7 +235,7 @@ impl ClientCertVerifier for Pinned {
         _intermediates: &[CertificateDer<'_>],
         _now: UnixTime,
     ) -> Result<ClientCertVerified, rustls::Error> {
-        pin(&self.me, &self.policy, end_entity)?;
+        pin(self.me.as_ref(), &self.policy, end_entity)?;
         Ok(ClientCertVerified::assertion())
     }
 
@@ -246,21 +266,29 @@ impl ClientCertVerifier for Pinned {
     }
 }
 
-/// Exactly an ML-DSA-44 SubjectPublicKeyInfo, trusted by policy and never this machine's own key.
+/// Exactly this build's composite public key, trusted by policy and never this machine's own key.
 fn pin(
-    me: &PublicKey,
+    me: Option<&PublicKey>,
     policy: &Arc<dyn PeerPolicy>,
     presented: &CertificateDer<'_>,
 ) -> Result<(), rustls::Error> {
-    let presented = PublicKey::from_spki(presented.as_ref()).ok_or_else(|| {
-        rustls::Error::General("peer presented a key that is not an ML-DSA-44 SPKI".into())
+    let presented = PublicKey::from_bytes(presented.as_ref()).ok_or_else(|| {
+        rustls::Error::General("peer presented a key this build does not read".into())
     })?;
-    match refusal(me, &presented, policy.as_ref()) {
-        None => Ok(()),
-        Some(refusal) => Err(rustls::Error::General(format!(
+    if me.is_some_and(|me| me == &presented) {
+        return Err(rustls::Error::General(format!(
             "peer {} {}",
             presented.fingerprint(),
-            refusal.phrase()
-        ))),
+            Refusal::OwnIdentity.phrase()
+        )));
+    }
+    if policy.trusts(&presented.fingerprint()) {
+        Ok(())
+    } else {
+        Err(rustls::Error::General(format!(
+            "peer {} {}",
+            presented.fingerprint(),
+            Refusal::Untrusted.phrase()
+        )))
     }
 }

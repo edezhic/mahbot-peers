@@ -1,7 +1,8 @@
 //! The beacon's closed message set, as bytes: one frame is `[version][kind][body_len u32][body]`.
 //! The set is closed: an unlisted kind, a body not exactly the length its kind implies, or a second
 //! frame on a stream is refused. A tunnel request's answer is read with [`Frame::read_open`], after
-//! which the same stream carries opaque bytes both ways.
+//! which the same stream carries opaque bytes both ways. Frames name handles, never fingerprints,
+//! and the introduction a frame carries is already sealed to its recipient.
 
 // The rig builds and reads raw frames; a default build reaches them through the beacon client.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
@@ -11,13 +12,10 @@ use std::time::Duration;
 
 use quinn::{RecvStream, SendStream};
 
-use super::{BeaconError, Introduction};
-use crate::identity::{
-    FINGERPRINT_LEN, Fingerprint, PUBLIC_KEY_LEN, PeerId, PublicKey, SIGNATURE_LEN,
-};
+use super::{BeaconError, Handle, MAX_KEY_BLOB_BYTES, MAX_SEALED_BYTES};
 
 /// The ALPN does not carry it: a change to the message set bumps this number only.
-pub const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// The largest frame this protocol reads or writes, header included; a bigger announcement is
 /// refused.
@@ -25,12 +23,14 @@ pub const MAX_FRAME_BYTES: usize = 16 * 1024;
 
 const HEADER_BYTES: usize = 6;
 
-/// The largest frame this set can produce is an introduction push; this assertion keeps a wider key
-/// or a longer signature from outgrowing the frame limit.
-const _: () = assert!(
-    HEADER_BYTES + PUBLIC_KEY_LEN + FINGERPRINT_LEN + SIGNATURE_LEN + 4 + super::MAX_PAYLOAD_BYTES
-        <= MAX_FRAME_BYTES
-);
+const HANDLE_LEN: usize = super::HANDLE_LEN;
+
+/// The largest frame this set can produce is an introduction request; this assertion keeps a wider
+/// key, signature or payload from outgrowing the sealed blob the frame carries.
+const _: () = assert!(HEADER_BYTES + HANDLE_LEN + 4 + MAX_SEALED_BYTES <= MAX_FRAME_BYTES);
+
+/// A registration's body is one handle and one key blob.
+const _: () = assert!(HEADER_BYTES + HANDLE_LEN + 4 + MAX_KEY_BLOB_BYTES <= MAX_FRAME_BYTES);
 
 /// A tunnel's stream is reset with this at the beacon's byte limit; nothing else is said but a
 /// reset.
@@ -210,22 +210,23 @@ pub async fn write_open(send: &mut SendStream, bytes: &[u8]) -> Result<(), Beaco
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Request {
-    /// No address and no id travel in the frame: the key is the connection's, the address the
-    /// path's.
-    Register,
-    Lookup(PeerId),
-    ObservedAddress,
-    /// The frame carries no key: the beacon takes the caller's from the handshake and puts it on
-    /// the push.
-    Introduce {
-        to: PeerId,
-        signature: [u8; SIGNATURE_LEN],
-        payload: Vec<u8>,
+    /// No address travels in the frame: the address is the path's. The handle is one-way over the
+    /// fingerprint, and the key material is sealed under a key derived from that fingerprint.
+    Register {
+        handle: Handle,
+        key: Vec<u8>,
     },
-    /// The beacon pairs two machines only when each has signed a request naming the other.
+    Lookup(Handle),
+    ObservedAddress,
+    /// The frame carries no key: the blob is sealed to the addressee and only its machine opens it.
+    Introduce {
+        to: Handle,
+        blob: Vec<u8>,
+    },
+    /// The beacon pairs two machines only when each has asked for the other's handle.
     Tunnel {
-        to: PeerId,
-        signature: [u8; SIGNATURE_LEN],
+        from: Handle,
+        to: Handle,
     },
 }
 
@@ -233,30 +234,28 @@ impl Request {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let (kind, body) = match self {
-            Self::Register => (kind::REGISTER, Vec::new()),
-            Self::Lookup(id) => (kind::LOOKUP, id.as_bytes().to_vec()),
+            Self::Register { handle, key } => {
+                let mut body = Vec::with_capacity(HANDLE_LEN + 4 + key.len());
+                body.extend_from_slice(handle.as_bytes());
+                body.extend_from_slice(&u32::try_from(key.len()).unwrap_or(u32::MAX).to_be_bytes());
+                body.extend_from_slice(key);
+                (kind::REGISTER, body)
+            }
+            Self::Lookup(handle) => (kind::LOOKUP, handle.as_bytes().to_vec()),
             Self::ObservedAddress => (kind::OBSERVED_ADDRESS, Vec::new()),
-            Self::Introduce {
-                to,
-                signature,
-                payload,
-            } => {
-                let mut body =
-                    Vec::with_capacity(FINGERPRINT_LEN + SIGNATURE_LEN + 4 + payload.len());
+            Self::Introduce { to, blob } => {
+                let mut body = Vec::with_capacity(HANDLE_LEN + 4 + blob.len());
                 body.extend_from_slice(to.as_bytes());
-                body.extend_from_slice(signature);
                 body.extend_from_slice(
-                    &u32::try_from(payload.len())
-                        .unwrap_or(u32::MAX)
-                        .to_be_bytes(),
+                    &u32::try_from(blob.len()).unwrap_or(u32::MAX).to_be_bytes(),
                 );
-                body.extend_from_slice(payload);
+                body.extend_from_slice(blob);
                 (kind::INTRODUCE, body)
             }
-            Self::Tunnel { to, signature } => {
-                let mut body = Vec::with_capacity(FINGERPRINT_LEN + SIGNATURE_LEN);
+            Self::Tunnel { from, to } => {
+                let mut body = Vec::with_capacity(2 * HANDLE_LEN);
+                body.extend_from_slice(from.as_bytes());
                 body.extend_from_slice(to.as_bytes());
-                body.extend_from_slice(signature);
                 (kind::TUNNEL, body)
             }
         };
@@ -267,53 +266,44 @@ impl Request {
         let mut body = Reader::new(frame.body());
         let request = match frame.kind() {
             kind::REGISTER => {
+                let handle = body.handle()?;
+                let key = body.blob(MAX_KEY_BLOB_BYTES)?;
                 body.finish()?;
-                Self::Register
+                Self::Register { handle, key }
             }
             kind::LOOKUP => {
-                let id = body.peer_id()?;
+                let handle = body.handle()?;
                 body.finish()?;
-                Self::Lookup(id)
+                Self::Lookup(handle)
             }
             kind::OBSERVED_ADDRESS => {
                 body.finish()?;
                 Self::ObservedAddress
             }
             kind::INTRODUCE => {
-                let to = body.peer_id()?;
-                let signature = body.signature()?;
-                let payload = body.payload()?;
+                let to = body.handle()?;
+                let blob = body.blob(MAX_SEALED_BYTES)?;
                 body.finish()?;
-                Self::Introduce {
-                    to,
-                    signature,
-                    payload,
-                }
+                Self::Introduce { to, blob }
             }
             kind::TUNNEL => {
-                let to = body.peer_id()?;
-                let signature = body.signature()?;
+                let from = body.handle()?;
+                let to = body.handle()?;
                 body.finish()?;
-                Self::Tunnel { to, signature }
+                Self::Tunnel { from, to }
             }
             other => return Err(BeaconError::UnknownMessage(other)),
         };
         Ok(request)
     }
+}
 
-    pub(crate) fn introduce(introduction: Introduction) -> Self {
-        let Introduction {
-            to,
-            signature,
-            payload,
-            ..
-        } = introduction;
-        Self::Introduce {
-            to,
-            signature,
-            payload,
-        }
-    }
+/// What a lookup answers for a live registration: the address the beacon observed and the sealed
+/// key material the registration left.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Found {
+    pub address: SocketAddr,
+    pub key: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -321,13 +311,14 @@ pub enum Response {
     Registered {
         lifetime: Duration,
     },
-    Address(Option<SocketAddr>),
+    Address(Option<Found>),
     Observed(SocketAddr),
     /// Written to the addressee's connection, which is not proof its application read it:
     /// at-least-once.
     Delivered,
-    /// Nothing was stored: no registration for the id, or its connection could not take the frame.
-    UnknownPeer(PeerId),
+    /// Nothing was stored: no registration for the handle, or its connection could not take the
+    /// frame.
+    UnknownPeer(Handle),
     Tunneled,
     Refused(Refusal),
 }
@@ -352,10 +343,10 @@ impl Response {
                 let seconds = u32::try_from(lifetime.as_secs()).unwrap_or(u32::MAX);
                 (kind::REGISTERED, seconds.to_be_bytes().to_vec())
             }
-            Self::Address(address) => (kind::ADDRESS, encode_optional_address(*address)),
+            Self::Address(found) => (kind::ADDRESS, encode_found(found.as_ref())),
             Self::Observed(address) => (kind::OBSERVED, encode_address(*address)),
             Self::Delivered => (kind::DELIVERED, Vec::new()),
-            Self::UnknownPeer(id) => (kind::UNKNOWN_PEER, id.as_bytes().to_vec()),
+            Self::UnknownPeer(handle) => (kind::UNKNOWN_PEER, handle.as_bytes().to_vec()),
             Self::Tunneled => (kind::TUNNELED, Vec::new()),
             Self::Refused(refusal) => (kind::REFUSED, vec![refusal.code()]),
         };
@@ -373,9 +364,9 @@ impl Response {
                 }
             }
             kind::ADDRESS => {
-                let address = body.optional_address()?;
+                let found = body.found()?;
                 body.finish()?;
-                Self::Address(address)
+                Self::Address(found)
             }
             kind::OBSERVED => {
                 let address = body.address()?;
@@ -387,9 +378,9 @@ impl Response {
                 Self::Delivered
             }
             kind::UNKNOWN_PEER => {
-                let id = body.peer_id()?;
+                let handle = body.handle()?;
                 body.finish()?;
-                Self::UnknownPeer(id)
+                Self::UnknownPeer(handle)
             }
             kind::TUNNELED => {
                 body.finish()?;
@@ -408,37 +399,17 @@ impl Response {
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Push {
-    /// The key is the caller's as its connection presented it, so the addressee's check catches a
-    /// forgery.
-    Introduction {
-        public: PublicKey,
-        to: PeerId,
-        signature: [u8; SIGNATURE_LEN],
-        payload: Vec<u8>,
-    },
+    /// Sealed to the addressee: the beacon knows only that a blob of this size arrived.
+    Introduction { blob: Vec<u8> },
 }
 
 impl Push {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let Self::Introduction {
-            public,
-            to,
-            signature,
-            payload,
-        } = self;
-        let mut body = Vec::with_capacity(
-            PUBLIC_KEY_LEN + FINGERPRINT_LEN + SIGNATURE_LEN + 4 + payload.len(),
-        );
-        body.extend_from_slice(public.as_bytes());
-        body.extend_from_slice(to.as_bytes());
-        body.extend_from_slice(signature);
-        body.extend_from_slice(
-            &u32::try_from(payload.len())
-                .unwrap_or(u32::MAX)
-                .to_be_bytes(),
-        );
-        body.extend_from_slice(payload);
+        let Self::Introduction { blob } = self;
+        let mut body = Vec::with_capacity(4 + blob.len());
+        body.extend_from_slice(&u32::try_from(blob.len()).unwrap_or(u32::MAX).to_be_bytes());
+        body.extend_from_slice(blob);
         Frame::new(PROTOCOL_VERSION, kind::INTRODUCTION, body).encode()
     }
 
@@ -447,17 +418,9 @@ impl Push {
             return Err(BeaconError::UnknownMessage(frame.kind()));
         }
         let mut body = Reader::new(frame.body());
-        let public = body.public_key()?;
-        let to = body.peer_id()?;
-        let signature = body.signature()?;
-        let payload = body.payload()?;
+        let blob = body.blob(MAX_SEALED_BYTES)?;
         body.finish()?;
-        Ok(Self::Introduction {
-            public,
-            to,
-            signature,
-            payload,
-        })
+        Ok(Self::Introduction { blob })
     }
 }
 
@@ -477,7 +440,6 @@ pub enum Refusal {
     /// The beacon already carries a tunnel for this pair: a second request has nothing to pair
     /// with.
     TunnelCarried,
-    TunnelSignature,
 }
 
 impl Refusal {
@@ -490,8 +452,7 @@ impl Refusal {
             Self::Slow => 5,
             Self::TunnelNotAsked => 6,
             Self::TunnelFull => 7,
-            Self::TunnelSignature => 8,
-            Self::TunnelCarried => 9,
+            Self::TunnelCarried => 8,
         }
     }
 
@@ -504,8 +465,7 @@ impl Refusal {
             5 => Ok(Self::Slow),
             6 => Ok(Self::TunnelNotAsked),
             7 => Ok(Self::TunnelFull),
-            8 => Ok(Self::TunnelSignature),
-            9 => Ok(Self::TunnelCarried),
+            8 => Ok(Self::TunnelCarried),
             other => Err(BeaconError::UnknownMessage(other)),
         }
     }
@@ -539,28 +499,33 @@ impl<'a> Reader<'a> {
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn peer_id(&mut self) -> Result<PeerId, BeaconError> {
-        let bytes = self.take(FINGERPRINT_LEN)?;
-        let mut id = [0u8; FINGERPRINT_LEN];
-        id.copy_from_slice(bytes);
-        Ok(Fingerprint::from_digest(id))
+    fn u16(&mut self) -> Result<u16, BeaconError> {
+        let bytes = self.take(2)?;
+        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
     }
 
-    fn public_key(&mut self) -> Result<PublicKey, BeaconError> {
-        PublicKey::from_spki(self.take(PUBLIC_KEY_LEN)?).ok_or(BeaconError::Malformed)
+    fn handle(&mut self) -> Result<Handle, BeaconError> {
+        Handle::from_bytes(self.take(HANDLE_LEN)?).ok_or(BeaconError::Malformed)
     }
 
-    fn signature(&mut self) -> Result<[u8; SIGNATURE_LEN], BeaconError> {
-        let bytes = self.take(SIGNATURE_LEN)?;
-        let mut signature = [0u8; SIGNATURE_LEN];
-        signature.copy_from_slice(bytes);
-        Ok(signature)
-    }
-
-    fn payload(&mut self) -> Result<Vec<u8>, BeaconError> {
+    fn blob(&mut self, max: usize) -> Result<Vec<u8>, BeaconError> {
         let len = usize::try_from(self.u32()?).unwrap_or(usize::MAX);
-        super::check_payload_len(len)?;
+        if len > max {
+            return Err(BeaconError::PayloadTooLarge(len));
+        }
         Ok(self.take(len)?.to_vec())
+    }
+
+    fn found(&mut self) -> Result<Option<Found>, BeaconError> {
+        match self.u8()? {
+            0 => Ok(None),
+            1 => {
+                let address = self.address()?;
+                let key = self.blob(MAX_KEY_BLOB_BYTES)?;
+                Ok(Some(Found { address, key }))
+            }
+            _ => Err(BeaconError::Malformed),
+        }
     }
 
     fn address(&mut self) -> Result<SocketAddr, BeaconError> {
@@ -591,24 +556,28 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn optional_address(&mut self) -> Result<Option<SocketAddr>, BeaconError> {
-        match self.u8()? {
-            0 => Ok(None),
-            1 => Ok(Some(self.address()?)),
-            _ => Err(BeaconError::Malformed),
-        }
-    }
-
-    fn u16(&mut self) -> Result<u16, BeaconError> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
     fn finish(self) -> Result<(), BeaconError> {
         if self.bytes.is_empty() {
             Ok(())
         } else {
             Err(BeaconError::Malformed)
+        }
+    }
+}
+
+fn encode_found(found: Option<&Found>) -> Vec<u8> {
+    match found {
+        None => vec![0],
+        Some(found) => {
+            let mut bytes = vec![1];
+            bytes.extend_from_slice(&encode_address(found.address));
+            bytes.extend_from_slice(
+                &u32::try_from(found.key.len())
+                    .unwrap_or(u32::MAX)
+                    .to_be_bytes(),
+            );
+            bytes.extend_from_slice(&found.key);
+            bytes
         }
     }
 }
@@ -631,15 +600,4 @@ fn encode_address(address: SocketAddr) -> Vec<u8> {
         }
     }
     bytes
-}
-
-fn encode_optional_address(address: Option<SocketAddr>) -> Vec<u8> {
-    match address {
-        Some(address) => {
-            let mut bytes = vec![1];
-            bytes.extend_from_slice(&encode_address(address));
-            bytes
-        }
-        None => vec![0],
-    }
 }

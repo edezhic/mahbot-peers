@@ -17,12 +17,13 @@ use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Connection, Endpoint, RecvStream, Runtime, SendStream, UdpPoller};
 
 use crate::beacon::{
-    Beacon, BeaconError, Refusal as BeaconRefusal, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE,
-    TUNNEL_PEER_GONE_CODE, sleep, timeout,
+    Beacon, BeaconError, Handle, Refusal as BeaconRefusal, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE,
+    TUNNEL_PEER_GONE_CODE, Tunnel, sleep, timeout, tunnel_handles_for,
 };
 use crate::identity::{Fingerprint, Identity};
 use crate::net::{SERVER_NAME, Transport};
 use crate::peer::connect::DEFAULT_CONNECT_BUDGET;
+use crate::peer::moment::Moment;
 use crate::peer::refusal::TunnelReason;
 use crate::tls::PeerPolicy;
 
@@ -98,6 +99,7 @@ pub async fn open(
     runtime: &Arc<dyn Runtime>,
     policy: Arc<dyn PeerPolicy>,
     transport: &Transport,
+    moment: &dyn Moment,
 ) -> Result<Tunnelled, Unavailable> {
     let session = match timeout(runtime.as_ref(), DEFAULT_CONNECT_BUDGET, beacon.connect()).await {
         Some(Ok(session)) => session,
@@ -105,7 +107,7 @@ pub async fn open(
         Some(Err(error)) => return Err(Unavailable::Beacon(error.to_string())),
         None => return Err(Unavailable::Beacon("the beacon did not answer".to_owned())),
     };
-    let outcome = tunnelled(&session, peer, me, runtime, policy, transport).await;
+    let outcome = tunnelled(&session, peer, me, runtime, policy, transport, moment).await;
     if outcome.is_err() {
         // A failed attempt must not leave the beacon holding a connection — and a slot — until its
         // idle timeout.
@@ -121,6 +123,7 @@ async fn tunnelled(
     runtime: &Arc<dyn Runtime>,
     policy: Arc<dyn PeerPolicy>,
     transport: &Transport,
+    moment: &dyn Moment,
 ) -> Result<Tunnelled, Unavailable> {
     let peer_id = *peer;
     let deadline = runtime.now() + PAIR_BUDGET;
@@ -132,7 +135,10 @@ async fn tunnelled(
                 refused.unwrap_or(TunnelReason::NotAsked),
             ));
         }
-        match session.tunnel_within(peer_id, left).await {
+        let now = moment.now().unix_seconds();
+        let from = tunnel_handles_for(&me.fingerprint(), now);
+        let to = tunnel_handles_for(peer, now);
+        match ask_epochs(session, from, to, left).await {
             Ok(Some(tunnel)) => break tunnel,
             // The stage's own bound cut this ask off: the last refusal stands, and with no answer
             // at all the beacon is what failed.
@@ -144,14 +150,10 @@ async fn tunnelled(
             }
             Err(BeaconError::Refused(reason)) => {
                 let reason = match reason {
-                    // Both are worth asking again; a consent the beacon will not accept is not — it
-                    // is the same signature every time.
+                    // Both may pass: the other side has not asked yet, or a place can free.
                     BeaconRefusal::TunnelNotAsked => TunnelReason::NotAsked,
                     BeaconRefusal::TunnelFull => TunnelReason::AtCapacity,
                     BeaconRefusal::TunnelCarried => return Err(Unavailable::Carried),
-                    BeaconRefusal::TunnelSignature => {
-                        return Err(Unavailable::Refused(TunnelReason::Refused));
-                    }
                     other => {
                         return Err(Unavailable::Beacon(format!(
                             "the beacon refused: {other:?}"
@@ -223,6 +225,63 @@ async fn tunnelled(
         connection,
         link,
     })
+}
+
+/// The three epoch asks raced: the first that pairs wins and the others are dropped. When none
+/// pairs, the answers fold into the one fact the stage acts on.
+async fn ask_epochs(
+    session: &crate::beacon::Session,
+    from: [Handle; 3],
+    to: [Handle; 3],
+    left: Duration,
+) -> Result<Option<Tunnel>, BeaconError> {
+    let mut asks = [
+        Box::pin(session.tunnel_within(from[0], to[0], left)),
+        Box::pin(session.tunnel_within(from[1], to[1], left)),
+        Box::pin(session.tunnel_within(from[2], to[2], left)),
+    ];
+    let mut answers: [Option<Result<Option<Tunnel>, BeaconError>>; 3] = [None, None, None];
+    std::future::poll_fn(|context| {
+        let mut pending = false;
+        for (index, ask) in asks.iter_mut().enumerate() {
+            if answers[index].is_some() {
+                continue;
+            }
+            match ask.as_mut().poll(context) {
+                Poll::Ready(Ok(Some(tunnel))) => return Poll::Ready(Ok(Some(tunnel))),
+                Poll::Ready(answer) => answers[index] = Some(answer),
+                Poll::Pending => pending = true,
+            }
+        }
+        if pending {
+            Poll::Pending
+        } else {
+            Poll::Ready(fold_epochs(&mut answers))
+        }
+    })
+    .await
+}
+
+fn fold_epochs(
+    answers: &mut [Option<Result<Option<Tunnel>, BeaconError>>; 3],
+) -> Result<Option<Tunnel>, BeaconError> {
+    let mut refusal = None;
+    let mut error = None;
+    for answer in answers.iter_mut().filter_map(Option::take) {
+        match answer {
+            Ok(_) => {}
+            Err(error @ BeaconError::Refused(BeaconRefusal::TunnelCarried)) => return Err(error),
+            Err(error @ BeaconError::Refused(BeaconRefusal::TunnelFull)) => refusal = Some(error),
+            Err(error @ BeaconError::Refused(BeaconRefusal::TunnelNotAsked)) => {
+                refusal.get_or_insert(error);
+            }
+            Err(other) => error = Some(other),
+        }
+    }
+    match error.or(refusal) {
+        Some(error) => Err(error),
+        None => Ok(None),
+    }
 }
 
 /// Both queues are bounded, so neither side can make this machine hold an unbounded amount of the

@@ -1,9 +1,10 @@
-//! One machine's presence at the beacon: one registration, kept alive by itself, and the one reader
-//! of what the beacon pushes. The beacon keeps one registration per peer and the latest wins, so
-//! the machine holds one session and refreshes on it, re-registering at a third of the answered
-//! lifetime before the beacon forgets it. No request dials: a request rides the registration and
-//! answers `Unavailable` at `BEACON_REQUEST_TIMEOUT`. A payload this build does not know is
-//! dropped.
+//! One machine's presence at the beacon: one registration session, kept alive by itself, and the
+//! one reader of what the beacon pushes. The machine registers the handle of its current epoch on
+//! that session and refreshes at a third of the answered lifetime before the beacon forgets it, so
+//! registrations in different epochs share no handle; a lookup tries the epochs around its own
+//! clock. Every flight is sealed to its recipient and signed by its sender, so the beacon carries
+//! only handles and blobs. No request dials: a request rides the registration and answers
+//! `Unavailable` at `BEACON_REQUEST_TIMEOUT`. A payload this build does not know is dropped.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -16,9 +17,11 @@ use std::time::{Duration, Instant};
 use quinn::Runtime;
 
 use crate::beacon::{
-    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Introduction, Session, sleep, timeout,
+    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Introduction, Session, handle_of, handles_for,
+    sleep, timeout,
 };
-use crate::identity::PeerId;
+use crate::identity::{PeerId, PublicKey, seal};
+use crate::peer::moment::Moment;
 use crate::peer::pair::{PAIR_FLIGHT_TIMEOUT, waits_for_the_attempt};
 use crate::peer::rate::{Bounded, Bucket, Rate};
 use crate::peer::record::RecordStore;
@@ -202,12 +205,13 @@ impl fmt::Debug for Presence {
 
 impl Presence {
     #[must_use]
-    pub(crate) fn build(beacon: Beacon, store: RecordStore) -> Self {
+    pub(crate) fn build(beacon: Beacon, store: RecordStore, moment: Arc<dyn Moment>) -> Self {
         let now = beacon.runtime().now();
         Self {
             inner: Arc::new(Inner {
                 beacon,
                 store,
+                moment,
                 attempt: Mutex::new(None),
                 next_serial: AtomicU64::new(1),
                 mail: Mutex::new(Mail::default()),
@@ -260,9 +264,32 @@ impl Presence {
     }
 
     /// `Ok(None)`: the beacon has no registration for the peer, which says nothing about the peer
-    /// itself.
-    pub async fn lookup(&self, id: &PeerId) -> Result<Option<SocketAddr>, BeaconError> {
-        self.session().await?.lookup(id).await
+    /// itself. A key the beacon hands back is opened with the fingerprint and checked against it, so
+    /// a substituted key is refused rather than returned.
+    pub(crate) async fn lookup(
+        &self,
+        id: &PeerId,
+        now: u64,
+    ) -> Result<Option<Looked>, BeaconError> {
+        self.bounded(async {
+            let session = self.session_wait().await?;
+            lookup_handles(&session, id, now).await
+        })
+        .await
+    }
+
+    /// The public key a flight to `to` is sealed to: the record's when a pair holds one, and
+    /// otherwise the key material the beacon serves, verified against the fingerprint.
+    async fn recipient_key(&self, to: &PeerId) -> Result<PublicKey, BeaconError> {
+        if let Some(key) = record_key(&self.inner.store, to) {
+            return Ok(key);
+        }
+        let now = self.inner.moment.now().unix_seconds();
+        if let Some(found) = self.lookup(to, now).await? {
+            Ok(found.public_key)
+        } else {
+            Err(BeaconError::NoRegistration(*to))
+        }
     }
 
     pub async fn observed_address(&self) -> Result<SocketAddr, BeaconError> {
@@ -283,10 +310,29 @@ impl Presence {
         self.inner.renew();
     }
 
-    /// `UnknownPeer` is the beacon's answer about the delivery, not a statement that the peer is
-    /// not registered.
+    /// The payload travels sealed to `to` and signed by this machine; the beacon sees only the
+    /// handle and the blob. `NoRegistration` names the peer fingerprint when the beacon has no
+    /// registration to seal to, and `NotDelivered` when it did not hand the payload over.
     pub async fn introduce(&self, to: PeerId, payload: &[u8]) -> Result<(), BeaconError> {
-        self.session().await?.introduce(to, payload).await
+        let recipient = self.recipient_key(&to).await?;
+        let now = self.inner.moment.now().unix_seconds();
+        self.introduce_to(to, &recipient, payload, now).await
+    }
+
+    /// [`Self::introduce`] with the recipient's key already resolved, so a caller that just looked
+    /// the peer up does not ask the beacon again.
+    pub(crate) async fn introduce_to(
+        &self,
+        to: PeerId,
+        recipient: &PublicKey,
+        payload: &[u8],
+        now: u64,
+    ) -> Result<(), BeaconError> {
+        self.bounded(async {
+            let session = self.session_wait().await?;
+            session.introduce_sealed(to, recipient, payload, now).await
+        })
+        .await
     }
 
     /// The handle is the ceremony's claim on that peer: dropping the last handle takes the claim
@@ -312,22 +358,37 @@ impl Presence {
     /// the answer is the last fact recorded: `Full` if the last dial was answered with no room,
     /// `Unavailable` otherwise.
     async fn session(&self) -> Result<Session, BeaconError> {
-        timeout(&**self.runtime(), BEACON_REQUEST_TIMEOUT, async {
-            loop {
-                // Read before the check, so a session installed between the two moves the gate past
-                // what was read.
-                let seen = self.inner.changed.generation();
-                if let Some(session) = self.inner.session() {
-                    return session;
-                }
-                self.inner.changed.wait_past(seen).await;
+        self.bounded(self.session_wait()).await
+    }
+
+    /// One request's whole work, including any wait for the registration, stays inside one
+    /// [`BEACON_REQUEST_TIMEOUT`] so the beacon stage fits the dial budget.
+    async fn bounded<T>(
+        &self,
+        work: impl std::future::Future<Output = Result<T, BeaconError>>,
+    ) -> Result<T, BeaconError> {
+        timeout(&**self.runtime(), BEACON_REQUEST_TIMEOUT, work)
+            .await
+            .unwrap_or_else(|| Err(self.timed_out()))
+    }
+
+    async fn session_wait(&self) -> Result<Session, BeaconError> {
+        loop {
+            // Read before the check, so a session installed between the two moves the gate past
+            // what was read.
+            let seen = self.inner.changed.generation();
+            if let Some(session) = self.inner.session() {
+                return Ok(session);
             }
-        })
-        .await
-        .ok_or_else(|| match self.inner.state() {
+            self.inner.changed.wait_past(seen).await;
+        }
+    }
+
+    fn timed_out(&self) -> BeaconError {
+        match self.inner.state() {
             Status::Full { .. } => BeaconError::Full,
             _ => BeaconError::Unavailable,
-        })
+        }
     }
 
     pub(crate) fn candidates(&self, peer: &PeerId) -> Option<(Candidates, u64)> {
@@ -388,6 +449,59 @@ impl Drop for Presence {
     }
 }
 
+/// The peer's public key from its record, when a pairing already wrote one; the record's decode
+/// checked that the key's digest is the peer's name.
+pub(crate) fn record_key(store: &RecordStore, to: &PeerId) -> Option<PublicKey> {
+    store
+        .get(to)
+        .and_then(|record| record.public_key().cloned())
+}
+
+/// Look a peer up on `session` by the handles of its fingerprint, opening the key material the
+/// beacon serves and checking it names the fingerprint that was asked for. The whole walk of
+/// handles shares one [`BEACON_REQUEST_TIMEOUT`], so the beacon stage stays inside the dial budget.
+pub(crate) async fn lookup_on(
+    session: &Session,
+    id: &PeerId,
+    now: u64,
+) -> Result<Option<Looked>, BeaconError> {
+    let looked = timeout(
+        &**session.runtime(),
+        BEACON_REQUEST_TIMEOUT,
+        lookup_handles(session, id, now),
+    )
+    .await;
+    looked.unwrap_or(Err(BeaconError::Unavailable))
+}
+
+async fn lookup_handles(
+    session: &Session,
+    id: &PeerId,
+    now: u64,
+) -> Result<Option<Looked>, BeaconError> {
+    for handle in handles_for(id, now) {
+        let Some(found) = session.lookup(handle).await? else {
+            continue;
+        };
+        let Some(public_key) = seal::open_public(id, &found.key) else {
+            continue;
+        };
+        return Ok(Some(Looked {
+            address: found.address,
+            public_key,
+        }));
+    }
+    Ok(None)
+}
+
+/// What a verified lookup answers: the beacon's observed address and the public key whose digest
+/// is the fingerprint that was asked for.
+#[derive(Clone, Debug)]
+pub(crate) struct Looked {
+    pub(crate) address: SocketAddr,
+    pub(crate) public_key: PublicKey,
+}
+
 /// It is the registration's claim on the peer: dropping it releases the claim and any flight
 /// waiting for it.
 pub struct Flights<'a> {
@@ -431,6 +545,7 @@ impl Drop for Flights<'_> {
 struct Inner {
     beacon: Beacon,
     store: RecordStore,
+    moment: Arc<dyn Moment>,
     attempt: Mutex<Option<Attempt>>,
     next_serial: AtomicU64,
     mail: Mutex<Mail>,
@@ -1007,7 +1122,8 @@ async fn keep(inner: Arc<Inner>, run: u64) {
             }
             session
         };
-        match session.register().await {
+        let handle = handle_of(&inner.beacon.me(), inner.moment.now().unix_seconds());
+        match session.register(handle).await {
             Ok(lifetime) => {
                 dials = 0;
                 // An attempt superseded during the round-trip wins.

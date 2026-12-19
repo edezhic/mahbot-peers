@@ -2,7 +2,10 @@
 
 The peer layer between mahbot instances: machines connect directly when they can and, when they
 cannot, through the beacon, which forwards their own end-to-end encrypted connection and cannot read
-it. They remember each other by key. This crate is the network half — keys, addresses, byte counts,
+it. The beacon knows a machine only by a rotating one-way handle and never sees a fingerprint, a key
+or a pairing flight: a registration carries sealed key material, every pairing flight and coordination
+payload is sealed end-to-end to its recipient, and a tunnel is paired by two mutual handle requests.
+They remember each other by key. This crate is the network half — keys, addresses, byte counts,
 the messages one machine queues for another, the actions one asks another to run, the tools one
 offers and lists, the bytes of a whole file in flight and the frames of a screen one machine shows
 another. The product knows people, accounts, rights, what a message means, what an action or a tool runs,
@@ -33,8 +36,9 @@ per entry of `machine.state().peers`, which also lists withdrawn and closed peer
 answers `Err`; show those `Refusal`s instead. Spawn both on the runtime you supplied. The crate
 restarts nothing: both runners are single-shot, and a future you stop stays stopped.
 
-`PeerId` is the fingerprint under its internal spelling, left only in durable file names and on the
-wire; name a peer with `Fingerprint` and only with it. What the crate closes is reached by the rig,
+`PeerId` is the fingerprint under its internal spelling, left in durable file names and inside the
+sealed introduction's signed transcript, never on the beacon wire; name a peer with `Fingerprint` and
+only with it. What the crate closes is reached by the rig,
 the beacon and its server through the non-default `internals` feature, which a consumer build must
 never enable.
 
@@ -65,6 +69,15 @@ environment. Time is the machine's: it is stamped from the `Moment` handed to `M
 and a state you are handed says how long until the next attempt rather than when it falls due.
 `Machine::open` is called inside that runtime too, because the endpoint it builds spawns its driver
 there.
+
+A machine's identity is an ML-DSA-44 signing key and a hybrid encryption key (X25519 and ML-KEM-768):
+its public key is the one composite encoding of both, and its fingerprint — the name a person reads
+and the peer id — is the SHA-256 digest of that whole encoding, so a substituted encryption key cannot
+match a fingerprint. `identity.key` holds the signing seed, the encryption secret and the composite
+public key. Peers seal introductions to that encryption key; a machine never met is found by
+fingerprint alone through the beacon, which serves key material sealed under a key derived from the
+fingerprint, and the looker-up checks the served key's digest against the fingerprint before sealing
+anything to it.
 
 It mints the machine's key only when the root has none, and never a second one. It never invents an
 account name or label, and never executes a message, an action body or a file: an action goes to your
@@ -105,6 +118,27 @@ running the build that wrote it, while a file at this version's number but in a 
 not write is damaged and the repair is deleting the file the refusal names. Raising a version is the
 owner's decision, made together with a migration. Two numbers stay retired and are never reused: the
 screen answer's status 3 and the audit's act code 8.
+
+The beacon routes by pseudonymous handles, not fingerprints: a handle is the SHA-256 of a domain
+label, an epoch and the fingerprint — one-way, and different in every five-minute epoch. A
+registration names the handle of its current epoch, while a lookup, an introduction and a tunnel
+try the epochs around their own clock, so a small clock difference across a boundary still meets
+and registrations in different epochs share no handle. The beacon stores each registration as a
+handle, the observed address, the
+connection and the sealed key material. It cannot tell which identity is behind a handle, cannot
+link one epoch's handle to another by the handles or key blobs it stores, and cannot compute the
+pairing comparison — six symbols over both composite public keys and both fresh values, shown on
+both machines. It necessarily sees handles and the graph of handle interactions, the count, size and
+timing of flights, the source address of a registration, the presence session those registrations
+ride on, and the volume of a carried tunnel. It holds no per-identity share: its limits are per
+connection and global capacity, so one machine may mint many handles and take more than a
+per-identity share would have allowed. There is no forward privacy — a beacon that later learns a
+fingerprint can recompute its past handles — and anyone who knows a fingerprint can compute its
+handle and overwrite the registration's address; that is availability noise, not impersonation,
+because a connection still needs the peer's key. A tunnel is paired when both machines ask for each
+other's tunnel handles — a domain of their own, asked for the three epochs around each clock, so a
+clock difference across a boundary still meets; the beacon cannot tie them to a registration, cannot
+read the tunnel, and a pair it mis-pairs is refused by the pin.
 
 Every refusal is a typed value, never a log line a caller can continue past. `Refusal` is the one
 vocabulary for a pair that is not working, and `Refusal::person_can_help` says whether a person's act

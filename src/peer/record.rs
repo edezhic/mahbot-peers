@@ -3,7 +3,7 @@
 //! `0x01` name (32-byte digest, the file's 64-hex name), `0x02` pairing moment, `0x03`
 //! failures, `0x04` attempt (8 expiry, 4 lifetime), `0x05` withdrawal, `0x06` binding, `0x07`
 //! claim, `0x08` default marker, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
-//! `0x0c` moments, `0x0d` disproved, `0x0e` public key (1334 bytes, digest `0x01`).
+//! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (digest `0x01`).
 
 // The rig reads and writes records directly; a default build reaches them through the layers.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
@@ -38,7 +38,7 @@ const RECORD_EXTENSION: &str = "record";
 const MAGIC: &[u8] = b"mahbot-peer-record";
 
 /// The only version this build reads: any other is refused, naming the file and both versions.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// A permanent format bound: a reader refuses a count above it; more addresses need a new
 /// version.
@@ -64,8 +64,8 @@ struct AddressFact {
     proved: bool,
 }
 
-/// Sized for the post-quantum key and the pairs a machine can hold: nine pairs with every right
-/// and label at its cap fit in about 16.7 KiB. A hostile file is not read into memory.
+/// Sized for the composite public key and the pairs a machine can hold: nine pairs with every right
+/// and label at its cap fit in about 17.9 KiB. A hostile file is not read into memory.
 pub const MAX_RECORD_BYTES: u64 = 20 * 1024;
 
 mod tag {
@@ -1991,10 +1991,10 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
                 record.name = Fingerprint::from_digest(key);
             }
             tag::PUBLIC_KEY => {
-                record.public = Some(
-                    PublicKey::from_spki(body)
-                        .ok_or_else(|| malformed(tag, "is not an ML-DSA-44 public key"))?,
-                );
+                record.public =
+                    Some(PublicKey::from_bytes(body).ok_or_else(|| {
+                        malformed(tag, "is not this build's composite public key")
+                    })?);
             }
             tag::PAIRED_AT => {
                 record.paired_at = Some(Timestamp::from_unix_seconds(read_u64(tag, body)?));

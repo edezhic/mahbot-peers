@@ -1,7 +1,8 @@
-//! The key file: one ML-DSA-44 identity under one storage root, at `<root>/identity.key`. Its
-//! container is this crate's own: the magic `mahbot-peer-identity`, one version byte, the 32-byte
-//! seed and the 1334-byte public key it must expand to. Fixed length, never rewritten: bytes after
-//! it, another version, or a seed that does not expand to the key beside it is refused.
+//! The key file: one ML-DSA-44 signing identity and its hybrid encryption key under one storage
+//! root, at `<root>/identity.key`. Its container is this crate's own: the magic
+//! `mahbot-peer-identity`, one version byte, the signing seed, the encryption secret and the
+//! composite public key they must expand to. Fixed length, never rewritten: bytes after it, another
+//! version, or secrets that do not expand to the key beside them are refused.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -11,7 +12,9 @@ use zeroize::Zeroize;
 
 use super::Identity;
 use super::access::{self, Insecurity, RootRefusal};
-use super::key::{PUBLIC_KEY_LEN, PublicKey, SEED_LEN};
+use super::key::{
+    ENCRYPTION_SECRET_LEN, MLKEM_SECRET_LEN, PUBLIC_KEY_LEN, PublicKey, SEED_LEN, X25519_KEY_LEN,
+};
 use crate::private;
 
 /// Private, so [`file_in`] is the only way to build the key's path.
@@ -21,9 +24,11 @@ const FILE_NAME: &str = "identity.key";
 const MAGIC: &[u8] = b"mahbot-peer-identity";
 
 /// Any other value is refused: the file is never rewritten, so another version is not this build's.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
-const KEY_FILE_BYTES: usize = MAGIC.len() + 1 + SEED_LEN + PUBLIC_KEY_LEN;
+const SECRETS: usize = SEED_LEN + ENCRYPTION_SECRET_LEN;
+
+const KEY_FILE_BYTES: usize = MAGIC.len() + 1 + SECRETS + PUBLIC_KEY_LEN;
 
 /// One byte past the container, so a file with bytes after it is refused, not read as a prefix.
 const MAX_BYTES: u64 = KEY_FILE_BYTES as u64 + 1;
@@ -170,8 +175,8 @@ impl fmt::Display for KeyFileError {
                 ),
                 Malformed::Mismatched => write!(
                     f,
-                    "{} holds a key file whose seed and public key do not agree; refusing rather \
-                     than becoming a different machine",
+                    "{} holds a key file whose secrets and public key do not agree; refusing \
+                     rather than becoming a different machine",
                     path.display()
                 ),
             },
@@ -258,6 +263,9 @@ fn encode(identity: &Identity) -> Vec<u8> {
     bytes.extend_from_slice(MAGIC);
     bytes.push(VERSION);
     bytes.extend_from_slice(identity.seed());
+    let mut secret = identity.encryption_secret();
+    bytes.extend_from_slice(&secret);
+    secret.zeroize();
     bytes.extend_from_slice(identity.public_key().as_bytes());
     bytes
 }
@@ -281,20 +289,26 @@ fn decode(bytes: &[u8]) -> Decoded {
     if *version != VERSION {
         return Decoded::Version(*version);
     }
-    if rest.len() < SEED_LEN + PUBLIC_KEY_LEN {
+    if rest.len() < SECRETS + PUBLIC_KEY_LEN {
         return Decoded::Truncated;
     }
-    if rest.len() > SEED_LEN + PUBLIC_KEY_LEN {
+    if rest.len() > SECRETS + PUBLIC_KEY_LEN {
         return Decoded::Foreign;
     }
-    let Some(public) = PublicKey::from_spki(&rest[SEED_LEN..]) else {
+    let Some(public) = PublicKey::from_bytes(&rest[SECRETS..]) else {
         return Decoded::DamagedKey;
     };
-    // The length checks above make this exact, and `from_seed` wipes it whatever the answer.
+    // The length checks above make these exact, and `from_parts` wipes them whatever the answer.
     let mut seed: [u8; SEED_LEN] = rest[..SEED_LEN]
         .try_into()
         .expect("the key file's length was checked");
-    match Identity::from_seed(&mut seed, &public) {
+    let mut x25519: [u8; X25519_KEY_LEN] = rest[SEED_LEN..SEED_LEN + X25519_KEY_LEN]
+        .try_into()
+        .expect("the key file's length was checked");
+    let mut mlkem: [u8; MLKEM_SECRET_LEN] = rest[SEED_LEN + X25519_KEY_LEN..SECRETS]
+        .try_into()
+        .expect("the key file's length was checked");
+    match Identity::from_parts(&mut seed, &mut x25519, &mut mlkem, &public) {
         Some(identity) => Decoded::Key(identity),
         None => Decoded::Mismatched,
     }

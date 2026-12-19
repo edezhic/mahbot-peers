@@ -33,7 +33,7 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{TRANSFER_WAIT, right_standing};
+use super::support::{TRANSFER_WAIT, moment_now, registered_at, right_standing};
 
 struct SeamPair {
     sim: Sim,
@@ -1953,13 +1953,7 @@ pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
             sim.clock().advance(Duration::from_millis(500)).await;
             tokio::task::yield_now().await;
         }
-        let held = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot()
-            .iter()
-            .any(|(id, _)| *id == machine.fingerprint());
+        let held = registered_at(&beacon, &machine.fingerprint(), moment_now(&sim));
         if held {
             return Err("the beacon still holds a dropped machine's registration".to_owned());
         }
@@ -1989,13 +1983,7 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
             sim.clock().advance(Duration::from_millis(500)).await;
             tokio::task::yield_now().await;
         }
-        let held = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot()
-            .iter()
-            .any(|(id, _)| *id == machine.fingerprint());
+        let held = registered_at(&beacon, &machine.fingerprint(), moment_now(&sim));
         if held {
             return Err("the beacon still holds a stopped machine's registration".to_owned());
         }

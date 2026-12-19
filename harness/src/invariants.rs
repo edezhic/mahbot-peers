@@ -378,7 +378,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "identity.key_is_minted_in_one_place",
-        claim: "a key is minted in exactly one place — `Identity::mint`, in the module that owns the key, from one draw of the system's randomness — and reached from exactly one place, the key file's create path, which runs only when no key file is there; no other source, the test rig included, builds a key pair or names the mint at all",
+        claim: "a key is minted in exactly one place — `Identity::mint`, in the module that owns the key, from the system's randomness: one `SystemRandom::new()` draw for the signing seed and X25519 secret and one ML-KEM key generation — and reached from exactly one place, the key file's create path, which runs only when no key file is there; no other source, the test rig included, builds a signing key pair or names the mint at all",
         scope: &[],
         control: "let pair = PqdsaKeyPair::from_seed(&signature::ML_DSA_44_SIGNING, &seed)?;",
         check: key_is_minted_in_one_place,
@@ -419,6 +419,17 @@ pub const INVARIANTS: &[Invariant] = &[
         ],
         control: "transport.send_window(quinn::VarInt::from_u32(1 << 20));",
         check: only_the_server_bounds_a_send_window,
+    },
+    Invariant {
+        id: "beacon.wire_names_no_identity",
+        claim: "the beacon's wire, its registry and its server name no fingerprint or public key: every frame carries handles and sealed blobs, so a compromised beacon cannot read an identity from what it stores or relays",
+        scope: &[
+            "src/beacon/wire.rs",
+            "beacon/src/core.rs",
+            "beacon/src/server.rs",
+        ],
+        control: "let peer: Fingerprint = caller.fingerprint();",
+        check: wire_names_no_identity,
     },
     Invariant {
         id: "messages.no_capability_from_a_body",
@@ -520,15 +531,21 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "peer.one_beacon_registration",
-        claim: "the machine's beacon registration is made and read in one file — the presence — and nowhere else under the crate's sources: the beacon keeps one registration per peer, so a second session that registers displaces the machine's, and a second reader takes a pushed introduction the ceremony was waiting for. The harness's rig registers raw sessions of its own, which the claim's scope leaves out; the two sessions the crate opens elsewhere — the manager's lookup and the tunnel's own ask — register nothing and read nothing, and nothing in the beacon's server or its entry point opens a client session at all",
+        claim: "the machine's beacon registration is made and read in one file — the presence — and nowhere else under the crate's sources: the beacon keeps a bounded set of handles per connection and the latest registration of a handle wins, so a second session that registers the machine's handles takes them over and a second reader takes a pushed introduction the ceremony was waiting for. The harness's rig registers raw sessions of its own, which the claim's scope leaves out; the two sessions the crate opens elsewhere — the manager's lookup and the tunnel's own ask — register nothing and read nothing, and nothing in the beacon's server or its entry point opens a client session at all",
         scope: &["src/"],
-        control: "let lifetime = session.register().await?;\nlet flight = session.next_introduction_within(WAIT).await?;",
+        control: "let lifetime = session.register(handle).await?;\nlet flight = session.next_introduction_within(WAIT).await?;",
         check: one_beacon_registration,
     },
     Invariant {
         id: "peer.one_protocol_version",
-        claim: "the peer protocol's version is one constant — `PROTOCOL_VERSION`, declared once beside the exchange that carries it — and no frame or payload module declares a `*VERSION` constant of its own; the five peer-side durable formats under `src/peer/` — record, audit, messages, actions and the binding fact — each carry their own `*VERSION` constant, alongside the identity key file's own version in `src/identity/keyfile.rs`, and those are the only other place a `*VERSION` constant belongs",
-        scope: &["src/peer.rs", "src/peer/"],
+        claim: "the peer protocol's version is one constant — `PROTOCOL_VERSION`, declared once beside the exchange that carries it — and no frame or payload module of the peer protocol declares a `*VERSION` constant of its own; the five peer-side durable formats under `src/peer/` — record, audit, messages, actions and the binding fact — and the identity formats — the composite public key's encoding, the seal envelope, the key blob and the identity key file — each carry their own `*VERSION` constant, and those are the only other place a `*VERSION` constant belongs. The beacon protocol's own `PROTOCOL_VERSION` sits beside its wire in `src/beacon/wire.rs` and is outside this invariant's scope",
+        scope: &[
+            "src/peer.rs",
+            "src/peer/",
+            "src/identity/key.rs",
+            "src/identity/keyfile.rs",
+            "src/identity/seal.rs",
+        ],
         control: "const PAYLOAD_VERSION: u8 = 1;",
         check: one_peer_protocol_version,
     },
@@ -960,6 +977,20 @@ fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
     findings
 }
 
+/// The beacon's wire and core name no identity: handles and sealed blobs are all they carry.
+fn wire_names_no_identity(source: &Source) -> Vec<Finding> {
+    forbidden(
+        source,
+        &[
+            "Fingerprint",
+            "PeerId",
+            "PublicKey",
+            "public_key",
+            "fingerprint",
+        ],
+    )
+}
+
 fn no_persistent_state(source: &Source) -> Vec<Finding> {
     forbidden(source, &["std::fs", "OpenOptions", "File::"])
 }
@@ -996,17 +1027,21 @@ fn only_the_server_bounds_a_send_window(source: &Source) -> Vec<Finding> {
     forbidden(source, &["send_window("])
 }
 
-/// The beacon keeps one registration per peer and the latest wins, so a second registration or a
-/// second reader displaces the machine's.
+/// The machine registers and reads its pushes in one session, and the latest registration of a
+/// handle wins, so a second session or a second reader takes over the machine's.
 fn one_beacon_registration(source: &Source) -> Vec<Finding> {
     if source.path == PRESENCE_FILE {
         return Vec::new();
     }
-    forbidden(source, &[".register()", ".next_introduction_within("])
+    forbidden(source, &["session.register(", ".next_introduction_within("])
 }
 
-/// The five peer-side durable formats, whose version bytes are their own: disk, not wire.
+/// The peer-side durable formats and the identity formats, whose version bytes are their own: disk
+/// and key encodings, not the peer wire.
 const DISK_VERSION_FILES: &[&str] = &[
+    "src/identity/key.rs",
+    "src/identity/keyfile.rs",
+    "src/identity/seal.rs",
     "src/peer/access.rs",
     "src/peer/actions/store.rs",
     "src/peer/audit.rs",
@@ -1024,9 +1059,8 @@ fn declared_version(line: &str) -> Option<&str> {
 }
 
 /// Every frame and payload of the peer protocol reads one number, so a wire format with its own
-/// `*VERSION` constant would be a second number to move in step; the five peer-side durable formats
-/// under `src/peer/` carry their own under the same exact-match rule, and the identity key file
-/// carries its version in `src/identity/keyfile.rs`.
+/// `*VERSION` constant would be a second number to move in step; the peer-side durable formats and
+/// the identity formats carry their own under the same exact-match rule.
 fn one_peer_protocol_version(source: &Source) -> Vec<Finding> {
     let mut findings = Vec::new();
     for (line, text) in code_lines(&source.text) {

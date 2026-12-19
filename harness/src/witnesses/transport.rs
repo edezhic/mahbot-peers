@@ -215,8 +215,9 @@ pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
                     presented.len()
                 ));
             }
-            let key = PublicKey::from_spki(presented[0].as_ref())
-                .ok_or_else(|| format!("what the {side} received is not an ML-DSA-44 SPKI"))?;
+            let key = PublicKey::from_bytes(presented[0].as_ref()).ok_or_else(|| {
+                format!("what the {side} received is not this build's public key")
+            })?;
             let pinned = key.fingerprint();
             if pinned != expected {
                 return Err(format!(
@@ -445,8 +446,10 @@ pub(crate) fn the_provider_offers_one_exchange_and_one_signature() -> Result<(),
         spki.extend_from_slice(&[0x22u8; 32]);
         spki
     };
-    if PublicKey::from_spki(&classical).is_some() {
-        return Err("an ed25519 SubjectPublicKeyInfo parsed as a peer's key".to_owned());
+    if PublicKey::from_bytes(&classical).is_some() {
+        return Err(
+            "a classical SubjectPublicKeyInfo parsed as this build's public key".to_owned(),
+        );
     }
     Ok(())
 }

@@ -98,7 +98,6 @@ pub enum Refusal {
 pub enum TunnelReason {
     NotAsked,
     AtCapacity,
-    Refused,
     WrongPeer,
 }
 
@@ -108,9 +107,8 @@ impl fmt::Display for TunnelReason {
             Self::NotAsked => f.write_str("the peer was not asking for this machine"),
             Self::AtCapacity => f.write_str(
                 "the beacon has no room: as many connections, tunnels carried or requests held — \
-                 in all, or from this machine alone — as its share of the host's memory allows",
+                 in all, or for this connection alone — as its share of the host's memory allows",
             ),
-            Self::Refused => f.write_str("the beacon refused this machine's consent"),
             Self::WrongPeer => f.write_str("the beacon paired this machine with another machine"),
         }
     }
@@ -545,9 +543,6 @@ impl From<crate::beacon::BeaconError> for Refusal {
                 },
                 BeaconRefusal::TunnelCarried => Self::Momentary {
                     detail: crate::peer::recovery::CARRIED.to_owned(),
-                },
-                BeaconRefusal::TunnelSignature => Self::Tunnel {
-                    reason: TunnelReason::Refused,
                 },
                 BeaconRefusal::Slow => Self::Momentary {
                     detail: error.to_string(),

@@ -30,7 +30,7 @@ use crate::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Session, sleep,
 use crate::identity::{Fingerprint, Identity, PeerId, PublicKey};
 use crate::net::{InFlight, SERVER_NAME, Transport, TransportError};
 use crate::peer::binding;
-use crate::peer::presence::Presence;
+use crate::peer::presence::{Looked, Presence};
 use crate::peer::rate::Rate;
 use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::recovery::{ConnectFailure, NotTrustedCause, Recovery, StopCause, recheck};
@@ -425,17 +425,23 @@ enum Leg<'a> {
 }
 
 impl Leg<'_> {
-    async fn lookup(&self, id: &PeerId) -> Result<Option<SocketAddr>, BeaconError> {
+    async fn lookup(&self, id: &PeerId, now: u64) -> Result<Option<Looked>, BeaconError> {
         match self {
-            Self::Presence(presence) => presence.lookup(id).await,
-            Self::Session(session) => session.lookup(id).await,
+            Self::Presence(presence) => presence.lookup(id, now).await,
+            Self::Session(session) => crate::peer::presence::lookup_on(session, id, now).await,
         }
     }
 
-    async fn introduce(&self, to: PeerId, payload: &[u8]) -> Result<(), BeaconError> {
+    async fn introduce(
+        &self,
+        to: PeerId,
+        payload: &[u8],
+        recipient: &PublicKey,
+        now: u64,
+    ) -> Result<(), BeaconError> {
         match self {
-            Self::Presence(presence) => presence.introduce(to, payload).await,
-            Self::Session(session) => session.introduce(to, payload).await,
+            Self::Presence(presence) => presence.introduce_to(to, recipient, payload, now).await,
+            Self::Session(session) => session.introduce_sealed(to, recipient, payload, now).await,
         }
     }
 }
@@ -972,6 +978,36 @@ impl Connections {
         self.adopt_all(peer, reached, attempt).await
     }
 
+    /// The lookup and the coordination payload: when the record carries the peer's key both go
+    /// out at once, and otherwise the lookup answers the key first.
+    async fn ask_beacon(
+        &self,
+        leg: &Leg<'_>,
+        peer: &Fingerprint,
+        recipient: Option<PublicKey>,
+        payload: Option<&[u8]>,
+        may_send: bool,
+        now: u64,
+    ) -> (Result<Option<Looked>, BeaconError>, Result<(), BeaconError>) {
+        if let Some(key) = recipient {
+            let introduce = async {
+                match (payload, may_send) {
+                    (Some(payload), true) => leg.introduce(*peer, payload, &key, now).await,
+                    _ => Ok(()),
+                }
+            };
+            return Box::pin(traverse::join2(leg.lookup(peer, now), introduce)).await;
+        }
+        let lookup = leg.lookup(peer, now).await;
+        let introduced = match (&lookup, payload, may_send) {
+            (Ok(Some(found)), Some(payload), true) => {
+                leg.introduce(*peer, payload, &found.public_key, now).await
+            }
+            _ => Ok(()),
+        };
+        (lookup, introduced)
+    }
+
     /// The third step: the beacon, the punch it asks for, and the failures it can answer with.
     async fn punch(
         &self,
@@ -982,14 +1018,6 @@ impl Connections {
         local: Option<SocketAddr>,
         attempt: &mut Dialled,
     ) -> Result<Connection, ConnectFailure> {
-        let leg = match self.beacon_leg(peer, &attempt.tried).await {
-            Ok(leg) => leg,
-            Err(failure) => {
-                return self
-                    .beside_a_dead_beacon(endpoint, peer, remembered, failure, attempt)
-                    .await;
-            }
-        };
         // A ceremony with this peer is running here: the ceremony has the peer's attention, so no
         // list is sent.
         let may_send = self
@@ -1020,19 +1048,36 @@ impl Connections {
         // An empty list encodes to nothing — the format refuses a count of zero — so a machine that
         // knows no address of its own sends nothing.
         let payload = ours.encode();
-        let introduce = async {
-            match (&payload, may_send) {
-                (Some(payload), true) => leg.introduce(*peer, payload).await,
-                _ => Ok(()),
+        let now = self.moment.now().unix_seconds();
+        let recipient = crate::peer::presence::record_key(&self.store, peer);
+        // Neither request may abort the other: an introduction the beacon refused does not turn a
+        // lookup that answered into a failure. A paired record carries the key the payload is
+        // sealed to; without one the lookup answers it first. The connect, lookup and introduction
+        // together stay within the two request timeouts the dial budget accounts.
+        let stage = Box::pin(timeout(&*self.runtime, 2 * BEACON_REQUEST_TIMEOUT, async {
+            let leg = self.beacon_leg(peer, &attempt.tried).await?;
+            Ok::<_, ConnectFailure>(
+                self.ask_beacon(&leg, peer, recipient, payload.as_deref(), may_send, now)
+                    .await,
+            )
+        }))
+        .await;
+        let (lookup, introduced) = match stage {
+            Some(Ok(answers)) => answers,
+            stage => {
+                let failure = match stage {
+                    Some(Err(failure)) => failure,
+                    _ => beacon_failure(*peer, &attempt.tried, &BeaconError::Unavailable),
+                };
+                return self
+                    .beside_a_dead_beacon(endpoint, peer, remembered, failure, attempt)
+                    .await;
             }
         };
-        // Neither request may abort the other: an introduction the beacon refused does not turn a
-        // lookup that answered into a failure.
-        let (lookup, introduced) = Box::pin(traverse::join2(leg.lookup(peer), introduce)).await;
         // Where the beacon says the peer is: the beacon's word and not the peer's, so it is a hint
         // and not a record write.
         let observed_lookup = match lookup {
-            Ok(address) => address,
+            Ok(found) => found.map(|found| found.address),
             Err(error) => {
                 let failure = beacon_failure(*peer, &attempt.tried, &error);
                 return self
@@ -1143,6 +1188,7 @@ impl Connections {
             &self.runtime,
             policy,
             &self.transport,
+            &*self.moment,
         )
         .await
         {
@@ -2667,7 +2713,7 @@ impl Drop for Kept<'_> {
 pub(crate) fn presented(connection: &Connection) -> Option<PublicKey> {
     let identity = connection.peer_identity()?;
     let certificates = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-    PublicKey::from_spki(certificates.first()?.as_ref())
+    PublicKey::from_bytes(certificates.first()?.as_ref())
 }
 
 /// Check that a completed handshake proved the key this machine asked for, closing the connection

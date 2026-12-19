@@ -5,11 +5,10 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::internals::beacon::{ALPN, BeaconError, CONNECTION_WINDOW, transport_config};
 use mahbot_peers::internals::identity::Identity;
 use mahbot_peers::internals::net::bound_pending_queue;
-use mahbot_peers::internals::tls::{self, PeerPolicy};
+use mahbot_peers::internals::tls;
 
 pub const USAGE: &str = "\
 usage: mahbot-beacon-server --listen ADDRESS --root DIR [--memory BYTES]
@@ -97,10 +96,11 @@ impl Invocation {
     }
 }
 
-/// Accepting any key is the point: the beacon authenticates a caller but does not authorize it, and
-/// trust is the product's. Fails with [`BeaconError::Transport`] when rustls or quinn refuses it.
+/// Asking a caller for no key is the point: the beacon knows nobody who connects to it, so the
+/// handshake shows it no identity. Fails with [`BeaconError::Transport`] when rustls or quinn
+/// refuses it.
 pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig, BeaconError> {
-    let tls = tls::server_config(me, Arc::new(AnyCaller), ALPN)
+    let tls = tls::server_config_anonymous(me, ALPN)
         .map_err(|error| BeaconError::Transport(error.to_string()))?;
     let crypto = quinn::crypto::rustls::QuicServerConfig::try_from(tls)
         .map_err(|error| BeaconError::Transport(format!("{error:?}")))?;
@@ -115,15 +115,4 @@ pub fn server_config(me: &Identity) -> Result<quinn::ServerConfig, BeaconError> 
     // Pre-authentication work is bounded before the handshake exactly as the machine endpoint is.
     bound_pending_queue(&mut config);
     Ok(config)
-}
-
-/// Authentication, not authorization: the handshake proves which key is calling; trust is the
-/// product's.
-#[derive(Debug)]
-struct AnyCaller;
-
-impl PeerPolicy for AnyCaller {
-    fn trusts(&self, _peer: &Fingerprint) -> bool {
-        true
-    }
 }

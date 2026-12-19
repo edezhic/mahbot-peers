@@ -6,16 +6,19 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::internals::identity::{Identity, PUBLIC_KEY_LEN, PublicKey};
+use mahbot_peers::internals::identity::{
+    ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PublicKey, SEED_LEN,
+};
 use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::peer::paths;
 
 use crate::root;
 use crate::witnesses::support::temp_root;
 
-/// The key file's permanent length: the magic, one version byte, the 32-byte seed and the
-/// 1334-byte public key.
-const KEY_FILE_BYTES: usize = KEY_FILE_MAGIC.len() + 1 + 32 + PUBLIC_KEY_LEN;
+/// The key file's permanent length: the magic, one version byte, the signing seed, the encryption
+/// secret and the composite public key.
+const KEY_FILE_BYTES: usize =
+    KEY_FILE_MAGIC.len() + 1 + SEED_LEN + ENCRYPTION_SECRET_LEN + PUBLIC_KEY_LEN;
 
 const KEY_FILE_MAGIC: &[u8] = b"mahbot-peer-identity";
 
@@ -24,10 +27,10 @@ const KEY_FILE_MAGIC: &[u8] = b"mahbot-peer-identity";
 fn key_file_name(bytes: &[u8]) -> Option<Fingerprint> {
     let rest = bytes.strip_prefix(KEY_FILE_MAGIC)?;
     let (version, rest) = rest.split_first()?;
-    if *version != 1 || rest.len() != 32 + PUBLIC_KEY_LEN {
+    if *version != 2 || rest.len() != SEED_LEN + ENCRYPTION_SECRET_LEN + PUBLIC_KEY_LEN {
         return None;
     }
-    PublicKey::from_spki(&rest[32..]).map(|key| key.fingerprint())
+    PublicKey::from_bytes(&rest[SEED_LEN + ENCRYPTION_SECRET_LEN..]).map(|key| key.fingerprint())
 }
 
 pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
@@ -36,12 +39,12 @@ pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
     let key = identity.public_key();
     if key.as_bytes().len() != PUBLIC_KEY_LEN {
         return Err(format!(
-            "the public key is {} bytes, not the {PUBLIC_KEY_LEN} of an ML-DSA-44 SPKI",
+            "the public key is {} bytes, not the {PUBLIC_KEY_LEN} of the composite encoding",
             key.as_bytes().len()
         ));
     }
-    let parsed = PublicKey::from_spki(key.as_bytes())
-        .ok_or("the machine's own public key does not parse as an ML-DSA-44 SPKI")?;
+    let parsed = PublicKey::from_bytes(key.as_bytes())
+        .ok_or("the machine's own public key does not parse as this build's encoding")?;
     if parsed.fingerprint() != fingerprint {
         return Err("the key's digest is not the machine's name".to_owned());
     }
@@ -52,13 +55,18 @@ pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
     if digest.as_ref() != &fingerprint.as_bytes()[..] {
         return Err("the machine's name is not the SHA-256 of the key it presents".to_owned());
     }
-    if PublicKey::from_spki(&key.as_bytes()[..PUBLIC_KEY_LEN - 1]).is_some() {
-        return Err("a truncated key was accepted as an SPKI".to_owned());
+    if PublicKey::from_bytes(&key.as_bytes()[..PUBLIC_KEY_LEN - 1]).is_some() {
+        return Err("a truncated key was accepted".to_owned());
     }
     let mut tampered = key.as_bytes().to_vec();
     tampered[0] ^= 0xff;
-    if PublicKey::from_spki(&tampered).is_some() {
-        return Err("a key with a broken SPKI prefix was accepted".to_owned());
+    if PublicKey::from_bytes(&tampered).is_some() {
+        return Err("a key with another encoding version was accepted".to_owned());
+    }
+    let mut broken = key.as_bytes().to_vec();
+    broken[1] ^= 0xff;
+    if PublicKey::from_bytes(&broken).is_some() {
+        return Err("a key with a broken signing SPKI was accepted".to_owned());
     }
     Ok(())
 }
@@ -87,8 +95,8 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
         return Err("a re-created root kept its identity".to_owned());
     }
     let bytes = fs::read(paths::identity(first_root.path())).map_err(|error| error.to_string())?;
-    // The format is the permanent contract: the 20-byte magic, one version byte, the 32-byte
-    // seed and the 1334-byte public key.
+    // The format is the permanent contract: the 20-byte magic, one version byte, the signing seed,
+    // the encryption secret and the composite public key.
     if bytes.len() != KEY_FILE_BYTES {
         return Err(format!(
             "the key file is {} bytes, not the {KEY_FILE_BYTES} of the container",
@@ -425,16 +433,16 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
         }
     }
     let mut newer = intact.clone();
-    newer[KEY_FILE_MAGIC.len()] = 2;
+    newer[KEY_FILE_MAGIC.len()] = 3;
     fs::write(&path, &newer).map_err(|error| error.to_string())?;
     match keyfile::load_or_create(root.path()) {
         Err(KeyFileError::Malformed {
-            reason: Malformed::Unsupported { version: 2 },
+            reason: Malformed::Unsupported { version: 3 },
             ..
         }) => {}
         other => {
             return Err(format!(
-                "a key file of version 2 was answered {other:?}, not as a version this build \
+                "a key file of version 3 was answered {other:?}, not as a version this build \
                  does not read"
             ));
         }
@@ -460,7 +468,7 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
         return Err("refusing a truncated key file rewrote it".to_owned());
     }
     let seed_at = KEY_FILE_MAGIC.len() + 1;
-    for at in [seed_at, intact.len() - 1] {
+    for at in [seed_at, seed_at + SEED_LEN + 1, intact.len() - 1] {
         let mut damaged = intact.clone();
         damaged[at] ^= 0x01;
         fs::write(&path, &damaged).map_err(|error| error.to_string())?;
@@ -472,7 +480,7 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
             other => {
                 return Err(format!(
                     "a key file damaged at byte {at} was answered {other:?}, not as a file whose \
-                     seed and public key disagree"
+                     secrets and public key disagree"
                 ));
             }
         }
@@ -480,7 +488,7 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
             return Err("refusing a damaged key file rewrote it".to_owned());
         }
     }
-    let key_at = seed_at + 32;
+    let key_at = seed_at + SEED_LEN + ENCRYPTION_SECRET_LEN;
     let mut damaged = intact.clone();
     damaged[key_at] ^= 0x01;
     fs::write(&path, &damaged).map_err(|error| error.to_string())?;

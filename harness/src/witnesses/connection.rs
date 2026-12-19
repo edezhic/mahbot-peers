@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use mahbot_peers::identity::PeerId;
-use mahbot_peers::internals::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Request};
+use mahbot_peers::internals::beacon::{
+    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Request, handle_of, handles_for,
+};
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
     ActionError, ActionId, ConnectFailure, Connections, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
@@ -25,8 +27,8 @@ use crate::sim::{Sim, within};
 use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
-    BUDGET, carries, counted_dial, io_error, keep_findable, pair, round_trip, send_via_beacon,
-    spawn_keeper,
+    BUDGET, carries, counted_dial, io_error, keep_findable, moment_now, pair, round_trip,
+    send_via_beacon, spawn_keeper,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -2782,7 +2784,12 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
                 .lock()
                 .expect("the beacon registry is not poisoned")
                 .snapshot();
-            let registered = |peer: &PeerId| held.iter().any(|(id, _)| *id == *peer);
+            let registered = |peer: &PeerId| {
+                let now = moment_now(&sim);
+                handles_for(peer, now)
+                    .iter()
+                    .any(|handle| held.iter().any(|(id, _)| id == handle))
+            };
             if registered(&left.fingerprint()) && registered(&right.fingerprint()) {
                 Ok(())
             } else {
@@ -2928,7 +2935,7 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
         let answered = within(
             &sim,
             Duration::from_secs(1),
-            session.lookup(&machine.fingerprint()),
+            session.lookup(handle_of(&machine.fingerprint(), moment_now(&sim))),
         )
         .await?;
         match answered {
@@ -2959,9 +2966,10 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
                 .lock()
                 .expect("the beacon registry is not poisoned")
                 .snapshot();
-            let registered = held
-                .iter()
-                .any(|(id, address)| *id == machine.fingerprint() && *address == machine.addr());
+            let now = moment_now(&sim);
+            let registered = held.iter().any(|(id, address)| {
+                handles_for(&machine.fingerprint(), now).contains(id) && *address == machine.addr()
+            });
             match presence.state() {
                 Registration::Registered if registered => Ok(()),
                 state => Err(format!(
@@ -3464,11 +3472,17 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
                 .lock()
                 .expect("the beacon registry is not poisoned");
             registry.handle(
-                peer.identity.public_key(),
                 mahbot_beacon::core::ConnectionId(999),
                 filtered,
                 Duration::ZERO,
-                Request::Register,
+                Request::Register {
+                    handle: handle_of(&peer.fingerprint(), moment_now(&sim)),
+                    key: mahbot_peers::internals::identity::sealed_key(
+                        &peer.fingerprint(),
+                        peer.identity.public_key(),
+                    )
+                    .expect("the peer's key seals"),
+                },
             );
         }
         let managed = Managed::start(&sim, &beacon, &left, &store)?;

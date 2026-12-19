@@ -1,7 +1,7 @@
 //! The beacon: the one global service, as the protocol and the client see it. It keeps no state on
 //! disk and cannot read a tunnelled pair's traffic: it forwards the pair's own end-to-end encrypted
-//! QUIC connection. Registration is bound to the key the handshake proved, and a tunnel is paired
-//! only while both machines have asked.
+//! QUIC connection. Registrations and lookups use rotating one-way handles, and every introduction
+//! is sealed to its recipient, so the beacon routes without learning who is who or what it carries.
 
 // The rig drives the beacon's stages directly, and the beacon library and its server are built on
 // them; a default build reaches them through the machine.
@@ -11,6 +11,10 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
 
+use aws_lc_rs::digest;
+use zeroize::Zeroizing;
+
+use crate::identity::seal::{self, SEAL_OVERHEAD, key_blob_len};
 use crate::identity::{
     FINGERPRINT_LEN, Fingerprint, Identity, PUBLIC_KEY_LEN, PeerId, PublicKey, SIGNATURE_LEN,
 };
@@ -26,8 +30,8 @@ pub use time::{sleep, timeout};
 // none.
 #[cfg_attr(not(feature = "internals"), allow(unused_imports))]
 pub use wire::{
-    FULL_CODE, FULL_REASON, Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request,
-    Response, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE,
+    FULL_CODE, FULL_REASON, Found, Frame, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal,
+    Request, Response, TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE,
 };
 
 /// The beacon's own ALPN; the version travels in every frame, so a change is a named refusal.
@@ -39,6 +43,11 @@ pub const SERVER_NAME: &str = "mahbot-beacon";
 /// An introduction is a key exchange, not a message channel: a bigger payload is refused.
 pub const MAX_PAYLOAD_BYTES: usize = 8 * 1024;
 
+/// A registration's key material is one sealed public key; a larger blob is refused.
+pub const MAX_KEY_BLOB_BYTES: usize = 4096;
+
+const _: () = assert!(key_blob_len(PUBLIC_KEY_LEN) <= MAX_KEY_BLOB_BYTES);
+
 /// A session pings every [`BEACON_KEEP_ALIVE`], so a quiet connection and its NAT binding survive.
 pub const BEACON_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -48,7 +57,7 @@ pub const BEACON_KEEP_ALIVE: Duration = Duration::from_secs(10);
 pub const BEACON_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Bounds the beacon's per-connection state and the introductions a recipient can leave unread; a
-/// push beyond it waits for credit, then answers like an unregistered id.
+/// push beyond it waits for credit, then answers like an unregistered handle.
 pub const MAX_CONCURRENT_STREAMS: u32 = 16;
 
 /// The bandwidth-delay product of the 4 MiB/s a tunnel is paced at and 250 ms of round trip.
@@ -58,31 +67,101 @@ pub const TUNNEL_STREAM_WINDOW: u64 = 1024 * 1024;
 /// tunnel.
 pub const CONNECTION_WINDOW: u64 = TUNNEL_STREAM_WINDOW + MAX_FRAME_BYTES as u64;
 
-/// The domain separator of an introduction's signature.
+/// A pseudonymous handle: one-way over the fingerprint and an epoch, so the beacon can route by it
+/// without learning whose it is and cannot link one epoch's handle to another's.
+pub const HANDLE_LEN: usize = 32;
+
+/// How long one handle names a machine: long enough to refresh a few times, short enough that a
+/// beacon's history of handles is not a history of machines.
+pub const HANDLE_EPOCH_SECS: u64 = 300;
+
+const HANDLE_DOMAIN: &[u8] = b"mahbot-peers handle v1";
+/// A domain of its own, so the beacon cannot tie a tunnel's handles to the handles a machine
+/// registers.
+const TUNNEL_HANDLE_DOMAIN: &[u8] = b"mahbot-peers tunnel handle v1";
+
+/// The domain separator of an introduction's signature and of its sealing's associated data.
 const INTRODUCTION_DOMAIN: &[u8] = b"mahbot-peers introduction v1";
 
-/// The domain separator of a tunnel request's signature: one machine's consent to one peer.
-const TUNNEL_DOMAIN: &[u8] = b"mahbot-peers beacon tunnel v1";
+/// The largest sealed introduction a frame can carry: one full payload.
+pub const MAX_SEALED_BYTES: usize =
+    SEAL_OVERHEAD + FINGERPRINT_LEN + PUBLIC_KEY_LEN + SIGNATURE_LEN + 4 + MAX_PAYLOAD_BYTES;
 
-#[must_use]
-pub fn tunnel_signature(me: &Identity, to: PeerId) -> [u8; SIGNATURE_LEN] {
-    me.sign(&tunnel_transcript(&me.fingerprint(), &to))
+/// A registration or lookup key: 32 bytes derived from a fingerprint and an epoch.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Handle([u8; HANDLE_LEN]);
+
+impl Handle {
+    #[must_use]
+    pub const fn from_digest(bytes: [u8; HANDLE_LEN]) -> Self {
+        Self(bytes)
+    }
+
+    /// `None` unless the bytes are exactly one handle.
+    #[must_use]
+    pub fn from_bytes(bytes: &[u8]) -> Option<Self> {
+        bytes.try_into().ok().map(Self)
+    }
+
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; HANDLE_LEN] {
+        &self.0
+    }
 }
 
-/// Whether `signature` is `from`'s consent to a tunnel with `to`; `from` is the key the request's
-/// own connection presented, so a frame's claimed name cannot stand in for the machine asking.
-#[must_use]
-pub fn tunnel_consent(from: &PublicKey, to: PeerId, signature: &[u8; SIGNATURE_LEN]) -> bool {
-    from.verify(&tunnel_transcript(&from.fingerprint(), &to), signature)
+impl fmt::Debug for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
 }
 
-/// The key must be here, and the addressee's name stops a relay re-attributing or forwarding one.
-fn tunnel_transcript(from: &PeerId, to: &PeerId) -> Vec<u8> {
-    let mut message = Vec::with_capacity(TUNNEL_DOMAIN.len() + 2 * FINGERPRINT_LEN);
-    message.extend_from_slice(TUNNEL_DOMAIN);
-    message.extend_from_slice(from.as_bytes());
-    message.extend_from_slice(to.as_bytes());
-    message
+impl fmt::Display for Handle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        crate::hex::write(f, &self.0)
+    }
+}
+
+/// The handle a fingerprint has in one epoch under `domain`: one-way, and different in every
+/// epoch.
+fn handle_in(domain: &[u8], fingerprint: &Fingerprint, epoch: u64) -> Handle {
+    let mut input = Vec::with_capacity(domain.len() + 8 + FINGERPRINT_LEN);
+    input.extend_from_slice(domain);
+    input.extend_from_slice(&epoch.to_be_bytes());
+    input.extend_from_slice(fingerprint.as_bytes());
+    let mut digest = [0u8; HANDLE_LEN];
+    digest.copy_from_slice(digest::digest(&digest::SHA256, &input).as_ref());
+    Handle(digest)
+}
+
+/// The handle a fingerprint has at a moment, in whole Unix seconds.
+#[must_use]
+pub fn handle_of(fingerprint: &Fingerprint, unix_seconds: u64) -> Handle {
+    handle_in(HANDLE_DOMAIN, fingerprint, unix_seconds / HANDLE_EPOCH_SECS)
+}
+
+/// The current epoch's handle first, then the one before and the one after: a lookup, an
+/// introduction and a tunnel try them so a small clock difference across an epoch boundary still
+/// meets, while a registration names only its own epoch's handle so registrations in different
+/// epochs share nothing.
+#[must_use]
+pub fn handles_for(fingerprint: &Fingerprint, unix_seconds: u64) -> [Handle; 3] {
+    around_epoch(HANDLE_DOMAIN, fingerprint, unix_seconds)
+}
+
+/// The tunnel handles around a moment in a domain of their own, so the beacon cannot tie a
+/// tunnel's handles to a machine's registrations.
+#[must_use]
+pub fn tunnel_handles_for(fingerprint: &Fingerprint, unix_seconds: u64) -> [Handle; 3] {
+    around_epoch(TUNNEL_HANDLE_DOMAIN, fingerprint, unix_seconds)
+}
+
+fn around_epoch(domain: &[u8], fingerprint: &Fingerprint, unix_seconds: u64) -> [Handle; 3] {
+    let epoch = unix_seconds / HANDLE_EPOCH_SECS;
+    [
+        handle_in(domain, fingerprint, epoch),
+        handle_in(domain, fingerprint, epoch.saturating_sub(1)),
+        handle_in(domain, fingerprint, epoch.saturating_add(1)),
+    ]
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -92,7 +171,15 @@ pub enum BeaconError {
     /// No room: it serves what its share of the host's memory allows and closes the connection.
     Full,
     /// Nothing was stored: no registration for the addressee, or its connection could not take it.
-    UnknownPeer(PeerId),
+    UnknownPeer(Handle),
+    /// The beacon holds no registration for a peer this machine asked for by fingerprint: no key
+    /// material was served, so nothing could be sealed to it.
+    NoRegistration(PeerId),
+    /// The beacon did not hand a sealed payload to the peer: no registration, or its connection
+    /// could not take the frame.
+    NotDelivered(PeerId),
+    /// This machine could not seal a blob: the provider or entropy failed locally, not the beacon.
+    SealFailed,
     PayloadTooLarge(usize),
     VersionMismatch {
         /// The version the beacon speaks.
@@ -103,7 +190,7 @@ pub enum BeaconError {
     UnknownMessage(u8),
     Malformed,
     Refused(Refusal),
-    /// An introduction arrived under an id whose key did not sign it: the recipient refuses it.
+    /// An introduction arrived under a name whose key did not sign it: the recipient refuses it.
     UnauthenticatedIntroduction {
         from: PeerId,
     },
@@ -124,7 +211,16 @@ impl fmt::Display for BeaconError {
             Self::Full => f.write_str(
                 "the beacon serves as many machines as its share of the host's memory allows",
             ),
-            Self::UnknownPeer(id) => write!(f, "the beacon did not hand the payload to {id}"),
+            Self::UnknownPeer(handle) => {
+                write!(f, "the beacon did not hand the payload to {handle}")
+            }
+            Self::NoRegistration(peer) => {
+                write!(f, "the beacon holds no registration for {peer}")
+            }
+            Self::NotDelivered(peer) => {
+                write!(f, "the beacon did not hand the payload to {peer}")
+            }
+            Self::SealFailed => f.write_str("the payload could not be sealed on this machine"),
             Self::PayloadTooLarge(len) => write!(
                 f,
                 "an introduction of {len} bytes exceeds {MAX_PAYLOAD_BYTES}"
@@ -173,7 +269,8 @@ pub(crate) fn version_disagreement(
     )
 }
 
-/// The signature proves who sent it and that it was not altered, but not freshness.
+/// The signature proves who sent it and that it was not altered, but not freshness. On the wire it
+/// travels only inside a payload sealed to the recipient.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Introduction {
     public: PublicKey,
@@ -203,6 +300,82 @@ impl Introduction {
         let public = signer.public_key().clone();
         let signature = signer.sign(&transcript(&public, &to, &payload));
         Self::new(public, to, &signature, payload)
+    }
+
+    /// The bytes a beacon carries: this introduction signed and sealed to `recipient`, with nothing
+    /// outside the ciphertext but its size.
+    pub fn sealed(
+        signer: &Identity,
+        to: PeerId,
+        recipient: &PublicKey,
+        payload: Vec<u8>,
+    ) -> Result<Vec<u8>, BeaconError> {
+        Self::signed(signer, to, payload)?.seal(recipient)
+    }
+
+    /// Seal this introduction to `recipient`; only its encryption secret opens the result.
+    pub fn seal(&self, recipient: &PublicKey) -> Result<Vec<u8>, BeaconError> {
+        let mut plaintext = Zeroizing::new(Vec::with_capacity(
+            FINGERPRINT_LEN + PUBLIC_KEY_LEN + SIGNATURE_LEN + 4 + self.payload.len(),
+        ));
+        plaintext.extend_from_slice(self.to.as_bytes());
+        plaintext.extend_from_slice(self.public.as_bytes());
+        plaintext.extend_from_slice(&self.signature);
+        plaintext.extend_from_slice(
+            &u32::try_from(self.payload.len())
+                .unwrap_or(u32::MAX)
+                .to_be_bytes(),
+        );
+        plaintext.extend_from_slice(&self.payload);
+        seal::seal(
+            recipient,
+            &envelope_aad(&recipient.fingerprint()),
+            &plaintext,
+        )
+        .ok_or(BeaconError::SealFailed)
+    }
+
+    /// Open a sealed introduction addressed to `me` and check its signature.
+    pub fn open(me: &Identity, blob: &[u8]) -> Result<Self, BeaconError> {
+        let plaintext = Zeroizing::new(
+            seal::open(me, &envelope_aad(&me.fingerprint()), blob).ok_or(BeaconError::Malformed)?,
+        );
+        let mut rest = plaintext.as_slice();
+        let to = take_fingerprint(&mut rest).ok_or(BeaconError::Malformed)?;
+        if to != me.fingerprint() {
+            return Err(BeaconError::NotForThisMachine {
+                intended: to,
+                me: me.fingerprint(),
+            });
+        }
+        let (public_bytes, after) = rest
+            .split_at_checked(PUBLIC_KEY_LEN)
+            .ok_or(BeaconError::Malformed)?;
+        rest = after;
+        let public = PublicKey::from_bytes(public_bytes).ok_or(BeaconError::Malformed)?;
+        let (signature, after) = rest
+            .split_at_checked(SIGNATURE_LEN)
+            .ok_or(BeaconError::Malformed)?;
+        rest = after;
+        let (length, after) = rest.split_at_checked(4).ok_or(BeaconError::Malformed)?;
+        rest = after;
+        let length = usize::try_from(u32::from_be_bytes([
+            length[0], length[1], length[2], length[3],
+        ]))
+        .unwrap_or(usize::MAX);
+        check_payload_len(length)?;
+        if rest.len() != length {
+            return Err(BeaconError::Malformed);
+        }
+        let mut signature_bytes = [0u8; SIGNATURE_LEN];
+        signature_bytes.copy_from_slice(signature);
+        let introduction = Self::new(public, to, &signature_bytes, rest.to_vec())?;
+        if !introduction.is_authentic() {
+            return Err(BeaconError::UnauthenticatedIntroduction {
+                from: introduction.from(),
+            });
+        }
+        Ok(introduction)
     }
 
     #[must_use]
@@ -237,6 +410,21 @@ impl Introduction {
             &self.signature,
         )
     }
+}
+
+fn take_fingerprint(rest: &mut &[u8]) -> Option<Fingerprint> {
+    let (bytes, after) = rest.split_at_checked(FINGERPRINT_LEN)?;
+    *rest = after;
+    let digest: [u8; FINGERPRINT_LEN] = bytes.try_into().ok()?;
+    Some(Fingerprint::from_digest(digest))
+}
+
+/// Associated data binding an envelope to its addressee and to the introduction it carries.
+fn envelope_aad(to: &PeerId) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(INTRODUCTION_DOMAIN.len() + FINGERPRINT_LEN);
+    aad.extend_from_slice(INTRODUCTION_DOMAIN);
+    aad.extend_from_slice(to.as_bytes());
+    aad
 }
 
 impl fmt::Debug for Introduction {
@@ -276,19 +464,10 @@ fn check_payload_len(len: usize) -> Result<(), BeaconError> {
     }
 }
 
-pub fn client_config(
-    me: &Identity,
-    beacon: Fingerprint,
-) -> Result<quinn::ClientConfig, BeaconError> {
-    let tls = tls::client_config_with_resolver(
-        me,
-        Arc::new(rustls::client::AlwaysResolvesClientRawPublicKeys::new(
-            me.certified_key(),
-        )),
-        Arc::new(PinnedBeacon(beacon)),
-        ALPN,
-    )
-    .map_err(|error| BeaconError::Transport(error.to_string()))?;
+/// The client presents no key at all: the beacon learns nobody who connects to it.
+pub fn client_config(beacon: Fingerprint) -> Result<quinn::ClientConfig, BeaconError> {
+    let tls = tls::client_config_anonymous(Arc::new(PinnedBeacon(beacon)), ALPN)
+        .map_err(|error| BeaconError::Transport(error.to_string()))?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))
         .map_err(|error| BeaconError::Transport(format!("{error:?}")))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));

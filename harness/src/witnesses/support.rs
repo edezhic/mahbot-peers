@@ -5,7 +5,7 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::internals::beacon::Introduction;
+use mahbot_peers::internals::beacon::{Handle, Introduction, Session, handle_of, handles_for};
 use mahbot_peers::internals::identity::PeerId;
 pub(crate) use mahbot_peers::internals::peer::TRANSFER_WAIT;
 #[cfg(unix)]
@@ -16,6 +16,7 @@ pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
 use mahbot_peers::internals::peer::{
     ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Presence, Recovery, StopCause,
 };
+use mahbot_peers::peer::Moment;
 use mahbot_peers::peer::{
     Account, Act, AuditLog, Binding, Capability, Catalogue, Floor, Instance, Label, Pair, Refusal,
     RefusedReason, Registration, Step,
@@ -61,17 +62,19 @@ pub(super) async fn keep_findable(
     beacon: &TestBeacon,
     machine: &Machine,
 ) -> Result<Presence, String> {
-    let presence = open_presence(beacon.client(machine)?, machine.records());
+    let moment: Arc<dyn Moment> = crate::messages::layer_moment(machine.clock.clone());
+    let presence = open_presence(beacon.client(machine)?, machine.records(), moment);
     let registry = beacon.registry();
     let peer = machine.fingerprint();
     within(sim, Duration::from_secs(120), async {
         loop {
+            let now = moment_now(sim);
             let held = registry
                 .lock()
                 .expect("the beacon registry is not poisoned")
                 .snapshot()
                 .iter()
-                .any(|(id, _)| *id == peer);
+                .any(|(id, _)| handles_for(&peer, now).contains(id));
             if held && presence.state() == Registration::Registered {
                 return Ok::<(), String>(());
             }
@@ -80,6 +83,47 @@ pub(super) async fn keep_findable(
     })
     .await??;
     Ok(presence)
+}
+
+/// The machine's moment at this point of the simulation: the harness base plus the clock's walk.
+pub(crate) fn moment_now(sim: &Sim) -> u64 {
+    crate::messages::NOW.unix_seconds() + sim.clock().elapsed().as_secs()
+}
+
+/// Whether the beacon holds any of the handles a fingerprint has around `now`.
+pub(crate) fn registered_at(beacon: &TestBeacon, peer: &PeerId, now: u64) -> bool {
+    let snapshot = beacon
+        .registry()
+        .lock()
+        .expect("the beacon registry is not poisoned")
+        .snapshot();
+    handles_for(peer, now)
+        .iter()
+        .any(|handle| snapshot.iter().any(|(id, _)| id == handle))
+}
+
+/// A raw beacon session for a machine's endpoint, bounded by the case budget.
+pub(super) async fn open_session(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    machine: &Machine,
+) -> Result<Session, String> {
+    within(sim, BUDGET, beacon.client(machine)?.connect())
+        .await?
+        .map_err(|error| error.to_string())
+}
+
+/// Register the machine's current-epoch handle and answer it with the granted lifetime.
+pub(super) async fn register(
+    sim: &Sim,
+    session: &Session,
+    machine: &Machine,
+) -> Result<(Handle, Duration), String> {
+    let handle = handle_of(&machine.fingerprint(), moment_now(sim));
+    let lifetime = within(sim, BUDGET, session.register(handle))
+        .await?
+        .map_err(|error| error.to_string())?;
+    Ok((handle, lifetime))
 }
 
 pub(super) async fn counted_dial(
@@ -459,7 +503,18 @@ pub(crate) async fn send_via_beacon(
     let session = within(sim, BUDGET, client.connect())
         .await?
         .map_err(|error| error.to_string())?;
-    within(sim, BUDGET, session.introduce(to.fingerprint(), payload))
-        .await?
-        .map_err(|error| error.to_string())
+    let blob = Introduction::sealed(
+        &from.identity,
+        to.fingerprint(),
+        to.identity.public_key(),
+        payload.to_vec(),
+    )
+    .map_err(|error| error.to_string())?;
+    within(
+        sim,
+        BUDGET,
+        session.introduce(handle_of(&to.fingerprint(), moment_now(sim)), &blob),
+    )
+    .await?
+    .map_err(|error| error.to_string())
 }

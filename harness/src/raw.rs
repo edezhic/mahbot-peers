@@ -39,9 +39,8 @@ impl RawClient {
 
     /// The Initial goes out and is never taken further: a peer that walked away mid-handshake.
     pub fn start(machine: &Machine, beacon: &TestBeacon) -> Result<quinn::Connecting, String> {
-        let config =
-            mahbot_peers::internals::beacon::client_config(&machine.identity, beacon.key())
-                .map_err(|error| error.to_string())?;
+        let config = mahbot_peers::internals::beacon::client_config(beacon.key())
+            .map_err(|error| error.to_string())?;
         Self::start_with(machine, beacon.address(), config)
     }
 

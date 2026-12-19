@@ -1498,7 +1498,7 @@ macro_rules! unix_scratch_root {
 }
 macro_rules! first_run {
     () => {
-        "(2) With no key there yet, run `target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `\"$key\"` now exists, 1387 bytes, mode 0600. Stop it with Ctrl-C before the next step. "
+        "(2) With no key there yet, run `target/debug/mahbot-beacon-server --listen 127.0.0.1:0 --root \"$root\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `\"$key\"` now exists, 5036 bytes, mode 0600. Stop it with Ctrl-C before the next step. "
     };
 }
 macro_rules! protected_list {
@@ -1526,7 +1526,7 @@ const WINDOWS_CREATE_PROTECTED_HOW: &str = concat!(
 
 const BUFFER_WIPED_WHY: &str = "the wipe is a write to memory the library has already released: no safe code in the rig can read a buffer after the library has dropped it, and a case that looked at freed memory would be reading another allocation's bytes. The fact is not observable from a case at all";
 
-const BUFFER_WIPED_HOW: &str = "Read the source: the key file's reader wipes the bytes it read as soon as they have been decoded, and its creator wipes the container once it has been written and flushed, whatever the outcome; the identity wipes its own seed when it goes away, and the mechanism is the `zeroize` crate. A host that can observe memory runs the beacon binary under a memory sanitiser or a debugger with a watchpoint on the buffer's address, and sees the bytes zeroed before the allocation is freed; this workspace's suite has no such observer, and the claim is recorded as unproducible rather than pretended.";
+const BUFFER_WIPED_HOW: &str = "Read the source: the key file's reader wipes the bytes it read as soon as they have been decoded, and its creator wipes the container once it has been written and flushed, whatever the outcome; the identity wipes its own signing seed and X25519 secret when it goes away, and every serialized copy of the ML-KEM decapsulation key this crate holds — the key file's container and the buffer the provider's serialization returns — is zeroed when it drops; the mechanism is the `zeroize` crate. A host that can observe memory runs the beacon binary under a memory sanitiser or a debugger with a watchpoint on the buffer's address, and sees the bytes zeroed before the allocation is freed; this workspace's suite has no such observer, and the claim is recorded as unproducible rather than pretended.";
 
 const ROOT_MODE_HOW: &str = concat!(
     "On a unix host, where `cargo test -p mahbot-peers-harness` runs the case `a_root_others_can_write_is_refused` itself. ",
@@ -1615,7 +1615,7 @@ const WINDOWS_DACL_HOW: &str = concat!(
     "(1) `cargo build -p mahbot-beacon-server`, the binary that loads its key from the root through the key file's own writer — the same one a machine uses; it is `target\\debug\\mahbot-beacon-server.exe`. ",
     loopback_port!(),
     "(2) `set root=%TEMP%\\peers-scratch`, `rmdir /s /q \"%root%\" 2>nul` in case an earlier run left it, `mkdir \"%root%\"`, then `set key=%root%\\identity.key` — a fixed name, so every shell this procedure opens can define the same two paths. ",
-    "(3) With no key there yet, run `target\\debug\\mahbot-beacon-server.exe --listen 127.0.0.1:0 --root \"%root%\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `%key%` now exists, 1387 bytes. ",
+    "(3) With no key there yet, run `target\\debug\\mahbot-beacon-server.exe --listen 127.0.0.1:0 --root \"%root%\"`: it loads the key before it binds, prints `identity …` and serves until Ctrl-C; `%key%` now exists, 5036 bytes. ",
     "`dir /q \"%key%\"` names the account you ran as in the owner column, and `icacls \"%key%\"` lists that account and the two built-in accounts — the ones `S-1-5-18` and `S-1-5-32-544` name, spelled as this machine spells them — with full control and no (I) inherited mark: a protected list written by the create. ",
     "(4) `cargo test -p mahbot-peers-harness` — this harness's first Windows build — runs the rule and every all-host key-file case against the real reader and writer. The rest produces, one at a time, the states no case can: a command creates a state, the next clears it, and the run after the clearing prints the same `identity …` line again. ",
     "(5) With the key from (3), a fourth account: `icacls \"%key%\" /grant \"*S-1-1-0\":R` grants Everyone by its SID, so the command reads the same whatever the display language. ",
@@ -1650,23 +1650,40 @@ const CAPABILITIES: &[Capability] = &[
         "the suite starts no process and sends no signal, so the delivery of the signal and the exit status have no verdict here; nor can a drain that will not finish be staged — quinn drains even a frozen peer in milliseconds — so the branch that abandons it has no case on any host; the close and the bounded wait are `library.beacon.orderly_shutdown`",
         "on two hosts, as in `library.peer.connect.real_network`: start a beacon from this repository, run the client on each with its own storage root, receive directory, send directory and declared address, the same `--assistant` label, and the beacon given with `--beacon` and `--pin`, pair them by the six symbols, then force the pair onto the carried route — block, on each host, everything a client sends from its peer port except to the beacon's port, and type `reconnect` on either client until the block reads `route via the beacon`. Stop the beacon with SIGTERM: each client's block shows the registration gone after one failed dial rather than a refresh interval later, and the carried pair loses its connection at once, while the beacon's own output shows `stopping: telling every connection the beacon is going away` and then `stopped`, and its exit status is zero, without the service manager having to kill it. Start it again with the same command: both registrations return and the pair is carried again with no person and no restart. A second SIGTERM sent straight after the first often lands while the drain is still running and ends the process at once with a non-zero status — the check shows that as well as the orderly stop — and one sent after the drain finds the process already gone",
     ),
-    Capability::witnessed("library.beacon.register_identity"),
+    Capability::witnessed("library.beacon.register_handle"),
     Capability::witnessed("library.beacon.introduction_authenticated"),
     Capability::witnessed("library.beacon.introduction_opaque"),
     Capability::witnessed("library.beacon.wire_closed"),
     Capability::witnessed("library.beacon.wire_version"),
     Capability::witnessed("library.beacon.pin"),
-    Capability::witnessed("library.beacon.auth"),
+    Capability::witnessed("library.beacon.no_caller_key"),
     Capability::witnessed("library.beacon.address_codec"),
+    Capability::witnessed("library.beacon.handle_pseudonymous"),
+    Capability::witnessed("library.beacon.handle_cap"),
+    Capability::witnessed("library.beacon.global_handle_cap"),
+    Capability::witnessed("library.beacon.epoch_rollover"),
+    Capability::witnessed("library.beacon.key_material_verified"),
+    Capability::witnessed("library.beacon.registration_unlinkable"),
+    Capability::witnessed("library.beacon.cross_epoch_unlinkable"),
+    Capability::witnessed("library.beacon.delivery_named"),
+    Capability::witnessed("library.beacon.lookup_skew"),
+    Capability::witnessed("library.beacon.introduction_skew"),
+    Capability::witnessed("library.beacon.pairing_symbols_hidden"),
+    Capability::witnessed("library.beacon.frames_name_handles_only"),
+    Capability::witnessed("library.identity.encryption_key_covered"),
     Capability::witnessed("library.beacon.wire_tunnel"),
     Capability::witnessed("library.beacon.tunnel_pairing"),
     Capability::witnessed("library.beacon.tunnel_consent"),
     Capability::witnessed("library.beacon.tunnel_capacity"),
-    Capability::witnessed("library.beacon.tunnel_caller_share"),
+    Capability::witnessed("library.beacon.tunnel_connection_share"),
     Capability::witnessed("library.beacon.tunnel_share_residual"),
     Capability::witnessed("library.beacon.tunnel_limits"),
     Capability::witnessed("library.beacon.tunnel_carried"),
     Capability::witnessed("library.beacon.tunnel_abandoned"),
+    Capability::witnessed("library.beacon.tunnel_abandoned_release"),
+    Capability::witnessed("library.beacon.tunnel_wait_token"),
+    Capability::witnessed("library.beacon.tunnel_handle_domain"),
+    Capability::witnessed("library.beacon.lookup_budget"),
     Capability::witnessed("library.beacon.tunnel_nothing_stored"),
     Capability::witnessed("library.beacon.full_fact"),
     Capability::witnessed("library.net.idle_timeout_bounds"),
@@ -2030,6 +2047,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.tunnel.teaches_no_address"),
     Capability::witnessed("library.peer.tunnel.teardown"),
     Capability::witnessed("library.peer.tunnel.version"),
+    Capability::witnessed("library.peer.tunnel.epoch_skew"),
     Capability::witnessed("library.peer.tunnel.direct_wins"),
     Capability::witnessed("library.peer.tunnel.floor"),
     Capability::witnessed("library.peer.tunnel.close_is_not_blamed"),

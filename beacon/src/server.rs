@@ -1,18 +1,19 @@
-//! The QUIC side: accept a connection, prove who is calling, answer one frame per stream, push
-//! introductions, and carry a pair's bytes when both machines have asked. The endpoint, the runtime
-//! and the clock are the caller's, so this module creates no socket, executor or clock of its own.
-//! A tunnel is one stream of each machine, paired, carrying the pair's own encrypted QUIC
-//! connection, which the beacon cannot read.
+//! The QUIC side: accept a connection, answer one frame per stream, push introductions, and carry a
+//! pair's bytes when both machines have asked. The endpoint, the runtime and the clock are the
+//! caller's, so this module creates no socket, executor or clock of its own. A tunnel is one stream
+//! of each machine, paired, carrying the pair's own encrypted QUIC connection, which the beacon
+//! cannot read. The server asks a caller for no key at all: it knows nobody behind a handle.
 
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::future::Future;
 use std::net::IpAddr;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
-use mahbot_peers::identity::{PeerId, PublicKey};
+use mahbot_peers::internals::beacon::Handle;
 use mahbot_peers::internals::beacon::timeout;
 use mahbot_peers::internals::beacon::wire;
 use mahbot_peers::internals::beacon::{
@@ -23,7 +24,6 @@ use mahbot_peers::internals::net::InFlight;
 use mahbot_peers::internals::peer::{ACCEPT_IN_FLIGHT, handshake_rate};
 use mahbot_peers::internals::rate::Rate;
 use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
-use rustls::pki_types::CertificateDer;
 
 use crate::capacity::{Capacity, TUNNEL_COPY_BYTES};
 use crate::clock::Clock;
@@ -91,7 +91,7 @@ pub struct BeaconServer {
     capacity: Capacity,
 }
 
-type WaitingStreams = (ConnectionId, SendStream, RecvStream);
+type WaitingStreams = (ConnectionId, u64, SendStream, RecvStream);
 
 struct Shared {
     runtime: Arc<dyn Runtime>,
@@ -101,7 +101,7 @@ struct Shared {
     tunnel_rate: AtomicU64,
     tunnel_quota: AtomicU64,
     /// The streams of tunnel requests waiting for their peer, filed under the pair.
-    pending: Mutex<HashMap<(PeerId, PeerId), WaitingStreams>>,
+    pending: Mutex<HashMap<(Handle, Handle), WaitingStreams>>,
     /// The coarse limit on new handshakes, the same shape the machine endpoint applies.
     handshakes: Mutex<Rate<IpAddr>>,
     /// How many handshakes are in flight, bounded like the machine endpoint's accept loop.
@@ -158,7 +158,7 @@ impl BeaconServer {
     /// Each connection gets its own task before its handshake is awaited; one past the capacity is
     /// closed with [`FULL_CODE`] or refused with `CONNECTION_REFUSED`.
     pub async fn run(self) -> bool {
-        // The registry's per-identity shares are proportions of what the beacon serves.
+        // The registry's per-connection shares are proportions of what the beacon serves.
         lock(&self.shared.registry).serve(self.capacity.connections());
         let shared = self.shared;
         let serving = Arc::new(AtomicUsize::new(0));
@@ -214,12 +214,8 @@ impl BeaconServer {
                 let Some(Ok(connection)) = accepted else {
                     return;
                 };
-                let Some(caller) = caller_of(&connection) else {
-                    connection.close(0u32.into(), b"no identity");
-                    return;
-                };
                 lock(&shared.connections).insert(id, connection.clone());
-                serve(&shared, connection, caller, id).await;
+                serve(&shared, connection, id).await;
             }));
         }
         timeout(&*shared.runtime, SHUTDOWN_BOUND, self.endpoint.wait_idle())
@@ -240,7 +236,7 @@ impl Drop for Slot {
     }
 }
 
-async fn serve(shared: &Arc<Shared>, connection: Connection, caller: PublicKey, id: ConnectionId) {
+async fn serve(shared: &Arc<Shared>, connection: Connection, id: ConnectionId) {
     let alive = Arc::new(AtomicBool::new(true));
     loop {
         let Ok((send, recv)) = connection.accept_bi().await else {
@@ -251,9 +247,8 @@ async fn serve(shared: &Arc<Shared>, connection: Connection, caller: PublicKey, 
         let connection = connection.clone();
         let runtime = Arc::clone(&shared.runtime);
         let alive = Arc::clone(&alive);
-        let caller = caller.clone();
         runtime.spawn(Box::pin(async move {
-            exchange(&shared, &connection, &alive, &caller, id, send, recv).await;
+            exchange(&shared, &connection, &alive, id, send, recv).await;
         }));
     }
     // A stream accepted just before the close may still be read by its task: the flag is set before
@@ -262,14 +257,13 @@ async fn serve(shared: &Arc<Shared>, connection: Connection, caller: PublicKey, 
     lock(&shared.registry).disconnect(id);
     lock(&shared.connections).remove(&id);
     // A tunnel request this connection was waiting on goes with it: the drop resets its streams.
-    lock(&shared.pending).retain(|_, (waiter, _, _)| *waiter != id);
+    lock(&shared.pending).retain(|_, (waiter, _, _, _)| *waiter != id);
 }
 
 async fn exchange(
     shared: &Arc<Shared>,
     connection: &Connection,
     alive: &AtomicBool,
-    caller: &PublicKey,
     id: ConnectionId,
     mut send: SendStream,
     mut recv: RecvStream,
@@ -287,14 +281,18 @@ async fn exchange(
             return;
         }
     };
-    match handle(shared, connection, alive, caller, id, &frame) {
+    match handle(shared, connection, alive, id, &frame) {
         Some(Action::Reply(response)) => answer(shared, &mut send, response).await,
         Some(Action::Deliver {
             connection: target,
             peer,
             frame,
         }) => relay(shared, send, target, peer, frame),
-        Some(Action::Pair { key, carried }) => {
+        Some(Action::Pair {
+            key,
+            carried,
+            token,
+        }) => {
             // The side that asked first may have gone in the instant before this request was
             // handled.
             let asking = lock(&shared.connections)
@@ -302,7 +300,7 @@ async fn exchange(
                 .is_some_and(|connection| connection.close_reason().is_none());
             // The entry was removed under the registry lock, so only this task's streams are taken.
             let theirs = asking
-                .then(|| take(&shared.pending, key, carried.first))
+                .then(|| take(&shared.pending, key, carried.first, token))
                 .flatten();
             if let Some((their_send, their_recv)) = theirs {
                 tunnel(shared, key, carried, (send, recv), (their_send, their_recv)).await;
@@ -317,35 +315,38 @@ async fn exchange(
                 .await;
             }
         }
-        Some(Action::Wait { key }) => wait(shared, id, key, send, recv).await,
+        Some(Action::Wait { key, token }) => wait(shared, id, key, token, send, recv).await,
         None => {}
     }
 }
 
 /// The map is shared by both sides of a pair, so a caller takes only what it can prove is its own.
 fn take(
-    pending: &Mutex<HashMap<(PeerId, PeerId), WaitingStreams>>,
-    key: (PeerId, PeerId),
+    pending: &Mutex<HashMap<(Handle, Handle), WaitingStreams>>,
+    key: (Handle, Handle),
     id: ConnectionId,
+    token: u64,
 ) -> Option<(SendStream, RecvStream)> {
     let mut pending = lock(pending);
-    if !pending
+    if pending
         .get(&key)
-        .is_some_and(|(waiter, _, _)| *waiter == id)
+        .is_none_or(|(waiter, held, _, _)| *waiter != id || *held != token)
     {
         return None;
     }
-    pending.remove(&key).map(|(_, send, recv)| (send, recv))
+    pending.remove(&key).map(|(_, _, send, recv)| (send, recv))
 }
 
 /// The streams are published before the wait, so the two sides meet on whichever asks second.
 async fn wait(
     shared: &Arc<Shared>,
     id: ConnectionId,
-    key: (PeerId, PeerId),
+    key: (Handle, Handle),
+    token: u64,
     send: SendStream,
     recv: RecvStream,
 ) {
+    let stopped = send.stopped();
     let mut ours = Some((send, recv));
     let published = {
         let mut pending = lock(&shared.pending);
@@ -354,12 +355,15 @@ async fn wait(
             Entry::Occupied(_) => false,
             Entry::Vacant(slot) => {
                 let (send, recv) = ours.take().expect("the streams are published once");
-                slot.insert((id, send, recv));
+                slot.insert((id, token, send, recv));
                 true
             }
         }
     };
     if !published {
+        // Another stream already holds the pair's place: this wait cannot be served, and its
+        // waiting entry must not linger to block the connection's retry.
+        lock(&shared.registry).give_up(key, id, token);
         let (mut send, _recv) = ours.take().expect("unpublished streams are this task's");
         answer(
             shared,
@@ -369,8 +373,8 @@ async fn wait(
         .await;
         return;
     }
-    if !lock(&shared.registry).waiting(key, id) {
-        if let Some((mut send, _recv)) = take(&shared.pending, key, id) {
+    if !lock(&shared.registry).waiting(key, id, token) {
+        if let Some((mut send, _recv)) = take(&shared.pending, key, id, token) {
             answer(
                 shared,
                 &mut send,
@@ -380,18 +384,36 @@ async fn wait(
         }
         return;
     }
-    // Watching the connection ends this wait at once, so no peer is paired with unanswerable
-    // streams.
+    // Watching the connection and the requester's receive side ends this wait at once, so no peer
+    // is paired with unanswerable streams.
     let connection = lock(&shared.connections).get(&id).cloned();
-    if let Some(connection) = connection {
-        let _ = timeout(&*shared.runtime, TUNNEL_CONSENT, connection.closed()).await;
-    } else {
-        sleep(&*shared.runtime, TUNNEL_CONSENT).await;
-    }
+    let closed = async move {
+        match connection {
+            Some(connection) => {
+                connection.closed().await;
+            }
+            None => std::future::pending::<()>().await,
+        }
+    };
+    let mut closed = std::pin::pin!(closed);
+    let mut stopped = std::pin::pin!(stopped);
+    let _ = timeout(
+        &*shared.runtime,
+        TUNNEL_CONSENT,
+        std::future::poll_fn(|context| {
+            if closed.as_mut().poll(&mut *context).is_ready()
+                || stopped.as_mut().poll(&mut *context).is_ready()
+            {
+                return Poll::Ready(());
+            }
+            Poll::Pending
+        }),
+    )
+    .await;
     let mine = {
         let mut registry = lock(&shared.registry);
-        if registry.give_up(key, id) {
-            take(&shared.pending, key, id)
+        if registry.give_up(key, id, token) {
+            take(&shared.pending, key, id, token)
         } else {
             None
         }
@@ -410,7 +432,7 @@ async fn wait(
 /// Each side's streams are the beacon's copy of the other's, answered before a byte is copied.
 async fn tunnel(
     shared: &Arc<Shared>,
-    key: (PeerId, PeerId),
+    key: (Handle, Handle),
     carried: Carried,
     mine: (SendStream, RecvStream),
     theirs: (SendStream, RecvStream),
@@ -626,7 +648,6 @@ fn handle(
     shared: &Shared,
     connection: &Connection,
     alive: &AtomicBool,
-    caller: &PublicKey,
     id: ConnectionId,
     frame: &Frame,
 ) -> Option<Action> {
@@ -649,13 +670,7 @@ fn handle(
     if !alive.load(Ordering::Acquire) {
         return None;
     }
-    Some(registry.handle(
-        caller,
-        id,
-        connection.remote_address(),
-        shared.clock.now(),
-        request,
-    ))
+    Some(registry.handle(id, connection.remote_address(), shared.clock.now(), request))
 }
 
 /// The write is bounded by [`EXCHANGE_TIMEOUT`]: a recipient that never reads stops granting
@@ -664,7 +679,7 @@ fn relay(
     shared: &Arc<Shared>,
     mut send: SendStream,
     target: ConnectionId,
-    peer: PeerId,
+    peer: Handle,
     frame: Vec<u8>,
 ) {
     let shared = Arc::clone(shared);
@@ -701,14 +716,6 @@ async fn push(connection: &Connection, frame: &[u8]) -> Result<(), ()> {
     let mut send = connection.open_uni().await.map_err(|_| ())?;
     send.write_all(frame).await.map_err(|_| ())?;
     send.finish().map_err(|_| ())
-}
-
-/// Under raw public keys the single certificate is the 1334-byte SubjectPublicKeyInfo, so the
-/// caller is the key itself.
-fn caller_of(connection: &Connection) -> Option<PublicKey> {
-    let identity = connection.peer_identity()?;
-    let certificates = identity.downcast::<Vec<CertificateDer<'static>>>().ok()?;
-    PublicKey::from_spki(certificates.first()?.as_ref())
 }
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {

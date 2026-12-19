@@ -31,6 +31,30 @@ pub mod identity {
 
     pub const PUBLIC_KEY_LEN: usize = crate::identity::PUBLIC_KEY_LEN;
 
+    pub const SIGNING_KEY_LEN: usize = crate::identity::key::SIGNING_KEY_LEN;
+
+    pub const SEED_LEN: usize = crate::identity::key::SEED_LEN;
+
+    pub const ENCRYPTION_SECRET_LEN: usize = crate::identity::key::ENCRYPTION_SECRET_LEN;
+
+    /// The key material a registration carries, sealed under the fingerprint it names.
+    #[must_use]
+    pub fn sealed_key(
+        fingerprint: &crate::identity::Fingerprint,
+        public: &crate::identity::PublicKey,
+    ) -> Option<Vec<u8>> {
+        crate::identity::seal::seal_public(fingerprint, public)
+    }
+
+    /// Open a registration's key material and check it names the fingerprint.
+    #[must_use]
+    pub fn open_sealed_key(
+        fingerprint: &crate::identity::Fingerprint,
+        blob: &[u8],
+    ) -> Option<crate::identity::PublicKey> {
+        crate::identity::seal::open_public(fingerprint, blob)
+    }
+
     pub const SIGNATURE_LEN: usize = crate::identity::SIGNATURE_LEN;
 }
 pub mod keyfile {
@@ -111,13 +135,18 @@ pub mod peer {
     pub mod presence {
         use crate::beacon::{Beacon, Introduction};
         use crate::identity::PeerId;
+        use crate::peer::moment::Moment;
         use crate::peer::presence::Presence;
         use crate::peer::record::RecordStore;
 
         /// The store is the presence's trust source, so a peer with a trusted record is known.
         #[must_use]
-        pub fn open(beacon: Beacon, store: RecordStore) -> Presence {
-            let presence = Presence::build(beacon, store);
+        pub fn open(
+            beacon: Beacon,
+            store: RecordStore,
+            moment: std::sync::Arc<dyn Moment>,
+        ) -> Presence {
+            let presence = Presence::build(beacon, store, moment);
             Presence::start(&presence);
             presence
         }
@@ -132,6 +161,20 @@ pub mod peer {
         #[must_use]
         pub fn coordination_generation(presence: &Presence, peer: &PeerId) -> Option<u64> {
             presence.candidates(peer).map(|(_, generation)| generation)
+        }
+
+        /// The lookup walk the dial uses, bounded as the dial bounds it.
+        pub async fn lookup_on(
+            session: &crate::beacon::Session,
+            id: &PeerId,
+            now: u64,
+        ) -> Result<
+            Option<(std::net::SocketAddr, crate::identity::PublicKey)>,
+            crate::beacon::BeaconError,
+        > {
+            crate::peer::presence::lookup_on(session, id, now)
+                .await
+                .map(|looked| looked.map(|found| (found.address, found.public_key)))
         }
     }
 
