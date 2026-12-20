@@ -14,7 +14,7 @@ use mahbot_peers::internals::peer::presence::open as open_presence;
 use mahbot_peers::internals::peer::refusal_step;
 pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
 use mahbot_peers::internals::peer::{
-    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Presence, Recovery, StopCause,
+    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Presence, Recovery, Route, StopCause,
 };
 use mahbot_peers::peer::Moment;
 use mahbot_peers::peer::{
@@ -217,13 +217,29 @@ pub(super) struct Ready {
     pub(super) keeper: tokio::task::JoinHandle<StopCause>,
 }
 
+/// Which path a ready pair may use: direct only, any, or only the beacon tunnel.
+#[derive(Clone, Copy)]
+enum Path {
+    DirectOnly,
+    Any,
+    TunnelOnly,
+}
+
 /// As [`ready`], with the tunnel stage never run: its direct answer stands.
 pub(super) async fn ready_without_tunnel(
     sim: &Sim,
     beacon: &TestBeacon,
     floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
-    ready_bound(sim, beacon, false, floor, Catalogue::new(Vec::new()), false).await
+    ready_bound(
+        sim,
+        beacon,
+        false,
+        floor,
+        Catalogue::new(Vec::new()),
+        Path::DirectOnly,
+    )
+    .await
 }
 
 pub(super) async fn ready(
@@ -238,9 +254,46 @@ pub(super) async fn ready(
         bind_laptop,
         floor,
         Catalogue::new(Vec::new()),
-        true,
+        Path::Any,
     )
     .await
+}
+
+/// As [`ready`], with direct addresses blocked so the pair comes up through the beacon tunnel.
+pub(super) async fn ready_tunnelled(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    floor: Arc<dyn Floor>,
+) -> Result<Ready, String> {
+    let ready = ready_bound(
+        sim,
+        beacon,
+        false,
+        floor,
+        Catalogue::new(Vec::new()),
+        Path::TunnelOnly,
+    )
+    .await?;
+    for (side, manager, peer) in [
+        (
+            "main",
+            &ready.main_managed.connections,
+            ready.laptop.fingerprint(),
+        ),
+        (
+            "laptop",
+            &ready.laptop_managed.connections,
+            ready.main.fingerprint(),
+        ),
+    ] {
+        if manager.route(&peer) != Some(Route::Beacon) {
+            return Err(format!(
+                "the {side} side's connection is not carried by the beacon: {:?}",
+                manager.route(&peer)
+            ));
+        }
+    }
+    Ok(ready)
 }
 
 async fn ready_bound(
@@ -249,7 +302,7 @@ async fn ready_bound(
     bind_laptop: bool,
     floor: Arc<dyn Floor>,
     catalogue: Catalogue,
-    tunnel: bool,
+    path: Path,
 ) -> Result<Ready, String> {
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
@@ -268,7 +321,7 @@ async fn ready_bound(
             )
             .map_err(|error| error.to_string())?;
     }
-    let ready = connect(sim, beacon, main, laptop, floor, catalogue, tunnel).await?;
+    let ready = connect(sim, beacon, main, laptop, floor, catalogue, path).await?;
     if !bind_laptop {
         wait_claim(
             sim,
@@ -281,7 +334,6 @@ async fn ready_bound(
     Ok(ready)
 }
 
-/// `tunnel` is whether the dialling manager carries the beacon's tunnel stage.
 async fn connect(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -289,18 +341,45 @@ async fn connect(
     laptop: Machine,
     floor: Arc<dyn Floor>,
     main_catalogue: Catalogue,
-    tunnel: bool,
+    path: Path,
 ) -> Result<Ready, String> {
     let main_managed = Managed::start(sim, beacon, &main, &main.records())?;
-    let laptop_managed = if tunnel {
-        Managed::start(sim, beacon, &laptop, &laptop.records())?
-    } else {
+    let laptop_managed = if matches!(path, Path::DirectOnly) {
         Managed::start_without_beacon(sim, &laptop, &laptop.records())?
+    } else {
+        Managed::start(sim, beacon, &laptop, &laptop.records())?
     };
+    if matches!(path, Path::TunnelOnly) {
+        sim.link().blocks(main.addr(), laptop.addr());
+        sim.link().blocks(laptop.addr(), main.addr());
+    }
     let main_messages =
         Messaging::open_with_catalogue(sim, &main, Arc::clone(&floor), main_catalogue)?;
     let laptop_messages = Messaging::open(sim, &laptop, floor)?;
     let keeper = spawn_keeper(&laptop_managed, &main);
+    if matches!(path, Path::TunnelOnly) {
+        let main_peer = laptop.fingerprint();
+        let laptop_peer = main.fingerprint();
+        let (main_answer, laptop_answer) = within(sim, Duration::from_secs(180), async {
+            tokio::join!(
+                crate::connect::dial(
+                    sim.clock(),
+                    &main_managed.connections,
+                    &main_managed.endpoint,
+                    &main_peer,
+                ),
+                crate::connect::dial(
+                    sim.clock(),
+                    &laptop_managed.connections,
+                    &laptop_managed.endpoint,
+                    &laptop_peer,
+                ),
+            )
+        })
+        .await?;
+        main_answer.map_err(|failure| format!("the main dial answered {failure}"))?;
+        laptop_answer.map_err(|failure| format!("the laptop dial answered {failure}"))?;
+    }
     // Both sides must hold the connection and have finished the exchange before the case speaks.
     wait_live(sim, &main_managed.connections, &laptop.fingerprint()).await?;
     wait_live(sim, &laptop_managed.connections, &main.fingerprint()).await?;

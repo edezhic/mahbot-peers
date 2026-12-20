@@ -103,8 +103,18 @@ pub(crate) async fn within<F: Future>(
     budget: Duration,
     future: F,
 ) -> Result<F::Output, String> {
+    within_by(sim, budget, crate::clock::DRIVE_STEP, future).await
+}
+
+/// As [`within`], with the clock moved in `step` increments: a long virtual budget stays fast.
+pub(crate) async fn within_by<F: Future>(
+    sim: &Sim,
+    budget: Duration,
+    step: Duration,
+    future: F,
+) -> Result<F::Output, String> {
     sim.clock()
-        .drive(budget, future)
+        .drive_by(budget, step, future)
         .await
         .ok_or_else(|| format!("no answer within {budget:?} of virtual time"))
 }

@@ -67,22 +67,18 @@ const _: () = assert!(
 const TUNNEL_BURST: Duration = Duration::from_secs(1);
 
 /// A tunnel that carries nothing for the hold is reset: the hold is what a place costs in time.
+/// Any byte either way — a keep-alive included — moves the deadline a whole hold further on, so a
+/// quiet connection keeps its place for as long as it lives.
 pub const TUNNEL_HOLD: Duration = Duration::from_secs(300);
 
-/// Keep-alives never reach a chunk, so a pair that is only keeping its place spends it.
-pub const TUNNEL_CREDIT_BYTES: u64 = mahbot_peers::internals::peer::TRANSFER_CHUNK as u64;
-
 const _: () = assert!(
-    TUNNEL_HOLD.as_secs() > mahbot_peers::internals::peer::TRANSFER_STALL.as_secs()
-        && TUNNEL_CREDIT_BYTES * mahbot_peers::internals::peer::TRANSFER_STALL.as_secs()
-            <= (mahbot_peers::internals::peer::TRANSFER_CHUNK as u64) * TUNNEL_HOLD.as_secs(),
-    "a tunnel's hold is shorter than the peer layer's stall bound, or one hold's credit is more \
-     than the progress one stall bound allows"
+    TUNNEL_HOLD.as_secs() > mahbot_peers::internals::peer::TRANSFER_STALL.as_secs(),
+    "a tunnel's hold is shorter than the peer layer's stall bound"
 );
 
 const _: () = assert!(
-    TUNNEL_HOLD.as_secs() > mahbot_peers::internals::peer::ACTION_BUDGET.as_secs(),
-    "a tunnel's hold is shorter than one action's budget: a slow action would lose its place"
+    TUNNEL_HOLD.as_secs() > mahbot_peers::internals::net::DEFAULT_KEEP_ALIVE.as_secs(),
+    "a tunnel's hold is shorter than the keep-alive interval that renews it"
 );
 
 pub struct BeaconServer {
@@ -539,19 +535,16 @@ impl Budget {
     }
 }
 
-/// The deadline is the injected runtime's instant, never a clock read here. Every
-/// [`TUNNEL_CREDIT_BYTES`] carried moves the deadline a whole [`TUNNEL_HOLD`] further on.
+/// The deadline is the injected runtime's instant, never a clock read here. Any carried bytes move
+/// the deadline a whole [`TUNNEL_HOLD`] further on.
 struct Hold {
     deadline: std::time::Instant,
-    /// Bytes carried since the last whole [`TUNNEL_CREDIT_BYTES`] was earned.
-    carried: u64,
 }
 
 impl Hold {
     fn new(now: std::time::Instant) -> Self {
         Self {
             deadline: now + TUNNEL_HOLD,
-            carried: 0,
         }
     }
 
@@ -559,12 +552,8 @@ impl Hold {
         self.deadline.saturating_duration_since(now)
     }
 
-    fn charge(&mut self, now: std::time::Instant, bytes: u64) {
-        self.carried = self.carried.saturating_add(bytes);
-        while self.carried >= TUNNEL_CREDIT_BYTES {
-            self.carried -= TUNNEL_CREDIT_BYTES;
-            self.deadline = self.deadline.max(now) + TUNNEL_HOLD;
-        }
+    fn charge(&mut self, now: std::time::Instant) {
+        self.deadline = now + TUNNEL_HOLD;
     }
 }
 
@@ -611,7 +600,7 @@ async fn copy(
             }
         };
         let read = u64::try_from(read).unwrap_or(u64::MAX);
-        lock(hold).charge(runtime.now(), read);
+        lock(hold).charge(runtime.now());
         if read > budget.remaining {
             // The quota is spent: reset both ends so neither side waits for bytes that will not
             // come.

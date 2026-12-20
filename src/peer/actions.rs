@@ -24,7 +24,7 @@ use crate::beacon::timeout;
 use crate::hex;
 use crate::identity::Fingerprint;
 use crate::peer::FramingFault;
-use crate::peer::access::Pair;
+use crate::peer::access::{Pair, Right};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Traffic, Unvouched};
 use crate::peer::moment::Moment;
@@ -36,10 +36,10 @@ use crate::peer::tools::{Catalogue, ToolNameError, check_name};
 use crate::peer::window::Windows;
 
 /// The most bytes one action's body may have; the message layer's cap is its own number.
-pub const MAX_ACTION_BODY_BYTES: usize = 4096;
+pub const MAX_ACTION_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// The most bytes of a result the answer carries; a larger one is answered as too large.
-pub const MAX_RESULT_BYTES: usize = 4096;
+pub const MAX_RESULT_BYTES: usize = 4 * 1024 * 1024;
 
 /// The bytes in an action's identifier, named as a format fact.
 pub const ACTION_ID_BYTES: usize = 16;
@@ -61,27 +61,47 @@ pub const ACTION_WINDOW: Duration = Duration::from_secs(60);
 
 pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
 
-/// The one bound on one request: the record read, the dial, the write and the read of the answer
-/// share it, and it is the read's window plus one dial, checked at compile time.
-pub const ACTION_BUDGET: Duration = Duration::from_secs(185);
-// The total is the two halves: a stage added to either without re-arguing it fails here.
-const _: () = assert!(
-    ACTION_BUDGET.as_secs() == REQUEST_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs(),
-    "the action budget is not the read's window plus one dial"
-);
-// A budget not longer than a dial would leave nothing for the record read to reserve.
-const _: () = assert!(
-    DIAL_BUDGET.as_nanos() < ACTION_BUDGET.as_nanos(),
-    "the action budget is not longer than the dial its record read reserves"
-);
-
 /// How long the machine's own code has to say whether it ran and what came back.
-pub const EXECUTION_BUDGET: Duration = Duration::from_secs(60);
+pub const EXECUTION_BUDGET: Duration = Duration::from_mins(60);
+
+/// How long one four-mebibyte frame — the request or the answer — may take on a slow path: about
+/// thirty-four KiB/s, four times the folder answer's allowance for its one-mebibyte listing.
+const ACTION_TRANSFER_BUDGET: Duration = Duration::from_secs(120);
+
+/// The receiver's prefix read, decision and the wire's transit: three times the stream prefix's
+/// ten-second read, so the receiver's own transfer allowances never meet the caller's deadline.
+const ACTION_DISPATCH_BUDGET: Duration = Duration::from_secs(30);
+
+/// The one bound on one request: the record read, the dial, the request's and answer's transfer
+/// on the wire, the receiver's dispatch and decision, and the execution each get their own
+/// allowance, so a run that spends the whole execution budget still gets its answer back.
+pub const ACTION_BUDGET: Duration = Duration::from_secs(
+    REQUEST_RECORD_READ.as_secs()
+        + DIAL_BUDGET.as_secs()
+        + (2 * ACTION_TRANSFER_BUDGET.as_secs())
+        + ACTION_DISPATCH_BUDGET.as_secs()
+        + EXECUTION_BUDGET.as_secs(),
+);
 
 pub(crate) const MAX_ACTION_FRAME_BYTES: usize = MAX_ACTION_BODY_BYTES + 256;
 
 /// How many bytes of an answer this build reads; a longer one is no answer at all.
 pub(crate) const ACTION_ANSWER_BYTES: usize = MAX_RESULT_BYTES + 256;
+
+// An action frame fits one stream's window, and one action both ways fits the connection's beside
+// two full streams.
+const _: () = assert!(
+    MAX_ACTION_FRAME_BYTES <= crate::net::MAX_STREAM_BYTES,
+    "an action frame is longer than one stream's window"
+);
+const _: () = assert!(
+    ACTION_ANSWER_BYTES <= crate::net::MAX_STREAM_BYTES,
+    "an action answer is longer than one stream's window"
+);
+const _: () = assert!(
+    2 * MAX_ACTION_FRAME_BYTES + 2 * crate::net::MAX_STREAM_BYTES <= crate::net::MAX_BUFFERED_BYTES,
+    "an action both ways does not fit the connection window beside two full streams"
+);
 
 /// The name of an operation: 16 bytes the caller names once, which a receiver deduplicates on.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -211,6 +231,11 @@ impl Action {
     #[must_use]
     pub(crate) fn body(&self) -> &[u8] {
         &self.body
+    }
+
+    /// Take the body without copying it: the execution owns the one the frame carried.
+    pub(crate) fn into_body(self) -> Vec<u8> {
+        self.body
     }
 
     pub(crate) fn encode(&self) -> Vec<u8> {
@@ -488,9 +513,9 @@ impl Actions {
     ) -> Result<ActionAnswer, ActionError> {
         let id = action.id();
         // One budget for the whole request: the deadline is taken once and every wait shares it.
-        let now = self.runtime.now();
-        let deadline = now + ACTION_BUDGET;
-        let reading = now + REQUEST_RECORD_READ;
+        let started = self.runtime.now();
+        let deadline = started + ACTION_BUDGET;
+        let reading = started + REQUEST_RECORD_READ;
         // The record is read through the manager, the one place a read is classified.
         let record = match connections.vouched(peer, reading).await {
             Ok(record) => record,
@@ -502,7 +527,10 @@ impl Actions {
         if self.store.is_unknown(peer, id, now, since)? {
             return Ok(ActionAnswer::Unknown);
         }
-        let traffic = Self::reachable(connections, endpoint, peer, deadline).await?;
+        // The dial gets the record read's window plus one dial; the rest of the budget stays for
+        // the request, the execution and the answer.
+        let reaching = started + REQUEST_RECORD_READ + DIAL_BUDGET;
+        let traffic = Self::reachable(connections, endpoint, peer, reaching).await?;
         let offered = {
             let _round = traffic.round();
             offer(&*self.runtime, traffic.connection(), &action, deadline).await
@@ -510,7 +538,7 @@ impl Actions {
         match offered {
             // The frame may be whole and unanswered, so the mark is a trace, not the answer.
             Offered::NoAnswer => {
-                self.trace(*peer, id, since)?;
+                self.trace(*peer, id, now, since)?;
                 Ok(ActionAnswer::Unknown)
             }
             // The request may not have left this machine: this layer keeps no mark for it.
@@ -518,7 +546,7 @@ impl Actions {
             // An `Unknown` answer takes the same durable trace as a lost one: it may have run.
             Offered::Answer(answer) => {
                 if matches!(answer, ActionAnswer::Unknown) {
-                    self.trace(*peer, id, since)?;
+                    self.trace(*peer, id, now, since)?;
                 }
                 // Only an answer meaning the receiver accepted the operation is the pair's traffic.
                 if matches!(
@@ -587,51 +615,22 @@ impl Actions {
         prefix: Vec<u8>,
     ) -> Result<(), ActionError> {
         let now = self.moment.now();
-        let bytes = match stream::read_request(
-            &*self.runtime,
-            &self.windows,
-            &peer,
-            now,
-            ACTION_WINDOW,
-            MAX_ACTIONS_PER_WINDOW,
-            &mut recv,
-            prefix,
-            MAX_ACTION_FRAME_BYTES,
-        )
-        .await
+        // The rate window is spent where the action starts, before any of its body is read.
+        if let Some(retry_after) =
+            self.windows
+                .admit(&peer, now, ACTION_WINDOW, MAX_ACTIONS_PER_WINDOW)
         {
-            stream::Request::Frame(bytes) => bytes,
-            stream::Request::SlowDown(retry_after) => {
-                reply(
-                    &*self.runtime,
-                    send,
-                    &ActionAnswer::SlowDown { retry_after },
-                )
-                .await;
-                return Ok(());
-            }
-            stream::Request::TooLong => {
-                reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
-                return Ok(());
-            }
-            stream::Request::Stopped => return Ok(()),
-        };
-        let Ok(action) = Action::decode(&bytes) else {
-            reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
+            reply(
+                &*self.runtime,
+                send,
+                &ActionAnswer::SlowDown { retry_after },
+            )
+            .await;
             return Ok(());
-        };
-        self.decide_and_run(peer, action, now, send).await
-    }
-
-    /// Decide one decoded action and run it if it may be run, answering the sender.
-    async fn decide_and_run(
-        &self,
-        peer: Fingerprint,
-        action: Action,
-        now: Timestamp,
-        send: SendStream,
-    ) -> Result<(), ActionError> {
-        let (pair, right, since) = match self.rights.may_run_action(&peer, &*self.floor, now)? {
+        }
+        // The right is decided before the body is read: a peer without "work on me" cannot make
+        // this machine hold a four-mebibyte body.
+        let allowed = match self.rights.may_run_action(&peer, &*self.floor, now)? {
             Admission::Allowed { pair, right, since } => (pair, right, since),
             Admission::Unbound => {
                 reply(&*self.runtime, send, &ActionAnswer::NotReady).await;
@@ -649,7 +648,43 @@ impl Actions {
                 return Ok(());
             }
         };
-        // The right and the floor settle first, so a peer without "work on me" is refused there
+        let deadline = self.runtime.now() + ACTION_TRANSFER_BUDGET;
+        let bytes = match stream::read_frame(
+            &*self.runtime,
+            &mut recv,
+            ACTION_MAGIC,
+            MAX_ACTION_FRAME_BYTES,
+            prefix,
+            deadline,
+        )
+        .await
+        {
+            Ok(bytes) => bytes,
+            Err(stream::FrameFault::Malformed) => {
+                reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
+                return Ok(());
+            }
+            Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
+        };
+        let Ok(action) = Action::decode(&bytes) else {
+            reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
+            return Ok(());
+        };
+        drop(bytes);
+        self.decide_and_run(peer, action, allowed, now, send).await
+    }
+
+    /// Decide one decoded action and run it if it may be run, answering the sender. The right and
+    /// the floor were settled before the body was read.
+    async fn decide_and_run(
+        &self,
+        peer: Fingerprint,
+        action: Action,
+        (pair, right, since): (Pair, Right, Option<Timestamp>),
+        now: Timestamp,
+        send: SendStream,
+    ) -> Result<(), ActionError> {
+        // The right and the floor settled first, so a peer without "work on me" is refused there
         // whatever kind it names; an undeclared name is its own answer, an unknown kind refused.
         let tool = match action.kind() {
             ActionKind::COMMAND => None,
@@ -728,7 +763,7 @@ impl Actions {
             peer,
             pair,
             id,
-            body: action.body().to_vec(),
+            body: action.into_body(),
             tool: tool.map(|tool| tool.name().to_owned()),
         };
         self.run(execution, since, send).await
@@ -789,22 +824,26 @@ impl Actions {
         &self,
         peer: &Fingerprint,
         id: ActionId,
+        at: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
-        match self.store.mark_unknown(peer, id, self.moment.now(), since) {
+        match self.store.mark_unknown(peer, id, at, since) {
             Ok(()) | Err(ActionError::Busy { .. }) => Ok(()),
             Err(error) => Err(error),
         }
     }
 
     /// Keep the unknown trace, naming the outcome and the storage fault when it cannot be kept.
+    /// The mark is dated from the action's start, so its retention does not depend on how long the
+    /// run took.
     fn trace(
         &self,
         peer: Fingerprint,
         id: ActionId,
+        at: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
-        self.mark_unknown(&peer, id, since)
+        self.mark_unknown(&peer, id, at, since)
             .map_err(|source| ActionError::Untraced {
                 peer,
                 source: Box::new(source),
@@ -883,9 +922,10 @@ async fn offer(
     }
 }
 
-/// Write one answer back, bounded like every other wait this crate makes.
+/// Write one answer back under the transfer's allowance, so a four-mebibyte result is not cut off
+/// on a slow path.
 async fn reply(runtime: &dyn Runtime, send: SendStream, answer: &ActionAnswer) {
-    stream::write_reply(runtime, send, &answer.encode(), stream::REQUEST_BUDGET).await;
+    stream::write_reply(runtime, send, &answer.encode(), ACTION_TRANSFER_BUDGET).await;
 }
 
 /// Catch a panic raised while the machine's own code is running, as an answer rather than an abort.
@@ -964,7 +1004,8 @@ pub enum ActionError {
     NotSent {
         peer: Fingerprint,
     },
-    /// No connection to the pair was ready within `ACTION_BUDGET`; nothing was held.
+    /// No connection to the pair was ready within the action's record read and dial; nothing was
+    /// held.
     Unprepared {
         peer: Fingerprint,
     },

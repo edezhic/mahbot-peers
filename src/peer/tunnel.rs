@@ -38,7 +38,7 @@ pub const TUNNEL_GONE_CAUSE: &str = "the beacon stopped carrying the pair";
 pub const TUNNEL_LIMIT_CAUSE: &str = "the beacon's byte limit for the pair was reached";
 
 /// What a tunnelled connection is closed with when the beacon's place for the pair ran out: a
-/// carried place is charged for time as well as bytes, and the pair's keep-alives never pay for it.
+/// carried place is kept alive by any traffic, keep-alives included, and a silent pair spends it.
 pub const TUNNEL_EXPIRED_CAUSE: &str =
     "the beacon's place for the pair ran out; the pair will be dialled again";
 

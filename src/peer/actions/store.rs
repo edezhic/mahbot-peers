@@ -158,6 +158,8 @@ impl ActionStore {
             return Ok(());
         }
         file.unknown.push(Entry { id, at: now });
+        // Oldest first by moment, so the cap drops the oldest mark whichever finished first.
+        file.unknown.sort_by_key(|entry| entry.at);
         if file.unknown.len() > MAX_UNKNOWN {
             let excess = file.unknown.len() - MAX_UNKNOWN;
             file.unknown.drain(..excess);

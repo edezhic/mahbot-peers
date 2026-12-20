@@ -8,16 +8,17 @@ use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
     ACTION_BUDGET, Act, ActionAnswer, ActionError, Capability, ConnectFailure, EXECUTION_BUDGET,
-    MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, NoFloor, Recovery, Refusal,
+    MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MAX_RESULT_BYTES, NoFloor, Recovery, Refusal,
+    Route, Step,
 };
 #[cfg(unix)]
-use mahbot_peers::internals::peer::{ActionId, DIAL_BUDGET, TRUST_POLL};
+use mahbot_peers::internals::peer::{ActionId, REQUEST_RECORD_READ, TRUST_POLL};
 
 use crate::beacon::TestBeacon;
 use crate::clock::{block_on, block_on_slow};
 use crate::link::{FaultPlan, Rates};
 use crate::messages::{Messaging, wait_for};
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, within, within_by};
 
 use super::super::connection::Managed;
 use super::super::rights::{label, person};
@@ -26,22 +27,13 @@ use super::super::support::Ready;
 #[cfg(unix)]
 use super::super::support::carries;
 use super::super::support::{
-    field, io_error, keep_findable, main_binding, pair, ready_without_tunnel, single_ending,
-    socket, spawn_keeper, wait_live,
+    io_error, keep_findable, main_binding, pair, ready_without_tunnel, single_ending, socket,
+    spawn_keeper, wait_live,
 };
 use super::{
-    ACTION_FORM, ACTION_MAGIC, LONG, NOW, id, offer_bytes, ran_with, ready, request,
-    wait_for_executions,
+    ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id,
+    offer_bytes, ran_with, ready, ready_tunnelled, request, wait_for_executions,
 };
-
-fn frame(fields: &[Vec<u8>]) -> Vec<u8> {
-    let mut bytes = ACTION_MAGIC.to_vec();
-    bytes.push(ACTION_FORM);
-    for field in fields {
-        bytes.extend_from_slice(field);
-    }
-    bytes
-}
 
 pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), String> {
     block_on(async {
@@ -160,19 +152,27 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
             &ready.main.fingerprint(),
         )
         .await?;
+        // A frame that declares more than the receiver reads is refused from its header alone.
         let mut oversized = ACTION_MAGIC.to_vec();
         oversized.push(ACTION_FORM);
-        oversized.extend_from_slice(&vec![b'x'; MAX_ACTION_BODY_BYTES * 2]);
+        oversized.extend_from_slice(
+            &u32::try_from(MAX_ACTION_BODY_BYTES * 2)
+                .expect("twice the cap fits a u32")
+                .to_be_bytes(),
+        );
         let shapes = [
-            frame(&[field(0x01, b"abc")]),
-            frame(&[field(0x01, id(9).as_bytes()), field(0x03, b"a body")]),
+            action_frame(&[action_field(0x01, b"abc")]),
+            action_frame(&[
+                action_field(0x01, id(9).as_bytes()),
+                action_field(0x03, b"a body"),
+            ]),
             oversized,
             // A body one byte over its own cap inside a frame the receiver can still read whole:
             // the body field refuses it, not the frame's length.
-            frame(&[
-                field(0x01, id(8).as_bytes()),
-                field(0x02, &[1]),
-                field(0x03, &vec![b'x'; MAX_ACTION_BODY_BYTES + 1]),
+            action_frame(&[
+                action_field(0x01, id(8).as_bytes()),
+                action_field(0x02, &[1]),
+                action_field(0x03, &vec![b'x'; MAX_ACTION_BODY_BYTES + 1]),
             ]),
         ];
         for bytes in shapes {
@@ -455,7 +455,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
                 "the other pair's action was answered `{fast:?}`, not the run it asked for"
             ));
         }
-        let slow = within(&sim, EXECUTION_BUDGET + Duration::from_secs(10), slow)
+        let slow = within_by(&sim, EXECUTION_BUDGET + PROMPT, RUN_STEP, slow)
             .await?
             .map_err(|error| format!("the slow request's task did not finish: {error}"))??;
         if slow != ActionAnswer::Unknown {
@@ -468,9 +468,17 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
             .actions
             .unknown(&ready.main.fingerprint())
             .map_err(|error| error.to_string())?;
-        if !marks.iter().any(|mark| mark.id == id(1)) {
+        let Some(mark) = marks.iter().find(|mark| mark.id == id(1)) else {
             return Err(format!(
                 "a receiver-composed unknown left no durable mark: {marks:?}"
+            ));
+        };
+        // The mark is dated from the start of the action, not from the end of the run.
+        if mark.at.unix_seconds() > NOW.unix_seconds() + 60 {
+            return Err(format!(
+                "the unknown mark is dated at {}, past the start of a run that spent {:?}",
+                mark.at.unix_seconds(),
+                EXECUTION_BUDGET
             ));
         }
         let repeat = within(&sim, LONG, request(&ready, id(1), b"a slow command")).await?;
@@ -571,7 +579,13 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
                 return Err("the peer never stopped granting streams".to_owned());
             }
         }
-        let refused = within(&sim, LONG, request(&ready, id(1), b"a command")).await?;
+        let refused = within_by(
+            &sim,
+            ACTION_BUDGET + PROMPT,
+            RUN_STEP,
+            request(&ready, id(1), b"a command"),
+        )
+        .await?;
         match refused {
             Err(error) if error.contains("may not have left") => {}
             other => {
@@ -606,8 +620,8 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
     })
 }
 
-/// One request has one total bound: a dial that spends its connect bound leaves the offer only
-/// the rest of `ACTION_BUDGET`.
+/// One request has one total bound: the record read and the dial are capped at 185 seconds
+/// together, and the offer that follows keeps only what is left of `ACTION_BUDGET`.
 pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
@@ -626,8 +640,15 @@ pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
         ready.keeper.abort();
         sim.clock().advance(Duration::from_secs(1)).await;
         sim.clock().settle().await;
-        let margin = Duration::from_secs(1);
-        match within(&sim, ACTION_BUDGET + margin, request(&ready, id(1), b"cmd")).await {
+        let margin = Duration::from_secs(2);
+        match within_by(
+            &sim,
+            ACTION_BUDGET + margin,
+            RUN_STEP,
+            request(&ready, id(1), b"cmd"),
+        )
+        .await
+        {
             Ok(Ok(ActionAnswer::Unknown)) => Ok(()),
             Ok(Ok(other)) => Err(format!(
                 "a request whose dial spent most of the budget was answered `{other:?}`"
@@ -648,6 +669,9 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        ready
+            .main_messages
+            .serve(&ready.main_managed.connections, &ready.laptop);
         let record = ready
             .laptop
             .storage()
@@ -674,13 +698,13 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             .map_err(io_error)?;
         let asked = ask(&ready, id(1));
         let spent = spend_budget(&sim, &asked).await?;
-        let reserved = ACTION_BUDGET - DIAL_BUDGET;
+        let reserved = REQUEST_RECORD_READ;
         let rounds = reserved.as_nanos().div_ceil(TRUST_POLL.as_nanos());
         let expected = TRUST_POLL * u32::try_from(rounds).expect("the reservation is a few rounds");
         if spent != expected {
             return Err(format!(
                 "an ask answered a record fault after {spent:?}, not the {expected:?} its read \
-                 reserves: the reservation is not one dial"
+                 reserves: the reservation is not the record read's window"
             ));
         }
         let answered = asked
@@ -698,7 +722,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             }
             other => {
                 return Err(format!(
-                    "a record fault still unread when the ask's last dial-length began was \
+                    "a record fault still unread after the 30-second record-read window was \
                      answered `{other:?}`, not as a deferral naming the record"
                 ));
             }
@@ -831,6 +855,212 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
             }
         }
         hidden.restore().map_err(io_error)?;
+        Ok(())
+    })
+}
+
+/// A run that spends nearly the whole execution budget completes with its result on the direct
+/// route and on the beacon tunnel: the tunnel's place lives as long as its connection.
+pub(crate) fn a_run_of_nearly_the_execution_budget_completes_on_either_route() -> Result<(), String>
+{
+    block_on(async {
+        near_budget(false).await?;
+        near_budget(true).await
+    })
+}
+
+async fn near_budget(tunnel: bool) -> Result<(), String> {
+    let sim = Sim::new().map_err(io_error)?;
+    let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+    let ready = if tunnel {
+        ready_tunnelled(&sim, &beacon, Arc::new(NoFloor)).await?
+    } else {
+        ready(&sim, &beacon, Arc::new(NoFloor)).await?
+    };
+    let held = EXECUTION_BUDGET - Duration::from_mins(1);
+    let expected = if tunnel { Route::Beacon } else { Route::Direct };
+    let route = ready
+        .laptop_managed
+        .connections
+        .route(&ready.main.fingerprint());
+    if route != Some(expected) {
+        return Err(format!(
+            "the pair was on route {route:?}, not {expected:?}, before the long run began"
+        ));
+    }
+    ready
+        .main_messages
+        .executions
+        .hold(held, b"nearly the whole budget");
+    ready
+        .main_messages
+        .serve(&ready.main_managed.connections, &ready.laptop);
+    let ran = within_by(
+        &sim,
+        ACTION_BUDGET + PROMPT,
+        RUN_STEP,
+        request(&ready, id(1), b"a long command"),
+    )
+    .await??;
+    if !ran_with(&ran, b"nearly the whole budget") {
+        return Err(format!(
+            "a run of {held:?} over the {expected:?} route was answered `{ran:?}`, not its result"
+        ));
+    }
+    if ready
+        .laptop_managed
+        .connections
+        .route(&ready.main.fingerprint())
+        != Some(expected)
+    {
+        return Err(format!(
+            "the {expected:?} route changed while the long run was going"
+        ));
+    }
+    Ok(())
+}
+
+async fn large_action(sim: &Sim, ready: &Ready, route: &str, slow: bool) -> Result<(), String> {
+    let result = vec![b'r'; MAX_RESULT_BYTES];
+    let body = vec![b'q'; MAX_ACTION_BODY_BYTES];
+    ready.main_messages.executions.run(result.clone());
+    ready
+        .main_messages
+        .serve(&ready.main_managed.connections, &ready.laptop);
+    let ran = if slow {
+        // Four seconds each way keeps the first bytes inside the shared prefix budget and makes
+        // the four-mebibyte transfer outlast the shared request budget.
+        sim.link()
+            .set_plan(FaultPlan::Latency(Duration::from_secs(4)));
+        let started = sim.clock().elapsed();
+        let ran = within_by(
+            sim,
+            Duration::from_mins(5),
+            Duration::from_secs(1),
+            request(ready, id(1), &body),
+        )
+        .await??;
+        if sim.clock().elapsed().saturating_sub(started) < Duration::from_secs(11) {
+            return Err(
+                "the slow path crossed faster than the shared ten-second request budget: the \
+                 case proves nothing about the action's own allowance"
+                    .to_owned(),
+            );
+        }
+        ran
+    } else {
+        within(sim, Duration::from_mins(1), request(ready, id(1), &body)).await??
+    };
+    if !ran_with(&ran, &result) {
+        return Err(format!(
+            "a large action over {route} was answered `{ran:?}`, not its result"
+        ));
+    }
+    let handed = ready.main_messages.executions.handed();
+    let Some(one) = handed.last() else {
+        return Err("the receiver's code was handed no action".to_owned());
+    };
+    if one.body != body {
+        return Err(format!(
+            "the body over {route} arrived as {} bytes, not {}",
+            one.body.len(),
+            body.len()
+        ));
+    }
+    Ok(())
+}
+
+/// A four-mebibyte body and result cross a slow path: the action's own read and write allowances
+/// outlast the shared ten-second request budget.
+pub(crate) fn a_large_action_crosses_a_slow_path() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        large_action(&sim, &ready, "a slow path", true).await
+    })
+}
+
+/// A four-mebibyte body and result cross the beacon tunnel: the carried connection carries the
+/// whole action frame each way.
+pub(crate) fn a_large_action_crosses_the_tunnel() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let ready = ready_tunnelled(&sim, &beacon, Arc::new(NoFloor)).await?;
+        large_action(&sim, &ready, "the tunnel", false).await
+    })
+}
+
+/// A peer without "work on me" is refused before its body is read: the answer arrives while the
+/// four-mebibyte body it declared is still unsent.
+pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        ready
+            .main_messages
+            .serve(&ready.main_managed.connections, &ready.laptop);
+        let pair = pair(&ready.laptop, &label("admin")?);
+        ready
+            .main
+            .rights()?
+            .withdraw(&pair, Capability::WORK, person("egor")?)
+            .map_err(|error| error.to_string())?;
+        let connection = wait_live(
+            &sim,
+            &ready.laptop_managed.connections,
+            &ready.main.fingerprint(),
+        )
+        .await?;
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| format!("the pair opened no stream: {error}"))?;
+        let id_field = action_field(0x01, id(7).as_bytes());
+        let kind_field = action_field(0x02, &[1]);
+        let body_len = id_field.len() + kind_field.len() + 5 + MAX_ACTION_BODY_BYTES;
+        let mut header = ACTION_MAGIC.to_vec();
+        header.push(ACTION_FORM);
+        header.extend_from_slice(
+            &u32::try_from(body_len)
+                .expect("the declared body fits a u32")
+                .to_be_bytes(),
+        );
+        header.extend_from_slice(&id_field);
+        header.extend_from_slice(&kind_field);
+        header.push(0x03);
+        header.extend_from_slice(
+            &u32::try_from(MAX_ACTION_BODY_BYTES)
+                .expect("the body cap fits a u32")
+                .to_be_bytes(),
+        );
+        header.extend_from_slice(&[b'x'; 16]);
+        send.write_all(&header)
+            .await
+            .map_err(|error| format!("the header did not go out: {error}"))?;
+        // The body is never sent: a receiver that read it before deciding would not answer.
+        let bytes = within(
+            &sim,
+            Duration::from_secs(2),
+            recv.read_to_end(actions::ANSWER_BYTES),
+        )
+        .await?
+        .map_err(|error| format!("the refusal did not come back: {error}"))?;
+        let answer = actions::decode_answer(&bytes).map_err(|error| error.to_string())?;
+        match answer {
+            ActionAnswer::Refused { step: Step::Right } => {}
+            other => {
+                return Err(format!(
+                    "an unpermitted peer with an unsent body was answered `{other:?}`, not a \
+                     refusal at the right"
+                ));
+            }
+        }
+        if ready.main_messages.executions.count() != 0 {
+            return Err("an unpermitted peer's action reached the executor".to_owned());
+        }
         Ok(())
     })
 }

@@ -25,6 +25,38 @@ pub(super) const PROMPT: Duration = Duration::from_secs(10);
 
 pub(super) const LONG: Duration = Duration::from_secs(300);
 
+/// How long a run of nearly an hour moves the clock per step: keep-alives fire at this interval,
+/// and the virtual hours cost hundreds of steps rather than hundreds of thousands.
+pub(super) const RUN_STEP: Duration = Duration::from_secs(10);
+
+/// The action wire's field: `[tag][len u32 big-endian][body]`, unlike the shared durable TLV.
+pub(super) fn action_field(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    out.extend_from_slice(
+        &u32::try_from(body.len())
+            .expect("a field this case writes fits a u32")
+            .to_be_bytes(),
+    );
+    out.extend_from_slice(body);
+    out
+}
+
+/// A whole action request frame: its magic, form, body length and fields.
+pub(super) fn action_frame(fields: &[Vec<u8>]) -> Vec<u8> {
+    let body: usize = fields.iter().map(Vec::len).sum();
+    let mut out = ACTION_MAGIC.to_vec();
+    out.push(ACTION_FORM);
+    out.extend_from_slice(
+        &u32::try_from(body)
+            .expect("a frame this case writes fits a u32")
+            .to_be_bytes(),
+    );
+    for field in fields {
+        out.extend_from_slice(field);
+    }
+    out
+}
+
 pub(super) const ACTION_MAGIC: &[u8] = b"mahbot-peer-action";
 
 /// The form byte after the magic: a frame's form, not a version.
@@ -34,33 +66,35 @@ pub(super) fn ran_with(outcome: &ActionAnswer, expected: &[u8]) -> bool {
     matches!(outcome, ActionAnswer::Ran { result } if result == expected)
 }
 
+fn grant_work(ready: &Ready) -> Result<(), String> {
+    let admin = label("admin")?;
+    for (machine, peer) in [(&ready.main, &ready.laptop), (&ready.laptop, &ready.main)] {
+        machine
+            .rights()?
+            .grant(&pair(peer, &admin), Capability::WORK, person("egor")?, None)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 pub(super) async fn ready(
     sim: &Sim,
     beacon: &TestBeacon,
     floor: Arc<dyn Floor>,
 ) -> Result<Ready, String> {
     let ready = super::support::ready(sim, beacon, false, floor).await?;
-    let admin = label("admin")?;
-    ready
-        .main
-        .rights()?
-        .grant(
-            &pair(&ready.laptop, &admin),
-            Capability::WORK,
-            person("egor")?,
-            None,
-        )
-        .map_err(|error| error.to_string())?;
-    ready
-        .laptop
-        .rights()?
-        .grant(
-            &pair(&ready.main, &admin),
-            Capability::WORK,
-            person("egor")?,
-            None,
-        )
-        .map_err(|error| error.to_string())?;
+    grant_work(&ready)?;
+    Ok(ready)
+}
+
+/// As [`ready`], with direct addresses blocked so the pair comes up through the beacon tunnel.
+pub(super) async fn ready_tunnelled(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    floor: Arc<dyn Floor>,
+) -> Result<Ready, String> {
+    let ready = super::support::ready_tunnelled(sim, beacon, floor).await?;
+    grant_work(&ready)?;
     Ok(ready)
 }
 

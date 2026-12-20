@@ -107,7 +107,8 @@ pub mod peer {
     pub use crate::peer::binding::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
     pub use crate::peer::connect::{
         ACCEPT_IN_FLIGHT, Connections, DIAL_BUDGET, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
-        KEEPER_SETTLE, RECOVERY_FORGET, Started, TRUST_POLL, VANISH_BOUND, handshake_rate,
+        KEEPER_SETTLE, RECOVERY_FORGET, REQUEST_RECORD_READ, Started, TRUST_POLL, VANISH_BOUND,
+        handshake_rate,
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
     pub use crate::peer::messages::{

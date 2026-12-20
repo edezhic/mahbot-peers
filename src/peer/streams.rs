@@ -48,7 +48,7 @@ pub(crate) const STREAM_THROTTLE_CAP: Duration = STREAM_START_WINDOW;
 /// The whole start is bounded by it: the request and the answer share it.
 pub(crate) const STREAM_START_BUDGET: Duration = Duration::from_secs(15);
 
-/// How long reaching the pair may take: the record read and the dial share it, as an action's.
+/// How long reaching the pair may take: the record read and the dial share it.
 pub const STREAM_BUDGET: Duration = Duration::from_secs(185);
 
 // The published total is the two halves: a stage added to either without re-arguing it fails here.

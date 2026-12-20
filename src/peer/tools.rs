@@ -31,7 +31,7 @@ pub const MAX_TOOL_NAME_BYTES: usize = 32;
 /// The most bytes a catalogue's own fields may occupy: every tool's name and description fields.
 pub const MAX_CATALOGUE_BYTES: usize = 32 * 1024;
 
-/// How long a listing may take: the record read, the dial and the answer share it, as an action's.
+/// How long a listing may take: the record read, the dial and the answer share it.
 pub const LISTING_BUDGET: Duration = Duration::from_secs(185);
 // The published total is the two halves: a stage added to either without re-arguing it fails here.
 const _: () = assert!(

@@ -40,7 +40,8 @@ pub fn refusal(error: &quinn::ConnectionError) -> Option<Refusal> {
 }
 
 /// The connection-level flow-control credit every stream draws on: two transfers at
-/// [`MAX_STREAM_BYTES`] take half, a view in each direction a quarter, the rest stays for messages.
+/// [`MAX_STREAM_BYTES`] take half, and the rest is shared by views, action frames and messages;
+/// messages wait for credit as it frees.
 pub const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
 
 /// The per-stream credit a transfer draws on: eight mebibytes is one round trip at 50 MB/s.

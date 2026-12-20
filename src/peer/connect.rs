@@ -142,7 +142,7 @@ const RECOVERY_SWEEP: Duration = TRUST_POLL;
 
 /// How long a caller's record read may take before a request starts: the window in which a
 /// transient fault of the moment is waited for rather than reported.
-pub(crate) const REQUEST_RECORD_READ: Duration = Duration::from_secs(30);
+pub const REQUEST_RECORD_READ: Duration = Duration::from_secs(30);
 
 /// How long a caller waits between rounds while a dial is in progress.
 pub(crate) const REQUEST_POLL: Duration = Duration::from_secs(1);

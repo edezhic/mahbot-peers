@@ -10,7 +10,7 @@ use crate::sim::Sim;
 
 use super::super::rights::{empty_log, label, person};
 use super::super::support::{field, holds_bytes, io_error, pair, single_ending, wait_live};
-use super::{ACTION_FORM, ACTION_MAGIC, PROMPT, id, offer_bytes, ran_with, ready, request};
+use super::{PROMPT, action_field, action_frame, id, offer_bytes, ran_with, ready, request};
 
 pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
 -> Result<(), String> {
@@ -232,14 +232,17 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             &ready.main.fingerprint(),
         )
         .await?;
-        let unknown_kind = |action: ActionId| {
-            let mut frame = ACTION_MAGIC.to_vec();
-            frame.push(ACTION_FORM);
-            frame.extend_from_slice(&field(0x01, action.as_bytes()));
+        let unknown_kind = |action: ActionId, tool: Option<&[u8]>| {
             // Kind 3 is not a kind this build knows; a command is 1 and a tool call is 2.
-            frame.extend_from_slice(&field(0x02, &[3]));
-            frame.extend_from_slice(&field(0x03, b"cmd"));
-            frame
+            let mut fields = vec![
+                action_field(0x01, action.as_bytes()),
+                action_field(0x02, &[3]),
+                action_field(0x03, b"cmd"),
+            ];
+            if let Some(tool) = tool {
+                fields.push(action_field(0x04, tool));
+            }
+            action_frame(&fields)
         };
         let pair = pair(&ready.laptop, &label("admin")?);
         let egor = person("egor")?;
@@ -248,7 +251,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             .rights()?
             .withdraw(&pair, Capability::WORK, egor.clone())
             .map_err(|error| error.to_string())?;
-        let refused = offer_bytes(&connection, &unknown_kind(id(9))).await?;
+        let refused = offer_bytes(&connection, &unknown_kind(id(9), None)).await?;
         match &refused {
             ActionAnswer::Refused { step: Step::Right } => {}
             other => {
@@ -264,15 +267,13 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             .grant(&pair, Capability::WORK, egor, None)
             .map_err(|error| error.to_string())?;
         let action = id(1);
-        let answer = offer_bytes(&connection, &unknown_kind(action)).await?;
+        let answer = offer_bytes(&connection, &unknown_kind(action, None)).await?;
         if answer != ActionAnswer::Unsupported {
             return Err(format!(
                 "an action of an unknown kind was answered `{answer:?}`, not unsupported"
             ));
         }
-        let mut with_tool = unknown_kind(id(2));
-        with_tool.extend_from_slice(&field(0x04, b"some-tool"));
-        let named = offer_bytes(&connection, &with_tool).await?;
+        let named = offer_bytes(&connection, &unknown_kind(id(2), Some(b"some-tool"))).await?;
         if named != ActionAnswer::Unsupported {
             return Err(format!(
                 "an unknown kind carrying a tool name was answered `{named:?}`, not unsupported"

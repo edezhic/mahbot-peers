@@ -16,7 +16,7 @@ use mahbot_peers_harness::inventory::{
 use mahbot_peers_harness::witnesses;
 
 /// A budget guard, not a target: a case that pushes past this figure is a deliberate decision.
-const STANDARD_CEILING: usize = 355;
+const STANDARD_CEILING: usize = 360;
 
 const SLOW_CEILING: usize = 57;
 

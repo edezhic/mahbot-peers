@@ -144,6 +144,17 @@ impl MockClock {
         self.drive_in(budget, DRIVE_STEP, future).await
     }
 
+    /// As [`Self::drive`], with a coarser step for a long virtual budget: an advance still walks
+    /// every deadline inside its target, so no timer is skipped.
+    pub async fn drive_by<F: Future>(
+        &self,
+        budget: Duration,
+        step: Duration,
+        future: F,
+    ) -> Option<F::Output> {
+        self.drive_in(budget, step, future).await
+    }
+
     async fn drive_in<F: Future>(
         &self,
         budget: Duration,

@@ -1,5 +1,6 @@
-//! `[tag][len u16 big-endian][body]`: the one framing every peer file and frame shares.
-//! Every reader refuses a length that runs past the end the same way.
+//! `[tag][len u16 big-endian][body]`: the one framing every peer file and frame shares, with the
+//! action wire's four-byte lengths read by `Fields::wide`. Every reader refuses a length that runs
+//! past the end the same way.
 
 use std::fmt;
 
@@ -47,11 +48,36 @@ pub(crate) struct FieldError {
 
 pub(crate) struct Fields<'a> {
     rest: &'a [u8],
+    wide: bool,
 }
 
 impl<'a> Fields<'a> {
     pub(crate) const fn new(bytes: &'a [u8]) -> Self {
-        Self { rest: bytes }
+        Self {
+            rest: bytes,
+            wide: false,
+        }
+    }
+
+    /// Fields whose lengths are four bytes wide, as the action wire carries them.
+    pub(crate) const fn wide(bytes: &'a [u8]) -> Self {
+        Self {
+            rest: bytes,
+            wide: true,
+        }
+    }
+}
+
+fn take_length(wide: bool, bytes: &[u8]) -> Option<(usize, &[u8])> {
+    if wide {
+        let (length, after) = bytes.split_first_chunk::<4>()?;
+        Some((
+            usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX),
+            after,
+        ))
+    } else {
+        let (length, after) = bytes.split_first_chunk::<2>()?;
+        Some((usize::from(u16::from_be_bytes(*length)), after))
     }
 }
 
@@ -60,14 +86,13 @@ impl<'a> Iterator for Fields<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         let (&tag, after) = self.rest.split_first()?;
-        let Some((length, after)) = after.split_first_chunk::<2>() else {
+        let Some((length, after)) = take_length(self.wide, after) else {
             self.rest = &[];
             return Some(Err(FieldError {
                 tag,
                 detail: "has no length",
             }));
         };
-        let length = usize::from(u16::from_be_bytes(*length));
         let Some((body, after)) = after.split_at_checked(length) else {
             self.rest = &[];
             return Some(Err(FieldError {

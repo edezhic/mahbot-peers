@@ -20,7 +20,7 @@ use mahbot_peers::peer::{
 };
 use quinn::Connection;
 
-use mahbot_beacon::server::{TUNNEL_CREDIT_BYTES, TUNNEL_HOLD};
+use mahbot_beacon::server::TUNNEL_HOLD;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
@@ -52,6 +52,15 @@ struct TunnelPair {
 async fn tunnelled(sim: &Sim, beacon: &TestBeacon) -> Result<TunnelPair, String> {
     let left = sim.machine().map_err(io_error)?;
     let right = sim.machine().map_err(io_error)?;
+    tunnelled_with(sim, beacon, left, right).await
+}
+
+async fn tunnelled_with(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    left: Machine,
+    right: Machine,
+) -> Result<TunnelPair, String> {
     for (store, key) in [
         (left.records(), right.identity.public_key()),
         (right.records(), left.identity.public_key()),
@@ -1281,13 +1290,25 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
     })
 }
 
-/// A tunnel that carries nothing for `TUNNEL_HOLD` is reset; keep-alives travel through it but
-/// never renew it.
+/// A tunnel whose connection carries nothing at all for `TUNNEL_HOLD` is reset: a pair that
+/// disables keep-alives spends its place. A live keep-alive renews it, which
+/// `a_tunnel_kept_alive_by_keep_alives_keeps_its_place` proves.
 pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let pair = tunnelled(&sim, &beacon).await?;
+        let idle = TUNNEL_HOLD + Duration::from_mins(10);
+        let left = sim
+            .machine()
+            .map_err(io_error)?
+            .with_keep_alive(None)
+            .with_idle_timeout(idle);
+        let right = sim
+            .machine()
+            .map_err(io_error)?
+            .with_keep_alive(None)
+            .with_idle_timeout(idle);
+        let pair = tunnelled_with(&sim, &beacon, left, right).await?;
         pair.assert_tunnelled()?;
         within(&sim, TUNNEL_HOLD + Duration::from_secs(60), async {
             loop {
@@ -1346,49 +1367,26 @@ pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String
     })
 }
 
-/// Every whole `TUNNEL_CREDIT_BYTES` — one transfer chunk — moves the hold on, one hold rather
-/// than for ever.
-pub(crate) fn a_tunnel_that_carries_bytes_keeps_its_place() -> Result<(), String> {
+/// Keep-alive traffic counts as life for the tunnel: a live connection whose only traffic is its
+/// keep-alives keeps its place past `TUNNEL_HOLD`, and stays on the beacon route.
+pub(crate) fn a_tunnel_kept_alive_by_keep_alives_keeps_its_place() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
-        within(&sim, Duration::from_secs(120), async {
-            let (mut send, _recv) = pair
-                .left_live
-                .open_bi()
-                .await
-                .map_err(|error| format!("the pair opened no stream: {error}"))?;
-            let block = vec![0x44u8; usize::try_from(TUNNEL_CREDIT_BYTES).expect("a chunk")];
-            send.write_all(&block)
-                .await
-                .map_err(|error| format!("the credit did not move: {error}"))?;
-            Ok::<(), String>(())
-        })
-        .await??;
-        sim.clock().advance(Duration::from_secs(2)).await;
-        sim.clock()
-            .advance(TUNNEL_HOLD + Duration::from_secs(10))
-            .await;
-        if pair.left_live.close_reason().is_some() || pair.right_live.close_reason().is_some() {
-            return Err(format!(
-                "the place was charged away {:?} after it earned a hold",
-                TUNNEL_HOLD
-            ));
-        }
-        within(&sim, TUNNEL_HOLD + Duration::from_secs(60), async {
-            loop {
-                if pair.left_live.close_reason().is_some()
-                    && pair.right_live.close_reason().is_some()
-                {
-                    return Ok::<(), String>(());
-                }
-                sim.clock().advance(Duration::from_secs(10)).await;
+        let mut waited = Duration::ZERO;
+        let bound = TUNNEL_HOLD + Duration::from_secs(60);
+        while waited < bound {
+            sim.clock().advance(Duration::from_secs(10)).await;
+            waited += Duration::from_secs(10);
+            if pair.left_live.close_reason().is_some() || pair.right_live.close_reason().is_some() {
+                return Err(format!(
+                    "a live quiet connection lost its tunnel after {waited:?}, before {bound:?}"
+                ));
             }
-        })
-        .await
-        .map_err(|spent| format!("the earned place never ran out: {spent}"))??;
+        }
+        pair.assert_tunnelled()?;
         Ok(())
     })
 }

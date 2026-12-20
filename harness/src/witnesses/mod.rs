@@ -1323,7 +1323,10 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_result_too_large_to_carry_is_answered_and_remembered",
-        ["library.peer.actions.result_bounded"],
+        [
+            "library.peer.actions.result_bounded",
+            "library.peer.actions.audit_no_result"
+        ],
         actions::memory::a_result_too_large_to_carry_is_answered_and_remembered
     ),
     witness!(
@@ -1435,6 +1438,29 @@ const WITNESSES: &[Witness] = &[
         slow: "one_request_has_one_total_budget",
         ["library.peer.actions.one_budget"],
         actions::link::one_request_has_one_total_budget
+    ),
+    witness!(
+        "a_run_of_nearly_the_execution_budget_completes_on_either_route",
+        [
+            "library.peer.actions.execution_budget_used",
+            "library.peer.actions.tunnel_quiet_run"
+        ],
+        actions::link::a_run_of_nearly_the_execution_budget_completes_on_either_route
+    ),
+    witness!(
+        "a_large_action_crosses_a_slow_path",
+        ["library.peer.actions.slow_path"],
+        actions::link::a_large_action_crosses_a_slow_path
+    ),
+    witness!(
+        "a_large_action_crosses_the_tunnel",
+        ["library.peer.actions.tunnel_large"],
+        actions::link::a_large_action_crosses_the_tunnel
+    ),
+    witness!(
+        "an_unpermitted_peer_is_refused_before_its_body_is_read",
+        ["library.peer.actions.right_before_body"],
+        actions::link::an_unpermitted_peer_is_refused_before_its_body_is_read
     ),
     witness!(
         "an_action_to_a_peer_that_is_not_there_names_the_failure",
@@ -1948,9 +1974,9 @@ const WITNESSES: &[Witness] = &[
         tunnel::a_tunnel_that_earns_nothing_loses_its_place
     ),
     witness!(
-        slow: "a_tunnel_that_carries_bytes_keeps_its_place",
-        ["library.peer.tunnel.hold_credit"],
-        tunnel::a_tunnel_that_carries_bytes_keeps_its_place
+        slow: "a_tunnel_kept_alive_by_keep_alives_keeps_its_place",
+        ["library.peer.tunnel.hold_keepalive"],
+        tunnel::a_tunnel_kept_alive_by_keep_alives_keeps_its_place
     ),
     witness!(
         "a_floor_holds_over_the_tunnel",

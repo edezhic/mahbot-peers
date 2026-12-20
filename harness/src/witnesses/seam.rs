@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Envelope, Instance,
-    Issuer, Label, Listing, MessageError, NoFloor, Opening, Outcome, Pair, PersonName, Recovery,
-    Refusal, RefusedReason, Registration, RightsError, Standing, Step, Tool, TransferName,
-    TransferOutcome, TransferState, TunnelReason,
+    Issuer, Label, Listing, MAX_ACTION_BODY_BYTES, MessageError, NoFloor, Opening, Outcome, Pair,
+    PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError, Standing, Step, Tool,
+    TransferName, TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -1653,6 +1653,31 @@ pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() 
             return Err(format!(
                 "the right machine's own code was handed {} actions, not one",
                 pair.executions.count()
+            ));
+        }
+        let body = vec![b'b'; MAX_ACTION_BODY_BYTES];
+        let large = ActionId::from_bytes([0x22; 16]);
+        let answer = within(&pair.sim, SEAM_BUDGET, async {
+            pair.left_runner
+                .machine
+                .invoke(&pair.right.fingerprint(), large, "read-file", &body)
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        match &answer {
+            ActionAnswer::Ran { result } if result.as_slice() == b"ran through the seam" => {}
+            other => return Err(format!("the four-mebibyte tool call answered {other:?}")),
+        }
+        let handed = pair.executions.handed();
+        let Some(last) = handed.last() else {
+            return Err("the right machine's own code was handed no action".to_owned());
+        };
+        if last.tool.as_deref() != Some("read-file") || last.body != body {
+            return Err(format!(
+                "the four-mebibyte tool call was handed as tool {:?} and {} bytes",
+                last.tool,
+                last.body.len()
             ));
         }
         Ok(())

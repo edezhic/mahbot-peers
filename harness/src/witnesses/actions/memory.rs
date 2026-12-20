@@ -9,24 +9,29 @@ use mahbot_peers::internals::peer::ActionError;
 use mahbot_peers::internals::peer::MAX_ACTIONS_BYTES;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
-    ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, Capability, EXECUTION_BUDGET,
+    ACTION_BUDGET, ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, Capability, EXECUTION_BUDGET,
     MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES, NoFloor, Timestamp,
 };
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::messages::Messaging;
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, within, within_by};
 
 #[cfg(unix)]
 use super::super::rights::paired_machines;
 use super::super::rights::{label, person};
-use super::super::support::{field, io_error, pair};
-use super::{LONG, NOW, PROMPT, Ready, id, ran_with, ready, request, wait_for_executions};
+use super::super::support::{field, holds_bytes, io_error, pair};
+use super::{
+    LONG, NOW, PROMPT, RUN_STEP, Ready, id, ran_with, ready, request, wait_for_executions,
+};
 
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
 const VERSION: u8 = 1;
+
+/// A body or result marker that must never appear in the audit log.
+const MARKER: &[u8] = b"ACTION-CONTENT-NEVER-IN-THE-AUDIT";
 
 fn entry(id: ActionId, at: Timestamp, extra: &[u8]) -> Vec<u8> {
     let mut body = field(0x01, id.as_bytes());
@@ -329,10 +334,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
-        ready
-            .main_messages
-            .executions
-            .hold(EXECUTION_BUDGET / 2, b"late");
+        ready.main_messages.executions.hold(PROMPT * 2, b"late");
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
@@ -512,19 +514,20 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
                 "the receiver's code was handed {handed} actions, not the one it ran"
             ));
         }
-        ready
-            .main_messages
-            .executions
-            .run(vec![b'y'; MAX_RESULT_BYTES]);
+        let mut at_cap_expected = vec![b'y'; MAX_RESULT_BYTES];
+        at_cap_expected[..MARKER.len()].copy_from_slice(MARKER);
+        ready.main_messages.executions.run(at_cap_expected.clone());
         let at_cap = request(&ready, id(2), b"echo").await?;
-        match &at_cap {
-            ActionAnswer::Ran { result } if result.len() == MAX_RESULT_BYTES => {}
-            other => {
-                return Err(format!(
-                    "a result of exactly the cap was answered `{other:?}`, not a run of {} bytes",
-                    MAX_RESULT_BYTES
-                ));
-            }
+        if !ran_with(&at_cap, &at_cap_expected) {
+            return Err(format!(
+                "a result of exactly the cap was answered `{at_cap:?}`, not the {} bytes the \
+                 receiver returned",
+                MAX_RESULT_BYTES
+            ));
+        }
+        let raw = ready.main.storage().read_audit().map_err(io_error)?;
+        if holds_bytes(&raw, MARKER) {
+            return Err("the audit log carried the result of an action".to_owned());
         }
         Ok(())
     })
@@ -577,7 +580,8 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
                 one.pair
             ));
         }
-        let exact = vec![b'y'; MAX_ACTION_BODY_BYTES];
+        let mut exact = vec![b'y'; MAX_ACTION_BODY_BYTES];
+        exact[..MARKER.len()].copy_from_slice(MARKER);
         let ran = request(&ready, id(3), &exact).await?;
         if !ran_with(&ran, b"ok") {
             return Err(format!(
@@ -597,6 +601,10 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
         }
         if last.id != id(3) {
             return Err("the body at the cap was handed over under another identifier".to_owned());
+        }
+        let raw = ready.main.storage().read_audit().map_err(io_error)?;
+        if holds_bytes(&raw, MARKER) {
+            return Err("the audit log carried the body of an action".to_owned());
         }
         let too_long = vec![b'x'; MAX_ACTION_BODY_BYTES + 1];
         match request(&ready, id(2), &too_long).await {
@@ -685,7 +693,13 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
             .root
             .set_action_dir_mode(0o500)
             .map_err(io_error)?;
-        let asked = within(&sim, LONG, request(&ready, id(1), b"echo")).await?;
+        let asked = within_by(
+            &sim,
+            ACTION_BUDGET + PROMPT,
+            RUN_STEP,
+            request(&ready, id(1), b"echo"),
+        )
+        .await?;
         let Err(error) = asked else {
             return Err(format!(
                 "an unknown outcome whose trace cannot be kept was answered `{asked:?}`, not a \

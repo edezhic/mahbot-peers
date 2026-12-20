@@ -1465,7 +1465,7 @@ const MESSAGES_PRIVATE_HOW: &str = "In a scratch root, run the case `a_message_f
 
 const ACTIONS_PRIVATE_HOW: &str = "In a scratch root, run the case `an_action_file_is_private_to_the_account` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it opens the action layer on an empty root, which creates `actions/` mode 0700, and records one identifier; `chmod 777` on the `actions/` directory in the scratch root makes the next open refuse with `is not private`, and `chmod 700` on the same directory opens it again; `chmod 644` on the memory file makes `unknown` refuse with `is not private`, and `chmod 600` on the same file reads it.";
 
-const ACTIONS_UNTRACED_HOW: &str = "In a scratch root, run the case `an_untraceable_unknown_names_both_outcomes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, holds the receiving machine's execution past its 60-second budget, makes the sender's `actions/` directory readable but not writable with `chmod 500`, and asks one action; the call answers a fault naming both outcomes, and `chmod 700` on the same directory lets a repeat be answered as already executed.";
+const ACTIONS_UNTRACED_HOW: &str = "In a scratch root, run the case `an_untraceable_unknown_names_both_outcomes` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, holds the receiving machine's execution past its 60-minute budget, makes the sender's `actions/` directory readable but not writable with `chmod 500`, and asks one action; the call answers a fault naming both outcomes, and `chmod 700` on the same directory lets a repeat be answered as already executed.";
 
 const UNREADABLE_RECORD_HOW: &str = "In a scratch root, run the case `an_unreadable_record_is_not_an_unpaired_machine` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines, `chmod 644` on the peer's record file in the scratch root, and dials, which refuses with `not trusted: its record cannot be read` and names the record. `chmod 600` on the same file in the same scratch root makes the same dial connect.";
 
@@ -1477,7 +1477,7 @@ const TRANSIENT_RECORD_HOW: &str = "In a scratch root, run the case `a_transient
 
 const TRANSIENT_RECORD_LIVE_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_keeps_the_connection`: it pairs two machines, connects them, replaces the `peers` directory of one machine's scratch root with an empty directory no account may enter, and asks for a dial — the answer is the connection the pair already holds, the pair keeps it and still carries on it, no stop is written, and once the directory is back the same connection still carries. Nothing in the scratch root is kept.";
 
-const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and replaces the laptop's `peers` directory with an empty directory no account may enter — an ask whose record fault is still unread when the budget's last dial-length begins is answered `ActionError::Refused` with `Refusal::Momentary` naming the record and does not stop the pair; when the directory is put back while a second ask waits, the ask reads trust again and the link shows its own dial; and after a dial that met a silent peer, the fault is answered with that failure rather than the deferral. Nothing in the scratch root is kept.";
+const DEFERRED_RECORD_HOW: &str = "In a scratch root, run the case `a_transient_record_fault_defers_an_action`: it pairs two machines and replaces the laptop's `peers` directory with an empty directory no account may enter — an ask whose record fault is still unread after its 30-second record-read window is answered `ActionError::Refused` with `Refusal::Momentary` naming the record and does not stop the pair; when the directory is put back while a second ask waits, the ask reads trust again and the link shows its own dial; and after a dial that met a silent peer, the fault is answered with that failure rather than the deferral. Nothing in the scratch root is kept.";
 
 // The paragraphs every procedure shares, written once and spliced in with `concat!` so the
 // sentence most likely to drift is not repeated.
@@ -1878,6 +1878,12 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.actions.audit_full_stops"),
     Capability::witnessed("library.peer.actions.audit_entry"),
     Capability::witnessed("library.peer.actions.audit_no_body"),
+    Capability::witnessed("library.peer.actions.audit_no_result"),
+    Capability::witnessed("library.peer.actions.execution_budget_used"),
+    Capability::witnessed("library.peer.actions.tunnel_quiet_run"),
+    Capability::witnessed("library.peer.actions.slow_path"),
+    Capability::witnessed("library.peer.actions.tunnel_large"),
+    Capability::witnessed("library.peer.actions.right_before_body"),
     Capability::witnessed("library.peer.actions.shared_connection"),
     Capability::witnessed("library.peer.messages.shared_connection"),
     Capability::witnessed("library.peer.inbox.dispatch"),
@@ -2060,7 +2066,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.tunnel.no_beacon"),
     Capability::witnessed("library.peer.tunnel.wrong_peer"),
     Capability::witnessed("library.peer.tunnel.hold_expires"),
-    Capability::witnessed("library.peer.tunnel.hold_credit"),
+    Capability::witnessed("library.peer.tunnel.hold_keepalive"),
     Capability::witnessed("library.peer.tunnel.limit_is_named"),
     Capability::witnessed("library.peer.seam.machine_runner"),
     Capability::witnessed("library.peer.seam.claim_before_default"),
