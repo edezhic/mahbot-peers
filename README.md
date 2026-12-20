@@ -279,6 +279,7 @@ gates. What the host ends up holding:
 ```sh
 /opt/mahbot-beacon/bin/mahbot-beacon-server            # the binary, the deploy account's
 /opt/mahbot-beacon/bin/mahbot-beacon-server.previous   # the one before it
+/opt/mahbot-beacon/bin/mahbot-beacon-server.rollback   # the installed binary saved during a rollback, kept only if restoring it failed
 /opt/mahbot-beacon/mahbot-beacon.service               # the unit as the deploy shipped it
 /opt/mahbot-beacon/mahbot-beacon.service.previous      # the unit before that one
 /etc/systemd/system/mahbot-beacon.service              # what root runs, installed by the deploy
@@ -287,17 +288,21 @@ gates. What the host ends up holding:
 ```
 
 The key root is outside the deployed directory, belongs to `mahbot-beacon` and is mode 0700; the deploy
-checks it and its parent but never writes either, so the script cannot replace the key, and a restart
-against a keyless root mints a new key and breaks the pin. The unit runs as `mahbot-beacon` and
-never as a dynamic user, whose uid is chosen per start and could not own a key root the admin creates
-beforehand. It restarts the beacon when it exits in failure and gives up rather than looping, and sends
-both streams to the journal, so the identity printed at start is readable long after. No memory limit
-belongs in it — the beacon sizes itself — and the one figure an operator may pass is `--memory`.
+checks it and its parent but never writes either, so the script cannot replace the key. Deleting
+`identity.key` inside that root is the deliberate act that makes a new beacon and breaks every pin;
+the root itself stays with its owner and mode. The unit runs as `mahbot-beacon` and never as a dynamic
+user, whose uid is chosen per start and could not own a key root the admin creates beforehand. It
+restarts the beacon when it exits in failure and gives up rather than looping, and sends both streams
+to the journal, so the identity printed at start is readable long after. No memory limit belongs in it
+— the beacon sizes itself — and the one figure an operator may pass is `--memory`.
 
-The deploy runs only when every gate passed and the push changed one of the paths the workflow
-watches: `src/`, `beacon/`, `beacon-server/`, the root `Cargo.toml` and `Cargo.lock`, the compiler pin,
-the unit, or the deploy script. A deploy drops every registration and every carried tunnel, because the
-beacon's state is its process.
+The deploy runs when every gate passed and either a push changed one of the paths the workflow
+watches — `src/`, `beacon/`, `beacon-server/`, the root `Cargo.toml` and `Cargo.lock`, the compiler
+pin, the unit, or the deploy script — or a person starts the workflow by hand. A manual run states
+whether a new identity is intended: without `accept_new_identity` it is an ordinary deploy, and with
+it the deploy accepts a fingerprint that differs from the published document's. An ordinary deploy
+on a merge never carries the statement. A deploy drops every registration and every carried tunnel,
+because the beacon's state is its process.
 
 The site serves the document at `https://mahbot.com/beacon.json`, with no caching, and answers 404
 until it exists. It holds two fields and no version field, because it is a hand-out for the site and the
@@ -309,8 +314,13 @@ client, not one of the library's formats:
 
 `address` is the literal IPv4 address and port the unit starts the beacon on, taken from that one
 `--listen` argument, and `fingerprint` is the identity the deploy read back from the beacon's own
-`identity` line after the restart. A deploy that fails, rolls back or stops the service leaves it as it
-was, and editing the unit's `--listen` means editing the site at the same time.
+`identity` line after the restart. The document is the tripwire's baseline: an ordinary deploy
+requires the beacon to come up on the published fingerprint, and a deploy that fails, rolls back or
+stops the service leaves the document as it was. An ordinary deploy refuses when the document is
+missing while a binary is installed, because the journal is not the baseline. A deliberate deploy
+publishes the new fingerprint after the beacon came up on it; if the document cannot be written, the
+unit is stopped rather than left running on an identity the document does not name. Editing the
+unit's `--listen` means editing the site at the same time.
 
 The credential the repository holds is the deploy key, and it is not a narrow one: the account it acts
 as owns the binary the unit starts and the unit file the sudo rule installs as root, so it can run
@@ -400,26 +410,51 @@ admin's act.
 
 8. **Let the first deploy run, then enable the unit.** The unit file is installed by that deploy, and
    only the admin can make it start at boot: `systemctl enable mahbot-beacon`. The first start mints
-   the key and that deploy publishes its address and identity. A first deploy that failed is retried by
-   re-running the failed jobs of that run: a fresh push is not the retry, and with no previous binary
-   `--rollback` is not the way back from it.
+   the key and that deploy publishes its address and identity. A first deploy that failed before a
+   binary was installed is retried by re-running the failed jobs of that run: a fresh push is not the
+   retry, and with no previous binary `--rollback` is not the way back from it. If the binary was
+   installed but the document was not published, an ordinary retry is refused because the published
+   document is missing; a manual deliberate deploy with `accept_new_identity` publishes it.
 
 Reading the fingerprint — the one the product pins. The document carries it, and the deploy prints it
-as `the beacon is up on UDP 4433: identity <fp>`; a refusal for want of an identity line has a named
-fix: restart the unit, which prints one, and deploy again. `listening on` is printed only after the port
-is bound, so it is the beacon's own word about its socket.
+as `the beacon is up on UDP 4433: identity <fp>`. An ordinary deploy refuses when the published
+document is missing while a binary is installed, naming the missing document and the deliberate
+deploy as the fix. `listening on` is printed only after the port is bound, so it is the beacon's own
+word about its socket.
 
 ```sh
 journalctl -u mahbot-beacon -o cat | grep -E '^(identity|listening on) ' | tail -n 2
 systemctl is-active mahbot-beacon
 ```
 
-Deleting the key root by hand is the deliberate act that makes a new beacon — the same act as deleting
-a machine's `identity.key` — and it breaks every pin the product holds. The deploy refuses to carry
-that change, so the recovery is a host act: stop the unit and start it again; `StateDirectory=`
-recreates a missing key root owned by `mahbot-beacon` at 0700, and the beacon mints a key and prints
-the new identity. Once the journal holds it, re-run the failed deploy, which compares against the new
-line and publishes that identity in the document.
+Deleting `/var/lib/mahbot-beacon/identity.key` is the deliberate act that makes a new beacon — the
+same act as deleting a machine's `identity.key` — and it breaks every pin the product holds. The key
+root itself stays where it is with its owner and mode; it may be empty. There is no migration across
+a key-format change: the new binary cannot read an old key file, so the key must be deleted.
+
+1. Stop the unit on the host (`systemctl stop mahbot-beacon`) and delete only the key file:
+   `rm /var/lib/mahbot-beacon/identity.key`.
+2. Start a manual run of the `gates` workflow on `main` with `accept_new_identity` ticked. The deploy
+   copies the new binary, restarts the unit, accepts a well-formed fingerprint that differs from the
+   published document's, publishes the new document, and prints the old and new identities. Every
+   other check — the address, the key root's owner and mode, the unit, the service coming up — is
+   unchanged.
+3. A deliberate deploy that fails before the restart leaves the old binary installed and the unit as
+   it was, stopped if it was stopped in step 1; a failure in the unit or binary installation says
+   the beacon was not restarted, while preflight failures name their own cause. A failure after the
+   restart does not roll back to the previous binary or identity: the unit is stopped, the installed
+   binary stays at its path, the previous binary stays at `.previous`, and the document stays as it
+   was; fix the named failure and run the deliberate deploy again. If the new binary could not read
+   the current key file, the deploy says to delete `identity.key` first. A manual `--rollback`
+   combined with the statement is refused.
+
+An ordinary deploy that finds a different fingerprint still fails and tries the previous binary back.
+When the previous binary cannot prove the old identity — it cannot read the current key file, or it
+does not come up — the deploy does not leave the host on that binary: the installed binary stays at
+its path, the unit stays stopped, the previous binary stays at `.previous`, the document stays as it
+was, and the deploy says so and names the deliberate deploy as the way forward. If the new binary
+also cannot read the key file (for example, a key-format change without deleting the old key), the
+message names the deliberate deploy, which requires deleting `identity.key` first.
 
 Going back to the previous binary. The host has no checkout, so the script is copied to it and run as
 the deploy account, the account the sudo rule belongs to. The block is a subshell: the staging directory
@@ -435,8 +470,13 @@ goes when the rollback ends, and the block's status is the rollback's own:
 )
 ```
 
-One previous binary is kept. Roll back only while no deploy is running: a person and the pipeline write
-the same files and nothing on the host serialises them.
+A rollback checks the previous binary against the published document's fingerprint; when no document
+is published, it only proves the beacon answers, not that it kept an identity. If that binary cannot
+prove the identity — including when it cannot read the current key file — the same recoverable end
+state applies: the installed binary stays at its path, the unit is stopped, the previous binary stays
+at `.previous`, and the deploy says a deliberate deploy is the way forward. One previous binary is
+kept. Roll back only while no deploy is running: a person and the pipeline write the same files and
+nothing on the host serialises them.
 
 ## The two-host check
 

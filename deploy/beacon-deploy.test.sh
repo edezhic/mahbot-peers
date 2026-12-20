@@ -60,6 +60,10 @@ cat > "$work/stub/install" <<'EOF'
 [ -f "$SIMSTATE/copy_fails" ] && case "$*" in *mahbot-beacon-server.next*) exit 1 ;; esac
 [ -f "$SIMSTATE/previous_copy_fails" ] &&
   case "$*" in *mahbot-beacon-server.previous.next*) exit 1 ;; esac
+[ -f "$SIMSTATE/saved_copy_fails" ] &&
+  case "$*" in *mahbot-beacon-server.rollback.next*) exit 1 ;; esac
+[ -f "$SIMSTATE/saved_restore_fails" ] &&
+  case "$*" in *"mahbot-beacon-server.rollback "*) exit 1 ;; esac
 [ -f "$SIMSTATE/document_fails" ] && case "$*" in *beacon.json.next*) exit 1 ;; esac
 if [ -f "$SIMSTATE/restore_fails" ] && case "$*" in *"-o root"*) true ;; *) false ;; esac; then
   n=$(( $(cat "$SIMSTATE/root_installs" 2>/dev/null || echo 0) + 1 ))
@@ -90,11 +94,16 @@ case "$1" in
   restart)
     [ -f "$S/restart_fails" ] && exit 1
     [ -f "$S/never_active" ] && exit 0
+    if [ -f "$S/old_binary_cannot_read_key" ] && grep -q OLDKEY "$SIMBINARY" 2>/dev/null; then
+      rm -f "$S/active"
+      exit 0
+    fi
     : > "$S/active"
     [ -f "$S/silent" ] && exit 0
     fp=$SIMIDENTITY
     [ -f "$S/bad_identity" ] && fp=abc123
     grep -q BAD "$SIMBINARY" 2>/dev/null && fp=$SIMOTHER
+    [ -f "$S/new_identity" ] && fp=$SIMOTHER
     addr=$SIMADDRESS
     [ -f "$S/bad_address" ] && addr=203.0.113.9:4433
     { echo "identity $fp"; echo "listening on $addr"; } >> "$S/journal"
@@ -159,7 +168,8 @@ sandbox() {
   printf '#!/bin/sh\nexit 0\n' > "$work/good"
   printf '#!/bin/sh\n# second\nexit 0\n' > "$work/good2"
   printf '#!/bin/sh\n# BAD\nexit 0\n' > "$work/bad"
-  chmod +x "$work/good" "$work/good2" "$work/bad"
+  printf '#!/bin/sh\n# OLDKEY\nexit 0\n' > "$work/oldkey"
+  chmod +x "$work/good" "$work/good2" "$work/bad" "$work/oldkey"
 }
 
 identity=0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
@@ -271,8 +281,10 @@ deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 &&
   fail "a redeploy whose service will not restart was accepted"
 grep -q 'needs a person' "$work/out" || fail "a failed restart did not say a person is needed"
 lack "$work/state/active" "a failed restart left the service marked running"
-cmp -s "$work/before" "$binary" || fail "a failed restart left the new binary in place"
+cmp -s "$work/good2" "$binary" || fail "a failed restart did not leave the binary that can read the key installed"
 have "$previous" "a deploy that gave up left no rollback target"
+grep -q 'cannot read the current key file' "$work/out" ||
+  fail "a previous binary that could not prove the identity was not named"
 
 installed
 cp "$binary" "$work/before"
@@ -281,7 +293,7 @@ deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 &&
   fail "a redeploy that could neither restart nor stop was accepted"
 grep -q 'the unit could not be stopped' "$work/out" ||
   fail "a failed stop during a give-up was not named"
-cmp -s "$work/before" "$binary" || fail "a give-up that could not stop left the new binary in place"
+cmp -s "$work/good2" "$binary" || fail "a give-up that could not stop left the previous binary in place"
 have "$work/state/active" "a stop that failed still marked the service stopped"
 
 sandbox
@@ -297,6 +309,9 @@ deploy --rollback > "$work/out" 2>&1 && fail "a rollback to a silent binary was 
 grep -q 'needs a person' "$work/out" || fail "a rollback that did not come back did not say a person is needed"
 lack "$work/state/active" "a rollback that gave up left the service running"
 have "$previous" "a rollback that gave up spent its target"
+lack "$work/opt/bin/mahbot-beacon-server.rollback" "a rollback that gave up left its saved copy behind"
+grep -q 'cannot read the current key file' "$work/out" ||
+  fail "a rollback whose previous binary did not come up was not named"
 
 installed
 cp "$binary" "$work/before"
@@ -305,7 +320,7 @@ deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 &&
   fail "a deploy whose journal went unreadable was accepted"
 grep -q 'the journal of mahbot-beacon could not be read' "$work/out" ||
   fail "a journal that could not be read after the restart was not named"
-cmp -s "$work/before" "$binary" || fail "a deploy that could not verify left the new binary in place"
+cmp -s "$work/good2" "$binary" || fail "a deploy that could not verify did not leave the new binary in place"
 have "$previous" "a deploy that could not verify spent its rollback target"
 lack "$work/state/active" "a deploy that could not verify left the service running"
 
@@ -361,8 +376,11 @@ touch "$work/state/silent"
 deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 &&
   fail "a service that never answers was accepted"
 grep -q 'did not prove it came back' "$work/out" || fail "a silent service was reported as something else"
-cmp -s "$work/before" "$binary" || fail "a silent beacon left the new binary in place"
+cmp -s "$work/good2" "$binary" || fail "a silent beacon did not leave the new binary in place"
+have "$previous" "a silent beacon left no rollback target"
 lack "$work/state/active" "a deploy that gave up left the service running"
+grep -q 'cannot read the current key file' "$work/out" ||
+  fail "a silent rollback did not name the unreadable key"
 
 sandbox
 touch "$work/state/never_active"
@@ -436,8 +454,8 @@ deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 ||
   fail "the deploy of the second binary failed: $(cat "$work/out")"
 touch "$work/state/journal_unreadable"
 deploy --rollback > "$work/out" 2>&1 && fail "a rollback with an unreadable journal was accepted"
-cmp -s "$work/good" "$binary" ||
-  fail "a rollback with an unreadable journal did not put the previous binary back"
+cmp -s "$work/good2" "$binary" ||
+  fail "a rollback with an unreadable journal did not leave the binary that can read the key"
 have "$previous" "a rollback that could not verify spent its target"
 lack "$work/state/active" "a rollback that could not verify left the service running"
 grep -q 'could not be verified' "$work/out" || fail "a rollback with an unreadable journal did not name it"
@@ -453,7 +471,8 @@ grep -q 'the previous binary could not be put back' "$work/out" ||
   fail "a failed rollback copy was not named"
 cmp -s "$work/good2" "$binary" || fail "a failed rollback copy changed the binary"
 have "$previous" "a failed rollback copy spent its target"
-have "$work/state/active" "a failed rollback copy stopped the service"
+lack "$work/state/active" "a failed rollback copy left the service running"
+grep -q 'the beacon is stopped' "$work/out" || fail "a failed rollback copy did not say the beacon is stopped"
 
 sandbox
 printf '#!/bin/sh\nexit 1\n' > "$work/broken"
@@ -487,11 +506,17 @@ installed
 : > "$work/state/journal"
 cp "$binary" "$work/before"
 deploy --unit-file "$work/unit" --binary "$work/bad" > "$work/out" 2>&1 &&
-  fail "a deploy with no identity to compare against was accepted"
+  fail "a deploy that came up as somebody else with an empty journal was accepted"
 cmp -s "$work/before" "$binary" || fail "a refused deploy disturbed the binary"
+lack "$previous" "a rolled-back deploy kept a spent target"
+
+installed
+rm -f "$document"
+: > "$work/state/journal"
 deploy --rollback > "$work/out" 2>&1 || fail "--rollback with an empty journal failed: $(cat "$work/out")"
 grep -q 'proves the beacon answers' "$work/out" ||
   fail "--rollback did not say what an empty journal leaves it proving"
+lack "$document" "a rollback with no document wrote one"
 
 # A changed unit is installed and the one it replaced is kept; a failed deploy puts that one back.
 installed
@@ -591,6 +616,7 @@ deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 &&
 grep -q 'could not be written' "$work/out" || fail "a failed document write was not named"
 cmp -s "$work/before-doc" "$document" || fail "a failed document write changed the document"
 lack "$document.next" "a failed document write left a half-written file"
+have "$work/state/active" "a failed document write on the same identity stopped the beacon"
 
 for path in "$work/opt" "$work/opt/bin"; do
   sandbox
@@ -614,5 +640,138 @@ deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 &&
   fail "an account that cannot read the journal was accepted"
 grep -q 'systemd-journal' "$work/out" || fail "the missing journal group was not named"
 lack "$binary" "a refused deploy installed its binary"
+
+# A deliberate identity change accepts a new fingerprint, verifies it and publishes the new document.
+sandbox
+deploy --unit-file "$work/unit" --binary "$work/oldkey" > "$work/out" 2>&1 ||
+  fail "the first deploy before a deliberate identity change failed: $(cat "$work/out")"
+printf '{"address":"%s","fingerprint":"%s"}\n' "$address" "$other" > "$work/expected-other"
+cp "$document" "$work/before-doc"
+touch "$work/state/new_identity" "$work/state/old_binary_cannot_read_key"
+deploy --unit-file "$work/unit" --binary "$work/good2" --accept-new-identity > "$work/out" 2>&1 ||
+  fail "a deliberate identity change failed: $(cat "$work/out")"
+cmp -s "$work/expected-other" "$document" ||
+  fail "a deliberate identity change did not publish the new fingerprint: $(cat "$document")"
+grep -q 'identity changed from' "$work/out" || fail "a deliberate identity change did not say the identity changed"
+have "$work/state/active" "a deliberate identity change left the service stopped"
+have "$previous" "a deliberate identity change kept no rollback target"
+have "$binary" "a deliberate identity change left no binary"
+cmp -s "$work/good2" "$binary" || fail "a deliberate identity change did not install the new binary"
+cp "$document" "$work/before-doc"
+
+# A manual rollback to a binary that cannot read the key leaves the key-reading binary installed.
+deploy --rollback > "$work/out" 2>&1 && fail "a rollback to a binary that cannot read the key was accepted"
+cmp -s "$work/good2" "$binary" || fail "a rollback that cannot read the key left the old binary installed"
+cmp -s "$work/before-doc" "$document" || fail "a rollback that cannot read the key changed the document"
+have "$previous" "a rollback that cannot read the key spent its target"
+lack "$work/state/active" "a rollback that cannot read the key left the service running"
+grep -q 'cannot read the current key file' "$work/out" ||
+  fail "a rollback to a binary that cannot read the key was not named"
+
+# After the deliberate change the published identity is the baseline an ordinary deploy checks.
+deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 ||
+  fail "a redeploy after a deliberate identity change failed: $(cat "$work/out")"
+cmp -s "$work/before-doc" "$document" || fail "a redeploy after a deliberate change changed the document"
+
+# A manual rollback cannot be combined with the statement.
+deploy --rollback --accept-new-identity > "$work/out" 2>&1 &&
+  fail "--rollback accepted --accept-new-identity"
+grep -q 'cannot be combined with --rollback' "$work/out" ||
+  fail "a rollback combined with the statement was not named"
+
+# A deliberate deploy that fails another check does not roll back and leaves the document as it was.
+sandbox
+deploy --unit-file "$work/unit" --binary "$work/oldkey" > "$work/out" 2>&1 ||
+  fail "the first deploy before a failed deliberate change failed: $(cat "$work/out")"
+cp "$document" "$work/before-doc"
+touch "$work/state/new_identity" "$work/state/bad_address"
+deploy --unit-file "$work/unit" --binary "$work/good2" --accept-new-identity > "$work/out" 2>&1 &&
+  fail "a deliberate deploy with a wrong address was accepted"
+cmp -s "$work/before-doc" "$document" || fail "a failed deliberate deploy changed the document"
+cmp -s "$work/good2" "$binary" || fail "a failed deliberate deploy did not keep the new binary installed"
+have "$previous" "a failed deliberate deploy left no rollback target"
+lack "$work/state/active" "a failed deliberate deploy left the service running"
+grep -q 'a deliberate deploy does not roll back' "$work/out" ||
+  fail "a failed deliberate deploy did not say it does not roll back"
+
+# A deliberate deploy whose document cannot be written stops the beacon instead of running on a new identity.
+sandbox
+deploy --unit-file "$work/unit" --binary "$work/oldkey" > "$work/out" 2>&1 ||
+  fail "the first deploy before a document failure failed: $(cat "$work/out")"
+cp "$document" "$work/before-doc"
+touch "$work/state/new_identity" "$work/state/document_fails"
+deploy --unit-file "$work/unit" --binary "$work/good2" --accept-new-identity > "$work/out" 2>&1 &&
+  fail "a deliberate deploy whose document could not be written was accepted"
+cmp -s "$work/before-doc" "$document" || fail "a failed deliberate document write changed the document"
+cmp -s "$work/good2" "$binary" || fail "a failed deliberate document write removed the new binary"
+lack "$work/state/active" "a failed deliberate document write left the beacon running on a new identity"
+grep -q 'could not be written' "$work/out" || fail "a failed deliberate document write was not named"
+
+# An unexpected fingerprint change whose previous binary cannot read the key leaves a recoverable host.
+sandbox
+deploy --unit-file "$work/unit" --binary "$work/oldkey" > "$work/out" 2>&1 ||
+  fail "the first deploy before a key-format failure failed: $(cat "$work/out")"
+cp "$document" "$work/before-doc"
+touch "$work/state/new_identity" "$work/state/old_binary_cannot_read_key"
+deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 &&
+  fail "an unexpected identity change after a key-format change was accepted"
+cmp -s "$work/before-doc" "$document" || fail "a key-format failure changed the document"
+cmp -s "$work/good2" "$binary" || fail "a key-format failure did not leave the binary that can read the key"
+have "$previous" "a key-format failure spent its rollback target"
+lack "$work/state/active" "a key-format failure left the service running"
+grep -q 'cannot read the current key file' "$work/out" ||
+  fail "a key-format failure did not name the previous binary's inability to read the key"
+grep -q 'accept-new-identity is the way forward' "$work/out" ||
+  fail "a key-format failure did not name the way forward"
+
+# A failed deploy leaves the published document as the baseline, not the new line in the journal.
+cp "$document" "$work/before-doc"
+deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 &&
+  fail "an ordinary deploy accepted the fingerprint a failed deploy left in the journal"
+cmp -s "$work/before-doc" "$document" || fail "a refused deploy changed the document after a failure"
+grep -q 'the published identity is' "$work/out" ||
+  fail "a refused deploy did not compare against the published document"
+
+# A missing published document is not a licence to use the journal as the baseline.
+sandbox
+deploy --unit-file "$work/unit" --binary "$work/good" > "$work/out" 2>&1 ||
+  fail "the first deploy before a missing document failed: $(cat "$work/out")"
+cp "$binary" "$work/before"
+rm -f "$document"
+deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 &&
+  fail "an ordinary deploy with no published document was accepted"
+grep -q 'is missing while' "$work/out" || fail "a missing published document was not named"
+cmp -s "$work/before" "$binary" || fail "a deploy with no published document disturbed the binary"
+lack "$previous" "a deploy with no published document kept a rollback target"
+have "$work/state/active" "a deploy with no published document disturbed the service"
+
+# A rollback whose saved copy cannot be made stops the beacon rather than leaving the new identity running.
+installed
+deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 ||
+  fail "the deploy before a saved-copy failure failed: $(cat "$work/out")"
+touch "$work/state/saved_copy_fails"
+deploy --rollback > "$work/out" 2>&1 && fail "a rollback whose saved copy failed was accepted"
+grep -q 'the running binary could not be copied to' "$work/out" ||
+  fail "a failed saved copy was not named"
+cmp -s "$work/good2" "$binary" || fail "a failed saved copy changed the binary"
+have "$previous" "a failed saved copy spent its target"
+lack "$work/state/active" "a failed saved copy left the service running"
+grep -q 'the beacon is stopped' "$work/out" || fail "a failed saved copy did not say the beacon is stopped"
+lack "$work/opt/bin/mahbot-beacon-server.rollback" "a failed saved copy left its file behind"
+
+# A rollback that cannot restore the saved binary keeps that copy rather than deleting it.
+installed
+deploy --unit-file "$work/unit" --binary "$work/good2" > "$work/out" 2>&1 ||
+  fail "the deploy before a saved-restore failure failed: $(cat "$work/out")"
+touch "$work/state/silent" "$work/state/saved_restore_fails"
+deploy --rollback > "$work/out" 2>&1 && fail "a rollback whose saved restore failed was accepted"
+grep -q 'is kept at' "$work/out" || fail "a kept saved binary was not named"
+have "$work/opt/bin/mahbot-beacon-server.rollback" "a failed saved restore deleted the only key-reading binary"
+cmp -s "$work/good2" "$work/opt/bin/mahbot-beacon-server.rollback" ||
+  fail "the kept saved binary is not the one that can read the key"
+cmp -s "$work/good" "$binary" || fail "a failed saved restore did not leave the previous binary installed"
+lack "$work/state/active" "a failed saved restore left the service running"
+grep -q 'previous binary is left at' "$work/out" ||
+  fail "a failed saved restore did not say where the previous binary is"
 
 printf 'the deploy paths checked above held\n'

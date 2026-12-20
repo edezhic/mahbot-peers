@@ -6,6 +6,7 @@ unit=mahbot-beacon
 directory=/opt/mahbot-beacon
 binary=$directory/bin/mahbot-beacon-server
 previous=$directory/bin/mahbot-beacon-server.previous
+saved=$directory/bin/mahbot-beacon-server.rollback
 installed=/etc/systemd/system/$unit.service
 staged_unit=$directory/mahbot-beacon.service
 previous_unit=$directory/mahbot-beacon.service.previous
@@ -17,8 +18,11 @@ document_source=$directory/beacon.json.source
 unit_file=
 shipped=
 rollback=no
+accept_new_identity=no
 unit_changed=no
 identity=
+published=
+document_unchanged=no
 failure=
 no_position="no journal position could be read"
 
@@ -32,7 +36,7 @@ die() {
 
 usage() {
   cat <<'EOF'
-usage: beacon-deploy.sh --unit-file PATH --binary PATH
+usage: beacon-deploy.sh --unit-file PATH --binary PATH [--accept-new-identity]
        beacon-deploy.sh --rollback
 EOF
 }
@@ -61,6 +65,7 @@ while [ $# -gt 0 ]; do
       shift 2
       ;;
     --rollback) rollback=yes; shift ;;
+    --accept-new-identity) accept_new_identity=yes; shift ;;
     -h | --help) usage; exit 0 ;;
     *)
       warn "unknown argument: $1"
@@ -71,6 +76,8 @@ while [ $# -gt 0 ]; do
 done
 
 if [ "$rollback" = yes ]; then
+  [ "$accept_new_identity" = no ] ||
+    die "--accept-new-identity cannot be combined with --rollback: a rollback never accepts a new identity"
   [ -z "$shipped$unit_file" ] || die "--rollback takes no --binary or --unit-file"
 else
   [ -n "$shipped" ] || {
@@ -245,7 +252,9 @@ install_unit_if_changed() {
   [ "$state" = loaded ] || abandon_unit "$unit does not load ($state)"
 }
 
-# A beacon up without its key root is a different beacon and breaks every pin.
+# A beacon up without its key root is a different beacon and breaks every pin. With the deliberate
+# statement it must instead come up on a new, well-formed identity; without one it must keep the
+# published identity.
 wait_ready() { # $1 = journal position, $2 = expected identity (empty on first start), $3 = expected address (empty to skip)
   local i=0 log fp bound
   while [ "$i" -lt 40 ]; do
@@ -264,9 +273,17 @@ wait_ready() { # $1 = journal position, $2 = expected identity (empty on first s
     fi
     fp=$(printf '%s\n' "$log" | sed -n 's/^identity //p' | tail -n 1)
     [ -n "$fp" ] || continue
-    if [ -n "$2" ] && [ "$fp" != "$2" ]; then
-      warn "the beacon came up as $fp, and the journal last held $2"
-      return 1
+    if [ -n "$2" ]; then
+      if [ "$fp" != "$2" ]; then
+        warn "the beacon came up as $fp, and the published identity is $2"
+        return 1
+      fi
+    elif [ "$accept_new_identity" = yes ]; then
+      [[ $fp =~ ^[0-9a-f]{64}$ ]] ||
+        {
+          warn "the beacon came up as $fp, which is not sixty-four lowercase hexadecimal characters"
+          return 1
+        }
     fi
     say "the beacon is up on UDP $port: identity $fp"
     identity=$fp
@@ -280,16 +297,24 @@ wait_ready() { # $1 = journal position, $2 = expected identity (empty on first s
 
 # Written only after the verified start, as the deploy account, into the admin's directory.
 publish_document() {
-  [[ $identity =~ ^[0-9a-f]{64}$ ]] ||
-    die "the beacon's identity $identity is not sixty-four lowercase hexadecimal characters: the beacon is up on the verified binary, and $document was not written"
-  printf '{"address":"%s","fingerprint":"%s"}\n' "$listen" "$identity" > "$document_source" ||
-    {
-      rm -f "$document_source"
-      die "$document_source could not be prepared: the beacon is up on the verified binary, and $document was not written"
-    }
+  if [[ ! $identity =~ ^[0-9a-f]{64}$ ]]; then
+    warn "the beacon's identity $identity is not sixty-four lowercase hexadecimal characters: the beacon is up on the verified binary, and $document was not written"
+    return 1
+  fi
+  document_unchanged=no
+  expected_line=$(printf '{"address":"%s","fingerprint":"%s"}' "$listen" "$identity")
+  if [ -f "$document" ] && [ "$(cat "$document")" = "$expected_line" ]; then
+    document_unchanged=yes
+  fi
+  if ! printf '{"address":"%s","fingerprint":"%s"}\n' "$listen" "$identity" > "$document_source"; then
+    rm -f "$document_source"
+    warn "$document_source could not be prepared: the beacon is up on the verified binary, and $document was not written"
+    return 1
+  fi
   if ! publish "$document_source" "$document" 0644; then
     rm -f "$document_source"
-    die "$document could not be written: it is unchanged, and the beacon is up on the verified binary"
+    warn "$document could not be written: it is unchanged, and the beacon is up on the verified binary"
+    return 1
   fi
   rm -f "$document_source" || warn "$document_source could not be removed"
   say "published $document"
@@ -306,39 +331,75 @@ restart_and_verify() { # $1 = journal position, $2 = expected identity, $3 = exp
   wait_ready "$1" "$2" "${3:-}"
 }
 
-# The one rollback: `--rollback` and an unverified deploy both end here, so it exists once.
-roll_back() { # $1 = the identity to come back as, empty when the journal holds none
+# The one rollback: `--rollback` and an unverified deploy both end here, so it exists once. A
+# previous binary that cannot read the current key file cannot prove the identity; it is not left
+# installed, and the installed binary stays for a deliberate deploy.
+roll_back() { # $1 = the identity to come back as, empty when no document is published
   local start
+  sudo -n systemctl stop "$unit" ||
+    die "the unit could not be stopped before the rollback: the beacon may still be running, and a person is needed"
   restore_unit
-  publish "$previous" "$binary" 0755 || die "the previous binary could not be put back"
+  publish "$binary" "$saved" 0755 ||
+    die "the running binary could not be copied to $saved: the beacon is stopped and needs a person"
+  publish "$previous" "$binary" 0755 ||
+    {
+      rm -f "$saved"
+      die "the previous binary could not be put back: the beacon is stopped and needs a person"
+    }
   start=$(position) || give_up "$no_position, so the previous binary could not be verified"
   restart_and_verify "$start" "$1" "" ||
     give_up "the previous binary did not prove it came back either"
   rm -f "$previous" || die "$previous could not be removed"
+  rm -f "$saved" || die "$saved could not be removed"
+  return 0
 }
 
 give_up() { # $1 = why
+  if [ -f "$saved" ]; then
+    if publish "$saved" "$binary" 0755; then
+      rm -f "$saved" || warn "$saved could not be removed"
+    else
+      warn "the installed binary could not be put back; it is kept at $saved"
+    fi
+  fi
   sudo -n systemctl stop "$unit" ||
     die "$1, and the unit could not be stopped: a person is needed"
+  warn "the previous binary cannot read the current key file, or did not come up"
+  if [ -f "$saved" ]; then
+    warn "the previous binary is left at $binary and the key-reading binary is kept at $saved; the unit is stopped"
+  else
+    warn "the previous binary is not left installed; the installed binary stays at $binary and the unit is stopped"
+  fi
+  warn "a deliberate deploy with --accept-new-identity is the way forward (delete identity.key first if the current key file cannot be read)"
   die "$1: the beacon is stopped and needs a person"
 }
 
-# A deploy that cannot read the identity cannot prove the identity it disturbs survives.
-if ! before=$(entries_after '' | sed -n 's/^identity //p' | tail -n 1) && [ "$rollback" = no ]; then
+# The published document names the identity clients pin, so it is the baseline an ordinary deploy
+# protects. An absent document is a first deploy, not a change to accept.
+read_published() {
+  [ -f "$document" ] || return 0
+  published=$(sed -n 's/.*"fingerprint":"\([0-9a-f]\{64\}\)".*/\1/p' "$document" | head -n 1) ||
+    die "$document could not be read for its fingerprint"
+  [ -n "$published" ] ||
+    die "$document names no fingerprint: a deploy cannot tell whether the identity it disturbs is the published one"
+}
+
+if [ "$rollback" = no ] && ! entries_after '' >/dev/null; then
   die "the journal of $unit could not be read for its identity line"
 fi
 
+read_published
 if [ "$rollback" = yes ]; then
   [ -x "$previous" ] || die "no previous binary at $previous"
-  roll_back "$before"
-  [ -n "$before" ] ||
-    say "no identity line was read from the journal: this rollback proves the beacon answers, not that it kept its identity"
+  roll_back "$published"
+  [ -n "$published" ] ||
+    say "no published document exists: this rollback proves the beacon answers, not that it kept its identity"
   say "rolled back: the target is spent, and the next deploy sets a new one"
   exit 0
 fi
 
-if [ -z "$before" ] && [ -e "$binary" ]; then
-  die "the journal holds no identity line for the binary that is installed, so this deploy cannot prove the identity survives it: restart the unit, which prints one, and deploy again"
+if [ -z "$published" ] && [ -e "$binary" ] && [ "$accept_new_identity" = no ]; then
+  die "$document is missing while $binary is installed, so this deploy cannot prove the identity survives it: restore the published document, or run a deliberate deploy with --accept-new-identity"
 fi
 
 # It must run here, before the beacon is disturbed: a binary for another libc fails at this line.
@@ -353,16 +414,42 @@ install_unit_if_changed
   abandon_unit "the running binary could not be copied to $previous"
 publish "$shipped" "$binary" 0755 || abandon_unit "the new binary could not be put in place"
 
-if restart_and_verify "$start" "$before" "$listen"; then
-  publish_document
-  [ -n "$before" ] ||
-    say "this is the beacon's first start: $document now holds the address and the identity clients pin"
-  exit 0
+expected=
+if [ -n "$published" ] && [ "$accept_new_identity" = no ]; then
+  expected=$published
+fi
+
+if restart_and_verify "$start" "$expected" "$listen"; then
+  if publish_document; then
+    rm -f "$saved" || warn "$saved could not be removed"
+    [ -n "$published" ] ||
+      say "this is the beacon's first start: $document now holds the address and the identity clients pin"
+    if [ -n "$published" ] && [ "$identity" != "$published" ]; then
+      say "the identity changed from $published to $identity, as accepted"
+    fi
+    exit 0
+  fi
+  if [ "$document_unchanged" = yes ]; then
+    die "$document could not be written: it already names this address and identity, and the beacon is up on it"
+  fi
+  # The beacon must never run on an identity the published document does not name.
+  sudo -n systemctl stop "$unit" ||
+    die "$document could not be written and the unit could not be stopped: a person is needed"
+  restore_unit
+  die "$document could not be written: the document is unchanged, and the beacon is stopped"
 fi
 
 warn "the restart was not verified"
+if [ "$accept_new_identity" = yes ]; then
+  sudo -n systemctl stop "$unit" ||
+    die "the unit could not be stopped: a person is needed"
+  restore_unit
+  warn "a deliberate deploy does not roll back: the document is unchanged, the unit is stopped, and the installed binary stays at $binary"
+  warn "if the new binary could not read the current key file, delete identity.key inside the key root, then run the deliberate deploy again"
+  die "the deliberate deploy failed and the beacon is stopped: a person is needed"
+fi
 if [ -x "$previous" ]; then
-  roll_back "$before"
+  roll_back "$published"
   die "rolled back to the previous binary: the new one was not verified"
 fi
 

@@ -6,6 +6,12 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_dispatch:
+    inputs:
+      accept_new_identity:
+        description: Accept a new beacon fingerprint on purpose (the key file was deleted)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -151,8 +157,9 @@ jobs:
   deploy:
     needs: [changes, format, lint, docs, test, slow, consumer, windows, package, binaries, deploy-check]
     if: >-
-      always() && !cancelled() && github.event_name == 'push' &&
-      needs.changes.outputs.beacon == 'true' &&
+      always() && !cancelled() && github.ref == 'refs/heads/main' &&
+      (github.event_name == 'push' || github.event_name == 'workflow_dispatch') &&
+      (github.event_name == 'workflow_dispatch' || needs.changes.outputs.beacon == 'true') &&
       !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled')
     runs-on: ubuntu-24.04
     timeout-minutes: 30
@@ -174,8 +181,11 @@ jobs:
         env:
           HOST: ${{ vars.BEACON_HOST }}
           ACCOUNT: ${{ vars.BEACON_USER }}
+          ACCEPT_NEW_IDENTITY: ${{ inputs.accept_new_identity }}
         run: |
           : "${HOST:?BEACON_HOST is not set}" "${ACCOUNT:?BEACON_USER is not set}"
+          extra=
+          [ "$ACCEPT_NEW_IDENTITY" = "true" ] && extra=--accept-new-identity
           ssh_opts=(-i ~/.ssh/id_deploy -o IdentitiesOnly=yes -o BatchMode=yes -o StrictHostKeyChecking=yes
                     -o ConnectTimeout=15 -o ServerAliveInterval=15 -o ServerAliveCountMax=4)
           # A directory in the account's own home, never /tmp: a predictable name could be swapped.
@@ -185,4 +195,4 @@ jobs:
           scp "${ssh_opts[@]}" deploy/mahbot-beacon.service "$ACCOUNT@$HOST:$staging/mahbot-beacon.service"
           scp "${ssh_opts[@]}" deploy/beacon-deploy.sh "$ACCOUNT@$HOST:$staging/beacon-deploy.sh"
           ssh "${ssh_opts[@]}" "$ACCOUNT@$HOST" \
-            "bash $staging/beacon-deploy.sh --unit-file $staging/mahbot-beacon.service --binary $staging/mahbot-beacon-server"
+            "bash $staging/beacon-deploy.sh --unit-file $staging/mahbot-beacon.service --binary $staging/mahbot-beacon-server $extra"
