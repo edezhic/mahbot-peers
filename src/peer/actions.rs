@@ -1,9 +1,14 @@
 //! An action: something one machine asks another to do, which must not happen twice.
 //!
 //! The caller names the identifier and must remember it before asking: the crate never mints one.
-//! The receiver keeps executed identifiers under `actions/` for `ACTION_MEMORY_RETENTION`,
-//! remembering each before its run; a repeat is `AlreadyExecuted`, and a full memory refuses new
-//! identifiers rather than forgetting one. There is no queue and no retry: an action runs live.
+//! The receiver keeps executed identifiers under `actions/` for `ACTION_MEMORY_RETENTION` in an
+//! append-only journal, remembering each before its run; a repeat is `AlreadyExecuted`, and a full
+//! memory refuses new identifiers rather than forgetting one. One peer's memory holds at most
+//! `MAX_EXECUTED` executed identifiers and `MAX_UNKNOWN` unknown marks in memory and on disk, and
+//! its file at most `MAX_ACTIONS_BYTES`; unknown marks drop the oldest at their cap and expired
+//! entries are trimmed whenever the memory is touched. The receiver admits at most
+//! `MAX_ACTIONS_PER_WINDOW` actions per peer in each `ACTION_WINDOW`, in memory only. There is no
+//! queue and no retry: an action runs live.
 
 mod store;
 mod wire;
@@ -47,19 +52,30 @@ pub const ACTION_ID_BYTES: usize = 16;
 /// The bytes an action request opens with, so the inbox can tell it from a message.
 pub(crate) const ACTION_MAGIC: &[u8] = wire::ACTION_MAGIC;
 
-/// The most bytes one action's file may have; the cap keeps a hostile file out of memory.
-pub const MAX_ACTIONS_BYTES: u64 = 512 * 1024;
+/// The most bytes one action's file may have on disk: the per-peer ceiling on the memory, which
+/// fits a full snapshot of [`MAX_EXECUTED`] executed identifiers and [`MAX_UNKNOWN`] marks plus
+/// room for the journal's appends, and keeps a hostile file out of memory.
+pub const MAX_ACTIONS_BYTES: u64 = 8 * 1024 * 1024;
 
-pub(crate) const MAX_EXECUTED: usize = 2048;
+/// The most executed identifiers one peer's memory holds, in memory and on disk: an order of
+/// magnitude above the seven thousand an active agent's thousand calls a day make in a week, so a
+/// week of traffic never fills it.
+pub const MAX_EXECUTED: usize = 65_536;
 
-pub(crate) const MAX_UNKNOWN: usize = 2048;
+/// The most unknown marks one peer's memory holds, in memory and on disk; at the cap the oldest
+/// is dropped.
+pub const MAX_UNKNOWN: usize = 65_536;
 
 /// How long an executed identifier and an unknown mark are kept; past it a repeat may run twice.
 pub const ACTION_MEMORY_RETENTION: Duration = Duration::from_hours(7 * 24);
 
+/// The span over which one peer may start [`MAX_ACTIONS_PER_WINDOW`] actions; the window is per
+/// peer and kept in memory only.
 pub const ACTION_WINDOW: Duration = Duration::from_secs(60);
 
-pub const MAX_ACTIONS_PER_WINDOW: u32 = 30;
+/// The most actions one peer may start in [`ACTION_WINDOW`]: 4,096, an order of magnitude above a
+/// burst of hundreds, so an agent's burst is not throttled while a flood still is.
+pub const MAX_ACTIONS_PER_WINDOW: u32 = 4096;
 
 /// How long the machine's own code has to say whether it ran and what came back.
 pub const EXECUTION_BUDGET: Duration = Duration::from_mins(60);
@@ -102,6 +118,15 @@ const _: () = assert!(
     2 * MAX_ACTION_FRAME_BYTES + 2 * crate::net::MAX_STREAM_BYTES <= crate::net::MAX_BUFFERED_BYTES,
     "an action both ways does not fit the connection window beside two full streams"
 );
+
+/// What remembering one identifier did: inserted, already remembered, or a full memory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Remembered {
+    Inserted,
+    Already,
+    Full,
+}
 
 /// The name of an operation: 16 bytes the caller names once, which a receiver deduplicates on.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -582,7 +607,7 @@ impl Actions {
         else {
             return Ok(());
         };
-        self.store.sweep(peer, since)
+        self.store.sweep(peer, self.moment.now(), since)
     }
 
     pub(crate) fn now(&self) -> Timestamp {
@@ -616,10 +641,7 @@ impl Actions {
     ) -> Result<(), ActionError> {
         let now = self.moment.now();
         // The rate window is spent where the action starts, before any of its body is read.
-        if let Some(retry_after) =
-            self.windows
-                .admit(&peer, now, ACTION_WINDOW, MAX_ACTIONS_PER_WINDOW)
-        {
+        if let Some(retry_after) = self.admit_action(&peer, now) {
             reply(
                 &*self.runtime,
                 send,
@@ -705,13 +727,13 @@ impl Actions {
             }
         };
         let id = action.id();
-        match self.store.remember(&peer, id, now, since) {
-            Ok(store::Remembered::Inserted) => {}
-            Ok(store::Remembered::Already) => {
+        match self.remember(&peer, id, now, since) {
+            Ok(Remembered::Inserted) => {}
+            Ok(Remembered::Already) => {
                 reply(&*self.runtime, send, &ActionAnswer::AlreadyExecuted).await;
                 return Ok(());
             }
-            Ok(store::Remembered::Full) => {
+            Ok(Remembered::Full) => {
                 reply(&*self.runtime, send, &ActionAnswer::MemoryFull).await;
                 return Ok(());
             }
@@ -819,23 +841,38 @@ impl Actions {
         }
     }
 
-    /// Mark one identifier unknown durably, tolerating a memory another writer holds.
-    fn mark_unknown(
+    /// Count one action against `peer`'s window at `now`, answering the delay once it is over
+    /// the limit.
+    pub(crate) fn admit_action(&self, peer: &Fingerprint, now: Timestamp) -> Option<Duration> {
+        self.windows
+            .admit(peer, now, ACTION_WINDOW, MAX_ACTIONS_PER_WINDOW)
+    }
+
+    /// Remember one identifier as the receiver's decision does.
+    pub(crate) fn remember(
+        &self,
+        peer: &Fingerprint,
+        id: ActionId,
+        now: Timestamp,
+        since: Option<Timestamp>,
+    ) -> Result<Remembered, ActionError> {
+        self.store.remember(peer, id, now, since)
+    }
+
+    /// Mark one identifier unknown as the sender's trace does.
+    pub(crate) fn mark_unknown(
         &self,
         peer: &Fingerprint,
         id: ActionId,
         at: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
-        match self.store.mark_unknown(peer, id, at, since) {
-            Ok(()) | Err(ActionError::Busy { .. }) => Ok(()),
-            Err(error) => Err(error),
-        }
+        self.store.mark_unknown(peer, id, at, since)
     }
 
     /// Keep the unknown trace, naming the outcome and the storage fault when it cannot be kept.
-    /// The mark is dated from the action's start, so its retention does not depend on how long the
-    /// run took.
+    /// A memory another writer holds is tolerated; the mark is dated from the action's start, so
+    /// its retention does not depend on how long the run took.
     fn trace(
         &self,
         peer: Fingerprint,
@@ -843,11 +880,13 @@ impl Actions {
         at: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
-        self.mark_unknown(&peer, id, at, since)
-            .map_err(|source| ActionError::Untraced {
+        match self.mark_unknown(&peer, id, at, since) {
+            Ok(()) | Err(ActionError::Busy { .. }) => Ok(()),
+            Err(source) => Err(ActionError::Untraced {
                 peer,
                 source: Box::new(source),
-            })
+            }),
+        }
     }
 
     /// Release `id`, then answer, and hand back a hard fault so it ends the service afterwards.
@@ -859,7 +898,8 @@ impl Actions {
         answer: ActionAnswer,
         send: SendStream,
     ) -> Result<(), ActionError> {
-        let released = match self.store.forget(&peer, id, since) {
+        let now = self.moment.now();
+        let released = match self.store.forget(&peer, id, now, since) {
             Ok(()) | Err(ActionError::Busy { .. }) => Ok(()),
             Err(error) => Err(error),
         };
@@ -952,6 +992,12 @@ pub enum ActionMalformed {
     TooLarge {
         bytes: u64,
     },
+    /// More executed identifiers than one peer's memory may hold; refusing keeps it from
+    /// forgetting one.
+    TooMany {
+        entries: usize,
+        limit: usize,
+    },
     /// A fault of the bytes themselves, in the framing's own vocabulary.
     Framing(FramingFault),
 }
@@ -963,6 +1009,10 @@ impl fmt::Display for ActionMalformed {
             Self::TooLarge { bytes } => write!(
                 f,
                 "the file is {bytes} bytes, more than {MAX_ACTIONS_BYTES}"
+            ),
+            Self::TooMany { entries, limit } => write!(
+                f,
+                "it holds {entries} executed identifiers, more than {limit}"
             ),
             Self::Framing(reason) => reason.fmt(f),
         }
@@ -988,10 +1038,6 @@ pub enum ActionError {
     Malformed {
         path: PathBuf,
         reason: ActionMalformed,
-    },
-    TooLarge {
-        path: PathBuf,
-        bytes: u64,
     },
     Refused(Refusal),
     Body {
@@ -1047,7 +1093,6 @@ impl ActionError {
             Self::Rights(error) => error.deferrable(),
             Self::Insecure { reason, .. } => !reason.person_can_help(),
             Self::Malformed { .. }
-            | Self::TooLarge { .. }
             | Self::RootMissing { .. }
             | Self::Body { .. }
             | Self::ToolName(..)
@@ -1080,11 +1125,6 @@ impl fmt::Display for ActionError {
                 f,
                 "{} is not an action memory: {reason}; deleting it forgets the operation identifiers \
                  it remembers, so a caller repeating one of them would run a second time",
-                path.display()
-            ),
-            Self::TooLarge { path, bytes } => write!(
-                f,
-                "{}: the memory would be {bytes} bytes, more than {MAX_ACTIONS_BYTES}; it was not written",
                 path.display()
             ),
             Self::Refused(refusal) => refusal.fmt(f),
@@ -1137,7 +1177,6 @@ impl std::error::Error for ActionError {
             Self::RootMissing { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
-            | Self::TooLarge { .. }
             | Self::Refused(_)
             | Self::Body { .. }
             | Self::NotSent { .. }

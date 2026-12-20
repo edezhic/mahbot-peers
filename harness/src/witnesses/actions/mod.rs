@@ -10,7 +10,7 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::actions::{self, ANSWER_BYTES};
 use mahbot_peers::internals::peer::{
-    ACTION_ID_BYTES, ActionAnswer, ActionId, Capability, Execution, Floor, Timestamp,
+    ACTION_ID_BYTES, ActionAnswer, ActionId, Capability, Catalogue, Execution, Floor, Timestamp,
 };
 use quinn::Connection;
 
@@ -98,6 +98,18 @@ pub(super) async fn ready_tunnelled(
     Ok(ready)
 }
 
+/// As [`ready`], with the main machine's declared tools.
+pub(super) async fn ready_with_tools(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    floor: Arc<dyn Floor>,
+    catalogue: Catalogue,
+) -> Result<Ready, String> {
+    let ready = super::support::ready_with_catalogue(sim, beacon, floor, catalogue).await?;
+    grant_work(&ready)?;
+    Ok(ready)
+}
+
 pub(super) fn id(n: u64) -> ActionId {
     let mut bytes = [0u8; ACTION_ID_BYTES];
     bytes[..8].copy_from_slice(&n.to_be_bytes());
@@ -115,6 +127,25 @@ pub(super) async fn request(
         &ready.laptop_managed.endpoint,
         &ready.main.fingerprint(),
         id,
+        body,
+    )
+    .await
+    .map_err(|error| error.to_string())
+}
+
+pub(super) async fn invoke(
+    ready: &Ready,
+    id: ActionId,
+    name: &str,
+    body: &[u8],
+) -> Result<ActionAnswer, String> {
+    actions::invoke(
+        &ready.laptop_messages.actions,
+        &ready.laptop_managed.connections,
+        &ready.laptop_managed.endpoint,
+        &ready.main.fingerprint(),
+        id,
+        name,
         body,
     )
     .await

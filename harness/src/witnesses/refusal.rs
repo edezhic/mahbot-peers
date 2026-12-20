@@ -156,9 +156,16 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
                 path: path(),
                 reason: ActionMalformed::Empty,
             },
-            ActionError::TooLarge {
+            ActionError::Malformed {
                 path: path(),
-                bytes: 1 << 30,
+                reason: ActionMalformed::TooLarge { bytes: 1 << 30 },
+            },
+            ActionError::Malformed {
+                path: path(),
+                reason: ActionMalformed::TooMany {
+                    entries: 65_537,
+                    limit: 65_536,
+                },
             },
             ActionError::Refused(refused()),
             ActionError::Body {

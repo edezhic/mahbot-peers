@@ -101,8 +101,8 @@ pub mod peer {
     }
     pub use crate::peer::access::{FACT_VERSION, MAX_LABEL_BYTES};
     pub use crate::peer::actions::{
-        ACTION_BUDGET, ACTION_MEMORY_RETENTION, EXECUTION_BUDGET, MAX_ACTIONS_BYTES,
-        MAX_ACTIONS_PER_WINDOW,
+        ACTION_BUDGET, ACTION_MEMORY_RETENTION, ACTION_WINDOW, EXECUTION_BUDGET, MAX_ACTIONS_BYTES,
+        MAX_ACTIONS_PER_WINDOW, MAX_EXECUTED, MAX_UNKNOWN, Remembered,
     };
     pub use crate::peer::binding::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
     pub use crate::peer::connect::{
@@ -246,10 +246,10 @@ pub mod peer {
 
         use quinn::Runtime;
 
-        use crate::peer::actions::{ActionAnswer, ActionError, Actions, Executor};
+        use crate::peer::actions::{ActionAnswer, ActionError, Actions, Executor, Remembered};
         use crate::peer::audit::AuditLog;
         use crate::peer::moment::Moment;
-        use crate::peer::record::RecordStore;
+        use crate::peer::record::{RecordStore, Timestamp};
         use crate::peer::rights::Floor;
         use crate::peer::tools::Catalogue;
 
@@ -295,6 +295,61 @@ pub mod peer {
             body: &[u8],
         ) -> Result<crate::peer::actions::ActionAnswer, crate::peer::actions::ActionError> {
             actions.request(connections, endpoint, peer, id, body).await
+        }
+
+        pub async fn invoke(
+            actions: &Actions,
+            connections: &crate::peer::connect::Connections,
+            endpoint: &quinn::Endpoint,
+            peer: &crate::identity::Fingerprint,
+            id: crate::peer::actions::ActionId,
+            name: &str,
+            body: &[u8],
+        ) -> Result<crate::peer::actions::ActionAnswer, crate::peer::actions::ActionError> {
+            actions
+                .invoke(connections, endpoint, peer, id, name, body)
+                .await
+        }
+
+        /// Spend `count` places of the peer's action window at `now`, answering the delay once
+        /// the window is over.
+        #[must_use]
+        pub fn spend_window(
+            actions: &Actions,
+            peer: &crate::identity::Fingerprint,
+            now: Timestamp,
+            count: u32,
+        ) -> Option<std::time::Duration> {
+            let mut refused = None;
+            for _ in 0..count {
+                refused = actions.admit_action(peer, now);
+                if refused.is_some() {
+                    break;
+                }
+            }
+            refused
+        }
+
+        /// Remember one identifier as the receiver's decision does.
+        pub fn remember(
+            actions: &Actions,
+            peer: &crate::identity::Fingerprint,
+            id: crate::peer::actions::ActionId,
+            now: Timestamp,
+            since: Option<Timestamp>,
+        ) -> Result<Remembered, ActionError> {
+            actions.remember(peer, id, now, since)
+        }
+
+        /// Mark one identifier unknown as the sender's trace does.
+        pub fn mark_unknown(
+            actions: &Actions,
+            peer: &crate::identity::Fingerprint,
+            id: crate::peer::actions::ActionId,
+            now: Timestamp,
+            since: Option<Timestamp>,
+        ) -> Result<(), ActionError> {
+            actions.mark_unknown(peer, id, now, since)
         }
     }
 

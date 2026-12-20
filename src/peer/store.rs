@@ -99,7 +99,7 @@ impl Files {
         Ok(Held::new(lock, writer))
     }
 
-    fn write(&self, peer: &PeerId, bytes: &[u8]) -> Result<(), Fault> {
+    pub(crate) fn publish(&self, peer: &PeerId, bytes: &[u8]) -> Result<(), Fault> {
         let path = self.path(peer);
         let prefix = format!(".{}.", self.name);
         let mut temp =
@@ -132,7 +132,7 @@ impl Files {
         if bytes.len() as u64 > T::CAP {
             return Err(T::too_large(&path, bytes.len() as u64));
         }
-        self.write(peer, &bytes).map_err(T::fault)
+        self.publish(peer, &bytes).map_err(T::fault)
     }
 }
 

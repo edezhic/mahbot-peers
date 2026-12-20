@@ -87,6 +87,17 @@ nothing but a bare file name; apart from that sink the crate reads and writes no
 and it never hashes a transferred file except there, because the receiving machine is what verifies the
 digest. Do not name the storage root as a sink's directory.
 
+The action layer's limits are the safety ceiling, not a product's policy: a product may throttle
+below them. One peer's at-most-once memory holds at most 65,536 executed identifiers and 65,536
+unknown marks, in memory and on disk, for the seven-day retention measured from the action's
+start, and its per-peer file is capped at 8 MiB; the memory is an append-only journal, rewritten to
+its live entries only at that ceiling, and at most four peers' memories are kept decoded in process.
+A full executed memory refuses a new identifier with `ActionAnswer::MemoryFull` rather than
+forgetting one, while unknown marks drop the oldest at their cap and expired entries are trimmed
+whenever the memory is touched. The action window admits 4,096 actions per peer per 60-second
+minute, in memory only, so a burst of an active agent's tool calls is not throttled while a flood
+is still answered `ActionAnswer::SlowDown`; every other service keeps its own window.
+
 One root is one machine, and two roots are two peers even on one machine. The root must already exist
 and is never created. Everything the crate keeps durably is under it: `identity.key`
 (`peer::paths::identity`), `peers/<64 hex>.record` with the one lock `peers/lock`, `audit.log` with
@@ -116,8 +127,8 @@ file — each carry their own version, and the binding fact inside a record carr
 separate from the peer protocol; a file of another version is a person's to mend by
 running the build that wrote it, while a file at this version's number but in a shape this build does
 not write is damaged and the repair is deleting the file the refusal names. Raising a version is the
-owner's decision, made together with a migration. Two numbers stay retired and are never reused: the
-screen answer's status 3 and the audit's act code 8.
+owner's decision; no migration or rollback to an older build is offered. Two numbers stay retired
+and are never reused: the screen answer's status 3 and the audit's act code 8.
 
 The beacon routes by pseudonymous handles, not fingerprints: a handle is the SHA-256 of a domain
 label, an epoch and the fingerprint — one-way, and different in every five-minute epoch. A

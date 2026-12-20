@@ -259,6 +259,16 @@ pub(super) async fn ready(
     .await
 }
 
+/// As [`ready`], with the main machine's declared tools.
+pub(super) async fn ready_with_catalogue(
+    sim: &Sim,
+    beacon: &TestBeacon,
+    floor: Arc<dyn Floor>,
+    catalogue: Catalogue,
+) -> Result<Ready, String> {
+    ready_bound(sim, beacon, false, floor, catalogue, Path::Any).await
+}
+
 /// As [`ready`], with direct addresses blocked so the pair comes up through the beacon tunnel.
 pub(super) async fn ready_tunnelled(
     sim: &Sim,

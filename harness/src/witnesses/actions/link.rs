@@ -7,12 +7,13 @@ use std::time::Duration;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
-    ACTION_BUDGET, Act, ActionAnswer, ActionError, Capability, ConnectFailure, EXECUTION_BUDGET,
-    MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW, MAX_RESULT_BYTES, NoFloor, Recovery, Refusal,
-    Route, Step,
+    ACTION_BUDGET, ACTION_WINDOW, Act, ActionAnswer, ActionError, Capability, Catalogue,
+    ConnectFailure, EXECUTION_BUDGET, MAX_ACTION_BODY_BYTES, MAX_ACTIONS_PER_WINDOW,
+    MAX_RESULT_BYTES, NoFloor, Recovery, Refusal, Route, Step, Tool,
 };
 #[cfg(unix)]
 use mahbot_peers::internals::peer::{ActionId, REQUEST_RECORD_READ, TRUST_POLL};
+use mahbot_peers::peer::Moment;
 
 use crate::beacon::TestBeacon;
 use crate::clock::{block_on, block_on_slow};
@@ -31,8 +32,8 @@ use super::super::support::{
     spawn_keeper, wait_live,
 };
 use super::{
-    ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id,
-    offer_bytes, ran_with, ready, ready_tunnelled, request, wait_for_executions,
+    ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id, invoke,
+    offer_bytes, ran_with, ready, ready_tunnelled, ready_with_tools, request, wait_for_executions,
 };
 
 pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), String> {
@@ -209,24 +210,50 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        let catalogue =
+            Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]);
+        let ready = ready_with_tools(&sim, &beacon, Arc::new(NoFloor), catalogue).await?;
         ready.main_messages.executions.run(b"ok");
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        let allowed = MAX_ACTIONS_PER_WINDOW as usize;
-        for n in 1..=allowed {
-            let outcome = within(&sim, LONG, request(&ready, id(n as u64), b"an action")).await??;
+        // A burst of hundreds of tool calls in one minute is admitted and run.
+        const BURST: usize = 300;
+        for n in 1..=BURST {
+            let outcome = within(
+                &sim,
+                LONG,
+                invoke(&ready, id(n as u64), "read-file", b"a tool call"),
+            )
+            .await??;
             if !ran_with(&outcome, b"ok") {
                 return Err(format!(
-                    "action {n} of the window was answered `{outcome:?}`, not a run"
+                    "tool call {n} of the burst was answered `{outcome:?}`, not a run"
                 ));
             }
+        }
+        if ready.main_messages.executions.count() != BURST {
+            return Err(format!(
+                "the receiver's code was handed {} tool calls, not the {BURST} the burst made",
+                ready.main_messages.executions.count()
+            ));
+        }
+        // Fill the rest of the receiver's window, then one real action meets its end.
+        let now = ready.main_messages.moment.now();
+        if actions::spend_window(
+            &ready.main_messages.actions,
+            &ready.laptop.fingerprint(),
+            now,
+            MAX_ACTIONS_PER_WINDOW,
+        )
+        .is_none()
+        {
+            return Err("the action window was not filled at its limit".to_owned());
         }
         let throttled = within(
             &sim,
             LONG,
-            request(&ready, id(allowed as u64 + 1), b"an action"),
+            invoke(&ready, id(BURST as u64 + 1), "read-file", b"one too many"),
         )
         .await??;
         let ActionAnswer::SlowDown { .. } = throttled else {
@@ -240,16 +267,17 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
             .connections
             .traffic(&ready.main.fingerprint())
             .ok_or("the pair has no live connection after the flood")?;
-        if traffic.taken() != allowed as u64 || traffic.rounds() != 0 {
+        if traffic.taken() != BURST as u64 || traffic.rounds() != 0 {
             return Err(format!(
-                "a slow-down after {allowed} accepted actions is measured as {} takes and {} rounds, not {allowed} takes and no round",
+                "a slow-down after {BURST} accepted tool calls is measured as {} takes and {} \
+                 rounds, not {BURST} takes and no round",
                 traffic.taken(),
                 traffic.rounds()
             ));
         }
-        if ready.main_messages.executions.count() != allowed {
+        if ready.main_messages.executions.count() != BURST {
             return Err(format!(
-                "the receiver's code was handed {} actions, not the {allowed} its window allows",
+                "the receiver's code was handed {} tool calls, not the {BURST} its window allows",
                 ready.main_messages.executions.count()
             ));
         }
@@ -279,6 +307,27 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
             .any(|entry| matches!(entry.act, Act::MessageRefused { .. }))
         {
             return Err("a throttle of actions was recorded as a message refusal".to_owned());
+        }
+        // A new window admits another call once the minute has passed.
+        ready
+            .main_messages
+            .moment
+            .shift(ACTION_WINDOW + Duration::from_secs(1));
+        let after = within(
+            &sim,
+            LONG,
+            invoke(
+                &ready,
+                id(BURST as u64 + 2),
+                "read-file",
+                b"after the window",
+            ),
+        )
+        .await??;
+        if !ran_with(&after, b"ok") {
+            return Err(format!(
+                "an action after the window passed was answered `{after:?}`, not a run"
+            ));
         }
         Ok(())
     })

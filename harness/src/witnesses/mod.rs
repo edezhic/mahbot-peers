@@ -1322,6 +1322,24 @@ const WITNESSES: &[Witness] = &[
         actions::memory::a_full_memory_refuses_rather_than_forgetting
     ),
     witness!(
+        "a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped",
+        [
+            "library.peer.actions.active_agent_week",
+            "library.peer.actions.unknown_cap",
+            "library.peer.actions.unknown_trimmed"
+        ],
+        actions::memory::a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped
+    ),
+    witness!(
+        "the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling",
+        [
+            "library.peer.actions.journal_boundary",
+            "library.peer.actions.journal_torn_tail",
+            "library.peer.actions.journal_rewrite_at_ceiling"
+        ],
+        actions::memory::the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling
+    ),
+    witness!(
         "a_result_too_large_to_carry_is_answered_and_remembered",
         [
             "library.peer.actions.result_bounded",

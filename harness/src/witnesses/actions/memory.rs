@@ -6,12 +6,13 @@ use std::time::Duration;
 
 #[cfg(unix)]
 use mahbot_peers::internals::peer::ActionError;
-use mahbot_peers::internals::peer::MAX_ACTIONS_BYTES;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
     ACTION_BUDGET, ACTION_MEMORY_RETENTION, ActionAnswer, ActionId, Capability, EXECUTION_BUDGET,
     MAX_ACTION_BODY_BYTES, MAX_RESULT_BYTES, NoFloor, Timestamp,
 };
+use mahbot_peers::internals::peer::{MAX_ACTIONS_BYTES, MAX_EXECUTED, MAX_UNKNOWN, Remembered};
+use mahbot_peers::peer::Moment;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
@@ -28,7 +29,15 @@ use super::{
 
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
+
+const GENERATION_BYTES: usize = 8;
+
+/// One executed or unknown record: its field header and the identifier and moment fields.
+const ENTRY_BYTES: usize = 3 + (3 + 16) + (3 + 8);
+
+/// One cut record: its field header and the moment it drops before.
+const CUT_BYTES: usize = 3 + 8;
 
 /// A body or result marker that must never appear in the audit log.
 const MARKER: &[u8] = b"ACTION-CONTENT-NEVER-IN-THE-AUDIT";
@@ -40,9 +49,15 @@ fn entry(id: ActionId, at: Timestamp, extra: &[u8]) -> Vec<u8> {
     body
 }
 
-fn memory(executed: &[Vec<u8>], unknown: &[Vec<u8>], extra: &[Vec<u8>]) -> Vec<u8> {
+fn memory_with_generation(
+    generation: u64,
+    executed: &[Vec<u8>],
+    unknown: &[Vec<u8>],
+    extra: &[Vec<u8>],
+) -> Vec<u8> {
     let mut bytes = MAGIC.to_vec();
     bytes.push(VERSION);
+    bytes.extend_from_slice(&generation.to_be_bytes());
     for body in executed {
         bytes.extend_from_slice(&field(0x01, body));
     }
@@ -55,8 +70,35 @@ fn memory(executed: &[Vec<u8>], unknown: &[Vec<u8>], extra: &[Vec<u8>]) -> Vec<u
     bytes
 }
 
-fn journal(at: Timestamp, count: u64) -> Vec<Vec<u8>> {
-    (0..count).map(|n| entry(id(1000 + n), at, &[])).collect()
+fn memory(executed: &[Vec<u8>], unknown: &[Vec<u8>], extra: &[Vec<u8>]) -> Vec<u8> {
+    memory_with_generation(1, executed, unknown, extra)
+}
+
+fn journal(at: Timestamp, count: usize) -> Vec<Vec<u8>> {
+    (0..count)
+        .map(|n| entry(id(1000 + n as u64), at, &[]))
+        .collect()
+}
+
+fn has_cut(bytes: &[u8], at: Timestamp) -> bool {
+    let Some(rest) = bytes.strip_prefix(MAGIC) else {
+        return false;
+    };
+    let Some(mut rest) = rest.get(1 + GENERATION_BYTES..) else {
+        return false;
+    };
+    while rest.len() >= 3 {
+        let tag = rest[0];
+        let len = usize::from(u16::from_be_bytes([rest[1], rest[2]]));
+        let Some((body, after)) = rest[3..].split_at_checked(len) else {
+            break;
+        };
+        if tag == 0x04 && body == at.unix_seconds().to_be_bytes().as_slice() {
+            return true;
+        }
+        rest = after;
+    }
+    false
 }
 
 pub(crate) fn an_action_runs_once_when_the_operation_is_offered_three_times() -> Result<(), String>
@@ -407,7 +449,7 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
-        let full = memory(&journal(NOW, 4096), &[], &[]);
+        let full = memory(&journal(NOW, MAX_EXECUTED), &[], &[]);
         ready
             .main
             .root
@@ -433,8 +475,9 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
             ));
         }
         let expired = NOW.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() - 1;
-        let stale = memory(
-            &journal(Timestamp::from_unix_seconds(expired), 4096),
+        let stale = memory_with_generation(
+            2,
+            &journal(Timestamp::from_unix_seconds(expired), MAX_EXECUTED),
             &[],
             &[],
         );
@@ -655,6 +698,35 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
             .rights()?
             .grant(&pair, Capability::WORK, egor, None)
             .map_err(|error| error.to_string())?;
+        // A read trims the view without writing; the sweep still records the cut on disk.
+        let before = ready
+            .main
+            .root
+            .read_action(&ready.laptop.fingerprint())
+            .map_err(io_error)?;
+        ready
+            .main_messages
+            .actions
+            .unknown(&ready.laptop.fingerprint())
+            .map_err(|error| error.to_string())?;
+        ready
+            .main_messages
+            .actions
+            .sweep(&ready.laptop.fingerprint())
+            .map_err(|error| error.to_string())?;
+        let after = ready
+            .main
+            .root
+            .read_action(&ready.laptop.fingerprint())
+            .map_err(io_error)?;
+        let since = Timestamp::from_unix_seconds(NOW.unix_seconds() + 1);
+        if after.len() != before.len() + CUT_BYTES || !has_cut(&after, since) {
+            return Err(format!(
+                "a sweep after a read left {} bytes, not the cut of the withdrawal at {}",
+                after.len(),
+                since.unix_seconds()
+            ));
+        }
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &ready.laptop);
@@ -828,14 +900,30 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
         let peer = ready.laptop.fingerprint();
         let path = mahbot_peers::peer::paths::action_memory(ready.main.root.path(), &peer);
         let mut newer = memory(&[], &[], &[]);
-        newer[MAGIC.len()] = 2;
+        newer[MAGIC.len()] = 3;
+        let mut older = memory(&[], &[], &[]);
+        older[MAGIC.len()] = 1;
+        let too_many = format!(
+            "it holds {} executed identifiers, more than {MAX_EXECUTED}",
+            MAX_EXECUTED + 1
+        );
         let top = field(0x7f, b"written-by-another-build");
         let inner = field(0x7e, b"nested-in-an-executed-identifier");
         for (what, planted, named) in [
             (
                 "a memory of another version",
                 newer,
-                "the version byte is 2; this build writes 1",
+                "the version byte is 3; this build writes 2",
+            ),
+            (
+                "a memory of the older whole-file version",
+                older,
+                "the version byte is 1; this build writes 2",
+            ),
+            (
+                "a memory carrying more executed identifiers than one peer's memory holds",
+                memory(&journal(NOW, MAX_EXECUTED + 1), &[], &[]),
+                too_many.as_str(),
             ),
             (
                 "a memory carrying a field this build does not write",
@@ -859,6 +947,16 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                     &[],
                 ),
                 "its field 0x02 appears twice",
+            ),
+            (
+                "a memory whose released identifier is not sixteen bytes",
+                memory(&[], &[], &[field(0x03, b"short")]),
+                "its field 0x03 is not 16 bytes",
+            ),
+            (
+                "a memory whose cut is not eight bytes",
+                memory(&[], &[], &[field(0x04, b"short")]),
+                "its field 0x04 is not eight bytes",
             ),
         ] {
             ready
@@ -940,11 +1038,8 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                 ));
             }
         }
-        let oversized =
-            vec![
-                0u8;
-                usize::try_from(MAX_ACTIONS_BYTES).expect("the memory's cap is a length") + 1
-            ];
+        let over = usize::try_from(MAX_ACTIONS_BYTES).expect("the memory's cap is a length") + 1;
+        let oversized = vec![0u8; over];
         ready
             .main
             .root
@@ -955,13 +1050,155 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
             .actions
             .unknown(&ready.laptop.fingerprint())
         {
-            Err(error) if error.to_string().contains("more than") => Ok(()),
-            Err(error) => Err(format!("a memory over the cap was refused as `{error}`")),
+            Err(error) => {
+                let said = error.to_string();
+                if !said.contains("is not an action memory")
+                    || !said.contains(&format!(
+                        "the file is {over} bytes, more than {MAX_ACTIONS_BYTES}"
+                    ))
+                    || !said.contains("deleting it forgets the operation identifiers")
+                    || !error.person_can_help()
+                {
+                    return Err(format!(
+                        "a memory over the cap was refused as `{said}`, not as a malformed memory naming its repair"
+                    ));
+                }
+                Ok(())
+            }
             Ok(marks) => Err(format!(
                 "a memory over the cap was read as {} marks",
                 marks.len()
             )),
         }
+    })
+}
+
+/// A week of an active agent's calls fits, and unknown marks are capped and trimmed on touch.
+pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() -> Result<(), String>
+{
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        ready.main_messages.executions.run(b"done");
+        ready
+            .main_messages
+            .serve(&ready.main_managed.connections, &ready.laptop);
+        let peer = ready.laptop.fingerprint();
+        let actions = &ready.main_messages.actions;
+        const DAY: u64 = 24 * 60 * 60;
+        let last = Timestamp::from_unix_seconds(NOW.unix_seconds() + 6 * DAY);
+        // The journal a week of a thousand calls a day leaves behind: seven thousand executed
+        // identifiers, each dated on its day.
+        let week: Vec<Vec<u8>> = (0..7000u64)
+            .map(|n| {
+                let at = Timestamp::from_unix_seconds(NOW.unix_seconds() + (n / 1000) * DAY);
+                entry(id(10_000 + n), at, &[])
+            })
+            .collect();
+        ready
+            .main
+            .root
+            .write_action(&peer, &memory_with_generation(1, &week, &[], &[]))
+            .map_err(io_error)?;
+        let mut next = 10_000 + 7000;
+        let repeat = actions::remember(actions, &peer, id(10_000), last, None)
+            .map_err(|error| error.to_string())?;
+        if repeat != Remembered::Already {
+            return Err(format!(
+                "a repeat of a remembered identifier was `{repeat:?}`, not already executed"
+            ));
+        }
+        // The memory still admits a new identifier, and appends one record rather than rewriting.
+        ready
+            .main_messages
+            .moment
+            .shift(Duration::from_secs(6 * DAY));
+        let before = ready.main.root.read_action(&peer).map_err(io_error)?;
+        let appended = actions::remember(actions, &peer, id(next), last, None)
+            .map_err(|error| error.to_string())?;
+        if appended != Remembered::Inserted {
+            return Err(format!(
+                "the identifier after a week was `{appended:?}`, not remembered"
+            ));
+        }
+        let after = ready.main.root.read_action(&peer).map_err(io_error)?;
+        if after.len() != before.len() + ENTRY_BYTES || !after.starts_with(&before) {
+            return Err(format!(
+                "remembering one identifier rewrote the {} bytes into {}, not appended one record",
+                before.len(),
+                after.len()
+            ));
+        }
+        next += 1;
+        let ran = request(&ready, id(next), b"echo").await?;
+        if !ran_with(&ran, b"done") {
+            return Err(format!(
+                "an action over a week of remembered identifiers was answered `{ran:?}`, not a run"
+            ));
+        }
+        // Unknown marks are raised alongside; the oldest is dropped at the cap.
+        let marks = journal(last, MAX_UNKNOWN);
+        let capped = memory_with_generation(2, &[], &marks, &[]);
+        ready
+            .main
+            .root
+            .write_action(&peer, &capped)
+            .map_err(io_error)?;
+        let now = ready.main_messages.moment.now();
+        let newest = id(900_000);
+        actions::mark_unknown(actions, &peer, newest, now, None)
+            .map_err(|error| error.to_string())?;
+        let kept = actions.unknown(&peer).map_err(|error| error.to_string())?;
+        if kept.len() != MAX_UNKNOWN {
+            return Err(format!(
+                "the capped memory holds {} unknown marks, not {MAX_UNKNOWN}",
+                kept.len()
+            ));
+        }
+        if kept.iter().any(|mark| mark.id == id(1000)) {
+            return Err("the oldest unknown mark survived the cap".to_owned());
+        }
+        if !kept.iter().any(|mark| mark.id == newest) {
+            return Err("the newest unknown mark was dropped by the cap".to_owned());
+        }
+        // Stale marks are trimmed when the memory is touched, not only when an unknown is marked.
+        let expired = now.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() - 1;
+        let stale = memory_with_generation(
+            3,
+            &[],
+            &journal(Timestamp::from_unix_seconds(expired), 8),
+            &[],
+        );
+        ready
+            .main
+            .root
+            .write_action(&peer, &stale)
+            .map_err(io_error)?;
+        let touched = actions::remember(actions, &peer, id(900_001), now, None)
+            .map_err(|error| error.to_string())?;
+        if touched != Remembered::Inserted {
+            return Err(format!(
+                "a touch over stale unknown marks was `{touched:?}`, not a remembered action"
+            ));
+        }
+        let kept = actions.unknown(&peer).map_err(|error| error.to_string())?;
+        if !kept.is_empty() {
+            return Err(format!(
+                "{} stale unknown marks survived a touch",
+                kept.len()
+            ));
+        }
+        let cutoff = Timestamp::from_unix_seconds(
+            now.unix_seconds() - ACTION_MEMORY_RETENTION.as_secs() + 1,
+        );
+        let raw = ready.main.root.read_action(&peer).map_err(io_error)?;
+        if !has_cut(&raw, cutoff) {
+            return Err(
+                "the touch over stale unknown marks wrote no cut of their moment".to_owned(),
+            );
+        }
+        Ok(())
     })
 }
 
@@ -984,4 +1221,156 @@ pub(crate) fn an_identifier_round_trips_through_its_hex() -> Result<(), String> 
         return Err("a non-hex identifier was accepted".to_owned());
     }
     Ok(())
+}
+
+/// The journal ignores a torn trailing append, cuts it on the next write, and rewrites itself
+/// under the next generation when an append would cross its byte ceiling.
+pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() -> Result<(), String>
+{
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
+        let peer = ready.laptop.fingerprint();
+        let actions = &ready.main_messages.actions;
+        let now = ready.main_messages.moment.now();
+        let header = MAGIC.len() + 1 + GENERATION_BYTES;
+
+        // A same-generation replacement is not mistaken for a continuation: the boundary before
+        // the cached offset differs, so the journal is read whole again.
+        let first = memory_with_generation(1, &[entry(id(1), now, &[])], &[], &[]);
+        ready
+            .main
+            .root
+            .write_action(&peer, &first)
+            .map_err(io_error)?;
+        let seen = actions::remember(actions, &peer, id(1), now, None)
+            .map_err(|error| error.to_string())?;
+        if seen != Remembered::Already {
+            return Err(format!(
+                "the planted record was `{seen:?}`, not already remembered"
+            ));
+        }
+        let later = Timestamp::from_unix_seconds(now.unix_seconds() + 1);
+        let replaced = memory_with_generation(1, &[entry(id(2), later, &[])], &[], &[]);
+        ready
+            .main
+            .root
+            .write_action(&peer, &replaced)
+            .map_err(io_error)?;
+        let seen = actions::remember(actions, &peer, id(2), now, None)
+            .map_err(|error| error.to_string())?;
+        if seen != Remembered::Already {
+            return Err(format!(
+                "a same-generation replacement was read as a continuation: `{seen:?}`"
+            ));
+        }
+
+        // A valid record followed by a torn append: the read sees the record and the next write
+        // cuts the incomplete tail before appending.
+        let mut torn = memory_with_generation(1, &[entry(id(1), now, &[])], &[], &[]);
+        let valid = torn.len();
+        torn.extend_from_slice(&[0x01, 0x00, 0x20, 0xde, 0xad]);
+        ready
+            .main
+            .root
+            .write_action(&peer, &torn)
+            .map_err(io_error)?;
+        let repeat = actions::remember(actions, &peer, id(1), now, None)
+            .map_err(|error| error.to_string())?;
+        if repeat != Remembered::Already {
+            return Err(format!(
+                "a record before a torn append was `{repeat:?}`, not already remembered"
+            ));
+        }
+        let appended = actions::remember(actions, &peer, id(2), now, None)
+            .map_err(|error| error.to_string())?;
+        if appended != Remembered::Inserted {
+            return Err(format!(
+                "remembering past a torn append was `{appended:?}`, not inserted"
+            ));
+        }
+        let cut = ready.main.root.read_action(&peer).map_err(io_error)?;
+        if cut.len() != valid + ENTRY_BYTES || !cut.starts_with(&torn[..valid]) {
+            return Err(format!(
+                "an append over a torn tail left {} bytes instead of cutting the tail and appending \
+                 one record",
+                cut.len()
+            ));
+        }
+
+        // A journal at the byte ceiling with tens of thousands of live entries: the next append
+        // rewrites the live memory under the next generation instead of growing past the cap.
+        let record = field(0x01, &entry(id(1), now, &[]));
+        let room = usize::try_from(MAX_ACTIONS_BYTES).expect("the memory's cap is a length");
+        let capacity = (room - header) / record.len();
+        let executed_live = MAX_EXECUTED - 1;
+        let live = executed_live + MAX_UNKNOWN;
+        let duplicates = capacity - live;
+        let mut full = Vec::with_capacity(header + capacity * record.len());
+        full.extend_from_slice(MAGIC);
+        full.push(VERSION);
+        full.extend_from_slice(&2u64.to_be_bytes());
+        for n in 0..executed_live {
+            full.extend_from_slice(&field(0x01, &entry(id(1 + n as u64), now, &[])));
+        }
+        for n in 0..MAX_UNKNOWN {
+            full.extend_from_slice(&field(0x02, &entry(id(1_000_000 + n as u64), now, &[])));
+        }
+        for _ in 0..duplicates {
+            full.extend_from_slice(&record);
+        }
+        ready
+            .main
+            .root
+            .write_action(&peer, &full)
+            .map_err(io_error)?;
+        let fresh = id(2_000_000);
+        let rewritten = actions::remember(actions, &peer, fresh, now, None)
+            .map_err(|error| error.to_string())?;
+        if rewritten != Remembered::Inserted {
+            return Err(format!(
+                "remembering at the byte ceiling was `{rewritten:?}`, not inserted"
+            ));
+        }
+        let after = ready.main.root.read_action(&peer).map_err(io_error)?;
+        let generation = after
+            .get(MAGIC.len() + 1..MAGIC.len() + 1 + GENERATION_BYTES)
+            .and_then(|bytes| <[u8; GENERATION_BYTES]>::try_from(bytes).ok())
+            .map(u64::from_be_bytes);
+        if generation != Some(3) {
+            return Err(format!(
+                "rewriting at the ceiling left generation {generation:?}, not the next one"
+            ));
+        }
+        let live_entries = MAX_EXECUTED + MAX_UNKNOWN;
+        if after.len() != header + live_entries * ENTRY_BYTES {
+            return Err(format!(
+                "rewriting at the ceiling left {} bytes, not the {live_entries} live entries",
+                after.len()
+            ));
+        }
+        // A fresh reader sees the rewritten snapshot: the live identifiers and marks are all there.
+        let reopened = Messaging::open(&sim, &ready.main, Arc::new(NoFloor))?;
+        for remembered in [id(1), fresh] {
+            let seen = actions::remember(&reopened.actions, &peer, remembered, now, None)
+                .map_err(|error| error.to_string())?;
+            if seen != Remembered::Already {
+                return Err(format!(
+                    "the rewritten snapshot forgot {remembered}: `{seen:?}`"
+                ));
+            }
+        }
+        let marks = reopened
+            .actions
+            .unknown(&peer)
+            .map_err(|error| error.to_string())?;
+        if marks.len() != MAX_UNKNOWN {
+            return Err(format!(
+                "the rewritten snapshot holds {} unknown marks, not {MAX_UNKNOWN}",
+                marks.len()
+            ));
+        }
+        Ok(())
+    })
 }
