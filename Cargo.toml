@@ -1,6 +1,6 @@
 [package]
 name = "mahbot-peers"
-version = "0.1.0"
+version = "0.1.1"
 authors = ["edezhic <edezhic@gmail.com>"]
 description = "Peer layer between mahbot instances: identity, QUIC transport over raw public keys, direct connections with a beacon-carried fallback, rights, peer messages, at-most-once actions, and whole-file transfer."
 edition = "2024"
