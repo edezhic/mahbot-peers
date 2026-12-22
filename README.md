@@ -23,8 +23,11 @@ included. Every public name has exactly one public path — there are no root re
 run without — the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
 over, the `Moment` every layer records from and the host's `Floor` — and a named method adds each
 capability the product may add: `.beacon`, `.deliveries`, `.executor`, `.tools`, `.source`, `.sink`,
-`.folder`, `.fetch_sink`, `.streams`, `.capture`, `.frames`, `.watcher`, `.declared`, `.limits`,
-`.transport` and `.binding`. The fields are
+`.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.capture`, `.frames`, `.watcher`,
+`.declared`, `.limits`, `.transport` and `.binding`. Folders and fetch destinations are fixed at
+open, each under a short printable ASCII label unique per machine, at most 1024 of each; a
+duplicate name or more than the ceiling is a `MachineError::Folders` the open call refuses. The
+fields are
 private, so a field added later breaks nobody and no host can forget a mandatory supply; an absent
 method means the default, and `BeaconConfig`, `Limits` and `Transport` are built and read the same way.
 
@@ -42,23 +45,34 @@ only with it. What the crate closes is reached by the rig,
 the beacon and its server through the non-default `internals` feature, which a consumer build must
 never enable.
 
-The verbs are `Machine::{send, request, invoke, list_tools, offer, view, stream, list_folder,
-read_file, write_file, replace_file, delete_file, rename_file, fetch, watch_folder, folder_changed,
-audit, claim, identity, state, network_changed}` and, on `machine.rights()`, the person's acts
+The verbs are `Machine::{send, request, invoke, list_tools, offer, view, stream, list_folders,
+list_folder, read_file, write_file, replace_file, delete_file, rename_file, fetch, watch_folder,
+folder_changed, audit, claim, identity, state, network_changed}` and, on `machine.rights()`, the
+person's acts
 `grant`, `withdraw`, `withdraw_trust`, `restore_trust`, `clear_attempt_lock` and `bind`.
 `machine.pair(opening, person)`
 runs the ceremony and needs the runner running, because a ceremony rides the machine's beacon
 registration. `machine.state()` and `peer.state()` give the two state projections the product reads;
 the stateful layer handles are public, but the machine runner is the only way in.
 
-The product supplies the folder it exposes (`.folder`) and the sink fetched files land in
-(`.fetch_sink`); the library ships no folder of its own and knows nothing about synchronisation,
-comparison or conflicts. Names are relative `FolderPath` values of ordinary components, and the
-product's folder is the boundary that keeps symbolic links inside it. A whole-file move keeps the
-one-gibibyte ceiling and the receiver's digest check, and a plain write never overwrites. A byte
-stream is opened under one of the five existing rights named by the product; it is raw bytes after
-its answer frame, keeps nothing and is bounded by QUIC's flow control. The stream and the watch end
-when their right is withdrawn, as a view does.
+The product supplies each folder it exposes (`.folder(name, folder)`) and each named destination
+fetched files land in (`.fetch_sink(name, sink)`); one implementation per name, and the library
+never passes a folder name into an implementation. The library ships no folder of its own and knows
+nothing about synchronisation, comparison or conflicts. File names are relative `FolderPath` values
+of ordinary components, and the product's folder is the boundary that keeps symbolic links inside
+it. Every folder operation names the folder it addresses; `list_folders` returns names only, under
+the same "take files from me" right as a listing, counts against the shared folder-operation start
+window, and is audited as a folder listing with no folder name. An unknown folder name is refused as
+`FolderError::UnknownFolder` after the right and the floor, with a refusal row naming the folder; an
+unknown fetch destination is refused locally before the peer is reached. Watches are one per peer
+and folder, up to 1024 machine-wide, and a change announced for one folder reaches only its watchers.
+A whole-file move
+keeps the one-gibibyte ceiling and the receiver's digest check, and a plain write never overwrites.
+A byte stream is opened under one of the five existing rights named by the product; it is raw bytes
+after its answer frame, keeps nothing and is bounded by QUIC's flow control. The stream and the
+watch end when their right is withdrawn, as a view does. Each screen view is its own handle with a
+library-minted `ViewId`; the capture supply, the frame sink and the watcher see that identity, a
+product stops the view it holds, and up to 1024 live views per peer per direction run at once.
 
 ## What the product must obey
 
@@ -87,16 +101,29 @@ nothing but a bare file name; apart from that sink the crate reads and writes no
 and it never hashes a transferred file except there, because the receiving machine is what verifies the
 digest. Do not name the storage root as a sink's directory.
 
-The action layer's limits are the safety ceiling, not a product's policy: a product may throttle
-below them. One peer's at-most-once memory holds at most 65,536 executed identifiers and 65,536
-unknown marks, in memory and on disk, for the seven-day retention measured from the action's
-start, and its per-peer file is capped at 8 MiB; the memory is an append-only journal, rewritten to
-its live entries only at that ceiling, and at most four peers' memories are kept decoded in process.
-A full executed memory refuses a new identifier with `ActionAnswer::MemoryFull` rather than
-forgetting one, while unknown marks drop the oldest at their cap and expired entries are trimmed
-whenever the memory is touched. The action window admits 4,096 actions per peer per 60-second
-minute, in memory only, so a burst of an active agent's tool calls is not throttled while a flood
-is still answered `ActionAnswer::SlowDown`; every other service keeps its own window.
+The library's limits are technical safety ceilings, not a product's policy: the product sets its own
+limits by what it calls, its floor, its counters and its folder, executor, capture and sink
+implementations. Per peer and per direction the ceilings are 1024 concurrent transfers and screen
+views, 1024 queued messages, and 1024 starts or offers a minute for transfers (and 1024 resumes),
+streams, views, messages and tool listings; a peer may hold one watch per folder, with 1024 watches
+machine-wide and 1024 queued changes per watch; raw byte streams are bounded only by the transport;
+folder-operation starts stay 8192 a minute. The connection admits 8192 concurrent streams over a
+64 MiB connection window with an 8 MiB stream window. The shipped sink holds 1024 maximum-size files
+unfinished and remembers the last 1024 published names. `.limits` is not a ceiling surface: it sets
+the record failure and attempt limits only. The action layer keeps its own ceilings: one peer's
+at-most-once memory holds at most 65,536 executed identifiers and 65,536 unknown marks, in memory and
+on disk, for the seven-day retention measured from the action's start, and its per-peer file is
+capped at 8 MiB; the memory is
+an append-only journal, rewritten to its live entries only at that ceiling, and at most four peers'
+memories are kept decoded in process. A full executed memory refuses a new identifier with
+`ActionAnswer::MemoryFull` rather than forgetting one, while unknown marks drop the oldest at their
+cap and expired entries are trimmed whenever the memory is touched. The action window admits 4,096
+actions per peer per 60-second minute, in memory only, so a burst of an active agent's tool calls
+is not throttled while a flood is still answered `ActionAnswer::SlowDown`; every other service
+keeps its own window. Wire and format bounds (4 KiB message body, 4 MiB action body and result, 4
+MiB screen frame, 1 GiB file, folder path limits, retention times), liveness bounds (stall, silence,
+the waiting-transfer wait, the offer-silence threshold of six), pre-authentication flood bounds and
+the beacon's own limits stay technical.
 
 One root is one machine, and two roots are two peers even on one machine. The root must already exist
 and is never created. Everything the crate keeps durably is under it: `identity.key`
@@ -127,8 +154,8 @@ file — each carry their own version, and the binding fact inside a record carr
 separate from the peer protocol; a file of another version is a person's to mend by
 running the build that wrote it, while a file at this version's number but in a shape this build does
 not write is damaged and the repair is deleting the file the refusal names. Raising a version is the
-owner's decision; no migration or rollback to an older build is offered. Two numbers stay retired
-and are never reused: the screen answer's status 3 and the audit's act code 8.
+owner's decision; no migration or rollback to an older build is offered. Three numbers stay retired
+and are never reused: the screen answer's statuses 3 and 7 and the audit's act code 8.
 
 The beacon routes by pseudonymous handles, not fingerprints: a handle is the SHA-256 of a domain
 label, an epoch and the fingerprint — one-way, and different in every five-minute epoch. A
@@ -158,8 +185,10 @@ exception: a frame's refusal answers false, because only the peer's build change
 and a file's answers true, because a person clears or repairs a file on the machine they run. A
 step-only answer — a view or a transfer refused on the wire, a listing, an action — answers from its
 step: the coarsest answer that holds for every refusal the step carries. Every public enum is
-`#[non_exhaustive]`, so a host's match always needs a wildcard. A status is not a refusal: a view
-already running and a transfer already under the same name are answers. `Refusal::Floor` prints "the
+`#[non_exhaustive]`, so a host's match always needs a wildcard. A status is not a refusal: a
+transfer already under the same name is answered running. A view beyond the 1024 live-view ceiling
+is a typed refusal naming the ceiling, and a second view no longer has an already-running answer.
+`Refusal::Floor` prints "the
 floor refused: …" and `RefusedReason::Rights` prints "the receiver refused the message".
 
 A machine may host no assistant of its own: it calls no `.binding(...)`. A finished ceremony then

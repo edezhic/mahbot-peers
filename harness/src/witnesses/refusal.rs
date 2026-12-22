@@ -214,6 +214,8 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             FolderError::RefusedByPeer { step: Step::Right },
             FolderError::NotReached,
             FolderError::NoFetchSink,
+            FolderError::UnknownFolder,
+            FolderError::UnknownDestination,
             FolderError::NotFound,
             FolderError::Conflict,
             FolderError::EmptyRead,

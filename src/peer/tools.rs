@@ -50,7 +50,7 @@ const _: () = assert!(
 
 pub const LISTING_WINDOW: Duration = Duration::from_secs(60);
 
-pub const MAX_LISTINGS_PER_WINDOW: u32 = 30;
+pub const MAX_LISTINGS_PER_WINDOW: u32 = 1024;
 
 /// The most bytes a listing request may occupy; a longer one is refused without being decoded.
 const LISTING_REQUEST_BYTES: usize = 64;

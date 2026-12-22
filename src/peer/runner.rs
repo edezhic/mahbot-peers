@@ -1,8 +1,8 @@
 //! The seam the product runs: one machine runner and one runner per paired peer. `Machine::run`
-//! owns the accept loop, the beacon registration and the thirty-second cadence; a screen view ends
-//! on the keeper's five-second round instead. Dropping a runner's future ends it.
+//! owns the accept loop, the beacon registration and the thirty-second cadence; the screen layer
+//! keeps its own shared cadence for views. Dropping a runner's future ends it.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -20,8 +20,9 @@ use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executo
 use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE};
 use crate::peer::folder::{
-    Fetched, FileRead, Folder, FolderChange, FolderEntry, FolderError, FolderPath, FolderSink,
-    FolderSource, FolderWatch, Folders, OnStale,
+    Fetched, FileRead, Folder, FolderChange, FolderConfigError, FolderEntry, FolderError,
+    FolderName, FolderPath, FolderSink, FolderSource, FolderWatch, Folders, MAX_FETCH_DESTINATIONS,
+    MAX_FOLDERS, OnStale,
 };
 use crate::peer::inbox::Inbox;
 use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages};
@@ -32,7 +33,7 @@ use crate::peer::record::{Limits, LimitsError, RecordError, RecordStore};
 use crate::peer::recovery::Recovery as Pacing;
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::{Floor, Rights, RightsError, Supplies};
-use crate::peer::screen::{Capture, Frames, ViewRefusal, ViewStart, Views, Want, Watcher};
+use crate::peer::screen::{Capture, Frames, View, ViewRefusal, Views, Want, Watcher};
 use crate::peer::streams::{Stream, StreamError, StreamHandler, Streams};
 use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
 use crate::peer::transfer::{
@@ -79,8 +80,8 @@ pub struct MachineConfig {
     tools: Catalogue,
     source: Option<Arc<dyn Source>>,
     sink: Option<Arc<dyn Sink>>,
-    folder: Option<Arc<dyn Folder>>,
-    fetch_sink: Option<Arc<dyn FolderSink>>,
+    folders: Vec<(FolderName, Arc<dyn Folder>)>,
+    fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
     streams: Option<Arc<dyn StreamHandler>>,
     capture: Option<Arc<dyn Capture>>,
     frames: Option<Arc<dyn Frames>>,
@@ -115,8 +116,8 @@ impl MachineConfig {
             tools: Catalogue::new(Vec::new()),
             source: None,
             sink: None,
-            folder: None,
-            fetch_sink: None,
+            folders: Vec::new(),
+            fetch_sinks: Vec::new(),
             streams: None,
             capture: None,
             frames: None,
@@ -166,19 +167,20 @@ impl MachineConfig {
         self.sink = Some(sink);
         self
     }
-
-    /// The folder this machine exposes to peers; without one every folder operation is refused
-    /// as unsupplied.
+    /// A folder this machine exposes to peers under `name`; names are unique per machine and at
+    /// most [`MAX_FOLDERS`](crate::peer::MAX_FOLDERS) are accepted, and without any folder every
+    /// folder operation is refused as unsupplied.
     #[must_use]
-    pub fn folder(mut self, folder: Arc<dyn Folder>) -> Self {
-        self.folder = Some(folder);
+    pub fn folder(mut self, name: FolderName, folder: Arc<dyn Folder>) -> Self {
+        self.folders.push((name, folder));
         self
     }
-
-    /// Where a file fetched from a peer lands; without one `fetch` refuses locally.
+    /// A named destination where a file fetched from a peer lands; names are unique per machine
+    /// and at most [`MAX_FETCH_DESTINATIONS`](crate::peer::MAX_FETCH_DESTINATIONS) are accepted,
+    /// and without any destination `fetch` refuses locally.
     #[must_use]
-    pub fn fetch_sink(mut self, sink: Arc<dyn FolderSink>) -> Self {
-        self.fetch_sink = Some(sink);
+    pub fn fetch_sink(mut self, name: FolderName, sink: Arc<dyn FolderSink>) -> Self {
+        self.fetch_sinks.push((name, sink));
         self
     }
 
@@ -256,6 +258,7 @@ pub enum MachineError {
     Catalogue(ToolError),
     Rights(RightsError),
     Transport(crate::net::TransportError),
+    Folders(FolderConfigError),
 }
 
 impl fmt::Display for MachineError {
@@ -271,6 +274,7 @@ impl fmt::Display for MachineError {
             Self::Catalogue(error) => error.fmt(f),
             Self::Rights(error) => error.fmt(f),
             Self::Transport(error) => error.fmt(f),
+            Self::Folders(error) => error.fmt(f),
         }
     }
 }
@@ -320,6 +324,12 @@ impl From<ActionError> for MachineError {
 impl From<ToolError> for MachineError {
     fn from(error: ToolError) -> Self {
         Self::Catalogue(error)
+    }
+}
+
+impl From<FolderConfigError> for MachineError {
+    fn from(error: FolderConfigError) -> Self {
+        Self::Folders(error)
     }
 }
 
@@ -489,6 +499,33 @@ struct Layers {
     inbox: Arc<Inbox>,
 }
 
+fn validate_folders(
+    folders: &[(FolderName, Arc<dyn Folder>)],
+    fetch_sinks: &[(FolderName, Arc<dyn FolderSink>)],
+) -> Result<(), FolderConfigError> {
+    if folders.len() > MAX_FOLDERS {
+        return Err(FolderConfigError::TooManyFolders { limit: MAX_FOLDERS });
+    }
+    let mut names = BTreeSet::new();
+    for (name, _) in folders {
+        if !names.insert(name) {
+            return Err(FolderConfigError::DuplicateFolder { name: name.clone() });
+        }
+    }
+    if fetch_sinks.len() > MAX_FETCH_DESTINATIONS {
+        return Err(FolderConfigError::TooManyFetchDestinations {
+            limit: MAX_FETCH_DESTINATIONS,
+        });
+    }
+    let mut destinations = BTreeSet::new();
+    for (name, _) in fetch_sinks {
+        if !destinations.insert(name) {
+            return Err(FolderConfigError::DuplicateFetchDestination { name: name.clone() });
+        }
+    }
+    Ok(())
+}
+
 fn open_layers(
     config: &MachineConfig,
     store: &RecordStore,
@@ -559,8 +596,8 @@ fn open_layers(
         audit.clone(),
         Arc::clone(&config.floor),
         Arc::clone(&config.moment) as Arc<dyn Moment>,
-        config.folder.clone(),
-        config.fetch_sink.clone(),
+        config.folders.clone(),
+        config.fetch_sinks.clone(),
         Arc::clone(&config.runtime),
     ));
     let streams = Arc::new(Streams::open(
@@ -598,6 +635,7 @@ impl Machine {
         config.tools.validate()?;
         config.limits.validate()?;
         config.transport.validate()?;
+        validate_folders(&config.folders, &config.fetch_sinks)?;
         let identity = crate::identity::keyfile::load_or_create(&config.root)?;
         let store = RecordStore::open(&config.root, config.limits)?;
         let trouble = Arc::new(Mutex::new(None));
@@ -612,8 +650,8 @@ impl Machine {
         let audit = AuditLog::open(&config.root)?;
         let supplies = Supplies {
             write: config.deliveries.is_some(),
-            take_files: config.folder.is_some(),
-            put_files: config.sink.is_some() || config.folder.is_some(),
+            take_files: !config.folders.is_empty(),
+            put_files: config.sink.is_some() || !config.folders.is_empty(),
             see_screen: config.capture.is_some(),
             work: config.executor.is_some(),
         };
@@ -876,6 +914,12 @@ impl Machine {
     }
 
     #[must_use]
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn folders(&self) -> &Arc<Folders> {
+        &self.inner.folders
+    }
+
+    #[must_use]
     pub fn rights(&self) -> &Arc<Rights> {
         &self.inner.rights
     }
@@ -1014,7 +1058,7 @@ impl Machine {
     /// The request goes on the pair's live connection and nowhere else: a pair with no connection
     /// is `ViewRefusal::NotConnected` at once, because a live picture is not a queue and a late one
     /// is worthless.
-    pub async fn view(&self, peer: &Fingerprint, want: Want) -> Result<ViewStart, ViewRefusal> {
+    pub async fn view(&self, peer: &Fingerprint, want: Want) -> Result<View, ViewRefusal> {
         self.inner
             .views
             .start(&self.inner.connections, peer, want)
@@ -1038,18 +1082,31 @@ impl Machine {
             .await
     }
 
-    /// Ask `peer` for the current listing of its exposed folder.
-    pub async fn list_folder(&self, peer: &Fingerprint) -> Result<Vec<FolderEntry>, FolderError> {
+    /// Ask `peer` which folder names it exposes.
+    pub async fn list_folders(&self, peer: &Fingerprint) -> Result<Vec<FolderName>, FolderError> {
         self.inner
             .folders
-            .list(&self.inner.connections, &self.inner.endpoint, peer)
+            .list_names(&self.inner.connections, &self.inner.endpoint, peer)
             .await
     }
 
-    /// Read at most `length` bytes of `name` from `offset` in `peer`'s exposed folder.
+    /// Ask `peer` for the current listing of its exposed folder named `folder`.
+    pub async fn list_folder(
+        &self,
+        peer: &Fingerprint,
+        folder: &FolderName,
+    ) -> Result<Vec<FolderEntry>, FolderError> {
+        self.inner
+            .folders
+            .list(&self.inner.connections, &self.inner.endpoint, peer, folder)
+            .await
+    }
+
+    /// Read at most `length` bytes of `name` from `offset` in `peer`'s folder named `folder`.
     pub async fn read_file(
         &self,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: &FolderPath,
         offset: u64,
         length: usize,
@@ -1060,6 +1117,7 @@ impl Machine {
                 &self.inner.connections,
                 &self.inner.endpoint,
                 peer,
+                folder,
                 name,
                 offset,
                 length,
@@ -1071,6 +1129,7 @@ impl Machine {
     pub async fn write_file(
         &self,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: FolderPath,
         source: Arc<dyn FolderSource>,
         length: u64,
@@ -1082,6 +1141,7 @@ impl Machine {
                 &self.inner.connections,
                 &self.inner.endpoint,
                 peer,
+                folder,
                 name,
                 source,
                 length,
@@ -1095,6 +1155,7 @@ impl Machine {
     pub async fn replace_file(
         &self,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: FolderPath,
         source: Arc<dyn FolderSource>,
         length: u64,
@@ -1106,6 +1167,7 @@ impl Machine {
                 &self.inner.connections,
                 &self.inner.endpoint,
                 peer,
+                folder,
                 name,
                 source,
                 length,
@@ -1115,15 +1177,22 @@ impl Machine {
             .await
     }
 
-    /// Delete `name` from `peer`'s exposed folder.
+    /// Delete `name` from `peer`'s exposed folder named `folder`.
     pub async fn delete_file(
         &self,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: &FolderPath,
     ) -> Result<(), FolderError> {
         self.inner
             .folders
-            .delete(&self.inner.connections, &self.inner.endpoint, peer, name)
+            .delete(
+                &self.inner.connections,
+                &self.inner.endpoint,
+                peer,
+                folder,
+                name,
+            )
             .await
     }
 
@@ -1131,6 +1200,7 @@ impl Machine {
     pub async fn rename_file(
         &self,
         peer: &Fingerprint,
+        folder: &FolderName,
         from: &FolderPath,
         to: &FolderPath,
     ) -> Result<(), FolderError> {
@@ -1140,17 +1210,20 @@ impl Machine {
                 &self.inner.connections,
                 &self.inner.endpoint,
                 peer,
+                folder,
                 from,
                 to,
             )
             .await
     }
 
-    /// Ask `peer` for a file its folder holds; the bytes land in this machine's fetch sink.
+    /// Ask `peer` for a file its named folder holds; the bytes land in the named local destination.
     pub async fn fetch(
         &self,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: &FolderPath,
+        destination: &FolderName,
         on_stale: OnStale,
     ) -> Result<Fetched, FolderError> {
         self.inner
@@ -1159,23 +1232,35 @@ impl Machine {
                 &self.inner.connections,
                 &self.inner.endpoint,
                 peer,
+                folder,
                 name,
+                destination,
                 on_stale,
             )
             .await
     }
 
-    /// Watch `peer`'s folder while the connection lives; changes are delivered by the handle.
-    pub async fn watch_folder(&self, peer: &Fingerprint) -> Result<FolderWatch, FolderError> {
+    /// Watch `peer`'s folder named `folder` while the connection lives; changes are delivered by
+    /// the handle.
+    pub async fn watch_folder(
+        &self,
+        peer: &Fingerprint,
+        folder: &FolderName,
+    ) -> Result<FolderWatch, FolderError> {
         self.inner
             .folders
-            .watch(&self.inner.connections, &self.inner.endpoint, peer)
+            .watch(&self.inner.connections, &self.inner.endpoint, peer, folder)
             .await
     }
 
-    /// Report a change to this machine's exposed folder; every open watch is told.
-    pub fn folder_changed(&self, change: FolderChange) {
-        self.inner.folders.announce(change);
+    /// Report a change to this machine's exposed folder named `folder`; every open watch of that
+    /// folder is told. An unknown folder is [`FolderError::UnknownFolder`].
+    pub fn folder_changed(
+        &self,
+        folder: &FolderName,
+        change: &FolderChange,
+    ) -> Result<(), FolderError> {
+        self.inner.folders.announce(folder, change)
     }
 }
 
@@ -1456,6 +1541,7 @@ impl MachineError {
             Self::Catalogue(error) => error.person_can_help(),
             Self::Rights(error) => error.person_can_help(),
             Self::Transport(error) => error.person_can_help(),
+            Self::Folders(error) => error.person_can_help(),
         }
     }
 }

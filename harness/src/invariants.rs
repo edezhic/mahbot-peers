@@ -454,7 +454,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "transfers.name_decides_nothing",
-        claim: "the transfer layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_put_file`, whose inputs are the transport's peer, the floor and the moment, so a transfer's name cannot select a permission or reach a grant; the module that owns the name reads no meaning into it — it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate compares two names for equality — while the shipped sink is the one place that reads a name's characters for anything else: to prove it is one path component before it becomes a path",
+        claim: "the transfer layer names no `Capability` value of its own and asks no question of its own: its one decision is `Rights::may_put_file`, whose inputs are the transport's peer, the floor, the moment and no folder, so a transfer's name cannot select a permission or reach a grant; the module that owns the name reads no meaning into it — it is never split, trimmed, matched by prefix or suffix, parsed or case-folded, because the crate compares two names for equality — while the shipped sink is the one place that reads a name's characters for anything else: to prove it is one path component before it becomes a path",
         scope: &["src/peer/transfer.rs", "src/peer/transfer/"],
         control: r#"let capability = Capability::WORK;"#,
         check: name_decides_nothing,
@@ -489,7 +489,7 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "folder.capability_from_the_layer",
-        claim: "the folder layer names no `Capability` value of its own and asks no question of its own: its decisions are the `Rights::may_*` methods for taking and putting files, whose inputs are the transport's peer, the floor and the moment, so a name or an operation's body cannot select a capability or reach a grant",
+        claim: "the folder layer names no `Capability` value of its own and asks no question of its own: its decisions are the `Rights::may_take_files` and `Rights::may_put_file` methods for taking and putting files, whose inputs are the transport's peer, the floor, the moment and the addressed folder for the refusal row, so a file name, a folder name or an operation's body cannot select a capability or reach a grant",
         scope: &["src/peer/folder.rs", "src/peer/folder/"],
         control: r#"let capability = Capability::TAKE_FILES;"#,
         check: layer_names_no_capability,

@@ -18,7 +18,7 @@ use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId};
 use crate::peer::messages::{
     Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,
     MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_RECEIPTS, MAX_TAKEN, MESSAGE_RETENTION, Message,
-    MessageError, MessageMalformed, Receipt, TAKEN_RETENTION,
+    MessageError, MessageMalformed, QUEUE_MAGIC, Receipt, TAKEN_RETENTION,
 };
 use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Coded, Fault};
@@ -29,9 +29,7 @@ const DIR: &str = "messages";
 /// A queue file's extension; a file without it is ignored, a file with it must be a queue.
 const EXTENSION: &str = "messages";
 
-const MAGIC: &[u8] = b"mahbot-peer-messages";
-
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 mod tag {
     pub const NEXT_COUNT: u8 = 0x01;
@@ -564,7 +562,7 @@ fn random_id() -> Result<[u8; ENVELOPE_ID_BYTES], MessageError> {
 /// The queue's bytes; every body here is bounded, so the framing cannot refuse.
 fn encode(file: &QueueFile) -> Result<Vec<u8>, MessageMalformed> {
     let mut bytes = Vec::with_capacity(256);
-    bytes.extend_from_slice(MAGIC);
+    bytes.extend_from_slice(QUEUE_MAGIC);
     bytes.push(VERSION);
     put(&mut bytes, tag::NEXT_COUNT, &file.next_count.to_be_bytes())?;
     put(&mut bytes, tag::LAST_COUNT, &file.last_count.to_be_bytes())?;
@@ -608,7 +606,7 @@ fn entry_bytes(entry: &Entry) -> Result<Vec<u8>, MessageMalformed> {
 /// Read a queue from its bytes; any other version, unknown tag or doubled scalar is refused.
 fn decode(bytes: &[u8]) -> Result<QueueFile, MessageMalformed> {
     let rest = bytes
-        .strip_prefix(MAGIC)
+        .strip_prefix(QUEUE_MAGIC)
         .ok_or(framing(FramingFault::Magic))?;
     let (&version, rest) = rest.split_first().ok_or(framing(FramingFault::Truncated))?;
     if version != VERSION {

@@ -77,26 +77,26 @@ pub(crate) const TRANSFER_ANSWER_BUDGET: Duration = Duration::from_secs(30);
 
 /// The receiver's count and its record of the new transfer are one decision under one lock, so
 /// two offers arriving together cannot both take the last place.
-pub const MAX_RUNNING_TRANSFERS: usize = 2;
+pub const MAX_RUNNING_TRANSFERS: usize = 1024;
 
 /// How many transfers one peer may start per `TRANSFER_START_WINDOW`.
-pub const MAX_TRANSFER_STARTS: u32 = 6;
+pub const MAX_TRANSFER_STARTS: u32 = 1024;
 
-/// A pair nothing has named answers every offer with nothing, and each spends a start of the
-/// receiver's window: a window this machine filled itself is exactly this many offers.
-pub(crate) const SILENT_OFFERS: u32 = MAX_TRANSFER_STARTS;
+/// A liveness bound: when the wait bound expires, a transfer that made at least this many
+/// unanswered offers names `NoPair` rather than `Limit`. It is not derived from the start window.
+pub(crate) const SILENT_OFFERS: u32 = 6;
 
 /// The window `MAX_TRANSFER_STARTS` is counted over.
 pub const TRANSFER_START_WINDOW: Duration = Duration::from_secs(60);
 
 /// A resume spends no start, so it has a rate of its own: without one a peer could loop
 /// reconnects and make this machine reread the record, re-check the binding and walk the place.
-pub const MAX_TRANSFER_RESUMES: u32 = 30;
+pub const MAX_TRANSFER_RESUMES: u32 = 1024;
 
 // A resume rate below the start rate would throttle a reconnecting transfer a fresh one escapes.
 const _: () = assert!(
     MAX_TRANSFER_RESUMES >= MAX_TRANSFER_STARTS,
-    "a peer may resume a transfer less often than it may start one"
+    "a peer may resume a transfer at least as often as it may start one"
 );
 
 /// A reset is the one signal a reader cannot mistake for file bytes, which are unframed.
@@ -384,7 +384,7 @@ pub enum TransferLimit {
 
 impl TransferLimit {
     /// The two rates ask this machine to ask again in a while. The count of running transfers ends
-    /// it, because this machine's own count would refuse a third one locally; a full place ends it
+    /// it, because this machine's own ceiling refuses a new place locally; a full place ends it
     /// because nothing the sender does clears it.
     const fn throttles(self) -> bool {
         matches!(self, Self::Starts | Self::Resumes)
@@ -812,7 +812,7 @@ pub struct Transfers {
     moment: Arc<dyn Moment>,
     sink: Option<Arc<dyn Sink>>,
     runtime: Arc<dyn Runtime>,
-    outgoing: Mutex<BTreeMap<Fingerprint, usize>>,
+    outgoing: Mutex<BTreeMap<Fingerprint, BTreeSet<TransferName>>>,
     remembered: Mutex<BTreeMap<(Fingerprint, TransferName), Authorised>>,
     deciding: Mutex<BTreeSet<(Fingerprint, TransferName)>>,
     windows: Windows,
@@ -888,14 +888,19 @@ fn replace(
 struct Place {
     transfers: Arc<Transfers>,
     peer: Fingerprint,
+    name: TransferName,
+    owned: bool,
 }
 
 impl Drop for Place {
     fn drop(&mut self) {
+        if !self.owned {
+            return;
+        }
         let mut outgoing = self.transfers.outgoing();
-        if let Some(count) = outgoing.get_mut(&self.peer) {
-            *count = count.saturating_sub(1);
-            if *count == 0 {
+        if let Some(names) = outgoing.get_mut(&self.peer) {
+            names.remove(&self.name);
+            if names.is_empty() {
                 outgoing.remove(&self.peer);
             }
         }
@@ -967,14 +972,19 @@ impl Transfers {
         if let Some(why) = self.rights.records().untrusted(peer)? {
             return Err(why.into());
         }
-        {
+        let owned = {
             let mut outgoing = self.outgoing();
-            let count = outgoing.entry(*peer).or_insert(0);
-            if *count >= MAX_RUNNING_TRANSFERS {
-                return Err(TransferError::Limit { peer: *peer });
+            let names = outgoing.entry(*peer).or_default();
+            if names.get(&offering.name).is_some() {
+                false
+            } else {
+                if names.len() >= MAX_RUNNING_TRANSFERS {
+                    return Err(TransferError::Limit { peer: *peer });
+                }
+                names.insert(offering.name.clone());
+                true
             }
-            *count += 1;
-        }
+        };
         let shared = Arc::new(Shared {
             state: Mutex::new(TransferState::Waiting),
             stopping: AtomicBool::new(false),
@@ -990,6 +1000,8 @@ impl Transfers {
         let place = Place {
             transfers: Arc::clone(self),
             peer,
+            name: offering.name.clone(),
+            owned,
         };
         self.runtime.spawn(Box::pin(async move {
             let _place = place;
@@ -1024,6 +1036,62 @@ impl Transfers {
         true
     }
 
+    /// Fill the start window for `peer`, so a witness can test its limit without 1024 offers.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn seed_starts(&self, peer: &Fingerprint, now: Timestamp) {
+        self.windows.fill(peer, now, MAX_TRANSFER_STARTS);
+    }
+
+    /// Fill the resume window for `peer` to `used`, so a witness can test its limit without 1024
+    /// resume offers.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn seed_resumes(&self, peer: &Fingerprint, now: Timestamp, used: u32) {
+        self.resumes.fill(peer, now, used);
+    }
+
+    /// Seed the names this machine is already offering `peer`, so a witness can reach the running
+    /// ceiling without starting a transfer per name.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn seed_outgoing(&self, peer: Fingerprint, names: Vec<TransferName>) {
+        self.outgoing().insert(peer, names.into_iter().collect());
+    }
+
+    /// Seed a running place for a witness that tests the resume window or the running ceiling
+    /// without moving a file.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per fact a seeded transfer holds"
+    )]
+    pub(crate) fn seed_running(
+        &self,
+        peer: Fingerprint,
+        name: TransferName,
+        pair: Pair,
+        right: Right,
+        length: u64,
+        digest: Digest,
+        now: Timestamp,
+    ) {
+        self.remembered().insert(
+            (peer, name),
+            Authorised {
+                pair,
+                right,
+                length,
+                digest,
+                seen: now,
+                state: TransferState::Running {
+                    moved: 0,
+                    of: length,
+                },
+                stopped_here: false,
+                wrote: false,
+                told: false,
+            },
+        );
+    }
+
     /// End every transfer that has waited out `TRANSFER_WAIT`, so a product that never looks still
     /// has its sink told and its name released.
     pub(crate) fn sweep(&self) {
@@ -1045,7 +1113,7 @@ impl Transfers {
             .collect()
     }
 
-    fn outgoing(&self) -> MutexGuard<'_, BTreeMap<Fingerprint, usize>> {
+    fn outgoing(&self) -> MutexGuard<'_, BTreeMap<Fingerprint, BTreeSet<TransferName>>> {
         self.outgoing
             .lock()
             .expect("the outgoing transfers are not poisoned")
@@ -1772,7 +1840,7 @@ impl Transfers {
                     },
                 });
             }
-            match self.rights.may_put_file(peer, &*self.floor, now)? {
+            match self.rights.may_put_file(peer, &*self.floor, now, None)? {
                 Admission::Allowed { pair, right, .. } => (pair, right),
                 Admission::Unbound => return Ok(Decided::Nothing),
                 Admission::Refused(refusal) => {

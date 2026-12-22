@@ -21,13 +21,12 @@ use crate::private;
 pub const UNFINISHED_DIR: &str = ".unfinished";
 
 /// Enough that a peer repeating a file it just sent is answered already complete.
-pub const MAX_PUBLISHED_NAMES: usize = 64;
+pub const MAX_PUBLISHED_NAMES: usize = 1024;
 
-/// Four gibibytes over every file in the place, checked at the offer; nothing is evicted to make
-/// room, a person clears the place.
-pub const MAX_UNFINISHED_BYTES: u64 = 4 * 1024 * 1024 * 1024;
+/// The place's global default across all peers: one tebibyte, enough for one peer's 1024
+/// maximum-size transfers.
+pub const MAX_UNFINISHED_BYTES: u64 = 1 << 40;
 
-// The place must hold every transfer this machine may run at once, each at the largest size.
 const _: () = assert!(
     MAX_UNFINISHED_BYTES >= MAX_TRANSFER_BYTES * MAX_RUNNING_TRANSFERS as u64,
     "the unfinished place cannot hold the transfers this machine may run at once"

@@ -7,7 +7,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::peer::{Available, Capture, Captured, Frames, Taken, Want};
+use mahbot_peers::peer::{
+    Available, Capture, Captured, Frames, Running, Taken, ViewId, Want, Watcher,
+};
 
 /// A bound so a view left running cannot grow the rig's memory without limit.
 const RECORDED: usize = 4096;
@@ -16,6 +18,7 @@ const RECORDED: usize = 4096;
 pub struct Reel {
     script: Vec<Captured>,
     captures: AtomicUsize,
+    views: Mutex<Vec<ViewId>>,
 }
 
 impl Reel {
@@ -28,7 +31,13 @@ impl Reel {
         Arc::new(Self {
             script,
             captures: AtomicUsize::new(0),
+            views: Mutex::new(Vec::new()),
         })
+    }
+
+    #[must_use]
+    pub fn views(&self) -> Vec<ViewId> {
+        self.views.lock().expect("the reel is not poisoned").clone()
     }
 
     #[must_use]
@@ -49,7 +58,13 @@ impl Capture for Reel {
         Available::Ready
     }
 
-    fn capture(&self, _peer: &Fingerprint, _want: Want) -> Captured {
+    fn capture(&self, _peer: &Fingerprint, view: ViewId, _want: Want) -> Captured {
+        {
+            let mut views = self.views.lock().expect("the reel is not poisoned");
+            if views.len() < RECORDED && !views.contains(&view) {
+                views.push(view);
+            }
+        }
         let index = self.captures.fetch_add(1, Ordering::SeqCst);
         self.script
             .get(index)
@@ -60,7 +75,7 @@ impl Capture for Reel {
 }
 
 pub struct Viewer {
-    frames: Mutex<Vec<Vec<u8>>>,
+    frames: Mutex<Vec<(ViewId, Vec<u8>)>>,
 }
 
 impl Viewer {
@@ -76,7 +91,23 @@ impl Viewer {
         self.frames
             .lock()
             .expect("the viewer is not poisoned")
-            .clone()
+            .iter()
+            .map(|(_, frame)| frame.clone())
+            .collect()
+    }
+
+    #[must_use]
+    pub fn views(&self) -> Vec<ViewId> {
+        let mut views: Vec<ViewId> = self
+            .frames
+            .lock()
+            .expect("the viewer is not poisoned")
+            .iter()
+            .map(|(view, _)| *view)
+            .collect();
+        views.sort_unstable();
+        views.dedup();
+        views
     }
 
     #[must_use]
@@ -89,11 +120,56 @@ impl Viewer {
 }
 
 impl Frames for Viewer {
-    fn take(&self, _peer: &Fingerprint, frame: &[u8]) -> Taken {
+    fn take(&self, _peer: &Fingerprint, view: ViewId, frame: &[u8]) -> Taken {
         let mut frames = self.frames.lock().expect("the viewer is not poisoned");
         if frames.len() < RECORDED {
-            frames.push(frame.to_vec());
+            frames.push((view, frame.to_vec()));
         }
         Taken::Accepted
+    }
+}
+
+#[derive(Default)]
+pub struct WatchLog {
+    started: Mutex<Vec<Running>>,
+    ended: Mutex<Vec<(Fingerprint, ViewId)>>,
+}
+
+impl WatchLog {
+    #[must_use]
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    #[must_use]
+    pub fn started(&self) -> Vec<Running> {
+        self.started
+            .lock()
+            .expect("the watch log is not poisoned")
+            .clone()
+    }
+
+    #[must_use]
+    pub fn ended(&self) -> Vec<(Fingerprint, ViewId)> {
+        self.ended
+            .lock()
+            .expect("the watch log is not poisoned")
+            .clone()
+    }
+}
+
+impl Watcher for WatchLog {
+    fn started(&self, view: &Running) {
+        self.started
+            .lock()
+            .expect("the watch log is not poisoned")
+            .push(*view);
+    }
+
+    fn ended(&self, peer: &Fingerprint, view: ViewId) {
+        self.ended
+            .lock()
+            .expect("the watch log is not poisoned")
+            .push((*peer, view));
     }
 }

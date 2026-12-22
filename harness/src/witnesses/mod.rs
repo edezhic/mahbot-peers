@@ -35,6 +35,7 @@ mod peer;
 mod privacy;
 mod refusal;
 mod rights;
+mod screen;
 mod seam;
 mod seam_rig;
 mod support;
@@ -1592,7 +1593,7 @@ const WITNESSES: &[Witness] = &[
         transfers::a_repeat_of_a_published_file_is_already_complete
     ),
     witness!(
-        "a_published_name_the_sink_forgot_is_refused_at_the_end",
+        slow: "a_published_name_the_sink_forgot_is_refused_at_the_end",
         ["library.peer.transfer.published_memory"],
         transfers::a_published_name_the_sink_forgot_is_refused_at_the_end
     ),
@@ -1792,9 +1793,9 @@ const WITNESSES: &[Witness] = &[
         transfers::the_peer_connection_advertises_only_what_it_serves
     ),
     witness!(
-        slow: "a_third_transfer_to_one_peer_is_refused",
-        ["library.peer.transfer.two_running"],
-        transfers::a_third_transfer_to_one_peer_is_refused
+        "a_transfer_beyond_the_running_limit_is_refused",
+        ["library.peer.transfer.running_limit"],
+        transfers::a_transfer_beyond_the_running_limit_is_refused
     ),
     witness!(
         "the_start_limit_is_checked_before_the_decision",
@@ -1960,6 +1961,11 @@ const WITNESSES: &[Witness] = &[
         "carries_everything",
         ["library.peer.tunnel.carries_everything"],
         tunnel::carries_everything
+    ),
+    witness!(
+        "multiple_views_have_ids_and_stop_individually",
+        ["library.peer.screen.views"],
+        screen::multiple_views_have_ids_and_stop_individually
     ),
     witness!(
         "teaches_no_address",
@@ -2173,6 +2179,41 @@ const WITNESSES: &[Witness] = &[
             "library.peer.folder.watch_connection"
         ],
         folders::stream_and_watch_end_with_the_connection
+    ),
+    witness!(
+        "multiple_named_folders_are_listed_and_independent",
+        ["library.peer.folder.multiple_named"],
+        folders::multiple_named_folders_are_listed_and_independent
+    ),
+    witness!(
+        "folder_name_listing_is_gated_and_audited",
+        ["library.peer.folder.name_listing"],
+        folders::folder_name_listing_is_gated_and_audited
+    ),
+    witness!(
+        "unknown_folder_refuses_and_is_audited",
+        ["library.peer.folder.unknown"],
+        folders::unknown_folder_refuses_and_is_audited
+    ),
+    witness!(
+        "fetch_unknown_destination_refuses_locally",
+        ["library.peer.fetch.destination"],
+        folders::fetch_unknown_destination_refuses_locally
+    ),
+    witness!(
+        "folder_watches_are_scoped_and_replace",
+        ["library.peer.folder.watch_isolation"],
+        folders::folder_watches_are_scoped_and_replace
+    ),
+    witness!(
+        "the_watch_ceiling_is_machine_wide",
+        ["library.peer.folder.watch_ceiling"],
+        folders::the_watch_ceiling_is_machine_wide
+    ),
+    witness!(
+        "folder_config_refuses_duplicate_names_and_excess",
+        ["library.peer.folder.config"],
+        folders::folder_config_refuses_duplicate_names_and_excess
     ),
     witness!(
         "a_filtered_address_is_never_dialled",

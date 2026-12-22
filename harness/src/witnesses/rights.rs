@@ -1646,6 +1646,7 @@ pub(crate) fn a_question_for_a_pair_the_machine_left_is_refused() -> Result<(), 
                     Refusal::NoRight {
                         capability: Capability::WORK,
                     },
+                ..
             } if pair == &pair_alpha && *capability == Capability::WORK => {}
             other => {
                 return Err(format!(
@@ -1797,7 +1798,7 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
                         path.display()
                     ));
                 }
-                if !detail.contains("the version byte is 2; this build writes 1") {
+                if !detail.contains("the version byte is 3; this build writes 2") {
                     return Err(format!(
                         "a log of another version was refused as `{detail}`, not as that version"
                     ));
@@ -1818,7 +1819,7 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
         storage.write_audit(&short).map_err(io_error)?;
         match storage.audit() {
             Err(AuditError::Malformed { detail, .. }) => {
-                if !detail.contains("the version byte is 2; this build writes 1") {
+                if !detail.contains("the version byte is 3; this build writes 2") {
                     return Err(format!(
                         "a short header of another version was refused as `{detail}`, not as that \
                          version"

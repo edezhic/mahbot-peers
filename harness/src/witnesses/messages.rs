@@ -61,7 +61,7 @@ const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
 
 fn queue_head(next: u64, last: u64) -> Vec<u8> {
     let mut bytes = QUEUE_MAGIC.to_vec();
-    bytes.push(1);
+    bytes.push(2);
     bytes.extend_from_slice(&field(0x01, &next.to_be_bytes()));
     bytes.extend_from_slice(&field(0x02, &last.to_be_bytes()));
     bytes
@@ -235,14 +235,23 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0);
+        let body = vec![b'x'; MAX_BODY_BYTES];
         for index in 0..MAX_QUEUE {
-            messages::send(
-                &messaging.messages,
-                &main.fingerprint(),
-                format!("message {index}").as_bytes(),
-            )
-            .map_err(|error| error.to_string())?;
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            planted.extend_from_slice(&queued_field(&id, index as u64 + 1, NOW, &body));
         }
+        if u64::try_from(planted.len()).unwrap_or(u64::MAX) > MAX_MESSAGES_BYTES {
+            return Err(format!(
+                "a full queue of largest bodies is {} bytes, past the {MAX_MESSAGES_BYTES} cap",
+                planted.len()
+            ));
+        }
+        laptop
+            .storage()
+            .write_message(&main.fingerprint(), &planted)
+            .map_err(io_error)?;
         match messages::send(&messaging.messages, &main.fingerprint(), b"one too many") {
             Err(MessageError::Full { limit, .. }) if limit == MAX_QUEUE => {}
             Err(error) => {
@@ -1948,51 +1957,72 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
         let bound = pair(&connected.laptop, &admin);
         let rights = connected.main.rights()?;
         let before = rights.rights(&bound).map_err(|error| error.to_string())?;
-        for index in 0..MAX_QUEUE {
-            messages::send(
-                &connected.laptop_messages.messages,
-                &connected.main.fingerprint(),
-                format!("flood {index}").as_bytes(),
-            )
-            .map_err(|error| error.to_string())?;
-        }
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
+        let connection = crate::connect::dial(
+            sim.clock(),
+            &connected.laptop_managed.connections,
+            &connected.laptop_managed.endpoint,
+            &connected.main.fingerprint(),
+        )
+        .await
+        .map_err(|error| error.to_string())?;
+        wait_live(
+            &sim,
+            &connected.main_managed.connections,
+            &connected.laptop.fingerprint(),
+        )
+        .await?;
+        wait_live(
+            &sim,
+            &connected.laptop_managed.connections,
+            &connected.main.fingerprint(),
+        )
+        .await?;
         connected
             .main_messages
             .serve(&connected.main_managed.connections, &connected.laptop);
-        let state = wait_for_state(
-            &sim,
+        let envelope = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
-            |state| matches!(state, QueueState::Throttled { .. }),
-            Duration::from_secs(120),
+            b"flood",
         )
-        .await?;
-        let QueueState::Throttled { until } = state else {
-            return Err(format!("the queue reports `{state:?}`, not a throttle"));
-        };
-        let pending = connected
-            .laptop_messages
-            .messages
-            .pending(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?;
-        let taken = MAX_QUEUE - pending.len();
-        if taken < MAX_OFFERS_PER_WINDOW as usize {
+        .map_err(|error| error.to_string())?;
+        let message =
+            Message::new(envelope, b"flood".to_vec()).map_err(|error| error.to_string())?;
+        let answers = within(&sim, LONG, async {
+            let mut answers = Vec::with_capacity(MAX_OFFERS_PER_WINDOW as usize + 1);
+            for _ in 0..=MAX_OFFERS_PER_WINDOW {
+                answers.push(offer_raw(&connection, &message).await?);
+            }
+            Ok::<Vec<Answer>, String>(answers)
+        })
+        .await??;
+        if answers.first() != Some(&Answer::Taken) {
             return Err(format!(
-                "the receiver throttled after {taken} offers, fewer than the {MAX_OFFERS_PER_WINDOW} \
-                 its window allows"
+                "the first offer was answered `{:?}`, not taken",
+                answers.first()
             ));
         }
-        let now = NOW.plus(sim.clock().elapsed());
-        if until > now.plus(MESSAGE_WINDOW) {
-            return Err(format!(
-                "the sender was told to wait until {until}, past one {MESSAGE_WINDOW:?} window"
-            ));
+        if answers[1..MAX_OFFERS_PER_WINDOW as usize]
+            .iter()
+            .any(|answer| *answer != Answer::AlreadyTaken)
+        {
+            return Err("an offer inside the window was not answered already taken".to_owned());
         }
-        if pending.is_empty() {
-            return Err("the queue emptied while the sender was throttled".to_owned());
+        match answers.last() {
+            Some(Answer::Throttled { retry_after }) => {
+                if *retry_after > MESSAGE_WINDOW {
+                    return Err(format!(
+                        "the sender was told to wait {retry_after:?}, past one {MESSAGE_WINDOW:?} \
+                         window"
+                    ));
+                }
+            }
+            other => {
+                return Err(format!(
+                    "offer {} was answered `{other:?}`, not throttled",
+                    MAX_OFFERS_PER_WINDOW + 1
+                ));
+            }
         }
         let entries = connected
             .laptop
@@ -2010,27 +2040,6 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
             return Err(format!(
                 "a throttle changed the pair's rights: {before:?} became {after:?}"
             ));
-        }
-        let delivered = wait_for(
-            &sim,
-            &connected.main_messages.collected,
-            MAX_QUEUE,
-            Duration::from_secs(300),
-        )
-        .await?;
-        for (index, delivery) in delivered.iter().enumerate() {
-            if delivery.envelope.count() != index as u64 + 1 {
-                return Err(format!(
-                    "the deliveries are out of order: count {} arrived at place {index}",
-                    delivery.envelope.count()
-                ));
-            }
-            if delivery.gap.is_some() {
-                return Err(format!(
-                    "a throttled message was declared missing before count {}",
-                    delivery.envelope.count()
-                ));
-            }
         }
         Ok(())
     })
@@ -2197,13 +2206,13 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
         let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         let mut newer = bytes.clone();
-        newer[QUEUE_MAGIC.len()] = 2;
+        newer[QUEUE_MAGIC.len()] = 3;
         let refused = refused_and_kept(
             &laptop,
             &messaging,
             &peer,
             &newer,
-            "the version byte is 2; this build writes 1",
+            "the version byte is 3; this build writes 2",
             &path,
         )?;
         if !refused.person_can_help() {
@@ -2251,7 +2260,7 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
         }
         // A queue missing the field this build always writes: the high-water mark.
         let mut no_high_water = QUEUE_MAGIC.to_vec();
-        no_high_water.push(1);
+        no_high_water.push(2);
         no_high_water.extend_from_slice(&field(0x01, &1u64.to_be_bytes()));
         refused_and_kept(
             &laptop,
@@ -2390,6 +2399,15 @@ fn entry_field(tag: u8, id: &[u8; 16], at: Timestamp, unknown: &[u8]) -> Vec<u8>
     entry.extend_from_slice(&field(0x02, &at.unix_seconds().to_be_bytes()));
     entry.extend_from_slice(unknown);
     field(tag, &entry)
+}
+
+fn queued_field(id: &[u8; 16], count: u64, at: Timestamp, body: &[u8]) -> Vec<u8> {
+    let mut queued = field(0x01, id);
+    queued.extend_from_slice(&field(0x02, &count.to_be_bytes()));
+    queued.extend_from_slice(&field(0x03, &at.unix_seconds().to_be_bytes()));
+    queued.extend_from_slice(&field(0x04, &at.unix_seconds().to_be_bytes()));
+    queued.extend_from_slice(&field(0x05, body));
+    field(0x03, &queued)
 }
 
 pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {

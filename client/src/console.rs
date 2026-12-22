@@ -341,12 +341,20 @@ pub fn audit_line(entry: &Entry) -> Option<String> {
             pair,
             capability,
             refusal,
-        } => Some(format!(
-            "audit {} refused {capability} for {}: {}",
-            entry.at,
-            pair.peer(),
-            escaped(refusal)
-        )),
+            folder,
+            ..
+        } => {
+            let place = match folder {
+                Some(folder) => format!(" in folder {}", escaped(folder)),
+                None => String::new(),
+            };
+            Some(format!(
+                "audit {} refused {capability} for {}{place}: {}",
+                entry.at,
+                pair.peer(),
+                escaped(refusal)
+            ))
+        }
         Act::Withdrawn {
             pair,
             capability,

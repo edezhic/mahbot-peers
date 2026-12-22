@@ -33,7 +33,11 @@ use crate::peer::recovery::ConnectFailure;
 use crate::peer::rights::{Admission, Floor, Refusal, Rights, RightsError, Supplies, Writing};
 use crate::peer::stream::{self, ReadFault};
 use crate::peer::sweep::Due;
+use crate::peer::tlv;
 use crate::peer::window::Windows;
+
+/// The magic the durable queue file opens with.
+pub(crate) const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
 
 /// The most bytes one message body may have.
 pub const MAX_BODY_BYTES: usize = 4096;
@@ -41,15 +45,29 @@ pub const MAX_BODY_BYTES: usize = 4096;
 /// The bytes in an envelope's identifier.
 pub(crate) const ENVELOPE_ID_BYTES: usize = 16;
 
-pub const MAX_QUEUE: usize = 64;
+pub const MAX_QUEUE: usize = 1024;
 
 pub(crate) const MAX_TAKEN: usize = 2048;
 
 /// How many receipts one peer's queue keeps: the newest, oldest forgotten first.
 pub const MAX_RECEIPTS: usize = MAX_TAKEN;
 
-/// The most bytes one peer's queue file may have; the cap keeps a hostile file out of memory.
-pub const MAX_MESSAGES_BYTES: u64 = 512 * 1024;
+/// One queued message's bytes, framing included: its outer field, five inner fields, its
+/// identifier, three numbers and a full body.
+const QUEUED_ENTRY_BYTES: u64 =
+    (tlv::HEADER_BYTES + 5 * tlv::HEADER_BYTES + ENVELOPE_ID_BYTES + 3 * 8 + MAX_BODY_BYTES) as u64;
+
+/// One taken identifier's or receipt's bytes, framing included.
+const ENTRY_BYTES: u64 = (tlv::HEADER_BYTES + 2 * tlv::HEADER_BYTES + ENVELOPE_ID_BYTES + 8) as u64;
+
+/// The queue file's magic, version and two counts.
+const QUEUE_HEADER_BYTES: u64 = (QUEUE_MAGIC.len() + 1 + 2 * (tlv::HEADER_BYTES + 8)) as u64;
+
+/// The most bytes one peer's queue file may have: a full queue of largest bodies plus every
+/// taken identifier and receipt. The cap keeps a hostile file out of memory.
+pub const MAX_MESSAGES_BYTES: u64 = QUEUE_HEADER_BYTES
+    + MAX_QUEUE as u64 * QUEUED_ENTRY_BYTES
+    + (MAX_TAKEN as u64 + MAX_RECEIPTS as u64) * ENTRY_BYTES;
 
 /// How long a queued message waits before it is dropped.
 pub const MESSAGE_RETENTION: Duration = Duration::from_hours(72);
@@ -59,7 +77,7 @@ pub const TAKEN_RETENTION: Duration = Duration::from_hours(7 * 24);
 
 pub const MESSAGE_WINDOW: Duration = Duration::from_secs(60);
 
-pub const MAX_OFFERS_PER_WINDOW: u32 = 30;
+pub const MAX_OFFERS_PER_WINDOW: u32 = 1024;
 
 /// How long the service waits between rounds when there is nothing to offer.
 pub(crate) const MESSAGE_POLL: Duration = Duration::from_secs(1);

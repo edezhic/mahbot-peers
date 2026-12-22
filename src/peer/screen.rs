@@ -1,10 +1,11 @@
 //! A viewer asks, the watched machine clamps, and whole frames travel until one side ends the view.
 //! The right "see the screen" is decided on the watched machine, in one order: authenticate,
-//! right, the floor. Nothing is stored: a frame exists from the capture to the sink and nowhere
-//! else.
-//! At most one frame is outstanding — the viewer's acknowledgement lets the next be captured — and
-//! the cap is smaller than one stream's window, so a view never starves the pair's other services.
-//! A dropped connection ends the view; it does not resume.
+//! right, the floor. Each view is its own handle with a library-minted [`ViewId`], up to 1024 live
+//! views per peer per direction. Nothing is stored: a frame exists from the capture to the sink
+//! and nowhere else.
+//! At most one frame is outstanding per view — the viewer's acknowledgement lets the next be
+//! captured — and the cap is smaller than one stream's window, so a view never starves the pair's
+//! other services. A dropped connection ends the view; it does not resume.
 
 mod wire;
 
@@ -12,14 +13,17 @@ pub(crate) use wire::REQUEST_MAGIC;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
+use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 use quinn::{RecvStream, Runtime, SendStream, VarInt};
 
 use crate::beacon::timeout;
+use crate::hex;
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::access::{Pair, PersonName};
 use crate::peer::audit::{Act, AuditLog, Entry};
@@ -27,8 +31,11 @@ use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordStore, Timestamp};
 use crate::peer::refusal::Step;
-use crate::peer::rights::{Admission, Floor, Recheck, Rights, RightsError, Supplies};
+use crate::peer::rights::{
+    Admission, Floor, Recheck, RecheckOutcome, Rights, RightsError, StandingCache, Supplies,
+};
 use crate::peer::stream;
+use crate::peer::wake::{Signal, cadence};
 use crate::peer::window::Windows;
 
 use wire::{Answer, End};
@@ -56,8 +63,11 @@ pub const SCREEN_SILENCE: Duration = Duration::from_secs(600);
 /// The whole start is bounded by it — the stream, the request and the answer.
 pub const SCREEN_START_BUDGET: Duration = Duration::from_secs(15);
 
+/// The most live views one peer may hold on one machine in one direction.
+pub const MAX_VIEWS: usize = 1024;
+
 /// How many views one peer may start on one machine in one `SCREEN_START_WINDOW`.
-pub const MAX_SCREEN_STARTS: u32 = 6;
+pub const MAX_SCREEN_STARTS: u32 = 1024;
 
 /// A delay longer than the window it is measured in would hold a start back longer than the peer's
 /// own limit, so a throttle is clamped to this.
@@ -67,8 +77,7 @@ pub const SCREEN_START_WINDOW: Duration = Duration::from_secs(60);
 /// own ending.
 const SCREEN_GRACE: Duration = Duration::from_secs(5);
 
-/// Slices every read, write and wait, so a stop or an ending is noticed within it. A picture
-/// already under way is finished, not abandoned.
+/// How long the viewer listens for an end word before it offers a held frame to its sink again.
 const SCREEN_POLL: Duration = Duration::from_millis(100);
 
 /// Slower than a sink's retry: a supply producing a frame, or a person being asked, is not to be
@@ -95,6 +104,36 @@ const _: () = assert!(MAX_INTERVAL.as_secs() < SCREEN_STALL.as_secs());
 const _: () = assert!(SCREEN_STALL.as_secs() < SCREEN_SILENCE.as_secs());
 const _: () = assert!(MIN_INTERVAL.as_millis() < MAX_INTERVAL.as_millis());
 const _: () = assert!(MAX_INTERVAL.as_millis() <= TRUST_POLL.as_millis());
+
+/// One view's identity, minted when the watched machine admits the view and carried to the viewer
+/// in its answer; the capture supply, the frame sink and the watcher all see it.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct ViewId([u8; 16]);
+
+impl ViewId {
+    fn mint() -> Option<Self> {
+        let mut bytes = [0u8; 16];
+        SystemRandom::new().fill(&mut bytes).ok()?;
+        Some(Self(bytes))
+    }
+
+    #[must_use]
+    pub(crate) const fn as_bytes(&self) -> &[u8; 16] {
+        &self.0
+    }
+}
+
+impl fmt::Display for ViewId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        hex::write(f, &self.0)
+    }
+}
+
+impl fmt::Debug for ViewId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
 
 /// A viewer states what it will take; the watched machine holds it inside its own bounds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,7 +197,7 @@ pub enum Captured {
 pub trait Capture: Send + Sync {
     fn available(&self) -> Available;
 
-    fn capture(&self, peer: &Fingerprint, want: Want) -> Captured;
+    fn capture(&self, peer: &Fingerprint, view: ViewId, want: Want) -> Captured;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -173,7 +212,7 @@ pub enum Taken {
 /// Where a view's frames land: the product's sink on the viewer's machine. Every call is caught,
 /// and a panic is a refusal.
 pub trait Frames: Send + Sync {
-    fn take(&self, peer: &Fingerprint, frame: &[u8]) -> Taken;
+    fn take(&self, peer: &Fingerprint, view: ViewId, frame: &[u8]) -> Taken;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -185,6 +224,7 @@ pub enum Direction {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Running {
+    pub id: ViewId,
     pub peer: Fingerprint,
     pub direction: Direction,
     pub want: Want,
@@ -195,12 +235,12 @@ pub struct Running {
 /// and ends.
 /// A notice is not a decision: a panic in one must not take the pair's service down.
 /// The two notices are not a matched pair: a view is listed in `running()` before `started` is
-/// called for it, a view's state changes before its notice goes out, and `ended` names the peer
-/// rather than the view. When the notices disagree, believe `views().running()`.
+/// called for it, a view's state changes before its notice goes out, and `ended` names the view
+/// that ended. When the notices disagree, believe `views().running()`.
 pub trait Watcher: Send + Sync {
     fn started(&self, view: &Running);
 
-    fn ended(&self, peer: &Fingerprint);
+    fn ended(&self, peer: &Fingerprint, view: ViewId);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,20 +340,17 @@ pub enum ViewRefusal {
         /// At least [`MIN_THROTTLE_WAIT`](crate::peer::MIN_THROTTLE_WAIT), at most the window.
         retry_after: Duration,
     },
+    TooManyViews {
+        limit: usize,
+    },
     /// The entry the view must write first could not be made, or the record is not decidable.
     Unauthorised,
     Failed,
     /// Nothing came back on a live connection within the start budget.
     Silent,
     Unreadable,
-}
-
-/// What asking for a view did.
-#[non_exhaustive]
-#[derive(Debug)]
-pub enum ViewStart {
-    Started(View),
-    AlreadyRunning,
+    /// The watched machine named a view id this machine already has live.
+    DuplicateId,
 }
 
 impl fmt::Display for ViewRefusal {
@@ -328,10 +365,16 @@ impl fmt::Display for ViewRefusal {
             Self::TooManyStarts { retry_after } => {
                 write!(f, "too many views started; try again in {retry_after:?}")
             }
+            Self::TooManyViews { limit } => {
+                write!(f, "this peer already holds {limit} live views")
+            }
             Self::Unauthorised => f.write_str("the view could not be authorised"),
             Self::Failed => f.write_str("the watched machine's screen supply failed"),
             Self::Silent => f.write_str("nothing came back from the watched machine"),
             Self::Unreadable => f.write_str("the watched machine answered something unreadable"),
+            Self::DuplicateId => {
+                f.write_str("the watched machine named a view this machine has live")
+            }
         }
     }
 }
@@ -357,6 +400,11 @@ impl fmt::Debug for View {
 
 impl View {
     #[must_use]
+    pub fn id(&self) -> ViewId {
+        self.shared.id
+    }
+
+    #[must_use]
     pub fn peer(&self) -> &Fingerprint {
         &self.shared.peer
     }
@@ -376,20 +424,23 @@ impl View {
     pub fn stop(&self) {
         self.shared.stop();
         self.shared.finish(ViewOutcome::Stopped);
+        self.shared.wake().raise();
     }
 }
 
 enum Side {
     Viewer,
-    Watched { pair: Pair, checked: Mutex<Instant> },
+    Watched { pair: Pair },
 }
 
 struct Shared {
+    id: ViewId,
     peer: Fingerprint,
     side: Side,
     want: Want,
     frames: AtomicU64,
     stopping: AtomicBool,
+    wake: Signal,
     state: Mutex<Option<ViewOutcome>>,
 }
 
@@ -416,6 +467,7 @@ impl Shared {
 
     fn running(&self) -> Running {
         Running {
+            id: self.id,
             peer: self.peer,
             direction: self.direction(),
             want: self.want,
@@ -434,6 +486,10 @@ impl Shared {
 
     fn stopped(&self) -> bool {
         self.stopping.load(Ordering::SeqCst)
+    }
+
+    fn wake(&self) -> &Signal {
+        &self.wake
     }
 
     fn finish(&self, outcome: ViewOutcome) -> bool {
@@ -464,28 +520,89 @@ impl Claimed {
     }
 }
 
-/// One view's place in one direction, claimed while it is being decided and given back after.
-struct Claim<'a> {
-    claiming: &'a Mutex<BTreeSet<(PeerId, Direction)>>,
-    key: (PeerId, Direction),
+/// The live views and the places reserved while a view is being decided. A place is reserved
+/// under the same lock that counts live views, so concurrent starts cannot pass the ceiling.
+#[derive(Default)]
+struct ViewTable {
+    live: BTreeMap<ViewId, Arc<Shared>>,
+    pending: BTreeMap<(PeerId, Direction), usize>,
+    pending_ids: BTreeSet<ViewId>,
+    driving: bool,
 }
 
-impl<'a> Claim<'a> {
-    fn take(
-        claiming: &'a Mutex<BTreeSet<(PeerId, Direction)>>,
-        key: (PeerId, Direction),
-    ) -> Option<Self> {
-        let mut claimed = claiming.lock().expect("a claim is not poisoned");
-        claimed.insert(key).then_some(Self { claiming, key })
+impl ViewTable {
+    fn at_ceiling(&self, peer: PeerId, direction: Direction) -> bool {
+        let live = self
+            .live
+            .values()
+            .filter(|shared| {
+                shared.peer == peer && shared.direction() == direction && !shared.state().is_over()
+            })
+            .count();
+        let pending = self.pending.get(&(peer, direction)).copied().unwrap_or(0);
+        live + pending >= MAX_VIEWS
+    }
+
+    fn reserve(&mut self, peer: PeerId, direction: Direction) -> bool {
+        if self.at_ceiling(peer, direction) {
+            return false;
+        }
+        *self.pending.entry((peer, direction)).or_insert(0) += 1;
+        true
+    }
+
+    fn release(&mut self, key: (PeerId, Direction)) {
+        let Some(count) = self.pending.get_mut(&key) else {
+            return;
+        };
+        *count -= 1;
+        if *count == 0 {
+            self.pending.remove(&key);
+        }
+    }
+
+    /// Hold `id` for a watched view while its audit row is written.
+    fn hold_id(&mut self, id: ViewId) -> bool {
+        !self.live.contains_key(&id) && self.pending_ids.insert(id)
+    }
+
+    fn release_id(&mut self, id: ViewId) {
+        self.pending_ids.remove(&id);
+    }
+
+    /// Give a viewer's reserved place to `shared` if its id is still free.
+    fn commit_reserved(&mut self, shared: Arc<Shared>) -> bool {
+        if self.live.contains_key(&shared.id) || self.pending_ids.contains(&shared.id) {
+            return false;
+        }
+        self.release((shared.peer, shared.direction()));
+        self.live.insert(shared.id, shared);
+        true
+    }
+
+    /// Give a watched view its held id and place, releasing the reservation. The id was held by
+    /// [`Self::hold_id`], so no other view can own it.
+    fn commit_held(&mut self, shared: Arc<Shared>) {
+        let held = self.pending_ids.remove(&shared.id);
+        debug_assert!(held, "a watched view commits only an id it holds");
+        debug_assert!(!self.live.contains_key(&shared.id));
+        self.release((shared.peer, shared.direction()));
+        self.live.insert(shared.id, shared);
     }
 }
 
-impl Drop for Claim<'_> {
+/// A viewer's reserved place, given back unless committed.
+struct Reservation {
+    views: Arc<Views>,
+    key: (PeerId, Direction),
+    armed: bool,
+}
+
+impl Drop for Reservation {
     fn drop(&mut self) {
-        self.claiming
-            .lock()
-            .expect("a claim is not poisoned")
-            .remove(&self.key);
+        if self.armed {
+            self.views.release_pending(self.key);
+        }
     }
 }
 
@@ -494,6 +611,12 @@ enum Wrote {
     Nothing,
     Partial,
     Broken,
+}
+
+enum Raced<T> {
+    Signal,
+    Done(T),
+    Late,
 }
 
 /// Why a read of a view's stream produced none of the bytes it was asked for.
@@ -550,7 +673,8 @@ impl Drop for Place {
     }
 }
 
-/// The screen layer: the viewer's starts and the watched machine's service, one per direction.
+/// The screen layer: the viewer's starts and the watched machine's service, each view its own
+/// handle.
 pub struct Views {
     rights: Rights,
     floor: Arc<dyn Floor>,
@@ -559,10 +683,7 @@ pub struct Views {
     frames: Option<Arc<dyn Frames>>,
     watcher: Option<Arc<dyn Watcher>>,
     runtime: Arc<dyn Runtime>,
-    running: Mutex<BTreeMap<(PeerId, Direction), Arc<Shared>>>,
-    /// The views being decided right now, so that "no view" and "one is being decided" are told
-    /// apart.
-    claiming: Mutex<BTreeSet<(PeerId, Direction)>>,
+    table: Mutex<ViewTable>,
     /// The start limit, one window per peer, in memory only.
     windows: Windows,
 }
@@ -583,6 +704,22 @@ fn unless_closed(traffic: &Traffic, live: ViewOutcome) -> ViewOutcome {
         ViewOutcome::Dropped
     } else {
         live
+    }
+}
+
+/// The ending a watched view's state already names, if any.
+fn ended(shared: &Shared) -> Option<Ending> {
+    match shared.state() {
+        ViewState::Running { .. } => None,
+        ViewState::Ended { outcome } => Some(match outcome {
+            ViewOutcome::RightWithdrawn { at } => Ending::Word(End::RightWithdrawn { at }),
+            ViewOutcome::RightEnded { at } => Ending::Word(End::RightEnded { at }),
+            ViewOutcome::Rebound => Ending::Word(End::Rebound),
+            ViewOutcome::PairGone => Ending::Word(End::PairGone),
+            ViewOutcome::StoppedByWatch => Ending::Word(End::StoppedByWatch),
+            ViewOutcome::Unauthorised => Ending::Word(End::Unauthorised),
+            _ => Ending::Silence,
+        }),
     }
 }
 
@@ -626,8 +763,7 @@ impl Views {
             frames,
             watcher,
             runtime,
-            running: Mutex::new(BTreeMap::new()),
-            claiming: Mutex::new(BTreeSet::new()),
+            table: Mutex::new(ViewTable::default()),
             windows: Windows::new(),
         }
     }
@@ -635,22 +771,84 @@ impl Views {
     /// Every view this machine runs now, in either direction.
     #[must_use]
     pub fn running(&self) -> Vec<Running> {
-        self.map()
+        self.table()
+            .live
             .values()
             .filter(|shared| !shared.state().is_over())
             .map(|shared| shared.running())
             .collect()
     }
 
-    /// Stop the view of this machine's screen that `peer` runs. A stop ends the current view and
-    /// nothing else: the right stays, and the pair keeps it.
+    /// Fill one live view without a stream; the ceiling witness uses it to reach the bound.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn seed_live_view(
+        &self,
+        peer: PeerId,
+        direction: Direction,
+        pair: Option<&Pair>,
+        want: Want,
+    ) -> Option<ViewId> {
+        let mut table = self.table();
+        if table.at_ceiling(peer, direction) {
+            return None;
+        }
+        loop {
+            let id = ViewId::mint()?;
+            if table.live.contains_key(&id) || table.pending_ids.contains(&id) {
+                continue;
+            }
+            let side = match direction {
+                Direction::Watching => Side::Viewer,
+                Direction::Watched => Side::Watched {
+                    pair: pair?.clone(),
+                },
+            };
+            let shared = Arc::new(Shared {
+                id,
+                peer,
+                side,
+                want: want.clamped(),
+                frames: AtomicU64::new(0),
+                stopping: AtomicBool::new(false),
+                wake: Signal::default(),
+                state: Mutex::new(None),
+            });
+            table.live.insert(id, shared);
+            return Some(id);
+        }
+    }
+
+    /// Forget every view and pending reservation; the ceiling witness uses it to reset between the
+    /// two directions.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn clear_live_views(&self) {
+        let mut table = self.table();
+        table.live.clear();
+        table.pending.clear();
+        table.pending_ids.clear();
+    }
+
+    /// Stop the view of this machine's screen that `peer` runs under `view`. A stop ends that
+    /// view and nothing else: the right stays, and the pair keeps it.
     #[must_use]
-    pub fn stop(&self, peer: &Fingerprint, by: PersonName) -> bool {
-        let Some((shared, pair)) = self.watched(*peer) else {
-            return false;
+    pub fn stop(&self, peer: &Fingerprint, view: ViewId, by: PersonName) -> bool {
+        let found = {
+            let table = self.table();
+            let Some(shared) = table.live.get(&view) else {
+                return false;
+            };
+            if shared.peer != *peer || shared.state().is_over() {
+                return false;
+            }
+            let Side::Watched { pair } = &shared.side else {
+                return false;
+            };
+            (Arc::clone(shared), pair.clone())
         };
+        let (shared, pair) = found;
         let first = shared.stop();
         self.conclude(&shared, ViewOutcome::StoppedByWatch);
+        shared.wake().raise();
         if first {
             let _ = self.rights.audit().append(&Entry {
                 at: self.moment.now(),
@@ -660,14 +858,14 @@ impl Views {
         true
     }
 
-    /// Start one view of `peer`'s screen and answer the handle that reads it. One view per pair in
-    /// each direction, and a request with no live connection fails at once.
+    /// Start one view of `peer`'s screen and answer the handle that reads it. A request with no
+    /// live connection fails at once.
     pub(crate) async fn start(
         self: &Arc<Self>,
         connections: &Arc<Connections>,
         peer: &Fingerprint,
         want: Want,
-    ) -> Result<ViewStart, ViewRefusal> {
+    ) -> Result<View, ViewRefusal> {
         let Some(frames) = self.frames.clone() else {
             return Err(ViewRefusal::NoSink);
         };
@@ -675,24 +873,29 @@ impl Views {
             return Err(ViewRefusal::NotConnected);
         };
         let key = (*peer, Direction::Watching);
-        let Some(_claim) = Claim::take(&self.claiming, key) else {
-            return Ok(ViewStart::AlreadyRunning);
-        };
-        if self.live(&key) {
-            return Ok(ViewStart::AlreadyRunning);
+        if !self.table().reserve(*peer, Direction::Watching) {
+            return Err(ViewRefusal::TooManyViews { limit: MAX_VIEWS });
         }
-        let Some((applied, send, recv)) = self.ask(&traffic, want.clamped()).await? else {
-            return Ok(ViewStart::AlreadyRunning);
+        let mut reservation = Reservation {
+            views: Arc::clone(self),
+            key,
+            armed: true,
         };
+        let (applied, id, send, recv) = self.ask(&traffic, want.clamped()).await?;
         let shared = Arc::new(Shared {
+            id,
             peer: *peer,
             side: Side::Viewer,
             want: applied,
             frames: AtomicU64::new(0),
             stopping: AtomicBool::new(false),
+            wake: Signal::default(),
             state: Mutex::new(None),
         });
-        self.map().insert(key, Arc::clone(&shared));
+        if !self.table().commit_reserved(Arc::clone(&shared)) {
+            return Err(ViewRefusal::DuplicateId);
+        }
+        reservation.armed = false;
         let view = View {
             shared: Arc::clone(&shared),
         };
@@ -708,7 +911,11 @@ impl Views {
                     .await,
             );
         }));
-        Ok(ViewStart::Started(view))
+        Ok(view)
+    }
+
+    fn release_pending(&self, key: (PeerId, Direction)) {
+        self.table().release(key);
     }
 
     /// Ask the watched machine for a view on the pair's connection, and answer its answer.
@@ -716,7 +923,7 @@ impl Views {
         &self,
         traffic: &Traffic,
         asked: Want,
-    ) -> Result<Option<(Want, SendStream, RecvStream)>, ViewRefusal> {
+    ) -> Result<(Want, ViewId, SendStream, RecvStream), ViewRefusal> {
         let connection = traffic.connection().clone();
         let runtime = Arc::clone(&self.runtime);
         let deadline = self.runtime.now() + SCREEN_START_BUDGET;
@@ -759,22 +966,25 @@ impl Views {
         };
         Ok(match answer {
             // The watched machine may claim any clamp; this machine holds it to its own bounds.
-            Answer::Allowed { want } => Some((
+            Answer::Allowed { want, view } => (
                 Want::new(
                     want.bytes().min(asked.bytes()),
                     want.every().max(asked.every()),
                 )
                 .clamped(),
+                view,
                 send,
                 recv,
-            )),
-            Answer::AlreadyRunning => None,
+            ),
             Answer::Refused { step } => return Err(ViewRefusal::Refused { step }),
             Answer::NoScreen => return Err(ViewRefusal::NoScreen),
             Answer::Locked => return Err(ViewRefusal::Locked),
             Answer::NotPermitted => return Err(ViewRefusal::NotPermitted),
             Answer::TooManyStarts { retry_after } => {
                 return Err(ViewRefusal::TooManyStarts { retry_after });
+            }
+            Answer::TooManyViews => {
+                return Err(ViewRefusal::TooManyViews { limit: MAX_VIEWS });
             }
             Answer::Unauthorised => return Err(ViewRefusal::Unauthorised),
             Answer::Unreadable => return Err(ViewRefusal::Unreadable),
@@ -792,13 +1002,18 @@ impl Views {
         prefix: Vec<u8>,
     ) -> Result<(), RightsError> {
         // Counted at the request's first bytes, before the rest is read, so a peer cannot force the
-        // record.
-        if let Some(retry_after) = self.windows.admit(
-            &peer,
-            self.moment.now(),
-            SCREEN_START_WINDOW,
-            MAX_SCREEN_STARTS,
-        ) {
+        // record. The live-view ceiling takes precedence over the window, and a ceiling refusal
+        // still spends the window token like any other start.
+        let now = self.moment.now();
+        let retry_after = self
+            .windows
+            .admit(&peer, now, SCREEN_START_WINDOW, MAX_SCREEN_STARTS);
+        if self.table().at_ceiling(peer, Direction::Watched) {
+            let answer = Answer::TooManyViews;
+            self.reply(send, &answer).await;
+            return Ok(());
+        }
+        if let Some(retry_after) = retry_after {
             let answer = Answer::TooManyStarts { retry_after };
             self.reply(send, &answer).await;
             return Ok(());
@@ -831,6 +1046,7 @@ impl Views {
             self.reply(send, &answer).await;
             return Ok(());
         };
+        self.ensure_driver();
         let mut place = Place {
             views: Arc::clone(self),
             shared: Arc::clone(&shared),
@@ -880,7 +1096,8 @@ impl Views {
     /// Tell the watched machine's person that a view of its screen ended.
     fn announce_end(&self, shared: &Shared) {
         if let Some(watcher) = &self.watcher {
-            let _ = panic::catch_unwind(AssertUnwindSafe(|| watcher.ended(&shared.peer)));
+            let _ =
+                panic::catch_unwind(AssertUnwindSafe(|| watcher.ended(&shared.peer, shared.id)));
         }
     }
 
@@ -898,14 +1115,6 @@ impl Views {
 
     /// Decide one request, and register the view when it is allowed.
     fn claim(&self, peer: PeerId, want: Want, now: Timestamp) -> Result<Claimed, RightsError> {
-        let key = (peer, Direction::Watched);
-        let Some(_claim) = Claim::take(&self.claiming, key) else {
-            // A second request for the pair while the first is being decided is refused.
-            return Ok(Claimed::refused(Answer::AlreadyRunning));
-        };
-        if self.live(&key) {
-            return Ok(Claimed::refused(Answer::AlreadyRunning));
-        }
         let admission = match self.rights.may_show_screen(&peer, &*self.floor, now) {
             Ok(admission) => admission,
             Err(error) if error.deferrable() => return Err(error),
@@ -936,8 +1145,30 @@ impl Views {
             Ok(Available::NotPermitted) => return Ok(Claimed::refused(Answer::NotPermitted)),
             Err(_) => return Ok(Claimed::refused(Answer::Failed)),
         }
+        let key = (peer, Direction::Watched);
+        if !self.table().reserve(peer, Direction::Watched) {
+            return Ok(Claimed::refused(Answer::TooManyViews));
+        }
+        let Some(id) = ViewId::mint() else {
+            self.release_pending(key);
+            return Ok(Claimed::refused(Answer::Failed));
+        };
+        if !self.table().hold_id(id) {
+            self.release_pending(key);
+            return Ok(Claimed::refused(Answer::Failed));
+        }
         let applied = want.clamped();
-        // The act is recorded before the first capture.
+        let shared = Arc::new(Shared {
+            id,
+            peer,
+            side: Side::Watched { pair: pair.clone() },
+            want: applied,
+            frames: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+            wake: Signal::default(),
+            state: Mutex::new(None),
+        });
+        // The act is recorded before the view becomes live or captures anything.
         let recorded = self.rights.audit().append(&Entry {
             at: now,
             act: Act::ScreenAllowed {
@@ -950,28 +1181,16 @@ impl Views {
             },
         });
         if recorded.is_err() {
+            self.table().release_id(id);
+            self.release_pending(key);
             return Ok(Claimed::refused(Answer::Unauthorised));
         }
-        let shared = Arc::new(Shared {
-            peer,
-            side: Side::Watched {
-                pair: pair.clone(),
-                // The clock starts one pace back, so the first re-read falls before the capture.
-                checked: Mutex::new(
-                    self.runtime
-                        .now()
-                        .checked_sub(applied.every())
-                        .unwrap_or_else(|| self.runtime.now()),
-                ),
-            },
-            want: applied,
-            frames: AtomicU64::new(0),
-            stopping: AtomicBool::new(false),
-            state: Mutex::new(None),
-        });
-        self.map().insert(key, Arc::clone(&shared));
+        self.table().commit_held(Arc::clone(&shared));
         Ok(Claimed {
-            answer: Answer::Allowed { want: applied },
+            answer: Answer::Allowed {
+                want: applied,
+                view: id,
+            },
             view: Some((shared, capture)),
         })
     }
@@ -997,7 +1216,7 @@ impl Views {
         let mut quiet = last;
         loop {
             let now = self.runtime.now();
-            if let Err(ending) = self.check_due(peer, shared) {
+            if let Some(ending) = ended(shared) {
                 return ending;
             }
             // Nothing the viewer could see for the stall bound ends the view.
@@ -1007,14 +1226,15 @@ impl Views {
             if let Some(wait) = (last + shared.want.every()).checked_duration_since(now)
                 && !wait.is_zero()
             {
-                if let Err(ending) = self.wait(peer, shared, recv, wait, Awaiting::Pace).await {
+                if let Err(ending) = self.wait(shared, recv, wait, Awaiting::Pace).await {
                     return ending;
                 }
                 continue;
             }
-            let captured =
-                panic::catch_unwind(AssertUnwindSafe(|| capture.capture(&peer_key, shared.want)))
-                    .unwrap_or(Captured::Failed);
+            let captured = panic::catch_unwind(AssertUnwindSafe(|| {
+                capture.capture(&peer_key, shared.id, shared.want)
+            }))
+            .unwrap_or(Captured::Failed);
             match captured {
                 Captured::Frame(bytes) => {
                     last = self.runtime.now();
@@ -1028,13 +1248,7 @@ impl Views {
                         Err(ending) => return ending,
                     }
                     match self
-                        .wait(
-                            peer,
-                            shared,
-                            recv,
-                            SCREEN_STALL + SCREEN_GRACE,
-                            Awaiting::Ack,
-                        )
+                        .wait(shared, recv, SCREEN_STALL + SCREEN_GRACE, Awaiting::Ack)
                         .await
                     {
                         Ok(()) => {
@@ -1047,18 +1261,12 @@ impl Views {
                 Captured::Waiting => {
                     // A person is being asked: the stall bound does not run while that is so.
                     quiet = self.runtime.now();
-                    if let Err(ending) = self
-                        .wait(peer, shared, recv, SCREEN_ASK, Awaiting::Pace)
-                        .await
-                    {
+                    if let Err(ending) = self.wait(shared, recv, SCREEN_ASK, Awaiting::Pace).await {
                         return ending;
                     }
                 }
                 Captured::NotNow => {
-                    if let Err(ending) = self
-                        .wait(peer, shared, recv, SCREEN_ASK, Awaiting::Pace)
-                        .await
-                    {
+                    if let Err(ending) = self.wait(shared, recv, SCREEN_ASK, Awaiting::Pace).await {
                         return ending;
                     }
                 }
@@ -1070,60 +1278,134 @@ impl Views {
         }
     }
 
-    /// Re-read the right if a round has passed since the last read, whichever wait this is.
-    fn check_due(&self, peer: &PeerId, shared: &Shared) -> Result<(), Ending> {
-        let Side::Watched { pair, checked } = &shared.side else {
-            return Ok(());
-        };
-        if !shared.stopped() {
-            let now = self.runtime.now();
-            let mut checked = checked.lock().expect("a view's check time is not poisoned");
-            if now.saturating_duration_since(*checked) < TRUST_POLL {
-                return Ok(());
+    /// Start the one shared view cadence if it is not already running.
+    fn ensure_driver(self: &Arc<Self>) {
+        let spawn = {
+            let mut table = self.table();
+            let watched = table.live.values().any(|shared| {
+                matches!(shared.side, Side::Watched { .. }) && !shared.state().is_over()
+            });
+            if table.driving || !watched {
+                false
+            } else {
+                table.driving = true;
+                true
             }
-            *checked = now;
-        }
-        self.check(peer, pair, shared)
-    }
-
-    /// Decide whether the view may go on, answering why it may not.
-    fn check(&self, peer: &PeerId, pair: &Pair, shared: &Shared) -> Result<(), Ending> {
-        if shared.stopped() {
-            return Err(Ending::Word(End::StoppedByWatch));
-        }
-        match self.rights.screen_standing(peer, pair, self.moment.now()) {
-            Ok(Recheck::Withdrawn { at }) => Err(Ending::Word(End::RightWithdrawn { at })),
-            Ok(Recheck::Ended { at }) => Err(Ending::Word(End::RightEnded { at })),
-            Ok(Recheck::Rebound) => Err(Ending::Word(End::Rebound)),
-            Ok(Recheck::Gone) => Err(Ending::Word(End::PairGone)),
-            Err(error) if error.deferrable() => Ok(()),
-            Err(_) => Err(Ending::Word(End::Unauthorised)),
-            Ok(Recheck::Holds) => Ok(()),
+        };
+        if spawn {
+            let this = Arc::clone(self);
+            self.runtime
+                .spawn(Box::pin(async move { this.drive_views().await }));
         }
     }
 
-    /// Wait on the viewer's half of the stream for up to `bound`, deciding on what arrives.
+    /// One cadence for every watched view: re-read each pair's screen right once per tick and end
+    /// the views whose right no longer holds. No view pays a periodic wakeup of its own.
+    async fn drive_views(self: Arc<Self>) {
+        cadence(
+            &*self.runtime,
+            TRUST_POLL,
+            || {
+                let mut table = self.table();
+                let live: Vec<Arc<Shared>> = table
+                    .live
+                    .values()
+                    .filter(|shared| {
+                        matches!(shared.side, Side::Watched { .. }) && !shared.state().is_over()
+                    })
+                    .cloned()
+                    .collect();
+                if live.is_empty() {
+                    table.driving = false;
+                    return None;
+                }
+                Some(live)
+            },
+            |views| {
+                let now = self.moment.now();
+                let mut checked = StandingCache::default();
+                for shared in views {
+                    let Side::Watched { pair } = &shared.side else {
+                        continue;
+                    };
+                    let outcome = match checked.standing(&shared.peer, pair, || {
+                        self.rights.screen_standing(&shared.peer, pair, now)
+                    }) {
+                        RecheckOutcome::Standing(Recheck::Holds) | RecheckOutcome::Deferred => {
+                            continue;
+                        }
+                        RecheckOutcome::Standing(Recheck::Withdrawn { at }) => {
+                            ViewOutcome::RightWithdrawn { at }
+                        }
+                        RecheckOutcome::Standing(Recheck::Ended { at }) => {
+                            ViewOutcome::RightEnded { at }
+                        }
+                        RecheckOutcome::Standing(Recheck::Rebound) => ViewOutcome::Rebound,
+                        RecheckOutcome::Standing(Recheck::Gone) => ViewOutcome::PairGone,
+                        RecheckOutcome::Unauthorised => ViewOutcome::Unauthorised,
+                    };
+                    if self.conclude(&shared, outcome) {
+                        shared.wake().raise();
+                    }
+                }
+            },
+        )
+        .await;
+    }
+
+    /// Wait on the viewer's half of the stream for up to `bound`, deciding on what arrives or on
+    /// a shared-cadence ending.
     async fn wait(
         &self,
-        peer: &PeerId,
         shared: &Shared,
         recv: &mut RecvStream,
         bound: Duration,
         awaiting: Awaiting,
     ) -> Result<(), Ending> {
-        // The bound is measured on the clock, not counted in slices.
+        enum Wake {
+            Cadence,
+            Ack,
+            Data,
+            Closed,
+        }
+        let wants_ack = matches!(awaiting, Awaiting::Ack);
         let start = self.runtime.now();
-        while self.runtime.now().saturating_duration_since(start) < bound {
-            self.check_due(peer, shared)?;
+        loop {
+            if let Some(ending) = ended(shared) {
+                return Err(ending);
+            }
+            let elapsed = self.runtime.now().saturating_duration_since(start);
+            let Some(remaining) = bound.checked_sub(elapsed) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
             let mut byte = [0u8; 1];
-            match timeout(&*self.runtime, SCREEN_POLL, recv.read(&mut byte)).await {
-                Some(Ok(Some(1))) if awaiting == Awaiting::Ack => return Ok(()),
-                // A slice with nothing to read, or a byte this build does not expect: it goes on.
-                None | Some(Ok(Some(_))) => {}
-                Some(Ok(None) | Err(_)) => return Err(Ending::Silence),
+            let read = async {
+                match recv.read(&mut byte).await {
+                    Ok(Some(1)) if wants_ack => Wake::Ack,
+                    Ok(Some(_)) => Wake::Data,
+                    Ok(None) | Err(_) => Wake::Closed,
+                }
+            };
+            let cadence = async {
+                shared.wake().wait().await;
+                Wake::Cadence
+            };
+            match timeout(&*self.runtime, remaining, stream::either(cadence, read)).await {
+                None => break,
+                Some(Wake::Cadence) => {
+                    if let Some(ending) = ended(shared) {
+                        return Err(ending);
+                    }
+                }
+                Some(Wake::Ack) => return Ok(()),
+                Some(Wake::Data) => {}
+                Some(Wake::Closed) => return Err(Ending::Silence),
             }
         }
-        if awaiting == Awaiting::Ack {
+        if wants_ack {
             return Err(Ending::Silence);
         }
         Ok(())
@@ -1288,7 +1570,29 @@ impl Views {
         wire::decode_end(&body).ok_or(Unread::Unreadable)
     }
 
-    /// Read until `bytes` holds `want` bytes, looking at the viewer's stop between slices.
+    /// Race `operation` against the view's wake signal under a timeout, answering which won.
+    async fn race<T>(
+        &self,
+        remaining: Duration,
+        stop: Option<&Shared>,
+        operation: impl Future<Output = T>,
+    ) -> Raced<T> {
+        let wake = async {
+            if let Some(shared) = stop {
+                shared.wake().wait().await;
+                Raced::Signal
+            } else {
+                std::future::pending::<Raced<T>>().await
+            }
+        };
+        let operation = async { Raced::Done(operation.await) };
+        match timeout(&*self.runtime, remaining, stream::either(wake, operation)).await {
+            None => Raced::Late,
+            Some(raced) => raced,
+        }
+    }
+
+    /// Read until `bytes` holds `want` bytes, waiting on the stream or the view's wake signal.
     async fn fill(
         &self,
         recv: &mut RecvStream,
@@ -1297,23 +1601,59 @@ impl Views {
         budget: Duration,
         stop: Option<&Shared>,
     ) -> Result<(), Unread> {
+        if bytes.len() >= want {
+            return Ok(());
+        }
         let start = self.runtime.now();
-        while bytes.len() < want {
+        loop {
             if stop.is_some_and(Shared::stopped) {
                 return Err(Unread::Stopped);
             }
-            if self.runtime.now().saturating_duration_since(start) >= budget {
+            let elapsed = self.runtime.now().saturating_duration_since(start);
+            let Some(remaining) = budget.checked_sub(elapsed) else {
+                return Err(Unread::Late {
+                    begun: !bytes.is_empty(),
+                });
+            };
+            if remaining.is_zero() {
                 return Err(Unread::Late {
                     begun: !bytes.is_empty(),
                 });
             }
-            if stream::read_upto(&*self.runtime, recv, bytes, want, SCREEN_POLL).await {
-                return Err(Unread::Ended {
-                    begun: !bytes.is_empty(),
-                });
+            let mut committed = bytes.len();
+            let read = async {
+                while committed < want {
+                    let room = (want - committed).min(16 * 1024);
+                    bytes.resize(committed + room, 0);
+                    match recv.read(&mut bytes[committed..committed + room]).await {
+                        Ok(Some(count)) if count > 0 && count <= room => committed += count,
+                        _ => return false,
+                    }
+                }
+                true
+            };
+            let raced = self.race(remaining, stop, read).await;
+            // A cancelled read can leave the buffer extended but unfilled.
+            bytes.truncate(committed);
+            match raced {
+                Raced::Late => {
+                    return Err(Unread::Late {
+                        begun: !bytes.is_empty(),
+                    });
+                }
+                Raced::Signal => {
+                    if stop.is_some_and(Shared::stopped) {
+                        return Err(Unread::Stopped);
+                    }
+                }
+                Raced::Done(true) => return Ok(()),
+                Raced::Done(false) => {
+                    return Err(Unread::Ended {
+                        begun: !bytes.is_empty(),
+                    });
+                }
             }
         }
-        Ok(())
     }
 
     /// Offer one frame to the sink until it takes it, is refused, or the stall bound passes.
@@ -1329,8 +1669,10 @@ impl Views {
         let start = self.runtime.now();
         loop {
             // A sink that panics is a sink that refused.
-            let taken = panic::catch_unwind(AssertUnwindSafe(|| frames.take(&shared.peer, body)))
-                .unwrap_or(Taken::Refused);
+            let taken = panic::catch_unwind(AssertUnwindSafe(|| {
+                frames.take(&shared.peer, shared.id, body)
+            }))
+            .unwrap_or(Taken::Refused);
             match taken {
                 Taken::Accepted => return Ok(()),
                 Taken::Refused => return Err(ViewOutcome::SinkRefused),
@@ -1359,10 +1701,14 @@ impl Views {
     ) -> Option<ViewOutcome> {
         let mut magic = Vec::with_capacity(wire::MAGIC_BYTES);
         let mut byte = [0u8; 1];
-        match timeout(&*self.runtime, SCREEN_POLL, recv.read(&mut byte)).await {
-            None => return None,
-            Some(Ok(Some(_))) => magic.push(byte[0]),
-            Some(_) => return Some(Unread::Ended { begun: false }.outcome(traffic)),
+        match self
+            .race(SCREEN_POLL, Some(shared), recv.read(&mut byte))
+            .await
+        {
+            Raced::Late => return None,
+            Raced::Signal => return shared.stopped().then_some(ViewOutcome::Stopped),
+            Raced::Done(Ok(Some(_))) => magic.push(byte[0]),
+            Raced::Done(_) => return Some(Unread::Ended { begun: false }.outcome(traffic)),
         }
         Some(match self.end_word(recv, magic, shared).await {
             Ok(end) => end.into(),
@@ -1378,23 +1724,50 @@ impl Views {
         budget: Duration,
         stop: Option<&Shared>,
     ) -> Wrote {
-        let mut written = 0;
-        let mut waited = Duration::ZERO;
+        let unfinished = |written: usize| {
+            if written == bytes.len() {
+                Wrote::Whole
+            } else if written == 0 {
+                Wrote::Nothing
+            } else {
+                Wrote::Partial
+            }
+        };
+        let start = self.runtime.now();
+        let mut written = 0usize;
         loop {
             if written == bytes.len() {
                 return Wrote::Whole;
             }
-            if stop.is_some_and(Shared::stopped) || waited >= budget {
-                return if written == 0 {
-                    Wrote::Nothing
-                } else {
-                    Wrote::Partial
-                };
+            if stop.is_some_and(Shared::stopped) {
+                return unfinished(written);
             }
-            match timeout(&*self.runtime, SCREEN_POLL, send.write(&bytes[written..])).await {
-                Some(Ok(count)) if count > 0 => written += count,
-                Some(_) => return Wrote::Broken,
-                None => waited += SCREEN_POLL,
+            let elapsed = self.runtime.now().saturating_duration_since(start);
+            let Some(remaining) = budget.checked_sub(elapsed) else {
+                return unfinished(written);
+            };
+            if remaining.is_zero() {
+                return unfinished(written);
+            }
+            let whole = async {
+                loop {
+                    if written == bytes.len() {
+                        return Wrote::Whole;
+                    }
+                    match send.write(&bytes[written..]).await {
+                        Ok(count) if count > 0 => written += count,
+                        _ => return Wrote::Broken,
+                    }
+                }
+            };
+            match self.race(remaining, stop, whole).await {
+                Raced::Late => return unfinished(written),
+                Raced::Signal => {
+                    if stop.is_some_and(Shared::stopped) {
+                        return unfinished(written);
+                    }
+                }
+                Raced::Done(wrote) => return wrote,
             }
         }
     }
@@ -1404,9 +1777,8 @@ impl Views {
         stream::write_reply(&*self.runtime, send, &wire::answer(answer), SCREEN_WORD).await;
     }
 
-    /// The views this machine runs, one per peer per direction.
-    fn map(&self) -> MutexGuard<'_, BTreeMap<(PeerId, Direction), Arc<Shared>>> {
-        self.running
+    fn table(&self) -> MutexGuard<'_, ViewTable> {
+        self.table
             .lock()
             .expect("the running views are not poisoned")
     }
@@ -1414,30 +1786,14 @@ impl Views {
     /// Forget `shared`'s view, and only that one: a stop followed by a fresh start must not forget
     /// the new view.
     fn forget(&self, shared: &Shared) {
-        let key = (shared.peer, shared.direction());
-        let mut running = self.map();
-        if running
-            .get(&key)
+        let mut table = self.table();
+        if table
+            .live
+            .get(&shared.id)
             .is_some_and(|current| std::ptr::eq(Arc::as_ptr(current), shared))
         {
-            running.remove(&key);
+            table.live.remove(&shared.id);
         }
-    }
-
-    fn live(&self, key: &(PeerId, Direction)) -> bool {
-        self.map()
-            .get(key)
-            .is_some_and(|shared| !shared.state().is_over())
-    }
-
-    /// The view of this machine's screen `peer` runs, with the pair it was allowed under.
-    fn watched(&self, peer: PeerId) -> Option<(Arc<Shared>, Pair)> {
-        let running = self.map();
-        let shared = running.get(&(peer, Direction::Watched))?;
-        let Side::Watched { pair, .. } = &shared.side else {
-            return None;
-        };
-        (!shared.state().is_over()).then(|| (Arc::clone(shared), pair.clone()))
     }
 }
 
@@ -1471,9 +1827,11 @@ impl ViewRefusal {
             | Self::NoSink
             | Self::NoScreen
             | Self::TooManyStarts { .. }
+            | Self::TooManyViews { .. }
             | Self::Failed
             | Self::Silent
-            | Self::Unreadable => false,
+            | Self::Unreadable
+            | Self::DuplicateId => false,
         }
     }
 }

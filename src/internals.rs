@@ -130,6 +130,9 @@ pub mod peer {
         TRANSFER_STALL, TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT,
         UNFINISHED_DIR,
     };
+    pub const SILENT_OFFERS: u32 = crate::peer::transfer::SILENT_OFFERS;
+    pub const TRANSFER_ANSWER_BUDGET: std::time::Duration =
+        crate::peer::transfer::TRANSFER_ANSWER_BUDGET;
     pub use crate::peer::*;
 
     /// The machine runner starts presence from its run future; a case starts it directly.
@@ -570,6 +573,89 @@ pub mod peer {
             offering: crate::peer::transfer::Offering,
         ) -> Result<crate::peer::transfer::Transfer, crate::peer::transfer::TransferError> {
             transfers.send(connections, endpoint, peer, offering)
+        }
+
+        #[expect(
+            clippy::too_many_arguments,
+            reason = "one argument per fact a seeded transfer holds"
+        )]
+        pub fn seed_running(
+            transfers: &Arc<Transfers>,
+            peer: crate::identity::Fingerprint,
+            name: crate::peer::transfer::TransferName,
+            pair: &crate::peer::access::Pair,
+            right: &crate::peer::access::Right,
+            length: u64,
+            digest: crate::peer::transfer::Digest,
+            now: crate::peer::record::Timestamp,
+        ) {
+            transfers.seed_running(peer, name, pair.clone(), right.clone(), length, digest, now);
+        }
+
+        pub fn seed_starts(
+            transfers: &Arc<Transfers>,
+            peer: &crate::identity::Fingerprint,
+            now: crate::peer::record::Timestamp,
+        ) {
+            transfers.seed_starts(peer, now);
+        }
+
+        pub fn seed_resumes(
+            transfers: &Arc<Transfers>,
+            peer: &crate::identity::Fingerprint,
+            now: crate::peer::record::Timestamp,
+            used: u32,
+        ) {
+            transfers.seed_resumes(peer, now, used);
+        }
+
+        pub fn seed_outgoing(
+            transfers: &Arc<Transfers>,
+            peer: crate::identity::Fingerprint,
+            names: Vec<crate::peer::transfer::TransferName>,
+        ) {
+            transfers.seed_outgoing(peer, names);
+        }
+    }
+
+    pub mod folder {
+        use crate::identity::PeerId;
+        use crate::peer::access::Pair;
+        use crate::peer::folder::FolderName;
+        use crate::peer::runner::Machine;
+
+        /// Fill one live watch without a stream; the ceiling witness uses it to reach the bound.
+        #[must_use]
+        pub fn seed_live_watch(
+            machine: &Machine,
+            peer: PeerId,
+            folder: FolderName,
+            pair: Pair,
+        ) -> bool {
+            machine.folders().seed_live_watch(peer, folder, pair)
+        }
+    }
+
+    pub mod screen {
+        use crate::identity::PeerId;
+        use crate::peer::access::Pair;
+        use crate::peer::screen::{Direction, ViewId, Views, Want};
+
+        /// Fill one live view without a stream; the ceiling witness uses it to reach the bound.
+        pub fn seed_live_view(
+            views: &Views,
+            peer: PeerId,
+            direction: Direction,
+            pair: Option<&Pair>,
+            want: Want,
+        ) -> Option<ViewId> {
+            views.seed_live_view(peer, direction, pair, want)
+        }
+
+        /// Forget every view and pending reservation; the ceiling witness uses it to reset between
+        /// the two directions.
+        pub fn clear_live_views(views: &Views) {
+            views.clear_live_views();
         }
     }
 }

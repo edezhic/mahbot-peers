@@ -3,7 +3,8 @@
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]`; a
 //! picture's body is the capture's bytes, which nothing here reads.
 //! Request tags `0x01` bytes, `0x02` every ms; answer `0x01` status, `0x02`/`0x03` size and
-//! interval, `0x04` retry ms, `0x05` step; end `0x01` reason, `0x02` moment in whole seconds.
+//! interval, `0x04` retry ms, `0x05` step, `0x06` view id; end `0x01` reason, `0x02` moment in
+//! whole seconds.
 //! Only the request opens a stream; a tag, status or reason this build does not write is refused.
 
 use std::time::Duration;
@@ -12,7 +13,7 @@ use crate::peer::FORM;
 use crate::peer::record::Timestamp;
 use crate::peer::{MIN_THROTTLE_WAIT, Step, tlv};
 
-use super::{SCREEN_START_WINDOW, Want};
+use super::{SCREEN_START_WINDOW, ViewId, Want};
 
 /// What the inbox tells a view from a message, an action, a tool listing or a transfer.
 pub(crate) const REQUEST_MAGIC: &[u8] = b"mahbot-peer-screen";
@@ -50,6 +51,7 @@ mod answer_tag {
     pub const EVERY: u8 = 0x03;
     pub const RETRY: u8 = 0x04;
     pub const STEP: u8 = 0x05;
+    pub const VIEW: u8 = 0x06;
 }
 
 mod end_tag {
@@ -57,19 +59,20 @@ mod end_tag {
     pub const AT: u8 = 0x02;
 }
 
-/// Closed set. 3 is retired — a machine with no capture answers `NO_SCREEN` — and must never be
-/// reused: a number's meaning never changes inside this format.
+/// Closed set. 3 is retired — a machine with no capture answers `NO_SCREEN` — and 7 is retired
+/// with the removed already-running answer; neither may be reused: a number's meaning never
+/// changes inside this format.
 mod status {
     pub const ALLOWED: u8 = 1;
     pub const REFUSED: u8 = 2;
     pub const NO_SCREEN: u8 = 4;
     pub const LOCKED: u8 = 5;
     pub const NOT_PERMITTED: u8 = 6;
-    pub const ALREADY_RUNNING: u8 = 7;
     pub const TOO_MANY_STARTS: u8 = 8;
     pub const UNAUTHORISED: u8 = 9;
     pub const UNREADABLE: u8 = 10;
     pub const FAILED: u8 = 11;
+    pub const TOO_MANY_VIEWS: u8 = 12;
 }
 
 /// Closed, for the reason the statuses are.
@@ -91,6 +94,7 @@ mod reason {
 pub(super) enum Answer {
     Allowed {
         want: Want,
+        view: ViewId,
     },
     Refused {
         step: Step,
@@ -98,10 +102,10 @@ pub(super) enum Answer {
     NoScreen,
     Locked,
     NotPermitted,
-    AlreadyRunning,
     TooManyStarts {
         retry_after: Duration,
     },
+    TooManyViews,
     /// The entry the view must write first could not be made, or the record is not decidable.
     Unauthorised,
     Unreadable,
@@ -158,9 +162,10 @@ pub(super) fn decode_request(body: &[u8]) -> Option<Want> {
 pub(super) fn answer(answer: &Answer) -> Vec<u8> {
     let mut body = Vec::new();
     let status = match answer {
-        Answer::Allowed { want } => {
+        Answer::Allowed { want, view } => {
             put_u32(&mut body, answer_tag::BYTES, size(want.bytes()));
             put_u32(&mut body, answer_tag::EVERY, millis(want.every()));
+            tlv::put_short(&mut body, answer_tag::VIEW, &view.as_bytes()[..]);
             status::ALLOWED
         }
         Answer::Refused { step } => {
@@ -170,11 +175,11 @@ pub(super) fn answer(answer: &Answer) -> Vec<u8> {
         Answer::NoScreen => status::NO_SCREEN,
         Answer::Locked => status::LOCKED,
         Answer::NotPermitted => status::NOT_PERMITTED,
-        Answer::AlreadyRunning => status::ALREADY_RUNNING,
         Answer::TooManyStarts { retry_after } => {
             put_u32(&mut body, answer_tag::RETRY, millis(*retry_after));
             status::TOO_MANY_STARTS
         }
+        Answer::TooManyViews => status::TOO_MANY_VIEWS,
         Answer::Unauthorised => status::UNAUTHORISED,
         Answer::Unreadable => status::UNREADABLE,
         Answer::Failed => status::FAILED,
@@ -189,6 +194,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
     let mut every = None;
     let mut retry = None;
     let mut step = None;
+    let mut view = None;
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         match tag {
@@ -197,6 +203,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
             answer_tag::EVERY => every = u32_of(value),
             answer_tag::RETRY => retry = u32_of(value),
             answer_tag::STEP => step = Step::from_byte(one_byte(value)?),
+            answer_tag::VIEW => view = Some(ViewId(value.try_into().ok()?)),
             _ => return None,
         }
     }
@@ -206,16 +213,17 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
                 usize::try_from(bytes_allowed?).ok()?,
                 Duration::from_millis(u64::from(every?)),
             ),
+            view: view?,
         },
         status::REFUSED => Answer::Refused { step: step? },
         status::NO_SCREEN => Answer::NoScreen,
         status::LOCKED => Answer::Locked,
         status::NOT_PERMITTED => Answer::NotPermitted,
-        status::ALREADY_RUNNING => Answer::AlreadyRunning,
         status::TOO_MANY_STARTS => Answer::TooManyStarts {
             retry_after: Duration::from_millis(u64::from(retry?))
                 .clamp(MIN_THROTTLE_WAIT, SCREEN_START_WINDOW),
         },
+        status::TOO_MANY_VIEWS => Answer::TooManyViews,
         status::UNAUTHORISED => Answer::Unauthorised,
         status::UNREADABLE => Answer::Unreadable,
         status::FAILED => Answer::Failed,

@@ -18,6 +18,7 @@ struct Window {
 pub(crate) struct Windows(Mutex<BTreeMap<PeerId, Window>>);
 
 impl Windows {
+    #[must_use]
     pub(crate) const fn new() -> Self {
         Self(Mutex::new(BTreeMap::new()))
     }
@@ -46,5 +47,15 @@ impl Windows {
         }
         window.count += 1;
         None
+    }
+
+    /// Fill `peer`'s window to `count`, so a witness can reach a ceiling without spending it over
+    /// the wire.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn fill(&self, peer: &PeerId, now: Timestamp, count: u32) {
+        self.0
+            .lock()
+            .expect("the windows are not poisoned")
+            .insert(*peer, Window { start: now, count });
     }
 }

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use mahbot_peers::internals::net::MAX_STREAMS;
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::messages;
 use mahbot_peers::internals::peer::{
@@ -624,7 +625,7 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
                 Ok(Err(error)) => return Err(format!("opening a stream failed: {error}")),
                 Err(_) => break,
             }
-            if held.len() > 1000 {
+            if held.len() > MAX_STREAMS as usize {
                 return Err("the peer never stopped granting streams".to_owned());
             }
         }

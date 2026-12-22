@@ -25,6 +25,7 @@ use crate::net::{SERVER_NAME, Transport};
 use crate::peer::connect::DEFAULT_CONNECT_BUDGET;
 use crate::peer::moment::Moment;
 use crate::peer::refusal::TunnelReason;
+use crate::peer::wake::{Signal, Waiter};
 use crate::tls::PeerPolicy;
 
 pub const TUNNEL_PEER: SocketAddr =
@@ -509,7 +510,9 @@ impl AsyncUdpSocket for Socket {
 
     fn try_send(&self, transmit: &Transmit<'_>) -> io::Result<()> {
         if self.inner.gone.load(Ordering::Acquire) {
-            return Err(io::Error::from(io::ErrorKind::BrokenPipe));
+            // A closed tunnel takes no more packets, but is not a fatal socket error: the watcher
+            // closes the connection with the tunnel's own cause.
+            return Err(io::ErrorKind::WouldBlock.into());
         }
         let contents = transmit.contents;
         if contents.len() > MAX_DATAGRAM_BYTES {
@@ -557,9 +560,9 @@ impl AsyncUdpSocket for Socket {
             let Some(bytes) = queue.pop() else {
                 self.inner.arrived.register(cx.waker());
                 drop(queue);
-                if self.inner.gone.load(Ordering::Acquire) {
-                    return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-                }
+                // A closed tunnel is not a fatal socket error: the watcher closes the connection
+                // with the tunnel's own cause, so the driver waits for that close instead of
+                // failing with an internal error first.
                 return Poll::Pending;
             };
             self.inner.room.wake();
@@ -609,15 +612,15 @@ impl UdpPoller for Poller {
             .lock()
             .expect("the tunnel's queue is not poisoned");
         if inner.gone.load(Ordering::Acquire) {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
+            // The watcher closes the connection; a closed tunnel is not a writable socket and
+            // must not end the connection driver with an I/O error first.
+            inner.drained.register(cx.waker());
+            return Poll::Pending;
         }
         if room_for(&queue, MAX_DATAGRAM_BYTES) {
             return Poll::Ready(Ok(()));
         }
         inner.drained.register(cx.waker());
-        if inner.gone.load(Ordering::Acquire) {
-            return Poll::Ready(Err(io::Error::from(io::ErrorKind::BrokenPipe)));
-        }
         Poll::Pending
     }
 }
@@ -677,64 +680,5 @@ impl Queue {
         let bytes = self.items.pop_front()?;
         self.bytes = self.bytes.saturating_sub(bytes.len());
         Some(bytes)
-    }
-}
-
-/// `raise` sets the flag before it wakes and `wait` consumes it, so a raise that lands before the
-/// waiter registers is not lost; it carries one waiter, and every use here has one.
-#[derive(Default)]
-struct Signal {
-    raised: AtomicBool,
-    waiter: Waiter,
-}
-
-impl Signal {
-    fn raise(&self) {
-        self.raised.store(true, Ordering::Release);
-        self.waiter.wake();
-    }
-
-    async fn wait(&self) {
-        std::future::poll_fn(|cx| {
-            if self.raised.swap(false, Ordering::AcqRel) {
-                return Poll::Ready(());
-            }
-            self.waiter.register(cx.waker());
-            if self.raised.swap(false, Ordering::AcqRel) {
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        })
-        .await;
-    }
-}
-
-/// This is the shape a condition needs rather than an event: the waiter checks the queue and
-/// registers in one critical section, and the producer changes the queue and wakes in one, so a
-/// wake cannot land between. Nothing is remembered between waits, which is why it is not a
-/// [`Signal`].
-#[derive(Default)]
-struct Waiter {
-    waker: Mutex<Option<Waker>>,
-}
-
-impl Waiter {
-    fn register(&self, waker: &Waker) {
-        *self
-            .waker
-            .lock()
-            .expect("the tunnel's waker is not poisoned") = Some(waker.clone());
-    }
-
-    fn wake(&self) {
-        if let Some(waker) = self
-            .waker
-            .lock()
-            .expect("the tunnel's waker is not poisoned")
-            .take()
-        {
-            waker.wake();
-        }
     }
 }

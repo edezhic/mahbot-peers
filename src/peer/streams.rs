@@ -36,7 +36,7 @@ use crate::peer::window::Windows;
 use wire::Answer;
 
 /// How many streams one peer may start on one machine in one [`STREAM_START_WINDOW`].
-pub(crate) const MAX_STREAM_STARTS: u32 = 12;
+pub(crate) const MAX_STREAM_STARTS: u32 = 1024;
 
 /// The window [`MAX_STREAM_STARTS`] is counted over.
 pub(crate) const STREAM_START_WINDOW: Duration = Duration::from_secs(60);

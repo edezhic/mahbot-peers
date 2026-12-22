@@ -36,6 +36,7 @@ pub(crate) mod sweep;
 pub(crate) mod tlv;
 pub(crate) mod traverse;
 pub(crate) mod tunnel;
+pub(crate) mod wake;
 pub(crate) mod window;
 
 pub(crate) use binding::PROTOCOL_VERSION;
@@ -90,10 +91,12 @@ pub use audit::{
     Act, AuditError, AuditLog, DropReason, Dropped, Entry, GrantKind, RefusedReason, Removed,
 };
 pub use folder::{
-    ChangeKind, FOLDER_BUDGET, Fetched, FileRead, Folder, FolderChange, FolderDone, FolderEntry,
-    FolderError, FolderPath, FolderPathError, FolderSink, FolderSource, FolderWatch,
-    MAX_FILE_READ_BYTES, MAX_FOLDER_COMPONENT_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES,
-    MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_PATH_BYTES, MAX_WATCH_QUEUE, MAX_WATCHES, OnStale,
+    ChangeKind, FOLDER_BUDGET, Fetched, FileRead, Folder, FolderChange, FolderConfigError,
+    FolderDone, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath, FolderPathError,
+    FolderSink, FolderSource, FolderWatch, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES,
+    MAX_FOLDER_COMPONENT_BYTES, MAX_FOLDER_DEPTH, MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES,
+    MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES, MAX_FOLDERS, MAX_WATCH_QUEUE, MAX_WATCHES,
+    OnStale,
 };
 pub use messages::{
     Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES, MAX_QUEUE,
@@ -114,8 +117,9 @@ pub use runner::{
     Recovery, Route,
 };
 pub use screen::{
-    Available, Capture, Captured, Direction, Frames, MAX_FRAME_BYTES, MAX_INTERVAL, MIN_INTERVAL,
-    Running, Taken, View, ViewOutcome, ViewRefusal, ViewStart, ViewState, Views, Want, Watcher,
+    Available, Capture, Captured, Direction, Frames, MAX_FRAME_BYTES, MAX_INTERVAL, MAX_VIEWS,
+    MIN_INTERVAL, Running, Taken, View, ViewId, ViewOutcome, ViewRefusal, ViewState, Views, Want,
+    Watcher,
 };
 pub use streams::{STREAM_BUDGET, Stream, StreamError, StreamHandler};
 pub use tools::{

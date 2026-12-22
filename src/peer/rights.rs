@@ -13,6 +13,7 @@ use std::time::Duration;
 use crate::identity::Fingerprint;
 use crate::peer::access::{Binding, Capability, Issuer, Pair, PersonName, Right, Standing};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind};
+use crate::peer::folder::FolderName;
 use crate::peer::moment::Moment;
 use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::store::Locking;
@@ -100,6 +101,50 @@ pub(crate) enum Recheck {
     Ended { at: Timestamp },
     Rebound,
     Gone,
+}
+
+/// A re-read that failed still separates a condition the next read may clear from one it will not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum RecheckOutcome {
+    Standing(Recheck),
+    Deferred,
+    Unauthorised,
+}
+
+impl RecheckOutcome {
+    fn classify(result: Result<Recheck, RightsError>) -> Self {
+        match result {
+            Ok(recheck) => Self::Standing(recheck),
+            Err(error) if error.deferrable() => Self::Deferred,
+            Err(_) => Self::Unauthorised,
+        }
+    }
+}
+
+/// One record re-read per peer and pair serves every live watch or view of that pair on a tick.
+#[derive(Default)]
+pub(crate) struct StandingCache {
+    checked: Vec<((Fingerprint, Pair), RecheckOutcome)>,
+}
+
+impl StandingCache {
+    pub(crate) fn standing(
+        &mut self,
+        peer: &Fingerprint,
+        pair: &Pair,
+        check: impl FnOnce() -> RecheckOutcome,
+    ) -> RecheckOutcome {
+        if let Some((_, outcome)) = self
+            .checked
+            .iter()
+            .find(|((checked_peer, checked_pair), _)| checked_peer == peer && checked_pair == pair)
+        {
+            return *outcome;
+        }
+        let outcome = check();
+        self.checked.push(((*peer, pair.clone()), outcome));
+        outcome
+    }
 }
 
 /// The product supplies it; it can only refuse what a right already gives, and a refusal is
@@ -245,7 +290,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Decision, RightsError> {
-        self.decide_asked(question, floor, now, Asked::Act)
+        self.decide_asked(question, floor, now, Asked::Act, None)
     }
 
     /// The sender's question, answered from one fresh read: the record must be trusted and name
@@ -272,7 +317,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WRITE, floor, now, Asked::Act)
+        self.admission(peer, Capability::WRITE, floor, now, Asked::Act, None)
     }
 
     /// The capability is fixed here and never comes from the action's body or its kind.
@@ -282,7 +327,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WORK, floor, now, Asked::Act)
+        self.admission(peer, Capability::WORK, floor, now, Asked::Act, None)
     }
 
     /// Listing and invoking are both covered by "work on me", so being paired is not enough to
@@ -293,19 +338,21 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::WORK, floor, now, Asked::Listing)
+        self.admission(peer, Capability::WORK, floor, now, Asked::Listing, None)
     }
 
     /// Never the default, so a pair that holds only the default learns nothing about what this
     /// machine holds. Asked once, when a transfer or folder write is authorised: a right withdrawn
-    /// while it runs ends the next one, not this one.
+    /// while it runs ends the next one, not this one. The folder is named only by the folder layer,
+    /// so a refusal row carries it; a transfer names none.
     pub(crate) fn may_put_file(
         &self,
         peer: &Fingerprint,
         floor: &dyn Floor,
         now: Timestamp,
+        folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::PUT_FILES, floor, now, Asked::Act)
+        self.admission(peer, Capability::PUT_FILES, floor, now, Asked::Act, folder)
     }
 
     /// The capability is fixed here and never comes from the view's request.
@@ -315,7 +362,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::SEE_SCREEN, floor, now, Asked::Act)
+        self.admission(peer, Capability::SEE_SCREEN, floor, now, Asked::Act, None)
     }
 
     /// A byte stream is opened under the capability its product names; nothing else decides it.
@@ -326,17 +373,19 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, capability, floor, now, Asked::Act)
+        self.admission(peer, capability, floor, now, Asked::Act, None)
     }
 
-    /// Listing, reading, fetching and watching a peer's folder are all "take files from me".
+    /// Listing, reading, fetching and watching a peer's folder are all "take files from me". The
+    /// folder is named so a refusal row carries it; a folder-name listing names none.
     pub(crate) fn may_take_files(
         &self,
         peer: &Fingerprint,
         floor: &dyn Floor,
         now: Timestamp,
+        folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
-        self.admission(peer, Capability::TAKE_FILES, floor, now, Asked::Act)
+        self.admission(peer, Capability::TAKE_FILES, floor, now, Asked::Act, folder)
     }
 
     /// A watch is live, so it re-reads the right that allows it as a view does.
@@ -345,13 +394,13 @@ impl Rights {
         peer: &Fingerprint,
         pair: &Pair,
         now: Timestamp,
-    ) -> Result<Recheck, RightsError> {
-        self.recheck(peer, pair, Capability::TAKE_FILES, now)
+    ) -> RecheckOutcome {
+        RecheckOutcome::classify(self.recheck(peer, pair, Capability::TAKE_FILES, now))
     }
 
-    /// The screen layer asks this on the keeper's round, because a view is a live picture of a
-    /// person's screen and the right that allows it must stop it. The decision asks it after
-    /// the floor, so a change that landed meanwhile wins.
+    /// The screen layer asks this on its shared `TRUST_POLL` cadence, because a view is a live
+    /// picture of a person's screen and the right that allows it must stop it. The decision asks
+    /// it after the floor, so a change that landed meanwhile wins.
     pub(crate) fn recheck(
         &self,
         peer: &Fingerprint,
@@ -386,8 +435,8 @@ impl Rights {
         peer: &Fingerprint,
         pair: &Pair,
         now: Timestamp,
-    ) -> Result<Recheck, RightsError> {
-        self.recheck(peer, pair, Capability::SEE_SCREEN, now)
+    ) -> RecheckOutcome {
+        RecheckOutcome::classify(self.recheck(peer, pair, Capability::SEE_SCREEN, now))
     }
 
     /// Only a pair nothing has named is `Admission::Unbound`.
@@ -398,6 +447,7 @@ impl Rights {
         floor: &dyn Floor,
         now: Timestamp,
         asked: Asked,
+        folder: Option<&FolderName>,
     ) -> Result<Admission, RightsError> {
         let Some(record) = self.records.reread(peer)? else {
             return Ok(Admission::Refused(self.records.absent(peer).into()));
@@ -416,18 +466,24 @@ impl Rights {
             floor,
             now,
             asked,
+            folder,
         )? {
             Decision::Allowed { right } => Ok(Admission::Allowed { pair, right, since }),
             Decision::Refused { refusal } => Ok(Admission::Refused(refusal)),
         }
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one decision is the fixed order of its steps, each with its refusal row"
+    )]
     fn decide_asked(
         &self,
         question: &Question,
         floor: &dyn Floor,
         now: Timestamp,
         asked: Asked,
+        folder: Option<&FolderName>,
     ) -> Result<Decision, RightsError> {
         let acts = self.acts();
         let pair = &question.pair;
@@ -436,7 +492,7 @@ impl Rights {
             Speaker::Unauthenticated => false,
         };
         if !authenticated {
-            return self.refuse(question, Refusal::NotAuthenticated, now, asked);
+            return self.refuse(question, Refusal::NotAuthenticated, now, asked, folder);
         }
         let record = self.records.reread(pair.peer())?;
         let Some(record) = record else {
@@ -445,10 +501,11 @@ impl Rights {
                 self.records.absent(pair.peer()).into(),
                 now,
                 asked,
+                folder,
             );
         };
         if let Some(untrusted) = record.untrusted(&self.records.limits()) {
-            return self.refuse(question, untrusted.into(), now, asked);
+            return self.refuse(question, untrusted.into(), now, asked, folder);
         }
         if record
             .binding()
@@ -461,6 +518,7 @@ impl Rights {
                 },
                 now,
                 asked,
+                folder,
             );
         }
         // What this machine cannot carry out is the floor step's answer before anything the row
@@ -473,6 +531,7 @@ impl Rights {
                 },
                 now,
                 asked,
+                folder,
             );
         }
         let Some(right) = record.right(pair, question.capability).cloned() else {
@@ -483,18 +542,19 @@ impl Rights {
                 },
                 now,
                 asked,
+                folder,
             );
         };
         match right.standing(now) {
             Standing::Live => {}
             Standing::Withdrawn(at) => {
-                return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked);
+                return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked, folder);
             }
             Standing::Ended(at) => {
                 if right.ended_at().is_none() {
                     self.note_ending(pair, question.capability, now).map(drop)?;
                 }
-                return self.refuse(question, Refusal::RightEnded { at }, now, asked);
+                return self.refuse(question, Refusal::RightEnded { at }, now, asked, folder);
             }
         }
         // The floor is asked with no act lock held: a floor that blocks delays only its own
@@ -508,11 +568,11 @@ impl Rights {
         match self.recheck(pair.peer(), pair, question.capability, now)? {
             Recheck::Holds => {}
             Recheck::Withdrawn { at } => {
-                return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked);
+                return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked, folder);
             }
             Recheck::Ended { at } => {
                 self.note_ending(pair, question.capability, now).map(drop)?;
-                return self.refuse(question, Refusal::RightEnded { at }, now, asked);
+                return self.refuse(question, Refusal::RightEnded { at }, now, asked, folder);
             }
             Recheck::Rebound | Recheck::Gone => {
                 return self.refuse(
@@ -522,13 +582,16 @@ impl Rights {
                     },
                     now,
                     asked,
+                    folder,
                 );
             }
         }
         match answer {
             Ok(None) => Ok(Decision::Allowed { right }),
-            Ok(Some(reason)) => self.refuse(question, Refusal::Floor { reason }, now, asked),
-            Err(_) => self.refuse(question, Refusal::FloorBroken, now, asked),
+            Ok(Some(reason)) => {
+                self.refuse(question, Refusal::Floor { reason }, now, asked, folder)
+            }
+            Err(_) => self.refuse(question, Refusal::FloorBroken, now, asked, folder),
         }
     }
 
@@ -540,12 +603,14 @@ impl Rights {
         refusal: Refusal,
         now: Timestamp,
         asked: Asked,
+        folder: Option<&FolderName>,
     ) -> Result<Decision, RightsError> {
         let act = match asked {
             Asked::Act => Act::Refused {
                 pair: question.pair.clone(),
                 capability: question.capability,
                 refusal: refusal.clone(),
+                folder: folder.cloned(),
             },
             Asked::Listing => Act::ListingRefused {
                 pair: question.pair.clone(),

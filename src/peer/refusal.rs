@@ -91,6 +91,8 @@ pub enum Refusal {
     },
     /// Configuration, not a network state that can pass.
     Nowhere,
+    /// The other machine's product chose a folder name this machine does not expose.
+    UnknownFolder,
 }
 
 #[non_exhaustive]
@@ -128,6 +130,7 @@ pub enum Step {
     Authenticate,
     Right,
     Floor,
+    Folder,
 }
 
 impl Step {
@@ -136,6 +139,7 @@ impl Step {
             Self::Authenticate => 1,
             Self::Right => 2,
             Self::Floor => 3,
+            Self::Folder => 4,
         }
     }
 
@@ -144,6 +148,7 @@ impl Step {
             1 => Some(Self::Authenticate),
             2 => Some(Self::Right),
             3 => Some(Self::Floor),
+            4 => Some(Self::Folder),
             _ => None,
         }
     }
@@ -164,6 +169,7 @@ impl fmt::Display for Step {
             Self::Authenticate => f.write_str("authenticate"),
             Self::Right => f.write_str("right"),
             Self::Floor => f.write_str("the floor"),
+            Self::Folder => f.write_str("the folder"),
         }
     }
 }
@@ -178,6 +184,7 @@ impl Refusal {
                 Step::Right
             }
             Self::Floor { .. } | Self::NotSupplied { .. } | Self::FloorBroken => Step::Floor,
+            Self::UnknownFolder => Step::Folder,
             _ => Step::Authenticate,
         }
     }
@@ -212,7 +219,8 @@ impl Refusal {
             | Self::NotSupplied { .. }
             | Self::FloorBroken
             | Self::Failed { .. }
-            | Self::Nowhere => false,
+            | Self::Nowhere
+            | Self::UnknownFolder => false,
         }
     }
 }
@@ -307,6 +315,7 @@ impl fmt::Display for Refusal {
             Self::Layer { detail } => write!(f, "a layer of this machine refused: {detail}"),
             Self::Failed { detail } => write!(f, "a fault no person's act changes: {detail}"),
             Self::Nowhere => f.write_str("no beacon is configured and no address is remembered"),
+            Self::UnknownFolder => f.write_str("this machine exposes no folder by that name"),
         }
     }
 }

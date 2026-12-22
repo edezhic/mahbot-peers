@@ -39,16 +39,32 @@ pub fn refusal(error: &quinn::ConnectionError) -> Option<Refusal> {
     reason.and_then(Refusal::of)
 }
 
-/// The connection-level flow-control credit every stream draws on: two transfers at
-/// [`MAX_STREAM_BYTES`] take half, and the rest is shared by views, action frames and messages;
-/// messages wait for credit as it frees.
-pub const MAX_BUFFERED_BYTES: usize = 32 * 1024 * 1024;
+/// The connection-level flow-control credit every stream draws on: at least eight stream windows,
+/// so one stalled stream holds at most an eighth of it and cannot starve the rest.
+pub const MAX_BUFFERED_BYTES: usize = 64 * 1024 * 1024;
 
 /// The per-stream credit a transfer draws on: eight mebibytes is one round trip at 50 MB/s.
 pub const MAX_STREAM_BYTES: usize = 8 * 1024 * 1024;
 
-/// Two transfers, one request per round each way, a view each direction, and the binding's stream.
-pub const MAX_STREAMS: u32 = 16;
+/// Enough for every service ceiling at once: 1024 transfers, 1024 views and 1024 watches together
+/// with room for raw streams, folder operations, messages, actions and listings.
+pub const MAX_STREAMS: u32 = 8192;
+
+const _: () = assert!(
+    MAX_BUFFERED_BYTES >= 8 * MAX_STREAM_BYTES,
+    "the connection window must hold at least eight stream windows"
+);
+const _: () = assert!(
+    MAX_BUFFERED_BYTES <= u32::MAX as usize,
+    "a flow-control window must fit the transport's integer range"
+);
+const _: () = assert!(
+    MAX_STREAMS as usize
+        >= crate::peer::transfer::MAX_RUNNING_TRANSFERS
+            + crate::peer::screen::MAX_VIEWS
+            + crate::peer::folder::MAX_WATCHES,
+    "the stream limit must admit the transfer, view and watch ceilings together"
+);
 
 /// The most unauthenticated connection attempts the endpoint queues at once; past it quinn drops a
 /// new Initial rather than growing the queue.

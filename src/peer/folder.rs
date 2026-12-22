@@ -1,15 +1,17 @@
-//! A folder one machine exposes to a peer, and the files in it: one bidirectional stream per
-//! operation, told from a message, an action, a listing, a transfer, a view or a byte stream by the
-//! frame's magic.
+//! The named folders one machine exposes to a peer, and the files in them: one bidirectional
+//! stream per operation, told from a message, an action, a listing, a transfer, a view or a byte
+//! stream by the frame's magic.
 //! The receiver decides every operation on its own machine, in one order: authenticate, right,
-//! the floor; the one audit row is written before the effect. Listing, reading, fetching and
-//! watching are "take files from me"; writing, replacing, deleting and renaming are "put files on
-//! me". A watch is one live stream that ends when the right is withdrawn or ended, the pair is
-//! rebound or gone, or the queue falls behind; it keeps no state on disk.
+//! the floor, then the folder; the one audit row is written before the effect and names the folder
+//! it concerns, if any.
+//! Listing, reading, fetching and watching are "take files from me"; writing, replacing, deleting
+//! and renaming are "put files on me"; listing folder names is a "take files" listing of the
+//! machine. A watch is one live stream per (peer, folder) that ends when the right is withdrawn or
+//! ended, the pair is rebound or gone, or the queue falls behind; it keeps no state on disk.
 //! The library knows nothing about sync policy: it moves the bytes a product's folder answers for,
 //! sorts a listing by name and bounds it, and never decides what a change means. The product's
-//! folder is the security boundary — the library proves only that a name is a relative sequence
-//! of ordinary components.
+//! folder is the security boundary — the library proves only that a file name is a relative
+//! sequence of ordinary components and that a folder name is a short printable ASCII label.
 
 mod wire;
 
@@ -34,12 +36,24 @@ use crate::peer::connect::{
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::refusal::{Refusal, Step};
-use crate::peer::rights::{Admission, Floor, Recheck, Rights, RightsError, Supplies};
+use crate::peer::rights::{
+    Admission, Floor, Recheck, RecheckOutcome, Rights, RightsError, StandingCache, Supplies,
+};
 use crate::peer::stream;
 use crate::peer::transfer::{
     self, Digest, Held, MAX_TRANSFER_BYTES, Read, Settled, Stored, TRANSFER_CHUNK, TransferOutcome,
 };
+use crate::peer::wake::{Signal, cadence};
 use crate::peer::window::Windows;
+
+/// The most folders one machine may expose.
+pub const MAX_FOLDERS: usize = 1024;
+
+/// The most fetch destinations one machine may name.
+pub const MAX_FETCH_DESTINATIONS: usize = 1024;
+
+/// The most bytes a folder name or a fetch destination name may have.
+pub const MAX_FOLDER_NAME_BYTES: usize = 64;
 
 /// The most bytes a whole folder path may have.
 pub const MAX_FOLDER_PATH_BYTES: usize = 1024;
@@ -60,10 +74,10 @@ pub const MAX_FOLDER_LISTING_BYTES: usize = 1024 * 1024;
 pub const MAX_FILE_READ_BYTES: usize = 256 * 1024;
 
 /// The most changes one watch queues before it ends as [`FolderError::Lagged`].
-pub const MAX_WATCH_QUEUE: usize = 64;
+pub const MAX_WATCH_QUEUE: usize = 1024;
 
-/// The most watches one machine serves at once.
-pub const MAX_WATCHES: usize = 64;
+/// The most watches one machine serves at once, across peers and folders.
+pub const MAX_WATCHES: usize = 1024;
 
 /// How many folder operations one peer may start in one [`FOLDER_START_WINDOW`]. One walk of a
 /// full listing (`MAX_FOLDER_ENTRIES`) with one read per entry fits inside it.
@@ -101,7 +115,6 @@ const _: () = assert!(
     "a full folder walk must fit in one start window"
 );
 const _: () = assert!(MAX_WATCH_QUEUE > 0 && MAX_WATCHES > 0);
-const _: () = assert!(WATCH_POLL.as_millis() < transfer::TRANSFER_STALL.as_millis());
 
 /// A bound on no progress while a product's source or folder answers
 /// [`Read::NotNow`] or [`Stored::NotNow`].
@@ -109,9 +122,6 @@ pub(crate) const FOLDER_STALL: Duration = transfer::TRANSFER_STALL;
 
 /// Paces every wait measured in looks.
 pub(crate) const FOLDER_POLL: Duration = transfer::TRANSFER_POLL;
-
-/// How often a watch wakes to notice a change, a stop or a due right re-read.
-pub(crate) const WATCH_POLL: Duration = Duration::from_millis(200);
 
 /// The reset code this layer uses for a stream, a request or an answer.
 pub(crate) const FOLDER_STOP_CODE: u32 = 1;
@@ -234,6 +244,118 @@ impl fmt::Display for FolderPathError {
 }
 
 impl std::error::Error for FolderPathError {}
+
+/// A short printable ASCII label naming one folder a machine exposes or one fetch destination it
+/// supplies: at most [`MAX_FOLDER_NAME_BYTES`] bytes, unique per machine.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct FolderName(String);
+
+impl FolderName {
+    /// Refuse an empty or all-space name, one over [`MAX_FOLDER_NAME_BYTES`], and anything that is
+    /// not printable ASCII.
+    pub fn new(text: &str) -> Result<Self, FolderNameError> {
+        if text.trim().is_empty() {
+            return Err(FolderNameError::Empty);
+        }
+        if text.len() > MAX_FOLDER_NAME_BYTES {
+            return Err(FolderNameError::TooLong { bytes: text.len() });
+        }
+        if let Some(character) = text
+            .chars()
+            .find(|character| !character.is_ascii_graphic() && *character != ' ')
+        {
+            return Err(FolderNameError::Character { character });
+        }
+        Ok(Self(text.to_owned()))
+    }
+
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn as_bytes(&self) -> &[u8] {
+        self.0.as_bytes()
+    }
+}
+
+impl fmt::Display for FolderName {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderNameError {
+    Empty,
+    TooLong { bytes: usize },
+    Character { character: char },
+}
+
+impl FolderNameError {
+    /// The host chose the name; no person's act on a pair can mend it.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}
+
+impl fmt::Display for FolderNameError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Empty => f.write_str("a folder name cannot be empty"),
+            Self::TooLong { bytes } => write!(
+                f,
+                "a folder name of {bytes} bytes is longer than {MAX_FOLDER_NAME_BYTES}"
+            ),
+            Self::Character { character } => {
+                write!(f, "a folder name cannot hold {character:?}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FolderNameError {}
+
+/// A machine's folder or fetch-destination configuration the open call refuses.
+#[non_exhaustive]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FolderConfigError {
+    DuplicateFolder { name: FolderName },
+    TooManyFolders { limit: usize },
+    DuplicateFetchDestination { name: FolderName },
+    TooManyFetchDestinations { limit: usize },
+}
+
+impl FolderConfigError {
+    /// A configuration the host passed; no person's act can mend it.
+    #[must_use]
+    pub const fn person_can_help(&self) -> bool {
+        false
+    }
+}
+
+impl fmt::Display for FolderConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicateFolder { name } => {
+                write!(f, "two folders are named {name}")
+            }
+            Self::TooManyFolders { limit } => {
+                write!(f, "more than {limit} folders were configured")
+            }
+            Self::DuplicateFetchDestination { name } => {
+                write!(f, "two fetch destinations are named {name}")
+            }
+            Self::TooManyFetchDestinations { limit } => {
+                write!(f, "more than {limit} fetch destinations were configured")
+            }
+        }
+    }
+}
+
+impl std::error::Error for FolderConfigError {}
 
 /// One file a folder holds, as its listing answers.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -372,6 +494,8 @@ pub enum FolderError {
     RefusedByPeer { step: Step },
     NotReached,
     NoFetchSink,
+    UnknownFolder,
+    UnknownDestination,
     NotFound,
     Conflict,
     EmptyRead,
@@ -429,6 +553,8 @@ impl FolderError {
             | Self::Ended => true,
             Self::NotReached
             | Self::NoFetchSink
+            | Self::UnknownFolder
+            | Self::UnknownDestination
             | Self::EmptyRead
             | Self::DigestMismatch
             | Self::StoreFailed
@@ -454,6 +580,10 @@ impl fmt::Display for FolderError {
             }
             Self::NotReached => f.write_str("the peer could not be reached"),
             Self::NoFetchSink => f.write_str("this machine has no sink for fetched files"),
+            Self::UnknownFolder => f.write_str("no folder is exposed by that name"),
+            Self::UnknownDestination => {
+                f.write_str("this machine supplies no fetch destination by that name")
+            }
             Self::NotFound => f.write_str("the peer's folder holds no such file"),
             Self::Conflict => f.write_str("the peer's folder refused to overwrite the file"),
             Self::EmptyRead => f.write_str("a read must ask for at least one byte"),
@@ -547,6 +677,7 @@ impl fmt::Debug for FolderWatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("FolderWatch")
             .field("peer", &self.inner.peer)
+            .field("folder", &self.inner.folder)
             .field("stopped", &self.inner.stopped.load(Ordering::SeqCst))
             .finish_non_exhaustive()
     }
@@ -556,6 +687,11 @@ impl FolderWatch {
     #[must_use]
     pub fn peer(&self) -> &Fingerprint {
         &self.inner.peer
+    }
+
+    #[must_use]
+    pub fn folder(&self) -> &FolderName {
+        &self.inner.folder
     }
 
     /// Read the next change frame; an end event is the typed error that ended the watch, a clean
@@ -588,28 +724,25 @@ struct WatchStream {
 
 struct WatchInner {
     peer: Fingerprint,
+    folder: FolderName,
     send: Mutex<Option<SendStream>>,
     stream: Mutex<WatchStream>,
     stopped: AtomicBool,
-    runtime: Arc<dyn Runtime>,
+    signal: Signal,
 }
 
 impl WatchInner {
-    fn new(
-        peer: Fingerprint,
-        send: SendStream,
-        recv: RecvStream,
-        runtime: Arc<dyn Runtime>,
-    ) -> Self {
+    fn new(peer: Fingerprint, folder: FolderName, send: SendStream, recv: RecvStream) -> Self {
         Self {
             peer,
+            folder,
             send: Mutex::new(Some(send)),
             stream: Mutex::new(WatchStream {
                 recv: Some(recv),
                 partial: Vec::new(),
             }),
             stopped: AtomicBool::new(false),
-            runtime,
+            signal: Signal::default(),
         }
     }
 
@@ -617,6 +750,7 @@ impl WatchInner {
         if self.stopped.swap(true, Ordering::SeqCst) {
             return;
         }
+        self.signal.raise();
         let send = self
             .send
             .lock()
@@ -643,62 +777,70 @@ impl WatchInner {
     }
 
     async fn read_event(&self, mut borrowed: Borrowed<'_>) -> Result<FolderChange, FolderError> {
-        let runtime = &*self.runtime;
-        loop {
-            if self.stopped.load(Ordering::SeqCst) {
-                return Err(FolderError::Ended);
+        if self.stopped.load(Ordering::SeqCst) {
+            return Err(FolderError::Ended);
+        }
+        let magic = wire::EVENT_MAGIC;
+        if borrowed.partial.len() < magic.len() {
+            match read_slice(
+                &mut borrowed.recv,
+                &mut borrowed.partial,
+                magic.len(),
+                &self.signal,
+            )
+            .await
+            {
+                Slice::Got => {}
+                Slice::Stopped | Slice::Ended => return Err(FolderError::Ended),
+                Slice::Lost => return Err(FolderError::Lost),
             }
-            let magic = wire::EVENT_MAGIC;
-            if borrowed.partial.len() < magic.len() {
-                match read_slice(
-                    runtime,
-                    &mut borrowed.recv,
-                    &mut borrowed.partial,
-                    magic.len(),
-                )
-                .await
-                {
-                    Slice::Got => {}
-                    Slice::Timeout => continue,
-                    Slice::Ended => return Err(FolderError::Ended),
-                    Slice::Lost => return Err(FolderError::Lost),
-                }
+        }
+        if !stream::is_open_magic(magic, &borrowed.partial) {
+            return Err(FolderError::Lost);
+        }
+        let header = wire::EVENT_HEADER_BYTES;
+        if borrowed.partial.len() < header {
+            match read_slice(
+                &mut borrowed.recv,
+                &mut borrowed.partial,
+                header,
+                &self.signal,
+            )
+            .await
+            {
+                Slice::Got => {}
+                Slice::Stopped | Slice::Ended => return Err(FolderError::Ended),
+                Slice::Lost => return Err(FolderError::Lost),
             }
-            if !stream::is_open_magic(magic, &borrowed.partial) {
-                return Err(FolderError::Lost);
+        }
+        let Some(body) = stream::body_length(&borrowed.partial, header) else {
+            return Err(FolderError::Malformed);
+        };
+        if body > wire::EVENT_CAP {
+            return Err(FolderError::Malformed);
+        }
+        let total = header + body;
+        if borrowed.partial.len() < total {
+            match read_slice(
+                &mut borrowed.recv,
+                &mut borrowed.partial,
+                total,
+                &self.signal,
+            )
+            .await
+            {
+                Slice::Got => {}
+                Slice::Stopped | Slice::Ended => return Err(FolderError::Ended),
+                Slice::Lost => return Err(FolderError::Lost),
             }
-            let header = wire::EVENT_HEADER_BYTES;
-            if borrowed.partial.len() < header {
-                match read_slice(runtime, &mut borrowed.recv, &mut borrowed.partial, header).await {
-                    Slice::Got => {}
-                    Slice::Timeout => continue,
-                    Slice::Ended => return Err(FolderError::Ended),
-                    Slice::Lost => return Err(FolderError::Lost),
-                }
-            }
-            let Some(body) = stream::body_length(&borrowed.partial, header) else {
-                return Err(FolderError::Malformed);
-            };
-            if body > wire::EVENT_CAP {
-                return Err(FolderError::Malformed);
-            }
-            let total = header + body;
-            if borrowed.partial.len() < total {
-                match read_slice(runtime, &mut borrowed.recv, &mut borrowed.partial, total).await {
-                    Slice::Got => {}
-                    Slice::Timeout => continue,
-                    Slice::Ended => return Err(FolderError::Ended),
-                    Slice::Lost => return Err(FolderError::Lost),
-                }
-            }
-            let frame = std::mem::take(&mut borrowed.partial);
-            let Some(event) = wire::decode_event(&frame) else {
-                return Err(FolderError::Malformed);
-            };
-            return match event {
-                wire::Event::Change(change) => Ok(change),
-                wire::Event::End(reason) => Err(map_end(reason)),
-            };
+        }
+        let frame = std::mem::take(&mut borrowed.partial);
+        let Some(event) = wire::decode_event(&frame) else {
+            return Err(FolderError::Malformed);
+        };
+        match event {
+            wire::Event::Change(change) => Ok(change),
+            wire::Event::End(reason) => Err(map_end(reason)),
         }
     }
 }
@@ -732,39 +874,40 @@ impl Drop for Borrowed<'_> {
 
 enum Slice {
     Got,
-    Timeout,
+    Stopped,
     Ended,
     Lost,
 }
 
 async fn read_slice(
-    runtime: &dyn Runtime,
     recv: &mut Option<RecvStream>,
     bytes: &mut Vec<u8>,
     want: usize,
+    signal: &Signal,
 ) -> Slice {
     let Some(stream) = recv.as_mut() else {
         return Slice::Lost;
     };
-    let started = runtime.now();
     let mut buffer = [0u8; 4096];
     while bytes.len() < want {
-        let elapsed = runtime.now().saturating_duration_since(started);
-        if elapsed >= WATCH_POLL {
-            return Slice::Timeout;
-        }
         let room = (want - bytes.len()).min(buffer.len());
-        match timeout(
-            runtime,
-            WATCH_POLL.saturating_sub(elapsed),
-            stream.read(&mut buffer[..room]),
+        let outcome = stream::either(
+            async {
+                match stream.read(&mut buffer[..room]).await {
+                    Ok(Some(count)) if count > 0 => Ok(count),
+                    Ok(_) => Err(Slice::Ended),
+                    Err(_) => Err(Slice::Lost),
+                }
+            },
+            async {
+                signal.wait().await;
+                Err(Slice::Stopped)
+            },
         )
-        .await
-        {
-            None => return Slice::Timeout,
-            Some(Ok(Some(count))) if count > 0 => bytes.extend_from_slice(&buffer[..count]),
-            Some(Ok(None | Some(_))) => return Slice::Ended,
-            Some(Err(_)) => return Slice::Lost,
+        .await;
+        match outcome {
+            Ok(count) => bytes.extend_from_slice(&buffer[..count]),
+            Err(slice) => return slice,
         }
     }
     Slice::Got
@@ -781,19 +924,70 @@ fn map_end(reason: wire::EndReason) -> FolderError {
     }
 }
 
+/// The refusal and failure answers a listing shares; the folder-specific ones are matched first.
+/// `limit` is the listing's byte bound, or `None` for a names-only answer with no byte limit.
+fn listing_answer_error(answer: &wire::Answer, limit: Option<usize>) -> FolderError {
+    match answer {
+        wire::Answer::Refused { step } => FolderError::RefusedByPeer { step: *step },
+        wire::Answer::SlowDown { retry_after } => FolderError::Limit {
+            retry_after: Some(*retry_after),
+        },
+        wire::Answer::Limit { retry_after } => FolderError::Limit {
+            retry_after: *retry_after,
+        },
+        wire::Answer::TooLarge => FolderError::TooLarge {
+            bytes: None,
+            limit: limit.map_or(u64::MAX, |limit| u64::try_from(limit).unwrap_or(u64::MAX)),
+        },
+        wire::Answer::Unauthorised => FolderError::Unauthorised,
+        wire::Answer::StoreFailed => FolderError::StoreFailed,
+        _ => FolderError::Malformed,
+    }
+}
+
 struct WatchState {
+    pair: Pair,
     queue: Mutex<VecDeque<FolderChange>>,
     overflowed: AtomicBool,
     stopping: AtomicBool,
+    ending: Mutex<Option<wire::EndReason>>,
+    signal: Signal,
 }
 
 impl WatchState {
-    fn new() -> Self {
+    fn new(pair: Pair) -> Self {
         Self {
+            pair,
             queue: Mutex::new(VecDeque::new()),
             overflowed: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            ending: Mutex::new(None),
+            signal: Signal::default(),
         }
+    }
+
+    fn stop(&self) {
+        self.stopping.store(true, Ordering::SeqCst);
+        self.signal.raise();
+    }
+
+    fn end(&self, reason: wire::EndReason) {
+        let mut ending = self
+            .ending
+            .lock()
+            .expect("a watch's ending is not poisoned");
+        if ending.is_none() {
+            *ending = Some(reason);
+        }
+        drop(ending);
+        self.signal.raise();
+    }
+
+    fn ending(&self) -> Option<wire::EndReason> {
+        *self
+            .ending
+            .lock()
+            .expect("a watch's ending is not poisoned")
     }
 }
 
@@ -802,63 +996,98 @@ impl WatchState {
 /// guaranteed a place and a refused one writes no audit row.
 #[derive(Default)]
 struct WatchTable {
-    live: BTreeMap<PeerId, Arc<WatchState>>,
-    pending: BTreeMap<PeerId, usize>,
+    live: BTreeMap<FolderName, BTreeMap<PeerId, Arc<WatchState>>>,
+    pending: BTreeMap<(PeerId, FolderName), usize>,
+    driving: bool,
 }
 
 impl WatchTable {
-    fn reserve(&mut self, peer: PeerId) -> bool {
-        if !self.pending.contains_key(&peer) && !self.live.contains_key(&peer) {
-            let used = self.live.len()
-                + self
-                    .pending
-                    .keys()
-                    .filter(|pending| !self.live.contains_key(*pending))
-                    .count();
-            if used >= MAX_WATCHES {
-                return false;
-            }
+    fn live_contains(&self, key: &(PeerId, FolderName)) -> bool {
+        self.live
+            .get(&key.1)
+            .is_some_and(|peers| peers.contains_key(&key.0))
+    }
+
+    fn used(&self) -> usize {
+        self.live.values().map(BTreeMap::len).sum::<usize>()
+            + self
+                .pending
+                .keys()
+                .filter(|pending| !self.live_contains(pending))
+                .count()
+    }
+
+    fn reserve(&mut self, key: (PeerId, FolderName)) -> bool {
+        if !self.pending.contains_key(&key)
+            && !self.live_contains(&key)
+            && self.used() >= MAX_WATCHES
+        {
+            return false;
         }
-        *self.pending.entry(peer).or_insert(0) += 1;
+        *self.pending.entry(key).or_insert(0) += 1;
         true
     }
 
-    fn release(&mut self, peer: PeerId) {
-        let Some(count) = self.pending.get_mut(&peer) else {
+    fn release(&mut self, key: &(PeerId, FolderName)) {
+        let Some(count) = self.pending.get_mut(key) else {
             return;
         };
         *count -= 1;
         if *count == 0 {
-            self.pending.remove(&peer);
+            self.pending.remove(key);
         }
     }
 
-    fn commit(&mut self, peer: PeerId, state: Arc<WatchState>) {
-        self.release(peer);
-        if let Some(previous) = self.live.insert(peer, state) {
-            previous.stopping.store(true, Ordering::SeqCst);
+    fn commit(&mut self, key: (PeerId, FolderName), state: Arc<WatchState>) {
+        self.release(&key);
+        let (peer, folder) = key;
+        if let Some(previous) = self.live.entry(folder).or_default().insert(peer, state) {
+            previous.stop();
         }
     }
 
-    fn forget(&mut self, peer: PeerId, state: &Arc<WatchState>) {
-        if self
-            .live
-            .get(&peer)
+    fn forget(&mut self, key: &(PeerId, FolderName), state: &Arc<WatchState>) {
+        let Some(peers) = self.live.get_mut(&key.1) else {
+            return;
+        };
+        if peers
+            .get(&key.0)
             .is_some_and(|current| Arc::ptr_eq(current, state))
         {
-            self.live.remove(&peer);
+            peers.remove(&key.0);
         }
+        if peers.is_empty() {
+            self.live.remove(&key.1);
+        }
+    }
+
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    fn seed(&mut self, key: (PeerId, FolderName), state: Arc<WatchState>) -> bool {
+        let (peer, folder) = key;
+        if self.used() >= MAX_WATCHES {
+            return false;
+        }
+        let peers = self.live.entry(folder).or_default();
+        if peers.contains_key(&peer) {
+            return false;
+        }
+        peers.insert(peer, state);
+        true
     }
 }
 
-/// The folder layer of one machine: the exposed folder, where fetched files land, the rights that
-/// gate every operation, the watches currently open and the window a peer answers in.
+/// The folder layer of one machine: the folders it exposes, where fetched files land, the rights
+/// that gate every operation, the watches currently open and the window a peer answers in.
+#[expect(
+    clippy::struct_field_names,
+    reason = "`folders` is the exposed folders map and `fetch_sinks` its named destinations"
+)]
 pub(crate) struct Folders {
     rights: Rights,
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
-    folder: Option<Arc<dyn Folder>>,
-    fetch_sink: Option<Arc<dyn FolderSink>>,
+    folders: BTreeMap<FolderName, Arc<dyn Folder>>,
+    fetch_sinks: BTreeMap<FolderName, Arc<dyn FolderSink>>,
     runtime: Arc<dyn Runtime>,
     windows: Windows,
     watches: Mutex<WatchTable>,
@@ -867,8 +1096,8 @@ pub(crate) struct Folders {
 impl fmt::Debug for Folders {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Folders")
-            .field("folder", &self.folder.is_some())
-            .field("fetch_sink", &self.fetch_sink.is_some())
+            .field("folders", &self.folders.len())
+            .field("fetch_sinks", &self.fetch_sinks.len())
             .finish_non_exhaustive()
     }
 }
@@ -883,55 +1112,159 @@ enum Gate {
 }
 
 impl Folders {
-    /// Build the layer over the records and the log; a supplied folder serves both file
-    /// capabilities, and without one every folder operation is refused at the floor step.
+    /// Build the layer over the records and the log; each supplied folder is exposed under its
+    /// name and each fetch sink is a named destination, and without any folder every folder
+    /// operation is refused at the floor step.
     #[must_use]
     pub(crate) fn open(
         records: RecordStore,
         audit: AuditLog,
         floor: Arc<dyn Floor>,
         moment: Arc<dyn Moment>,
-        folder: Option<Arc<dyn Folder>>,
-        fetch_sink: Option<Arc<dyn FolderSink>>,
+        folders: Vec<(FolderName, Arc<dyn Folder>)>,
+        fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
+        let has_folders = !folders.is_empty();
         let supplies = Supplies {
-            take_files: folder.is_some(),
-            put_files: folder.is_some(),
+            take_files: has_folders,
+            put_files: has_folders,
             ..Supplies::NONE
         };
         Self {
             rights: Rights::new(records, audit, supplies, Arc::clone(&moment)),
             floor,
             moment,
-            folder,
-            fetch_sink,
+            folders: folders.into_iter().collect(),
+            fetch_sinks: fetch_sinks.into_iter().collect(),
             runtime,
             windows: Windows::new(),
             watches: Mutex::new(WatchTable::default()),
         }
     }
 
-    /// Push `change` to every open watch; a queue at its bound is marked overflowed and ends as
-    /// [`FolderError::Lagged`].
-    #[expect(
-        clippy::needless_pass_by_value,
-        reason = "the product hands a change by value at the one call site, and every watch \
-                  receives its own copy"
-    )]
-    pub(crate) fn announce(&self, change: FolderChange) {
+    /// Fill one live watch without a stream; the ceiling witness uses it to reach the bound.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn seed_live_watch(&self, peer: PeerId, folder: FolderName, pair: Pair) -> bool {
+        let mut table = self
+            .watches
+            .lock()
+            .expect("the folder watches are not poisoned");
+        table.seed((peer, folder), Arc::new(WatchState::new(pair)))
+    }
+
+    /// Push `change` to every open watch of `folder`; a queue at its bound is marked overflowed
+    /// and ends as [`FolderError::Lagged`]. An unknown folder is [`FolderError::UnknownFolder`].
+    pub(crate) fn announce(
+        &self,
+        folder: &FolderName,
+        change: &FolderChange,
+    ) -> Result<(), FolderError> {
+        if !self.folders.contains_key(folder) {
+            return Err(FolderError::UnknownFolder);
+        }
+        self.notify(folder, change);
+        Ok(())
+    }
+
+    /// Push `change` to every open watch of a folder this machine exposes.
+    fn notify(&self, folder: &FolderName, change: &FolderChange) {
         let watches = self
             .watches
             .lock()
             .expect("the folder watches are not poisoned");
-        for state in watches.live.values() {
+        let Some(peers) = watches.live.get(folder) else {
+            return;
+        };
+        for state in peers.values() {
             let mut queue = state.queue.lock().expect("a watch's queue is not poisoned");
             if queue.len() >= MAX_WATCH_QUEUE {
                 state.overflowed.store(true, Ordering::SeqCst);
             } else {
                 queue.push_back(change.clone());
             }
+            drop(queue);
+            state.signal.raise();
         }
+    }
+
+    /// Start the one shared watch cadence if it is not already running.
+    fn ensure_driver(self: &Arc<Self>) {
+        let spawn = {
+            let mut table = self
+                .watches
+                .lock()
+                .expect("the folder watches are not poisoned");
+            if table.driving || table.live.is_empty() {
+                false
+            } else {
+                table.driving = true;
+                true
+            }
+        };
+        if spawn {
+            let this = Arc::clone(self);
+            self.runtime
+                .spawn(Box::pin(async move { this.drive_watches().await }));
+        }
+    }
+
+    /// One cadence for every watch: re-read each live watch's right once per peer and pair and end
+    /// the watches whose right no longer holds. No watch pays a periodic wakeup of its own.
+    async fn drive_watches(self: Arc<Self>) {
+        cadence(
+            &*self.runtime,
+            TRUST_POLL,
+            || {
+                let mut table = self
+                    .watches
+                    .lock()
+                    .expect("the folder watches are not poisoned");
+                if table.live.is_empty() {
+                    table.driving = false;
+                    return None;
+                }
+                Some(
+                    table
+                        .live
+                        .values()
+                        .flat_map(|peers| {
+                            peers.iter().map(|(peer, state)| (*peer, Arc::clone(state)))
+                        })
+                        .collect(),
+                )
+            },
+            |watches| {
+                let now = self.moment.now();
+                let mut checked = StandingCache::default();
+                for (peer, state) in watches {
+                    if state.stopping.load(Ordering::SeqCst) {
+                        continue;
+                    }
+                    match checked.standing(&peer, &state.pair, || {
+                        self.rights.folder_standing(&peer, &state.pair, now)
+                    }) {
+                        RecheckOutcome::Standing(Recheck::Holds) | RecheckOutcome::Deferred => {}
+                        RecheckOutcome::Standing(Recheck::Withdrawn { at }) => {
+                            state.end(wire::EndReason::RightWithdrawn { at });
+                        }
+                        RecheckOutcome::Standing(Recheck::Ended { at }) => {
+                            state.end(wire::EndReason::RightEnded { at });
+                        }
+                        RecheckOutcome::Standing(Recheck::Rebound) => {
+                            state.end(wire::EndReason::Rebound);
+                        }
+                        RecheckOutcome::Standing(Recheck::Gone) => {
+                            state.end(wire::EndReason::PairGone);
+                        }
+                        RecheckOutcome::Unauthorised => {
+                            state.end(wire::EndReason::Unauthorised);
+                        }
+                    }
+                }
+            },
+        )
+        .await;
     }
 
     fn admit(admission: Result<Admission, RightsError>) -> Gate {
@@ -1020,19 +1353,22 @@ impl Folders {
         }
     }
 
-    /// Ask `peer` for its folder listing.
+    /// Ask `peer` for its named folder's listing.
     pub(crate) async fn list(
         &self,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
+        folder: &FolderName,
     ) -> Result<Vec<FolderEntry>, FolderError> {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
         let answer = self
             .ask(
                 &traffic,
-                &wire::Request::List,
+                &wire::Request::List {
+                    folder: folder.clone(),
+                },
                 wire::LISTING_ANSWER_CAP,
                 deadline,
             )
@@ -1047,36 +1383,57 @@ impl Folders {
                 traffic.took();
                 Ok(entries)
             }
-            wire::Reply::Answer(wire::Answer::Refused { step }) => {
-                Err(FolderError::RefusedByPeer { step })
-            }
-            wire::Reply::Answer(wire::Answer::SlowDown { retry_after }) => {
-                Err(FolderError::Limit {
-                    retry_after: Some(retry_after),
-                })
-            }
-            wire::Reply::Answer(wire::Answer::Limit { retry_after }) => {
-                Err(FolderError::Limit { retry_after })
-            }
-            wire::Reply::Answer(wire::Answer::TooLarge) => Err(FolderError::TooLarge {
-                bytes: None,
-                limit: u64::try_from(MAX_FOLDER_LISTING_BYTES).unwrap_or(u64::MAX),
-            }),
+            wire::Reply::Answer(wire::Answer::UnknownFolder) => Err(FolderError::UnknownFolder),
             wire::Reply::Answer(wire::Answer::TooManyEntries) => Err(FolderError::TooManyEntries {
                 limit: MAX_FOLDER_ENTRIES,
             }),
-            wire::Reply::Answer(wire::Answer::Unauthorised) => Err(FolderError::Unauthorised),
-            wire::Reply::Answer(wire::Answer::StoreFailed) => Err(FolderError::StoreFailed),
-            wire::Reply::Answer(_) => Err(FolderError::Malformed),
+            wire::Reply::Answer(answer) => Err(listing_answer_error(
+                &answer,
+                Some(MAX_FOLDER_LISTING_BYTES),
+            )),
+            wire::Reply::Folders(_) => Err(FolderError::Malformed),
+        }
+    }
+
+    /// Ask `peer` which folder names it exposes.
+    pub(crate) async fn list_names(
+        &self,
+        connections: &Arc<Connections>,
+        endpoint: &Endpoint,
+        peer: &Fingerprint,
+    ) -> Result<Vec<FolderName>, FolderError> {
+        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
+        let _round = traffic.round();
+        let answer = self
+            .ask(
+                &traffic,
+                &wire::Request::ListFolders,
+                wire::FOLDERS_ANSWER_CAP,
+                deadline,
+            )
+            .await?;
+        match answer {
+            wire::Reply::Folders(names) => {
+                traffic.took();
+                Ok(names)
+            }
+            wire::Reply::Answer(answer) => Err(listing_answer_error(&answer, None)),
+            wire::Reply::Listing(_) => Err(FolderError::Malformed),
         }
     }
 
     /// Ask `peer` for at most `length` bytes of `name` from `offset`.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the connection, the peer, the folder, the file's name and its two numbers are \
+                  each the caller's own"
+    )]
     pub(crate) async fn read(
         &self,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: &FolderPath,
         offset: u64,
         length: usize,
@@ -1097,6 +1454,7 @@ impl Folders {
             self.ask(
                 &traffic,
                 &wire::Request::Read {
+                    folder: folder.clone(),
                     name: name.clone(),
                     offset,
                     want,
@@ -1116,6 +1474,7 @@ impl Folders {
                 Ok(FileRead { bytes, eof })
             }
             wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
+            wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
             wire::Answer::TooLarge => Err(FolderError::TooLarge {
                 bytes: None,
                 limit: u64::try_from(MAX_FILE_READ_BYTES).unwrap_or(u64::MAX),
@@ -1147,6 +1506,7 @@ impl Folders {
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: FolderPath,
         source: Arc<dyn FolderSource>,
         length: u64,
@@ -1165,6 +1525,7 @@ impl Folders {
         let (mut send, mut recv) = self.open_stream(&traffic, deadline).await?;
         let left = || deadline.saturating_duration_since(runtime.now());
         let request = wire::encode_request(&wire::Request::Write {
+            folder: folder.clone(),
             name: name.clone(),
             length,
             digest,
@@ -1203,6 +1564,10 @@ impl Folders {
             wire::Answer::Refused { step } => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 return Err(FolderError::RefusedByPeer { step });
+            }
+            wire::Answer::UnknownFolder => {
+                stream::abandon(send, recv, FOLDER_STOP_CODE);
+                return Err(FolderError::UnknownFolder);
             }
             wire::Answer::Conflict => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
@@ -1308,12 +1673,13 @@ impl Folders {
         WriteEnd::Done
     }
 
-    /// Ask `peer` to remove `name` from its folder.
+    /// Ask `peer` to remove `name` from its named folder.
     pub(crate) async fn delete(
         &self,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: &FolderPath,
     ) -> Result<(), FolderError> {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
@@ -1321,7 +1687,10 @@ impl Folders {
         let answer = answer_of(
             self.ask(
                 &traffic,
-                &wire::Request::Delete { name: name.clone() },
+                &wire::Request::Delete {
+                    folder: folder.clone(),
+                    name: name.clone(),
+                },
                 wire::ANSWER_CAP,
                 deadline,
             )
@@ -1336,6 +1705,7 @@ impl Folders {
             wire::Answer::Missing => Err(FolderError::NotFound),
             wire::Answer::Conflict => Err(FolderError::Conflict),
             wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
+            wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
             wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
             wire::Answer::SlowDown { retry_after } => Err(FolderError::Limit {
                 retry_after: Some(retry_after),
@@ -1346,12 +1716,13 @@ impl Folders {
         }
     }
 
-    /// Ask `peer` to rename `from` to `to` in its folder; it never overwrites.
+    /// Ask `peer` to rename `from` to `to` in its named folder; it never overwrites.
     pub(crate) async fn rename(
         &self,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
+        folder: &FolderName,
         from: &FolderPath,
         to: &FolderPath,
     ) -> Result<(), FolderError> {
@@ -1361,6 +1732,7 @@ impl Folders {
             self.ask(
                 &traffic,
                 &wire::Request::Rename {
+                    folder: folder.clone(),
                     from: from.clone(),
                     to: to.clone(),
                 },
@@ -1378,6 +1750,7 @@ impl Folders {
             wire::Answer::Missing => Err(FolderError::NotFound),
             wire::Answer::Conflict => Err(FolderError::Conflict),
             wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
+            wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
             wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
             wire::Answer::SlowDown { retry_after } => Err(FolderError::Limit {
                 retry_after: Some(retry_after),
@@ -1390,6 +1763,11 @@ impl Folders {
 
     /// Fetch `name` from `peer`'s folder into this machine's fetch sink.
     #[expect(
+        clippy::too_many_arguments,
+        reason = "the connection, the peer, the folder, the name, the destination and the stale \
+                  policy are each the caller's own"
+    )]
+    #[expect(
         clippy::too_many_lines,
         reason = "one fetch is the stale decision, the second frame, the bounded byte loop and the \
                   one terminal verdict, each with the bound that ends it"
@@ -1399,18 +1777,26 @@ impl Folders {
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
+        folder: &FolderName,
         name: &FolderPath,
+        destination: &FolderName,
         on_stale: OnStale,
     ) -> Result<Fetched, FolderError> {
-        let Some(sink) = self.fetch_sink.as_deref() else {
+        if self.fetch_sinks.is_empty() {
             return Err(FolderError::NoFetchSink);
+        }
+        let Some(sink) = self.fetch_sinks.get(destination).map(Arc::as_ref) else {
+            return Err(FolderError::UnknownDestination);
         };
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
         let runtime = &*self.runtime;
         let (mut send, mut recv) = self.open_stream(&traffic, deadline).await?;
         let left = || deadline.saturating_duration_since(runtime.now());
-        let request = wire::encode_request(&wire::Request::Fetch { name: name.clone() });
+        let request = wire::encode_request(&wire::Request::Fetch {
+            folder: folder.clone(),
+            name: name.clone(),
+        });
         if !stream::write_whole(runtime, &mut send, &request, left()).await {
             stream::abandon(send, recv, FOLDER_STOP_CODE);
             return Err(FolderError::NotReached);
@@ -1444,6 +1830,10 @@ impl Folders {
             wire::Answer::Refused { step } => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 return Err(FolderError::RefusedByPeer { step });
+            }
+            wire::Answer::UnknownFolder => {
+                stream::abandon(send, recv, FOLDER_STOP_CODE);
+                return Err(FolderError::UnknownFolder);
             }
             wire::Answer::Missing => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
@@ -1640,13 +2030,16 @@ impl Folders {
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
+        folder: &FolderName,
     ) -> Result<FolderWatch, FolderError> {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
         let runtime = &*self.runtime;
         let (mut send, mut recv) = self.open_stream(&traffic, deadline).await?;
         let left = || deadline.saturating_duration_since(runtime.now());
-        let request = wire::encode_request(&wire::Request::Watch);
+        let request = wire::encode_request(&wire::Request::Watch {
+            folder: folder.clone(),
+        });
         if !stream::write_whole(runtime, &mut send, &request, left()).await {
             stream::abandon(send, recv, FOLDER_STOP_CODE);
             return Err(FolderError::NotReached);
@@ -1676,12 +2069,7 @@ impl Folders {
             wire::Answer::Allowed => {
                 traffic.took();
                 Ok(FolderWatch {
-                    inner: Arc::new(WatchInner::new(
-                        *peer,
-                        send,
-                        recv,
-                        Arc::clone(&self.runtime),
-                    )),
+                    inner: Arc::new(WatchInner::new(*peer, folder.clone(), send, recv)),
                 })
             }
             wire::Answer::Limit { retry_after } => {
@@ -1698,6 +2086,10 @@ impl Folders {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 Err(FolderError::RefusedByPeer { step })
             }
+            wire::Answer::UnknownFolder => {
+                stream::abandon(send, recv, FOLDER_STOP_CODE);
+                Err(FolderError::UnknownFolder)
+            }
             wire::Answer::Unauthorised => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 Err(FolderError::Unauthorised)
@@ -1711,7 +2103,7 @@ impl Folders {
 
     /// Serve one folder request from the inbox: rate-limit, read the frame, decide and answer.
     pub(crate) async fn receive(
-        &self,
+        self: &Arc<Self>,
         peer: PeerId,
         traffic: Traffic,
         send: SendStream,
@@ -1769,23 +2161,39 @@ impl Folders {
         };
         let now = self.moment.now();
         match request {
-            wire::Request::List => self.list_op(peer, now, send).await,
-            wire::Request::Read { name, offset, want } => {
-                self.read_op(peer, now, name, offset, want, send).await
+            wire::Request::List { folder } => self.list_op(peer, now, folder, send).await,
+            wire::Request::ListFolders => self.list_names_op(peer, now, send).await,
+            wire::Request::Read {
+                folder,
+                name,
+                offset,
+                want,
+            } => {
+                self.read_op(peer, now, folder, name, offset, want, send)
+                    .await
             }
             wire::Request::Write {
+                folder,
                 name,
                 length,
                 digest,
                 replace,
             } => {
-                self.write_op(peer, now, name, length, digest, replace, send, recv)
+                self.write_op(peer, now, folder, name, length, digest, replace, send, recv)
                     .await
             }
-            wire::Request::Delete { name } => self.delete_op(peer, now, name, send).await,
-            wire::Request::Rename { from, to } => self.rename_op(peer, now, from, to, send).await,
-            wire::Request::Fetch { name } => self.fetch_op(peer, now, name, send, recv).await,
-            wire::Request::Watch => self.watch_op(peer, traffic, now, send, recv).await,
+            wire::Request::Delete { folder, name } => {
+                self.delete_op(peer, now, folder, name, send).await
+            }
+            wire::Request::Rename { folder, from, to } => {
+                self.rename_op(peer, now, folder, from, to, send).await
+            }
+            wire::Request::Fetch { folder, name } => {
+                self.fetch_op(peer, now, folder, name, send, recv).await
+            }
+            wire::Request::Watch { folder } => {
+                self.watch_op(peer, traffic, now, folder, send, recv).await
+            }
             wire::Request::FetchStart { .. } => {
                 stream::reply(
                     &*self.runtime,
@@ -1803,37 +2211,22 @@ impl Folders {
         &self,
         peer: PeerId,
         now: Timestamp,
+        folder: FolderName,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let (pair, right) = match Self::admit(self.rights.may_take_files(&peer, &*self.floor, now))
-        {
-            Gate::Allowed(pair, right) => (pair, right),
-            Gate::Answer(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Ok(());
-            }
-            Gate::Failed { answer, error } => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Err(*error);
-            }
+        let Some((pair, right, backing, send)) = self
+            .admit_folder(
+                self.rights
+                    .may_take_files(&peer, &*self.floor, now, Some(&folder)),
+                &folder,
+                now,
+                send,
+            )
+            .await?
+        else {
+            return Ok(());
         };
-        let folder = self
-            .folder
-            .as_deref()
-            .expect("a folder is supplied when admission allows it");
-        let mut entries = match folder_listing(folder) {
+        let mut entries = match folder_listing(backing) {
             Ok(entries) => entries,
             Err(answer) => {
                 stream::reply(
@@ -1863,6 +2256,7 @@ impl Folders {
             act: Act::FolderListed {
                 pair,
                 capability: right.capability(),
+                folder: Some(folder.clone()),
                 count,
                 issuer: right.issuer().clone(),
                 expires_at: right.expires_at(),
@@ -1882,23 +2276,14 @@ impl Folders {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one read is the right and the row, then the loop over the product's three \
-                  answers, each with the bound that ends it"
-    )]
-    async fn read_op(
+    /// Answer one admission decision, returning the pair and right only when allowed.
+    async fn admit_request(
         &self,
-        peer: PeerId,
-        now: Timestamp,
-        name: FolderPath,
-        offset: u64,
-        want: u32,
+        admission: Result<Admission, RightsError>,
         send: SendStream,
-    ) -> Result<(), FolderError> {
-        let (pair, right) = match Self::admit(self.rights.may_take_files(&peer, &*self.floor, now))
-        {
-            Gate::Allowed(pair, right) => (pair, right),
+    ) -> Result<Option<(Pair, Right, SendStream)>, FolderError> {
+        match Self::admit(admission) {
+            Gate::Allowed(pair, right) => Ok(Some((pair, right, send))),
             Gate::Answer(answer) => {
                 stream::reply(
                     &*self.runtime,
@@ -1907,7 +2292,7 @@ impl Folders {
                     FOLDER_ANSWER_BUDGET,
                 )
                 .await;
-                return Ok(());
+                Ok(None)
             }
             Gate::Failed { answer, error } => {
                 stream::reply(
@@ -1917,8 +2302,141 @@ impl Folders {
                     FOLDER_ANSWER_BUDGET,
                 )
                 .await;
-                return Err(*error);
+                Err(*error)
             }
+        }
+    }
+
+    /// Admit and resolve one named folder, answering and auditing an unknown name.
+    async fn admit_folder<'a>(
+        &'a self,
+        admission: Result<Admission, RightsError>,
+        folder: &FolderName,
+        now: Timestamp,
+        send: SendStream,
+    ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
+        let Some((pair, right, send)) = self.admit_request(admission, send).await? else {
+            return Ok(None);
+        };
+        let Some(implementation) = self.folders.get(folder) else {
+            self.refuse_unknown_folder(&pair, &right, folder, now, send)
+                .await?;
+            return Ok(None);
+        };
+        Ok(Some((pair, right, implementation.as_ref(), send)))
+    }
+
+    /// Audit and answer a refusal for a folder this machine does not expose.
+    async fn refuse_unknown_folder(
+        &self,
+        pair: &Pair,
+        right: &Right,
+        folder: &FolderName,
+        now: Timestamp,
+        send: SendStream,
+    ) -> Result<(), FolderError> {
+        if let Err(error) = self.rights.audit().append(&Entry {
+            at: now,
+            act: Act::Refused {
+                pair: pair.clone(),
+                capability: right.capability(),
+                refusal: Refusal::UnknownFolder,
+                folder: Some(folder.clone()),
+            },
+        }) {
+            stream::reply(
+                &*self.runtime,
+                send,
+                wire::encode_answer(&wire::Answer::Unauthorised),
+                FOLDER_ANSWER_BUDGET,
+            )
+            .await;
+            return Err(FolderError::Audit(error));
+        }
+        stream::reply(
+            &*self.runtime,
+            send,
+            wire::encode_answer(&wire::Answer::UnknownFolder),
+            FOLDER_ANSWER_BUDGET,
+        )
+        .await;
+        Ok(())
+    }
+
+    /// Serve a request for this machine's folder names: names only, no folder.
+    async fn list_names_op(
+        &self,
+        peer: PeerId,
+        now: Timestamp,
+        send: SendStream,
+    ) -> Result<(), FolderError> {
+        let Some((pair, right, send)) = self
+            .admit_request(
+                self.rights.may_take_files(&peer, &*self.floor, now, None),
+                send,
+            )
+            .await?
+        else {
+            return Ok(());
+        };
+        let names: Vec<FolderName> = self.folders.keys().cloned().collect();
+        let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
+        if let Err(error) = self.rights.audit().append(&Entry {
+            at: now,
+            act: Act::FolderListed {
+                pair,
+                capability: right.capability(),
+                folder: None,
+                count,
+                issuer: right.issuer().clone(),
+                expires_at: right.expires_at(),
+            },
+        }) {
+            stream::reply(
+                &*self.runtime,
+                send,
+                wire::encode_answer(&wire::Answer::Unauthorised),
+                FOLDER_ANSWER_BUDGET,
+            )
+            .await;
+            return Err(FolderError::Audit(error));
+        }
+        let answer = wire::encode_folders_answer(&names);
+        stream::write_reply(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await;
+        Ok(())
+    }
+
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one read is the right and the row, then the loop over the product's three \
+                  answers, each with the bound that ends it"
+    )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the peer, the moment, the folder, the name, the two bounds and the stream are \
+                  each the caller's own"
+    )]
+    async fn read_op(
+        &self,
+        peer: PeerId,
+        now: Timestamp,
+        folder_name: FolderName,
+        name: FolderPath,
+        offset: u64,
+        want: u32,
+        send: SendStream,
+    ) -> Result<(), FolderError> {
+        let Some((pair, right, folder, send)) = self
+            .admit_folder(
+                self.rights
+                    .may_take_files(&peer, &*self.floor, now, Some(&folder_name)),
+                &folder_name,
+                now,
+                send,
+            )
+            .await?
+        else {
+            return Ok(());
         };
         let want_usize = usize::try_from(want).unwrap_or(0);
         if want_usize == 0 {
@@ -1941,10 +2459,6 @@ impl Folders {
             .await;
             return Ok(());
         }
-        let folder = self
-            .folder
-            .as_deref()
-            .expect("a folder is supplied when admission allows it");
         let mut bytes = Vec::with_capacity(want_usize);
         let mut buffer = vec![0u8; TRANSFER_CHUNK];
         let mut eof = false;
@@ -2011,6 +2525,7 @@ impl Folders {
             act: Act::FileRead {
                 pair,
                 capability: right.capability(),
+                folder: folder_name,
                 name: name.as_bytes().to_vec(),
                 offset,
                 length: u64::from(want),
@@ -2051,35 +2566,25 @@ impl Folders {
         &self,
         peer: PeerId,
         now: Timestamp,
+        folder_name: FolderName,
         name: FolderPath,
         length: u64,
         digest: Digest,
         replace: bool,
-        mut send: SendStream,
+        send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let (pair, right) = match Self::admit(self.rights.may_put_file(&peer, &*self.floor, now)) {
-            Gate::Allowed(pair, right) => (pair, right),
-            Gate::Answer(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Ok(());
-            }
-            Gate::Failed { answer, error } => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Err(*error);
-            }
+        let Some((pair, right, folder, mut send)) = self
+            .admit_folder(
+                self.rights
+                    .may_put_file(&peer, &*self.floor, now, Some(&folder_name)),
+                &folder_name,
+                now,
+                send,
+            )
+            .await?
+        else {
+            return Ok(());
         };
         if length > MAX_TRANSFER_BYTES {
             stream::reply(
@@ -2091,10 +2596,6 @@ impl Folders {
             .await;
             return Ok(());
         }
-        let folder = self
-            .folder
-            .as_deref()
-            .expect("a folder is supplied when admission allows it");
         let Some(held) = stream::held_of(|| folder.held(&name, length, replace)) else {
             stream::reply(
                 &*self.runtime,
@@ -2142,6 +2643,7 @@ impl Folders {
             Act::FileReplaced {
                 pair,
                 capability: right.capability(),
+                folder: folder_name.clone(),
                 name: name.as_bytes().to_vec(),
                 length,
                 digest: *digest.as_bytes(),
@@ -2152,6 +2654,7 @@ impl Folders {
             Act::FileWritten {
                 pair,
                 capability: right.capability(),
+                folder: folder_name.clone(),
                 name: name.as_bytes().to_vec(),
                 length,
                 digest: *digest.as_bytes(),
@@ -2281,10 +2784,13 @@ impl Folders {
             verdict
         };
         if matches!(&verdict, wire::Answer::Complete) {
-            self.announce(FolderChange {
-                name: name.clone(),
-                kind: ChangeKind::Changed,
-            });
+            self.notify(
+                &folder_name,
+                &FolderChange {
+                    name: name.clone(),
+                    kind: ChangeKind::Changed,
+                },
+            );
         }
         stream::reply(
             &*self.runtime,
@@ -2300,36 +2806,22 @@ impl Folders {
         &self,
         peer: PeerId,
         now: Timestamp,
+        folder_name: FolderName,
         name: FolderPath,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let (pair, right) = match Self::admit(self.rights.may_put_file(&peer, &*self.floor, now)) {
-            Gate::Allowed(pair, right) => (pair, right),
-            Gate::Answer(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Ok(());
-            }
-            Gate::Failed { answer, error } => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Err(*error);
-            }
+        let Some((pair, right, folder, send)) = self
+            .admit_folder(
+                self.rights
+                    .may_put_file(&peer, &*self.floor, now, Some(&folder_name)),
+                &folder_name,
+                now,
+                send,
+            )
+            .await?
+        else {
+            return Ok(());
         };
-        let folder = self
-            .folder
-            .as_deref()
-            .expect("a folder is supplied when admission allows it");
         match stream::caught(|| Some(folder.holds(&name)), None) {
             Some(true) => {}
             Some(false) => {
@@ -2358,6 +2850,7 @@ impl Folders {
             act: Act::FileDeleted {
                 pair,
                 capability: right.capability(),
+                folder: folder_name.clone(),
                 name: name.as_bytes().to_vec(),
                 issuer: right.issuer().clone(),
                 expires_at: right.expires_at(),
@@ -2374,10 +2867,13 @@ impl Folders {
         }
         let answer = match stream::caught(|| folder.remove(&name), FolderDone::Refused) {
             FolderDone::Done => {
-                self.announce(FolderChange {
-                    name,
-                    kind: ChangeKind::Removed,
-                });
+                self.notify(
+                    &folder_name,
+                    &FolderChange {
+                        name,
+                        kind: ChangeKind::Removed,
+                    },
+                );
                 wire::Answer::Complete
             }
             FolderDone::Missing => wire::Answer::Missing,
@@ -2403,37 +2899,23 @@ impl Folders {
         &self,
         peer: PeerId,
         now: Timestamp,
+        folder_name: FolderName,
         from: FolderPath,
         to: FolderPath,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let (pair, right) = match Self::admit(self.rights.may_put_file(&peer, &*self.floor, now)) {
-            Gate::Allowed(pair, right) => (pair, right),
-            Gate::Answer(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Ok(());
-            }
-            Gate::Failed { answer, error } => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Err(*error);
-            }
+        let Some((pair, right, folder, send)) = self
+            .admit_folder(
+                self.rights
+                    .may_put_file(&peer, &*self.floor, now, Some(&folder_name)),
+                &folder_name,
+                now,
+                send,
+            )
+            .await?
+        else {
+            return Ok(());
         };
-        let folder = self
-            .folder
-            .as_deref()
-            .expect("a folder is supplied when admission allows it");
         match stream::caught(|| Some(folder.holds(&from)), None) {
             Some(true) => {}
             Some(false) => {
@@ -2487,6 +2969,7 @@ impl Folders {
             act: Act::FileRenamed {
                 pair,
                 capability: right.capability(),
+                folder: folder_name.clone(),
                 name: from.as_bytes().to_vec(),
                 to: to.as_bytes().to_vec(),
                 issuer: right.issuer().clone(),
@@ -2504,10 +2987,13 @@ impl Folders {
         }
         let answer = match stream::caught(|| folder.rename(&from, &to), FolderDone::Refused) {
             FolderDone::Done => {
-                self.announce(FolderChange {
-                    name: from,
-                    kind: ChangeKind::Renamed { to },
-                });
+                self.notify(
+                    &folder_name,
+                    &FolderChange {
+                        name: from,
+                        kind: ChangeKind::Renamed { to },
+                    },
+                );
                 wire::Answer::Complete
             }
             FolderDone::Missing => wire::Answer::Missing,
@@ -2533,38 +3019,23 @@ impl Folders {
         &self,
         peer: PeerId,
         now: Timestamp,
+        folder_name: FolderName,
         name: FolderPath,
-        mut send: SendStream,
+        send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let (pair, right) = match Self::admit(self.rights.may_take_files(&peer, &*self.floor, now))
-        {
-            Gate::Allowed(pair, right) => (pair, right),
-            Gate::Answer(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Ok(());
-            }
-            Gate::Failed { answer, error } => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Err(*error);
-            }
+        let Some((pair, right, folder, mut send)) = self
+            .admit_folder(
+                self.rights
+                    .may_take_files(&peer, &*self.floor, now, Some(&folder_name)),
+                &folder_name,
+                now,
+                send,
+            )
+            .await?
+        else {
+            return Ok(());
         };
-        let folder = self
-            .folder
-            .as_deref()
-            .expect("a folder is supplied when admission allows it");
         let entries = match folder_listing(folder) {
             Ok(entries) => entries,
             Err(answer) => {
@@ -2603,6 +3074,7 @@ impl Folders {
             act: Act::FileFetched {
                 pair,
                 capability: right.capability(),
+                folder: folder_name,
                 name: name.as_bytes().to_vec(),
                 length: entry.size,
                 digest: *entry.digest.as_bytes(),
@@ -2710,44 +3182,34 @@ impl Folders {
                   the right, drains changes and ends with one reason"
     )]
     async fn watch_op(
-        &self,
+        self: &Arc<Self>,
         peer: PeerId,
         traffic: Traffic,
         now: Timestamp,
-        mut send: SendStream,
+        folder: FolderName,
+        send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let (pair, right) = match Self::admit(self.rights.may_take_files(&peer, &*self.floor, now))
-        {
-            Gate::Allowed(pair, right) => (pair, right),
-            Gate::Answer(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Ok(());
-            }
-            Gate::Failed { answer, error } => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
-                return Err(*error);
-            }
+        let Some((pair, right, _, mut send)) = self
+            .admit_folder(
+                self.rights
+                    .may_take_files(&peer, &*self.floor, now, Some(&folder)),
+                &folder,
+                now,
+                send,
+            )
+            .await?
+        else {
+            return Ok(());
         };
-        let state = Arc::new(WatchState::new());
+        let key = (peer, folder.clone());
+        let state = Arc::new(WatchState::new(pair.clone()));
         let reserved = {
             let mut watches = self
                 .watches
                 .lock()
                 .expect("the folder watches are not poisoned");
-            watches.reserve(peer)
+            watches.reserve(key.clone())
         };
         if !reserved {
             stream::reply(
@@ -2766,11 +3228,12 @@ impl Folders {
             act: Act::FolderWatched {
                 pair: pair.clone(),
                 capability: right.capability(),
+                folder: folder.clone(),
                 issuer: right.issuer().clone(),
                 expires_at: right.expires_at(),
             },
         }) {
-            self.release_watch(peer);
+            self.release_watch(&key);
             stream::reply(
                 &*self.runtime,
                 send,
@@ -2782,68 +3245,33 @@ impl Folders {
         }
         let allowed = wire::encode_answer(&wire::Answer::Allowed);
         if !stream::write_whole(&*self.runtime, &mut send, &allowed, FOLDER_ANSWER_BUDGET).await {
-            self.release_watch(peer);
+            self.release_watch(&key);
             return Ok(());
         }
-        // One watch per peer: a new one replaces the watch already open for it, which ends on its
-        // next round, so a product that stopped and immediately re-watched is not refused.
+        // One watch per (peer, folder): a new one replaces the watch already open for it, which
+        // ends on its next round, so a product that stopped and immediately re-watched is not
+        // refused.
         {
             let mut watches = self
                 .watches
                 .lock()
                 .expect("the folder watches are not poisoned");
-            watches.commit(peer, Arc::clone(&state));
+            watches.commit(key.clone(), Arc::clone(&state));
         }
+        self.ensure_driver();
         traffic.took();
         let _round = traffic.round();
-        let mut checked = self.runtime.now();
         let mut ending: Option<wire::EndReason> = None;
         loop {
             if state.stopping.load(Ordering::SeqCst) {
                 break;
             }
-            let mut probe = [0u8; 1];
-            match timeout(
-                &*self.runtime,
-                Duration::from_millis(1),
-                recv.read(&mut probe),
-            )
-            .await
-            {
-                Some(Ok(Some(_))) | None => {}
-                Some(Ok(None) | Err(_)) => break,
-            }
-            let now_rt = self.runtime.now();
-            if now_rt.saturating_duration_since(checked) >= TRUST_POLL {
-                checked = now_rt;
-                let moment_now = self.moment.now();
-                match self.rights.folder_standing(&peer, &pair, moment_now) {
-                    Ok(Recheck::Holds) => {}
-                    Ok(Recheck::Withdrawn { at }) => {
-                        ending = Some(wire::EndReason::RightWithdrawn { at });
-                        break;
-                    }
-                    Ok(Recheck::Ended { at }) => {
-                        ending = Some(wire::EndReason::RightEnded { at });
-                        break;
-                    }
-                    Ok(Recheck::Rebound) => {
-                        ending = Some(wire::EndReason::Rebound);
-                        break;
-                    }
-                    Ok(Recheck::Gone) => {
-                        ending = Some(wire::EndReason::PairGone);
-                        break;
-                    }
-                    Err(error) if error.deferrable() => {}
-                    Err(_) => {
-                        ending = Some(wire::EndReason::Unauthorised);
-                        break;
-                    }
-                }
-            }
             if state.overflowed.load(Ordering::SeqCst) {
                 ending = Some(wire::EndReason::TooMany);
+                break;
+            }
+            if let Some(reason) = state.ending() {
+                ending = Some(reason);
                 break;
             }
             let changes: Vec<FolderChange> = {
@@ -2855,11 +3283,22 @@ impl Folders {
                 if !stream::write_whole(&*self.runtime, &mut send, &event, FOLDER_ANSWER_BUDGET)
                     .await
                 {
-                    self.forget_watch(peer, &state);
+                    self.forget_watch(&key, &state);
                     return Ok(());
                 }
             }
-            sleep(&*self.runtime, WATCH_POLL).await;
+            let mut probe = [0u8; 1];
+            let closed = stream::either(
+                async { !matches!(recv.read(&mut probe).await, Ok(Some(_))) },
+                async {
+                    state.signal.wait().await;
+                    false
+                },
+            )
+            .await;
+            if closed {
+                break;
+            }
         }
         if let Some(reason) = ending {
             let event = wire::encode_event(&wire::Event::End(reason));
@@ -2867,31 +3306,31 @@ impl Folders {
                 stream::write_whole(&*self.runtime, &mut send, &event, FOLDER_ANSWER_BUDGET).await;
         }
         let _ = send.finish();
-        self.forget_watch(peer, &state);
+        self.forget_watch(&key, &state);
         Ok(())
     }
 
-    fn release_watch(&self, peer: PeerId) {
+    fn release_watch(&self, key: &(PeerId, FolderName)) {
         let mut watches = self
             .watches
             .lock()
             .expect("the folder watches are not poisoned");
-        watches.release(peer);
+        watches.release(key);
     }
 
-    fn forget_watch(&self, peer: PeerId, state: &Arc<WatchState>) {
+    fn forget_watch(&self, key: &(PeerId, FolderName), state: &Arc<WatchState>) {
         let mut watches = self
             .watches
             .lock()
             .expect("the folder watches are not poisoned");
-        watches.forget(peer, state);
+        watches.forget(key, state);
     }
 }
 
 fn answer_of(reply: wire::Reply) -> Option<wire::Answer> {
     match reply {
         wire::Reply::Answer(answer) => Some(answer),
-        wire::Reply::Listing(_) => None,
+        wire::Reply::Listing(_) | wire::Reply::Folders(_) => None,
     }
 }
 

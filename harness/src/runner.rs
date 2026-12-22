@@ -10,9 +10,9 @@ use std::time::Duration;
 
 use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
-    BeaconConfig, Binding, Capture, Catalogue, Deliveries, Executor, Floor, Folder, FolderSink,
-    Frames, Limits, Machine as Seam, MachineConfig, MachineState, Moment, Peer, PeerState, Refusal,
-    Runtime, Sink, Source, StreamHandler, Watcher,
+    BeaconConfig, Binding, Capture, Catalogue, Deliveries, Executor, Floor, Folder, FolderName,
+    FolderSink, Frames, Limits, Machine as Seam, MachineConfig, MachineState, Moment, Peer,
+    PeerState, Refusal, Runtime, Sink, Source, StreamHandler, Watcher,
 };
 use quinn::AsyncUdpSocket;
 
@@ -124,8 +124,8 @@ impl Runner {
             deliveries,
             source,
             sink,
-            folder,
-            fetch_sink,
+            folders,
+            fetch_sinks,
             streams,
             capture,
             frames,
@@ -159,11 +159,11 @@ impl Runner {
         if let Some(sink) = sink {
             config = config.sink(sink);
         }
-        if let Some(folder) = folder {
-            config = config.folder(folder);
+        for (name, folder) in folders {
+            config = config.folder(name, folder);
         }
-        if let Some(fetch_sink) = fetch_sink {
-            config = config.fetch_sink(fetch_sink);
+        for (name, fetch_sink) in fetch_sinks {
+            config = config.fetch_sink(name, fetch_sink);
         }
         if let Some(streams) = streams {
             config = config.streams(streams);
@@ -293,8 +293,8 @@ pub struct Supplies {
     pub deliveries: Option<Arc<dyn Deliveries>>,
     pub source: Option<Arc<dyn Source>>,
     pub sink: Option<Arc<dyn Sink>>,
-    pub folder: Option<Arc<dyn Folder>>,
-    pub fetch_sink: Option<Arc<dyn FolderSink>>,
+    pub folders: Vec<(FolderName, Arc<dyn Folder>)>,
+    pub fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
     pub streams: Option<Arc<dyn StreamHandler>>,
     pub capture: Option<Arc<dyn Capture>>,
     pub frames: Option<Arc<dyn Frames>>,
@@ -309,8 +309,8 @@ impl Default for Supplies {
             deliveries: Some(Collected::new()),
             source: None,
             sink: None,
-            folder: None,
-            fetch_sink: None,
+            folders: Vec::new(),
+            fetch_sinks: Vec::new(),
             streams: None,
             capture: None,
             frames: None,

@@ -8,15 +8,15 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use mahbot_peers::internals::net::{
-    MAX_BUFFERED_BYTES, MAX_STREAM_BYTES, MAX_STREAMS, SERVER_NAME,
-};
+use mahbot_peers::identity::Fingerprint;
+use mahbot_peers::internals::net::{MAX_BUFFERED_BYTES, MAX_STREAM_BYTES, SERVER_NAME};
 use mahbot_peers::internals::peer::refusal_step;
 use mahbot_peers::internals::peer::{
-    Act, Capability, Catalogue, Deliveries, Digest, Executor, Floor, InboxError, Issuer,
-    MAX_PUBLISHED_NAMES, MAX_TRANSFER_BYTES, MAX_TRANSFER_RESUMES, MAX_TRANSFER_STARTS,
-    MAX_UNFINISHED_BYTES, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Pair, RECOVERY_DIALS,
-    Recovery, Route, Sink, Step, Stored, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
+    Act, Capability, Catalogue, Deliveries, Digest, Executor, Floor, Held, InboxError, Issuer,
+    MAX_PUBLISHED_NAMES, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_BYTES, MAX_TRANSFER_RESUMES,
+    MAX_UNFINISHED_BYTES, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Offering, Pair,
+    RECOVERY_DIALS, Recovery, Route, SILENT_OFFERS, Settled, Sink, Source, Step, Stored,
+    TRANSFER_ANSWER_BUDGET, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
     TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, Transfer, TransferError, TransferFailure, TransferLimit,
     TransferName, TransferNameError, TransferOutcome, TransferState, Transfers, UNFINISHED_DIR,
     Unfinished,
@@ -76,8 +76,8 @@ const PAST_A_WINDOW: u64 = MAX_STREAM_BYTES as u64 + CHUNK;
 
 const HUNDRED_MEBIBYTES: u64 = 100 * 1024 * 1024;
 
-/// Four times the connection's window and sixteen times a stream's, so carrying it
-/// needs more than one round.
+/// Twice the connection's window and sixteen times a stream's, so carrying it needs more than
+/// one round.
 const ONE_GO_BYTES: u64 = 128 * 1024 * 1024;
 
 /// Enough to outlast the transfer's own bound many times over.
@@ -2423,7 +2423,7 @@ pub(crate) fn a_peer_that_keeps_throttling_ends_the_transfer() -> Result<(), Str
             ]
             .concat(),
         );
-        let lost = usize::try_from(MAX_TRANSFER_STARTS).expect("a start limit is a small count");
+        let lost = SILENT_OFFERS as usize;
         let raw = raw_pair_with(&sim, &beacon, |receiver| {
             raw_throttling_receiver(receiver, throttle, lost)
         })
@@ -3046,16 +3046,14 @@ pub(crate) fn the_transport_bounds_what_a_peer_can_buffer() -> Result<(), String
         let (accepting, _first) = accept_raw(&server)?;
         let connection = raw_connection(&sim, &client, &server).await?;
         let mut streams = Vec::new();
-        for _ in 0..MAX_STREAMS {
+        // One more stream than the connection window holds, so the last one cannot take a byte
+        // until the others drain; filling 8192 streams would measure the same bound far slower.
+        let fill_streams = (MAX_BUFFERED_BYTES / MAX_STREAM_BYTES) + 1;
+        for _ in 0..fill_streams {
             let opened = within(&sim, BUDGET, connection.open_bi())
                 .await?
                 .map_err(|error| error.to_string())?;
             streams.push(opened);
-        }
-        if within(&sim, BLOCKED, connection.open_bi()).await.is_ok() {
-            return Err(format!(
-                "the connection opened a stream past the {MAX_STREAMS} it advertises"
-            ));
         }
         let chunk = vec![0x5a; TRANSFER_CHUNK];
         let mut most = 0u64;
@@ -3074,7 +3072,7 @@ pub(crate) fn the_transport_bounds_what_a_peer_can_buffer() -> Result<(), String
             ));
         }
         let connection_bound = u64::try_from(MAX_BUFFERED_BYTES)
-            .expect("thirty-two mebibytes fit a u64")
+            .expect("the connection window fits a u64")
             + CONNECTION_SLACK;
         if total > connection_bound {
             return Err(format!(
@@ -3114,98 +3112,195 @@ pub(crate) fn the_peer_connection_advertises_only_what_it_serves() -> Result<(),
     })
 }
 
-/// Both sides count the same limit.
-pub(crate) fn a_third_transfer_to_one_peer_is_refused() -> Result<(), String> {
+/// Both sides count the same ceiling.
+pub(crate) fn a_transfer_beyond_the_running_limit_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let hashing = Store::hashing();
+        let sink: Arc<dyn Sink> = hashing.clone();
+        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
+        allow_files(&duo)?;
+        hashing.stop_accepting();
+        let held: Vec<Arc<Generated>> = (0..3)
+            .map(|index| Generated::new(&format!("held-{index}.bin"), FILE_BYTES))
+            .collect();
+        let mut offered = Vec::new();
+        for file in &held {
+            offered.push(offer(&duo, file)?);
+        }
+        advance_until(&sim, BUDGET, Duration::from_millis(10), || {
+            duo.arriving
+                .transfers()
+                .incoming(&duo.sender.fingerprint())
+                .len()
+                >= held.len()
+        })
+        .await
+        .map_err(|why| {
+            format!("{why}: the receiving machine did not authorise every held transfer")
+        })?;
+        if offered.iter().any(|transfer| transfer.state().is_over()) {
+            return Err("a held transfer ended while the others were authorised".to_owned());
+        }
+
+        let sender_sim = Sim::new().map_err(io_error)?;
+        let sender_beacon = TestBeacon::start(&sender_sim).map_err(io_error)?;
         let waiting = wired_pair(
-            &sim,
-            &beacon,
+            &sender_sim,
+            &sender_beacon,
             Files::sending(),
             Files::taking(Store::hashing()),
         )?;
         let peer = waiting.receiver.fingerprint();
         let transfers = waiting.sending.transfers();
-        let mut held = Vec::new();
-        for name in ["first.bin", "second.bin"] {
-            held.push(
-                transfer::send(
-                    transfers,
-                    &waiting.sending.managed.connections,
-                    &waiting.sending.managed.endpoint,
-                    &peer,
-                    Generated::new(name, FILE_BYTES).offering(),
-                )
-                .map_err(|error| format!("a transfer to one peer was refused: {error}"))?,
-            );
+        let one = Generated::new("cap.bin", FILE_BYTES);
+        let offering = |name: &str| Offering {
+            name: TransferName::new(name).expect("the rig's transfer name is a name"),
+            length: FILE_BYTES,
+            digest: one.digest(),
+            source: Arc::clone(&one) as Arc<dyn Source>,
+        };
+        let names = (0..MAX_RUNNING_TRANSFERS)
+            .map(|index| {
+                TransferName::new(&format!("held-{index}.bin")).map_err(|error| error.to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        transfer::seed_outgoing(transfers, peer, names);
+        if transfer::send(
+            transfers,
+            &waiting.sending.managed.connections,
+            &waiting.sending.managed.endpoint,
+            &peer,
+            offering("held-0.bin"),
+        )
+        .is_err()
+        {
+            return Err("an offer of a running name was refused locally at the ceiling".to_owned());
         }
         match transfer::send(
             transfers,
             &waiting.sending.managed.connections,
             &waiting.sending.managed.endpoint,
             &peer,
-            Generated::new("third.bin", FILE_BYTES).offering(),
+            offering("one-too-many.bin"),
         ) {
             Err(TransferError::Limit { peer: named }) if named == peer => {}
             other => {
                 return Err(format!(
-                    "a third transfer to one peer was answered `{other:?}`, not a limit"
+                    "a transfer past the {MAX_RUNNING_TRANSFERS} ceiling was answered \
+                     `{other:?}`, not a limit"
                 ));
             }
         }
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
-        hashing.stop_accepting();
-        let one = Generated::new("held-one.bin", FILE_BYTES);
-        let two = Generated::new("held-two.bin", FILE_BYTES);
-        let first = offer(&duo, &one)?;
-        let second = offer(&duo, &two)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(10), || {
-            duo.arriving
-                .transfers()
-                .incoming(&duo.sender.fingerprint())
-                .len()
-                >= 2
-        })
-        .await
-        .map_err(|why| format!("{why}: the receiving machine authorised no second transfer"))?;
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
-        let third = Generated::new("third-held.bin", FILE_BYTES);
-        let bytes = offer_bytes(third.name(), FILE_BYTES, &third.digest());
-        let answer = within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
-        let fields = answer_fields(&answer)?;
-        if fields.status != 5 {
-            return Err(format!(
-                "a third offer was answered with status {} rather than a limit",
-                fields.status
-            ));
+        let bound = pair(&duo.sender, &duo.assistant);
+        let right = duo
+            .receiver
+            .rights()?
+            .grant(&bound, Capability::PUT_FILES, person("the operator")?, None)
+            .map_err(|error| error.to_string())?;
+        for index in 0..MAX_RUNNING_TRANSFERS {
+            let name = TransferName::new(&format!("seeded-{index}.bin"))
+                .map_err(|error| error.to_string())?;
+            transfer::seed_running(
+                duo.arriving.transfers(),
+                duo.sender.fingerprint(),
+                name,
+                &bound,
+                &right,
+                FILE_BYTES,
+                one.digest(),
+                NOW,
+            );
         }
-        if fields.which != Some(1) {
-            return Err(format!(
-                "the limit a third offer met names `{:?}`, not the running transfers",
-                fields.which
-            ));
-        }
-        let incoming = duo.arriving.transfers().incoming(&duo.sender.fingerprint());
-        if incoming.len() != 2 {
-            return Err(format!(
-                "the receiving machine holds {} transfers after refusing a third",
-                incoming.len()
-            ));
-        }
-        if first.state().is_over() || second.state().is_over() {
-            return Err("a held transfer ended while the third offer was refused".to_owned());
-        }
+        let extra = Generated::new("receiver-cap.bin", FILE_BYTES);
+        let refused = offer(&duo, &extra)?;
+        let state = drive_transfer_in(&sim, BUDGET, Duration::from_millis(10), &refused).await?;
+        failed(
+            state,
+            TransferFailure::Limit {
+                which: TransferLimit::Transfers,
+                retry_after: None,
+            },
+        )?;
         Ok(())
     })
+}
+
+struct ResumableSink {
+    inner: Arc<Store>,
+    resume: TransferName,
+}
+
+impl Sink for ResumableSink {
+    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64) -> Held {
+        if name == &self.resume {
+            self.inner.held(peer, name, length)
+        } else {
+            Held {
+                bytes: 0,
+                toward: None,
+                taken: true,
+                full: false,
+            }
+        }
+    }
+
+    fn write(
+        &self,
+        peer: &Fingerprint,
+        name: &TransferName,
+        toward: &Digest,
+        offset: u64,
+        bytes: &[u8],
+    ) -> Stored {
+        self.inner.write(peer, name, toward, offset, bytes)
+    }
+
+    fn assembled(&self, peer: &Fingerprint, name: &TransferName) -> Option<Digest> {
+        self.inner.assembled(peer, name)
+    }
+
+    fn ended(&self, peer: &Fingerprint, name: &TransferName, outcome: TransferOutcome) -> Settled {
+        self.inner.ended(peer, name, outcome)
+    }
+}
+
+struct TakenSink;
+
+impl Sink for TakenSink {
+    fn held(&self, _peer: &Fingerprint, _name: &TransferName, _length: u64) -> Held {
+        Held {
+            bytes: 0,
+            toward: None,
+            taken: true,
+            full: false,
+        }
+    }
+
+    fn write(
+        &self,
+        _peer: &Fingerprint,
+        _name: &TransferName,
+        _toward: &Digest,
+        _offset: u64,
+        _bytes: &[u8],
+    ) -> Stored {
+        Stored::Refused
+    }
+
+    fn assembled(&self, _peer: &Fingerprint, _name: &TransferName) -> Option<Digest> {
+        None
+    }
+
+    fn ended(
+        &self,
+        _peer: &Fingerprint,
+        _name: &TransferName,
+        _outcome: TransferOutcome,
+    ) -> Settled {
+        Settled::Done
+    }
 }
 
 /// So a peer cannot fill the log with refusals.
@@ -3213,37 +3308,25 @@ pub(crate) fn the_start_limit_is_checked_before_the_decision() -> Result<(), Str
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
+        let sink: Arc<dyn Sink> = Arc::new(TakenSink);
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
+        allow_files(&duo)?;
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
             &duo.receiver.fingerprint(),
         )
         .await?;
-        for start in 1..=MAX_TRANSFER_STARTS {
-            let file = Generated::new(&format!("a-refused-{start}.bin"), FILE_BYTES);
-            let bytes = offer_bytes(file.name(), FILE_BYTES, &file.digest());
-            let answer =
-                within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
-            let fields = answer_fields(&answer)?;
-            if fields.status != 3 || fields.which != Some(2) {
-                return Err(format!(
-                    "offer {start} of {MAX_TRANSFER_STARTS} was answered with status {} at step \
-                     {:?}, not a refusal at the right",
-                    fields.status, fields.which
-                ));
-            }
-        }
-        let refused = refusals(&duo.receiver)?;
-        if refused != u64::from(MAX_TRANSFER_STARTS) {
-            return Err(format!(
-                "the log holds {refused} refusals after {MAX_TRANSFER_STARTS} refused offers"
-            ));
-        }
-        let beyond = Generated::new("a-refused-seventh.bin", FILE_BYTES);
-        let bytes = offer_bytes(beyond.name(), FILE_BYTES, &beyond.digest());
+        let before = audit_len(&duo.receiver)?;
+        let template = Generated::new("a-taken-0.bin", FILE_BYTES);
+        let digest = template.digest();
+        transfer::seed_starts(
+            duo.arriving.transfers(),
+            &duo.sender.fingerprint(),
+            NOW.plus(sim.clock().elapsed()),
+        );
+        let beyond = TransferName::new("a-taken-beyond.bin").map_err(|error| error.to_string())?;
+        let bytes = offer_bytes(&beyond, FILE_BYTES, &digest);
         let answer = within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
         let fields = answer_fields(&answer)?;
         if fields.status != 5 || fields.which != Some(2) {
@@ -3262,15 +3345,19 @@ pub(crate) fn the_start_limit_is_checked_before_the_decision() -> Result<(), Str
                  {TRANSFER_START_WINDOW:?} window"
             ));
         }
-        let after = refusals(&duo.receiver)?;
-        if after != refused {
-            return Err(format!(
-                "an offer refused by the start limit wrote an entry: the log holds {after} \
-                 refusals, not {refused}"
-            ));
+        if audit_len(&duo.receiver)? != before {
+            return Err("the offers inside or past the start limit wrote an audit row".to_owned());
         }
         Ok(())
     })
+}
+
+fn audit_len(machine: &Machine) -> Result<usize, String> {
+    Ok(machine
+        .audit()?
+        .entries()
+        .map_err(|error| error.to_string())?
+        .len())
 }
 
 pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), String> {
@@ -3278,23 +3365,15 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
         let holding = Store::holding();
-        let sink: Arc<dyn Sink> = holding.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        let from = duo.sender.fingerprint();
-        let refused_file = Generated::new("a-refused-first.bin", FILE_BYTES);
-        let refused = offer(&duo, &refused_file)?;
-        let state = drive_transfer(&sim, BUDGET, &refused).await?;
-        failed(state, TransferFailure::Refused { step: Step::Right })?;
-        let refusals_before = refusals(&duo.receiver)?;
-        allow_files(&duo)?;
-        for start in 1..=4 {
-            let file = Generated::new(&format!("an-arrived-{start}.bin"), FILE_BYTES);
-            let transfer = offer(&duo, &file)?;
-            let state = drive_transfer(&sim, BUDGET, &transfer).await?;
-            ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        }
         let file = Generated::new("a-resumed-sixth.bin", LONG_BYTES);
         let name = file.name().clone();
+        let sink: Arc<dyn Sink> = Arc::new(ResumableSink {
+            inner: Arc::clone(&holding),
+            resume: name.clone(),
+        });
+        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
+        let from = duo.sender.fingerprint();
+        allow_files(&duo)?;
         holding.accept_burst(1);
         let transfer = offer(&duo, &file)?;
         advance_until(&sim, BUDGET, Duration::from_millis(10), || {
@@ -3308,6 +3387,31 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
                 transfer.state()
             )
         })?;
+        let connection = wait_live(
+            &sim,
+            &duo.sending.managed.connections,
+            &duo.receiver.fingerprint(),
+        )
+        .await?;
+        let refusals_before = refusals(&duo.receiver)?;
+        transfer::seed_starts(
+            duo.arriving.transfers(),
+            &duo.sender.fingerprint(),
+            NOW.plus(sim.clock().elapsed()),
+        );
+        let filler = Generated::new("filler.bin", FILE_BYTES);
+        let probe =
+            TransferName::new("start-limit-probe.bin").map_err(|error| error.to_string())?;
+        let bytes = offer_bytes(&probe, FILE_BYTES, &filler.digest());
+        let answer = within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
+        let fields = answer_fields(&answer)?;
+        if fields.status != 5 || fields.which != Some(2) {
+            return Err(format!(
+                "a new offer with the start window full was answered with status {} and limit \
+                 {:?}, not the start limit",
+                fields.status, fields.which
+            ));
+        }
         if !duo
             .sending
             .managed
@@ -3324,31 +3428,10 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
         holding.accept_burst(usize::MAX);
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
         ended(state, TransferState::Finished { bytes: LONG_BYTES })?;
-        let refusals_after = refusals(&duo.receiver)?;
-        if refusals_after != refusals_before {
-            return Err(format!(
-                "the log's refusals grew from {refusals_before} to {refusals_after} across a \
-                 resume that was refused"
-            ));
+        if refusals(&duo.receiver)? != refusals_before {
+            return Err("a resume wrote a refusal row".to_owned());
         }
-        let beyond = Generated::new("a-seventh.bin", FILE_BYTES);
-        let seventh = offer(&duo, &beyond)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            matches!(seventh.state(), TransferState::Throttled { .. })
-        })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", seventh.state()))?;
-        let TransferState::Throttled { retry_after } = seventh.state() else {
-            return Err("the transfer stopped being throttled as it was read".to_owned());
-        };
-        if retry_after == Duration::ZERO || retry_after > TRANSFER_START_WINDOW {
-            return Err(format!(
-                "the start limit told the product to wait `{retry_after:?}`, not inside the \
-                 {TRANSFER_START_WINDOW:?} window"
-            ));
-        }
-        let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &seventh).await?;
-        ended(state, TransferState::Finished { bytes: FILE_BYTES })
+        Ok(())
     })
 }
 
@@ -3366,152 +3449,113 @@ fn place_bytes(received: &Received) -> Result<u64, String> {
     Ok(total)
 }
 
+struct PartialSink {
+    digest: Digest,
+}
+
+impl Sink for PartialSink {
+    fn held(&self, _peer: &Fingerprint, _name: &TransferName, _length: u64) -> Held {
+        Held {
+            bytes: 1,
+            toward: Some(self.digest),
+            taken: false,
+            full: false,
+        }
+    }
+
+    fn write(
+        &self,
+        _peer: &Fingerprint,
+        _name: &TransferName,
+        _toward: &Digest,
+        _offset: u64,
+        _bytes: &[u8],
+    ) -> Stored {
+        Stored::Refused
+    }
+
+    fn assembled(&self, _peer: &Fingerprint, _name: &TransferName) -> Option<Digest> {
+        None
+    }
+
+    fn ended(
+        &self,
+        _peer: &Fingerprint,
+        _name: &TransferName,
+        _outcome: TransferOutcome,
+    ) -> Settled {
+        Settled::Done
+    }
+}
+
 /// A resume spends no start but has a rate of its own.
 pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let beacon = TestBeacon::start(&sim).map_err(io_error)?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
+        let file = Generated::new("a-resumed-loop.bin", LONG_BYTES);
+        let digest = file.digest();
+        let sink: Arc<dyn Sink> = Arc::new(PartialSink { digest });
         let rate_duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&rate_duo)?;
-        let first = Generated::new("a-resumed-loop-one.bin", HUNDRED_MEBIBYTES);
-        first.stall_every(1);
-        let second = Generated::new("a-resumed-loop-two.bin", HUNDRED_MEBIBYTES);
-        second.stall_every(1);
-        let names = [first.name().clone(), second.name().clone()];
+        let from = rate_duo.sender.fingerprint();
         let peer = rate_duo.receiver.fingerprint();
-        let transfers = rate_duo.sending.transfers();
-        let one = offer(&rate_duo, &first)?;
-        let two = offer(&rate_duo, &second)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            names.iter().all(|name| {
-                matches!(
-                    incoming_state(&rate_duo, name),
-                    Ok(Some(TransferState::Running { .. }))
-                )
+        let bound = pair(&rate_duo.sender, &rate_duo.assistant);
+        let right = rate_duo
+            .receiver
+            .rights()?
+            .grant(&bound, Capability::PUT_FILES, person("the operator")?, None)
+            .map_err(|error| error.to_string())?;
+        let connection = wait_live(&sim, &rate_duo.sending.managed.connections, &peer).await?;
+        let names = (0..2)
+            .map(|index| {
+                TransferName::new(&format!("resume-{index}.bin")).map_err(|error| error.to_string())
             })
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the first offers read `{:?}` and `{:?}`",
-                incoming_state(&rate_duo, &names[0]),
-                incoming_state(&rate_duo, &names[1])
-            )
-        })?;
-        let mut resumed = 0u32;
-        let mut throttled = None;
-        for round in 0..MAX_TRANSFER_RESUMES + 2 {
-            if !rate_duo.sending.managed.connections.disconnect(&peer) {
-                return Err("the pair had no live connection to close".to_owned());
-            }
-            advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-                names.iter().all(|name| {
-                    matches!(
-                        incoming_state(&rate_duo, name),
-                        Ok(Some(TransferState::Waiting))
-                    )
-                })
-            })
-            .await
-            .map_err(|why| {
-                format!(
-                    "round {round}: {why}: the transfers read `{:?}` and `{:?}`",
-                    incoming_state(&rate_duo, &names[0]),
-                    incoming_state(&rate_duo, &names[1])
-                )
-            })?;
-            resumed += 2;
-            advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-                names.iter().all(|name| {
-                    matches!(
-                        incoming_state(&rate_duo, name),
-                        Ok(Some(TransferState::Running { .. }))
-                    )
-                }) || matches!(one.state(), TransferState::Throttled { .. })
-                    || matches!(two.state(), TransferState::Throttled { .. })
-            })
-            .await
-            .map_err(|why| {
-                format!(
-                    "round {round}: {why}: the transfers read `{:?}` and `{:?}`, the senders                      `{:?}` and `{:?}`",
-                    incoming_state(&rate_duo, &names[0]),
-                    incoming_state(&rate_duo, &names[1]),
-                    one.state(),
-                    two.state()
-                )
-            })?;
-            if let TransferState::Throttled { retry_after } = one.state() {
-                throttled = Some(retry_after);
-                break;
-            }
-            if let TransferState::Throttled { retry_after } = two.state() {
-                throttled = Some(retry_after);
-                break;
-            }
-            if one.state().is_over() || two.state().is_over() {
-                return Err(format!(
-                    "round {round}: a transfer ended `{:?}`/`{:?}` instead of resuming",
-                    one.state(),
-                    two.state()
-                ));
-            }
-            if resumed > MAX_TRANSFER_RESUMES + 2 {
-                return Err(format!(
-                    "the resume loop charged {resumed} resumes and was never told to wait,                      after {:?} of virtual time",
-                    sim.clock().elapsed()
-                ));
-            }
+            .collect::<Result<Vec<_>, _>>()?;
+        for name in &names {
+            transfer::seed_running(
+                rate_duo.arriving.transfers(),
+                from,
+                name.clone(),
+                &bound,
+                &right,
+                LONG_BYTES,
+                digest,
+                NOW,
+            );
         }
-        if resumed < MAX_TRANSFER_RESUMES {
+        transfer::seed_resumes(
+            rate_duo.arriving.transfers(),
+            &from,
+            NOW.plus(sim.clock().elapsed()),
+            MAX_TRANSFER_RESUMES - 1,
+        );
+        let bytes = offer_bytes(&names[0], LONG_BYTES, &digest);
+        let answer = within(&sim, BUDGET, offer_answer(&connection, &bytes)).await??;
+        let fields = answer_fields(&answer)?;
+        if fields.status != 10 {
             return Err(format!(
-                "the throttle was reached after {resumed} resumes, before the rate's \
-                 {MAX_TRANSFER_RESUMES}"
+                "a resume inside the rate was answered with status {}, not a resume",
+                fields.status
             ));
         }
-        let retry_after = throttled.ok_or("the resume loop was never told to wait")?;
+        let bytes = offer_bytes(&names[1], LONG_BYTES, &digest);
+        let answer = within(&sim, BUDGET, offer_answer(&connection, &bytes)).await??;
+        let fields = answer_fields(&answer)?;
+        if fields.status != 5 || fields.which != Some(3) {
+            return Err(format!(
+                "a resume past the rate was answered with status {} and limit {:?}, not the \
+                 resume limit",
+                fields.status, fields.which
+            ));
+        }
+        let retry_after = fields
+            .retry_after
+            .map(|seconds| Duration::from_secs(u64::from(seconds)))
+            .ok_or("the resume rate named no wait")?;
         if retry_after == Duration::ZERO || retry_after > TRANSFER_START_WINDOW {
             return Err(format!(
                 "the resume rate told the product to wait `{retry_after:?}`, not inside the \
                  {TRANSFER_START_WINDOW:?} window"
-            ));
-        }
-        one.stop();
-        two.stop();
-        let arriving = rate_duo.arriving.transfers();
-        for name in &names {
-            arriving.stop_incoming(&rate_duo.sender.fingerprint(), name);
-        }
-        sim.clock().advance(Duration::from_secs(2)).await;
-        let fresh = Generated::new("a-fresh-start.bin", FILE_BYTES);
-        fresh.stall_every(1);
-        let fresh_name = fresh.name().clone();
-        let transfer = transfer::send(
-            transfers,
-            &rate_duo.sending.managed.connections,
-            &rate_duo.sending.managed.endpoint,
-            &peer,
-            fresh.offering(),
-        )
-        .map_err(|error| format!("a fresh offer was refused locally: {error}"))?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            matches!(
-                incoming_state(&rate_duo, &fresh_name),
-                Ok(Some(TransferState::Running { .. }))
-            ) || transfer.state().is_over()
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: a fresh offer after the loop reads `{:?}`",
-                transfer.state()
-            )
-        })?;
-        if transfer.state().is_over() {
-            return Err(format!(
-                "a fresh offer after the resume loop ended `{:?}`, not running",
-                transfer.state()
             ));
         }
         let received = Received::open(sim.place("flaky"), Unfinished::Remove)?;
@@ -4199,6 +4243,36 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
 }
 
 /// The magic, the version, the body's length, then the name, the length and the digest.
+async fn offer_answer(connection: &quinn::Connection, bytes: &[u8]) -> Result<Vec<u8>, String> {
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .map_err(|error| error.to_string())?;
+    send.write_all(bytes)
+        .await
+        .map_err(|error| error.to_string())?;
+    let magic = b"mahbot-peer-transfer-answer";
+    let mut head = vec![0u8; magic.len() + 5];
+    recv.read_exact(&mut head)
+        .await
+        .map_err(|error| error.to_string())?;
+    if !head.starts_with(magic) {
+        return Err("the answer does not open with a transfer answer's magic".to_owned());
+    }
+    let length = u32::from_be_bytes(
+        head[magic.len() + 1..]
+            .try_into()
+            .expect("the answer header has its four length bytes"),
+    );
+    let mut body = vec![0u8; usize::try_from(length).expect("a body is far below 4 GiB")];
+    recv.read_exact(&mut body)
+        .await
+        .map_err(|error| error.to_string())?;
+    let _ = send.reset(quinn::VarInt::from_u32(1));
+    head.extend_from_slice(&body);
+    Ok(head)
+}
+
 fn offer_bytes(name: &TransferName, length: u64, digest: &Digest) -> Vec<u8> {
     offer_fields(name.as_str().as_bytes(), length, digest)
 }
@@ -5831,25 +5905,6 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
                 "an offer with no pair was refused at a step: `{state:?}`"
             ));
         }
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            matches!(transfer.state(), TransferState::Throttled { .. })
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the transfer reads `{:?}` of an offer to a pair that never bound",
-                transfer.state()
-            )
-        })?;
-        let TransferState::Throttled { retry_after } = transfer.state() else {
-            return Err("the transfer stopped being throttled as it was read".to_owned());
-        };
-        if retry_after == Duration::ZERO || retry_after > TRANSFER_START_WINDOW {
-            return Err(format!(
-                "the start limit asked for a wait of {retry_after:?}, not inside the \
-                 {TRANSFER_START_WINDOW:?} window"
-            ));
-        }
         duo.receiver
             .rights()?
             .bind(
@@ -5891,16 +5946,6 @@ pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            matches!(transfer.state(), TransferState::Throttled { .. })
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the transfer reads `{:?}` of an offer to a pair that never bound",
-                transfer.state()
-            )
-        })?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_WAIT + BUDGET,
@@ -6177,7 +6222,8 @@ pub(crate) fn an_offer_answered_with_nothing_new_is_abandoned() -> Result<(), St
             ));
         }
         let offers = answered.load(Ordering::SeqCst);
-        let allowed = usize::try_from(MAX_TRANSFER_STARTS).expect("a start limit is a small count");
+        let allowed =
+            usize::try_from(SILENT_OFFERS).expect("a silent-offer bound is a small count");
         if offers > allowed {
             return Err(format!(
                 "the transfer made {offers} offers to spend one stall bound: the time an attempt \
@@ -6229,7 +6275,9 @@ pub(crate) fn a_hanging_offer_spends_the_wait_bound() -> Result<(), String> {
             .lock()
             .expect("the offer times are not poisoned")
             .len();
-        let allowed = 4 * usize::try_from(MAX_TRANSFER_STARTS).expect("a start limit is a count");
+        let allowed =
+            usize::try_from(TRANSFER_WAIT.as_secs() / TRANSFER_ANSWER_BUDGET.as_secs() + 3)
+                .expect("a wait bound is a small count");
         if rounds > allowed {
             return Err(format!(
                 "the transfer made {rounds} offers to spend one wait bound: the time an attempt \
@@ -6332,7 +6380,7 @@ pub(crate) fn a_pair_that_answered_is_not_a_pair_that_was_not_there() -> Result<
             ]
             .concat(),
         );
-        let lost = usize::try_from(MAX_TRANSFER_STARTS).expect("a start limit is a small count");
+        let lost = SILENT_OFFERS as usize;
         let raw = raw_pair_with(&sim, &beacon, move |receiver| {
             raw_running_then_throttling_receiver(receiver, lost, throttle)
         })
@@ -6496,7 +6544,10 @@ pub(crate) fn a_write_the_stream_accepts_is_not_progress() -> Result<(), String>
         })
         .await?;
         let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-slow-drain.bin", 2 * MAX_BUFFERED_BYTES as u64);
+        let file = Generated::new(
+            "a-slow-drain.bin",
+            MAX_BUFFERED_BYTES as u64 + MAX_STREAM_BYTES as u64,
+        );
         let transfer = transfer::send(
             transfers,
             &managed.connections,

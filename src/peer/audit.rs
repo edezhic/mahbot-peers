@@ -15,6 +15,7 @@ use std::time::Duration;
 use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
 use crate::peer::access::{Capability, Issuer, Label, Pair, PersonName};
+use crate::peer::folder::FolderName;
 use crate::peer::record::Timestamp;
 use crate::peer::rights::{Refusal, Step};
 use crate::peer::tlv;
@@ -37,7 +38,7 @@ const MAGIC: &[u8] = b"mahbot-peer-audit";
 
 /// The header's fields are read at the offsets this build chose, so another version is not a
 /// prefix to guess at.
-const VERSION: u8 = 1;
+const VERSION: u8 = 2;
 
 /// The bytes the header takes, and where the frames start.
 pub(crate) const HEADER_LEN: usize = 64;
@@ -119,6 +120,7 @@ mod refusal_code {
     pub const FLOOR: u8 = 9;
     pub const NOT_SUPPLIED: u8 = 10;
     pub const FLOOR_BROKEN: u8 = 11;
+    pub const UNKNOWN_FOLDER: u8 = 12;
 }
 
 mod field_tag {
@@ -150,6 +152,7 @@ mod field_tag {
     pub const FOLDER_NAME: u8 = 0x1c;
     pub const FOLDER_TO: u8 = 0x1d;
     pub const OFFSET: u8 = 0x1e;
+    pub const FOLDER: u8 = 0x1f;
 }
 
 mod entry_tag {
@@ -179,6 +182,8 @@ pub enum Act {
         pair: Pair,
         capability: Capability,
         refusal: Refusal,
+        /// The exposed folder a refusal concerns, when the operation named one.
+        folder: Option<FolderName>,
     },
     /// Its own row rather than a `Refused` one, so a person can tell a peer that tried to
     /// enumerate this machine's tools from one that tried to run something.
@@ -282,6 +287,8 @@ pub enum Act {
     FolderListed {
         pair: Pair,
         capability: Capability,
+        /// `None` for a listing of folder names, which concerns the machine.
+        folder: Option<FolderName>,
         count: u64,
         issuer: Issuer,
         expires_at: Option<Timestamp>,
@@ -289,6 +296,7 @@ pub enum Act {
     FileRead {
         pair: Pair,
         capability: Capability,
+        folder: FolderName,
         name: Vec<u8>,
         offset: u64,
         length: u64,
@@ -298,6 +306,7 @@ pub enum Act {
     FileFetched {
         pair: Pair,
         capability: Capability,
+        folder: FolderName,
         name: Vec<u8>,
         length: u64,
         digest: [u8; 32],
@@ -307,6 +316,7 @@ pub enum Act {
     FileWritten {
         pair: Pair,
         capability: Capability,
+        folder: FolderName,
         name: Vec<u8>,
         length: u64,
         digest: [u8; 32],
@@ -316,6 +326,7 @@ pub enum Act {
     FileReplaced {
         pair: Pair,
         capability: Capability,
+        folder: FolderName,
         name: Vec<u8>,
         length: u64,
         digest: [u8; 32],
@@ -325,6 +336,7 @@ pub enum Act {
     FileDeleted {
         pair: Pair,
         capability: Capability,
+        folder: FolderName,
         name: Vec<u8>,
         issuer: Issuer,
         expires_at: Option<Timestamp>,
@@ -332,6 +344,7 @@ pub enum Act {
     FileRenamed {
         pair: Pair,
         capability: Capability,
+        folder: FolderName,
         name: Vec<u8>,
         to: Vec<u8>,
         issuer: Issuer,
@@ -340,6 +353,7 @@ pub enum Act {
     FolderWatched {
         pair: Pair,
         capability: Capability,
+        folder: FolderName,
         issuer: Issuer,
         expires_at: Option<Timestamp>,
     },
@@ -1364,6 +1378,7 @@ struct Fields {
     folder_name: Option<Vec<u8>>,
     folder_to: Option<Vec<u8>>,
     offset: Option<u64>,
+    folder: Option<FolderName>,
 }
 
 impl Fields {
@@ -1471,6 +1486,14 @@ impl Fields {
                 field_tag::THEIRS => fields.theirs = Some(one_byte(tag, body)?),
                 field_tag::FOLDER_NAME => fields.folder_name = Some(body.to_vec()),
                 field_tag::FOLDER_TO => fields.folder_to = Some(body.to_vec()),
+                field_tag::FOLDER => {
+                    let text =
+                        std::str::from_utf8(body).map_err(|_| field_detail(tag, "is not UTF-8"))?;
+                    fields.folder = Some(
+                        FolderName::new(text)
+                            .map_err(|error| field_detail(tag, &error.to_string()))?,
+                    );
+                }
                 field_tag::OFFSET => {
                     fields.offset = Some(tlv::u64_of(tag, body).map_err(field_error)?);
                 }
@@ -1604,9 +1627,13 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             pair,
             capability,
             refusal,
+            folder,
         } => {
             bytes.push(code::REFUSED);
             put_refusal(&mut bytes, pair, *capability, refusal)?;
+            if let Some(folder) = folder {
+                put_folder_name(&mut bytes, folder)?;
+            }
         }
         Act::ListingRefused {
             pair,
@@ -1756,17 +1783,22 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         Act::FolderListed {
             pair,
             capability,
+            folder,
             count,
             issuer,
             expires_at,
         } => {
             bytes.push(code::FOLDER_LISTED);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            if let Some(folder) = folder {
+                put_folder_name(&mut bytes, folder)?;
+            }
             put_field(&mut bytes, field_tag::COUNT, &count.to_be_bytes())?;
         }
         Act::FileRead {
             pair,
             capability,
+            folder,
             name,
             offset,
             length,
@@ -1775,6 +1807,7 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         } => {
             bytes.push(code::FILE_READ);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_name(&mut bytes, folder)?;
             put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
             put_field(&mut bytes, field_tag::OFFSET, &offset.to_be_bytes())?;
             put_field(
@@ -1786,6 +1819,7 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         Act::FileFetched {
             pair,
             capability,
+            folder,
             name,
             length,
             digest,
@@ -1794,11 +1828,13 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         } => {
             bytes.push(code::FILE_FETCHED);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_name(&mut bytes, folder)?;
             put_folder_file(&mut bytes, name, *length, digest)?;
         }
         Act::FileWritten {
             pair,
             capability,
+            folder,
             name,
             length,
             digest,
@@ -1807,11 +1843,13 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         } => {
             bytes.push(code::FILE_WRITTEN);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_name(&mut bytes, folder)?;
             put_folder_file(&mut bytes, name, *length, digest)?;
         }
         Act::FileReplaced {
             pair,
             capability,
+            folder,
             name,
             length,
             digest,
@@ -1820,22 +1858,26 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         } => {
             bytes.push(code::FILE_REPLACED);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_name(&mut bytes, folder)?;
             put_folder_file(&mut bytes, name, *length, digest)?;
         }
         Act::FileDeleted {
             pair,
             capability,
+            folder,
             name,
             issuer,
             expires_at,
         } => {
             bytes.push(code::FILE_DELETED);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_name(&mut bytes, folder)?;
             put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
         }
         Act::FileRenamed {
             pair,
             capability,
+            folder,
             name,
             to,
             issuer,
@@ -1843,20 +1885,27 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
         } => {
             bytes.push(code::FILE_RENAMED);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_name(&mut bytes, folder)?;
             put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
             put_field(&mut bytes, field_tag::FOLDER_TO, to)?;
         }
         Act::FolderWatched {
             pair,
             capability,
+            folder,
             issuer,
             expires_at,
         } => {
             bytes.push(code::FOLDER_WATCHED);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
+            put_folder_name(&mut bytes, folder)?;
         }
     }
     Ok(bytes)
+}
+
+fn put_folder_name(act: &mut Vec<u8>, folder: &FolderName) -> Result<(), String> {
+    put_field(act, field_tag::FOLDER, folder.as_bytes())
 }
 
 fn put_allowed(
@@ -2037,6 +2086,7 @@ fn put_refusal(
         Refusal::Floor { .. } => refusal_code::FLOOR,
         Refusal::NotSupplied { .. } => refusal_code::NOT_SUPPLIED,
         Refusal::FloorBroken => refusal_code::FLOOR_BROKEN,
+        Refusal::UnknownFolder => refusal_code::UNKNOWN_FOLDER,
         _ => return Err("a connection reason is not a rights refusal".to_owned()),
     };
     put_field(act, field_tag::REASON, &[reason])?;
@@ -2167,6 +2217,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             pair: fields.pair()?,
             capability: fields.capability()?,
             refusal: refusal_of(&fields)?,
+            folder: fields.folder.clone(),
         }),
         code::LISTING_REFUSED => Ok(Act::ListingRefused {
             pair: fields.pair()?,
@@ -2281,6 +2332,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::FOLDER_LISTED => Ok(Act::FolderListed {
             pair: fields.pair()?,
             capability: fields.capability()?,
+            folder: fields.folder.clone(),
             count: fields.count.ok_or("the act names no count")?,
             issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
             expires_at: fields.expiry,
@@ -2288,6 +2340,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::FILE_READ => Ok(Act::FileRead {
             pair: fields.pair()?,
             capability: fields.capability()?,
+            folder: fields.folder.clone().ok_or("the act names no folder")?,
             name: fields
                 .folder_name
                 .clone()
@@ -2300,6 +2353,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::FILE_FETCHED => Ok(Act::FileFetched {
             pair: fields.pair()?,
             capability: fields.capability()?,
+            folder: fields.folder.clone().ok_or("the act names no folder")?,
             name: fields
                 .folder_name
                 .clone()
@@ -2312,6 +2366,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::FILE_WRITTEN => Ok(Act::FileWritten {
             pair: fields.pair()?,
             capability: fields.capability()?,
+            folder: fields.folder.clone().ok_or("the act names no folder")?,
             name: fields
                 .folder_name
                 .clone()
@@ -2324,6 +2379,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::FILE_REPLACED => Ok(Act::FileReplaced {
             pair: fields.pair()?,
             capability: fields.capability()?,
+            folder: fields.folder.clone().ok_or("the act names no folder")?,
             name: fields
                 .folder_name
                 .clone()
@@ -2336,6 +2392,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::FILE_DELETED => Ok(Act::FileDeleted {
             pair: fields.pair()?,
             capability: fields.capability()?,
+            folder: fields.folder.clone().ok_or("the act names no folder")?,
             name: fields
                 .folder_name
                 .clone()
@@ -2346,6 +2403,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::FILE_RENAMED => Ok(Act::FileRenamed {
             pair: fields.pair()?,
             capability: fields.capability()?,
+            folder: fields.folder.clone().ok_or("the act names no folder")?,
             name: fields
                 .folder_name
                 .clone()
@@ -2360,6 +2418,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::FOLDER_WATCHED => Ok(Act::FolderWatched {
             pair: fields.pair()?,
             capability: fields.capability()?,
+            folder: fields.folder.clone().ok_or("the act names no folder")?,
             issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
             expires_at: fields.expiry,
         }),
@@ -2396,6 +2455,7 @@ fn refusal_of(fields: &Fields) -> Result<Refusal, String> {
             capability: fields.capability()?,
         }),
         (Step::Floor, refusal_code::FLOOR_BROKEN) => Ok(Refusal::FloorBroken),
+        (Step::Folder, refusal_code::UNKNOWN_FOLDER) => Ok(Refusal::UnknownFolder),
         (step, reason) => Err(format!(
             "the refusal's step {step:?} and reason {reason} do not go together"
         )),

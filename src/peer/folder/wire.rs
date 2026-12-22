@@ -2,10 +2,11 @@
 //! `mahbot-peer-folder-event`.
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]` fields.
 //! Request tags `0x01` op, `0x02` name, `0x03` to, `0x04` offset, `0x05` length, `0x06` digest,
-//! `0x07` want; ops are a closed set from `1` list to `9` fetch-start.
+//! `0x07` want, `0x08` folder; ops are a closed set from `1` list to `10` list-folders.
 //! Answer tags `0x01` status, `0x02` step, `0x03` retry seconds, `0x04` one listing entry
 //! (`0x01` name, `0x02` size, `0x03` digest), `0x05` raw bytes, `0x06` eof, `0x07` offset,
-//! `0x08` length, `0x09` digest; statuses are a closed set from `1` allowed to `17` too-many-entries.
+//! `0x08` length, `0x09` digest, `0x0a` one folder name; statuses are a closed set from `1`
+//! allowed to `19` unknown-folder.
 //! Event tags `0x01` kind (`1` change, `2` end), `0x02` name, `0x03` change (`1` changed,
 //! `2` removed, `3` renamed), `0x04` to, `0x05` reason, `0x06` moment in whole seconds.
 //! A tag, op, status or reason this build does not write is refused, never guessed.
@@ -22,8 +23,8 @@ use crate::peer::tlv;
 use crate::peer::transfer::Digest;
 
 use super::{
-    ChangeKind, FOLDER_THROTTLE_CAP, FolderChange, FolderEntry, FolderPath, MAX_FILE_READ_BYTES,
-    MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES,
+    ChangeKind, FOLDER_THROTTLE_CAP, FolderChange, FolderEntry, FolderName, FolderPath,
+    MAX_FILE_READ_BYTES, MAX_FOLDER_ENTRIES, MAX_FOLDER_LISTING_BYTES, MAX_FOLDERS,
 };
 
 /// What the inbox tells a folder request from a message, an action, a listing, a transfer, a view
@@ -53,17 +54,26 @@ pub(super) const READ_ANSWER_CAP: usize = MAX_FILE_READ_BYTES + 1024;
 /// The most bytes a listing answer may have: the listing's bound plus framing.
 pub(super) const LISTING_ANSWER_CAP: usize = MAX_FOLDER_LISTING_BYTES + 1024;
 
+/// The most bytes a folder-names answer may have: every name at its bound plus framing.
+pub(super) const FOLDERS_ANSWER_CAP: usize = ANSWER_MAGIC.len()
+    + 1
+    + 4
+    + MAX_FOLDERS * (tlv::HEADER_BYTES + super::MAX_FOLDER_NAME_BYTES)
+    + tlv::HEADER_BYTES
+    + 1;
+
 /// The most bytes one event frame may have: a rename names two paths at their bound.
 pub(super) const EVENT_CAP: usize = 4096;
 
 // A field's length is a `u16`, and a path travels as one field.
 const _: () = assert!(super::MAX_FOLDER_PATH_BYTES <= u16::MAX as usize);
-// A request holds every field at its largest: two paths, three eight-byte numbers, a digest, an
-// op and a want.
+// A request holds every field at its largest: a folder name, two paths, three eight-byte numbers,
+// a digest, an op and a want.
 const _: () = assert!(
     REQUEST_HEADER_BYTES
-        + 7 * tlv::HEADER_BYTES
+        + 8 * tlv::HEADER_BYTES
         + 1
+        + super::MAX_FOLDER_NAME_BYTES
         + 2 * super::MAX_FOLDER_PATH_BYTES
         + 8
         + 8
@@ -85,6 +95,7 @@ mod request_tag {
     pub const LENGTH: u8 = 0x05;
     pub const DIGEST: u8 = 0x06;
     pub const WANT: u8 = 0x07;
+    pub const FOLDER: u8 = 0x08;
 }
 
 mod entry_tag {
@@ -103,6 +114,7 @@ mod op {
     pub const FETCH: u8 = 7;
     pub const WATCH: u8 = 8;
     pub const FETCH_START: u8 = 9;
+    pub const LIST_FOLDERS: u8 = 10;
 }
 
 mod answer_tag {
@@ -115,6 +127,7 @@ mod answer_tag {
     pub const OFFSET: u8 = 0x07;
     pub const LENGTH: u8 = 0x08;
     pub const DIGEST: u8 = 0x09;
+    pub const FOLDERS: u8 = 0x0a;
 }
 
 /// Closed set: a status this build does not write is refused, never guessed.
@@ -136,6 +149,8 @@ mod status {
     pub const LIMIT: u8 = 15;
     pub const UNAUTHORISED: u8 = 16;
     pub const TOO_MANY_ENTRIES: u8 = 17;
+    pub const FOLDERS: u8 = 18;
+    pub const UNKNOWN_FOLDER: u8 = 19;
 }
 
 mod event_tag {
@@ -170,29 +185,39 @@ mod reason {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Request {
-    List,
+    List {
+        folder: FolderName,
+    },
+    ListFolders,
     Read {
+        folder: FolderName,
         name: FolderPath,
         offset: u64,
         want: u32,
     },
     Write {
+        folder: FolderName,
         name: FolderPath,
         length: u64,
         digest: Digest,
         replace: bool,
     },
     Delete {
+        folder: FolderName,
         name: FolderPath,
     },
     Rename {
+        folder: FolderName,
         from: FolderPath,
         to: FolderPath,
     },
     Fetch {
+        folder: FolderName,
         name: FolderPath,
     },
-    Watch,
+    Watch {
+        folder: FolderName,
+    },
     FetchStart {
         offset: u64,
     },
@@ -211,6 +236,7 @@ pub(super) enum Answer {
     StoreFailed,
     TooLarge,
     TooManyEntries,
+    UnknownFolder,
     Malformed,
     SlowDown { retry_after: Duration },
     File { length: u64, digest: Digest },
@@ -222,6 +248,7 @@ pub(super) enum Answer {
 pub(super) enum Reply {
     Answer(Answer),
     Listing(Vec<FolderEntry>),
+    Folders(Vec<FolderName>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -243,14 +270,25 @@ pub(super) enum EndReason {
 pub(super) fn encode_request(request: &Request) -> Vec<u8> {
     let mut body = Vec::new();
     match request {
-        Request::List => tlv::put_short(&mut body, request_tag::OP, &[op::LIST]),
-        Request::Read { name, offset, want } => {
+        Request::List { folder } => {
+            tlv::put_short(&mut body, request_tag::OP, &[op::LIST]);
+            tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
+        }
+        Request::ListFolders => tlv::put_short(&mut body, request_tag::OP, &[op::LIST_FOLDERS]),
+        Request::Read {
+            folder,
+            name,
+            offset,
+            want,
+        } => {
             tlv::put_short(&mut body, request_tag::OP, &[op::READ]);
+            tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
             tlv::put_short(&mut body, request_tag::NAME, name.as_bytes());
             tlv::put_short(&mut body, request_tag::OFFSET, &offset.to_be_bytes());
             tlv::put_short(&mut body, request_tag::WANT, &want.to_be_bytes());
         }
         Request::Write {
+            folder,
             name,
             length,
             digest,
@@ -258,24 +296,31 @@ pub(super) fn encode_request(request: &Request) -> Vec<u8> {
         } => {
             let which = if *replace { op::REPLACE } else { op::WRITE };
             tlv::put_short(&mut body, request_tag::OP, &[which]);
+            tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
             tlv::put_short(&mut body, request_tag::NAME, name.as_bytes());
             tlv::put_short(&mut body, request_tag::LENGTH, &length.to_be_bytes());
             tlv::put_short(&mut body, request_tag::DIGEST, digest.as_bytes());
         }
-        Request::Delete { name } => {
+        Request::Delete { folder, name } => {
             tlv::put_short(&mut body, request_tag::OP, &[op::DELETE]);
+            tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
             tlv::put_short(&mut body, request_tag::NAME, name.as_bytes());
         }
-        Request::Rename { from, to } => {
+        Request::Rename { folder, from, to } => {
             tlv::put_short(&mut body, request_tag::OP, &[op::RENAME]);
+            tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
             tlv::put_short(&mut body, request_tag::NAME, from.as_bytes());
             tlv::put_short(&mut body, request_tag::TO, to.as_bytes());
         }
-        Request::Fetch { name } => {
+        Request::Fetch { folder, name } => {
             tlv::put_short(&mut body, request_tag::OP, &[op::FETCH]);
+            tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
             tlv::put_short(&mut body, request_tag::NAME, name.as_bytes());
         }
-        Request::Watch => tlv::put_short(&mut body, request_tag::OP, &[op::WATCH]),
+        Request::Watch { folder } => {
+            tlv::put_short(&mut body, request_tag::OP, &[op::WATCH]);
+            tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
+        }
         Request::FetchStart { offset } => {
             tlv::put_short(&mut body, request_tag::OP, &[op::FETCH_START]);
             tlv::put_short(&mut body, request_tag::OFFSET, &offset.to_be_bytes());
@@ -295,6 +340,7 @@ pub(super) fn encode_request(request: &Request) -> Vec<u8> {
 pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
     let body = frame_body(bytes, REQUEST_MAGIC)?;
     let mut which = None;
+    let mut folder = None;
     let mut name = None;
     let mut to = None;
     let mut offset = None;
@@ -309,6 +355,9 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
         }
         match tag {
             request_tag::OP => which = Some(one_byte(body)?),
+            request_tag::FOLDER => {
+                folder = Some(FolderName::new(std::str::from_utf8(body).ok()?).ok()?);
+            }
             request_tag::NAME => {
                 name = Some(FolderPath::new(std::str::from_utf8(body).ok()?).ok()?);
             }
@@ -337,13 +386,27 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             {
                 return None;
             }
-            Some(Request::List)
+            Some(Request::List { folder: folder? })
+        }
+        op::LIST_FOLDERS => {
+            if folder.is_some()
+                || name.is_some()
+                || to.is_some()
+                || offset.is_some()
+                || length.is_some()
+                || digest.is_some()
+                || want.is_some()
+            {
+                return None;
+            }
+            Some(Request::ListFolders)
         }
         op::READ => {
             if to.is_some() || length.is_some() || digest.is_some() {
                 return None;
             }
             Some(Request::Read {
+                folder: folder?,
                 name: name?,
                 offset: offset?,
                 want: want?,
@@ -354,6 +417,7 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
                 return None;
             }
             Some(Request::Write {
+                folder: folder?,
                 name: name?,
                 length: length?,
                 digest: digest?,
@@ -369,13 +433,17 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             {
                 return None;
             }
-            Some(Request::Delete { name: name? })
+            Some(Request::Delete {
+                folder: folder?,
+                name: name?,
+            })
         }
         op::RENAME => {
             if offset.is_some() || length.is_some() || digest.is_some() || want.is_some() {
                 return None;
             }
             Some(Request::Rename {
+                folder: folder?,
                 from: name?,
                 to: to?,
             })
@@ -389,7 +457,10 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             {
                 return None;
             }
-            Some(Request::Fetch { name: name? })
+            Some(Request::Fetch {
+                folder: folder?,
+                name: name?,
+            })
         }
         op::WATCH => {
             if name.is_some()
@@ -401,10 +472,11 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             {
                 return None;
             }
-            Some(Request::Watch)
+            Some(Request::Watch { folder: folder? })
         }
         op::FETCH_START => {
-            if name.is_some()
+            if folder.is_some()
+                || name.is_some()
                 || to.is_some()
                 || length.is_some()
                 || digest.is_some()
@@ -445,6 +517,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         Answer::StoreFailed => status::STORE_FAILED,
         Answer::TooLarge => status::TOO_LARGE,
         Answer::TooManyEntries => status::TOO_MANY_ENTRIES,
+        Answer::UnknownFolder => status::UNKNOWN_FOLDER,
         Answer::Malformed => status::MALFORMED,
         Answer::SlowDown { retry_after } => {
             put_retry_after(&mut body, *retry_after);
@@ -476,6 +549,16 @@ pub(super) fn encode_listing_answer(listing: &[u8]) -> Vec<u8> {
     frame(ANSWER_MAGIC, &body)
 }
 
+/// Frame a listing of folder names.
+pub(super) fn encode_folders_answer(names: &[FolderName]) -> Vec<u8> {
+    let mut body = Vec::new();
+    for name in names {
+        tlv::put_short(&mut body, answer_tag::FOLDERS, name.as_bytes());
+    }
+    tlv::put_short(&mut body, answer_tag::STATUS, &[status::FOLDERS]);
+    frame(ANSWER_MAGIC, &body)
+}
+
 fn put_retry_after(body: &mut Vec<u8>, after: Duration) {
     let after = after.clamp(MIN_THROTTLE_WAIT, FOLDER_THROTTLE_CAP);
     let seconds = u32::try_from(after.as_secs()).unwrap_or(u32::MAX);
@@ -488,6 +571,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
     let mut step = None;
     let mut retry_after = None;
     let mut entries = Vec::new();
+    let mut folders = Vec::new();
     let mut bytes_field: Option<Vec<u8>> = None;
     let mut eof = None;
     let mut offset = None;
@@ -496,7 +580,11 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.ok()?;
-        if !matches!(tag, answer_tag::ENTRIES | answer_tag::BYTES) && !seen.first(tag) {
+        if !matches!(
+            tag,
+            answer_tag::ENTRIES | answer_tag::BYTES | answer_tag::FOLDERS
+        ) && !seen.first(tag)
+        {
             return None;
         }
         match tag {
@@ -507,6 +595,9 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
                 retry_after = Some(Duration::from_secs(u64::from(u32::from_be_bytes(seconds))));
             }
             answer_tag::ENTRIES => entries.push(decode_entry(body)?),
+            answer_tag::FOLDERS => {
+                folders.push(FolderName::new(std::str::from_utf8(body).ok()?).ok()?);
+            }
             answer_tag::BYTES => {
                 bytes_field
                     .get_or_insert_with(Vec::new)
@@ -529,6 +620,12 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
     let bounded = |after: Duration| after.clamp(MIN_THROTTLE_WAIT, FOLDER_THROTTLE_CAP);
     Some(match status? {
         status::LISTING => Reply::Listing(entries),
+        status::FOLDERS => {
+            if folders.len() > MAX_FOLDERS {
+                return None;
+            }
+            Reply::Folders(folders)
+        }
         status::ALLOWED => Reply::Answer(Answer::Allowed),
         status::REFUSED => Reply::Answer(Answer::Refused { step: step? }),
         status::READ => Reply::Answer(Answer::Read {
@@ -543,6 +640,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
         status::STORE_FAILED => Reply::Answer(Answer::StoreFailed),
         status::TOO_LARGE => Reply::Answer(Answer::TooLarge),
         status::TOO_MANY_ENTRIES => Reply::Answer(Answer::TooManyEntries),
+        status::UNKNOWN_FOLDER => Reply::Answer(Answer::UnknownFolder),
         status::MALFORMED => Reply::Answer(Answer::Malformed),
         status::SLOW_DOWN => Reply::Answer(Answer::SlowDown {
             retry_after: bounded(retry_after?),

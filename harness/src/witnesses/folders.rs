@@ -4,11 +4,15 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use mahbot_peers::internals::identity::PeerId;
 use mahbot_peers::internals::net::MAX_STREAM_BYTES;
+use mahbot_peers::internals::peer::folder::seed_live_watch;
 use mahbot_peers::peer::{
-    Act, Capability, ChangeKind, Folder, FolderChange, FolderError, FolderPath, FolderPathError,
-    FolderSink, MAX_FILE_READ_BYTES, MAX_TRANSFER_BYTES, OnStale, Pair, PersonName, Step,
-    StreamError, StreamHandler, TransferOutcome,
+    Act, Capability, ChangeKind, Folder, FolderChange, FolderConfigError, FolderError, FolderName,
+    FolderNameError, FolderPath, FolderPathError, FolderSink, Limits, MAX_FETCH_DESTINATIONS,
+    MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDERS, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE,
+    MAX_WATCHES, MachineError, OnStale, Pair, PersonName, Refusal, Step, StreamError,
+    StreamHandler, TransferOutcome, Transport,
 };
 
 use crate::beacon::TestBeacon;
@@ -46,7 +50,6 @@ impl Duo {
         serve_streams: bool,
         left_sink_supplied: bool,
     ) -> Result<Self, String> {
-        let scaffold = pairing::scaffold()?;
         let left_folder = MemoryFolder::new();
         let right_folder = MemoryFolder::new();
         let left_sink = MemorySink::new();
@@ -54,17 +57,85 @@ impl Duo {
         let left_streams = Arc::new(Accepted::new());
         let right_streams = Arc::new(Accepted::new());
         let left_supplies = Supplies {
-            folder: Some(Arc::clone(&left_folder) as Arc<dyn Folder>),
-            fetch_sink: left_sink_supplied.then(|| Arc::clone(&left_sink) as Arc<dyn FolderSink>),
+            folders: vec![(folder_name(), Arc::clone(&left_folder) as Arc<dyn Folder>)],
+            fetch_sinks: left_sink_supplied
+                .then(|| (landing(), Arc::clone(&left_sink) as Arc<dyn FolderSink>))
+                .into_iter()
+                .collect(),
             streams: Some(Arc::clone(&left_streams) as Arc<dyn StreamHandler>),
             ..Supplies::default()
         };
         let right_supplies = Supplies {
-            folder: expose_folder.then(|| Arc::clone(&right_folder) as Arc<dyn Folder>),
-            fetch_sink: Some(Arc::clone(&right_sink) as Arc<dyn FolderSink>),
+            folders: expose_folder
+                .then(|| (folder_name(), Arc::clone(&right_folder) as Arc<dyn Folder>))
+                .into_iter()
+                .collect(),
+            fetch_sinks: vec![(landing(), Arc::clone(&right_sink) as Arc<dyn FolderSink>)],
             streams: serve_streams.then(|| Arc::clone(&right_streams) as Arc<dyn StreamHandler>),
             ..Supplies::default()
         };
+        Self::start_supplies(
+            pairing::scaffold()?,
+            left_supplies,
+            right_supplies,
+            right_folder,
+            left_sink,
+            right_streams,
+        )
+        .await
+    }
+
+    async fn start_with_folders(
+        right_folders: Vec<(FolderName, Arc<MemoryFolder>)>,
+        left_sinks: Vec<(FolderName, Arc<MemorySink>)>,
+    ) -> Result<Self, String> {
+        let left_folder = MemoryFolder::new();
+        let right_sink = MemorySink::new();
+        let left_streams = Arc::new(Accepted::new());
+        let right_streams = Arc::new(Accepted::new());
+        let left_supplies = Supplies {
+            folders: vec![(folder_name(), Arc::clone(&left_folder) as Arc<dyn Folder>)],
+            fetch_sinks: left_sinks
+                .iter()
+                .map(|(name, sink)| (name.clone(), Arc::clone(sink) as Arc<dyn FolderSink>))
+                .collect(),
+            streams: Some(Arc::clone(&left_streams) as Arc<dyn StreamHandler>),
+            ..Supplies::default()
+        };
+        let right_supplies = Supplies {
+            folders: right_folders
+                .iter()
+                .map(|(name, folder)| (name.clone(), Arc::clone(folder) as Arc<dyn Folder>))
+                .collect(),
+            fetch_sinks: vec![(landing(), Arc::clone(&right_sink) as Arc<dyn FolderSink>)],
+            streams: Some(Arc::clone(&right_streams) as Arc<dyn StreamHandler>),
+            ..Supplies::default()
+        };
+        let right_folder = right_folders
+            .first()
+            .map_or_else(MemoryFolder::new, |(_, folder)| Arc::clone(folder));
+        let left_sink = left_sinks
+            .first()
+            .map_or_else(MemorySink::new, |(_, sink)| Arc::clone(sink));
+        Self::start_supplies(
+            pairing::scaffold()?,
+            left_supplies,
+            right_supplies,
+            right_folder,
+            left_sink,
+            right_streams,
+        )
+        .await
+    }
+
+    async fn start_supplies(
+        scaffold: pairing::Scaffold,
+        left_supplies: Supplies,
+        right_supplies: Supplies,
+        right_folder: Arc<MemoryFolder>,
+        left_sink: Arc<MemorySink>,
+        right_streams: Arc<Accepted>,
+    ) -> Result<Self, String> {
         let (left_runner, right_runner) = pairing::runners(
             &scaffold,
             left_supplies,
@@ -148,6 +219,18 @@ fn path(name: &str) -> Result<FolderPath, String> {
     FolderPath::new(name).map_err(|error| error.to_string())
 }
 
+fn named(text: &str) -> FolderName {
+    FolderName::new(text).expect("a fixture folder name is valid")
+}
+
+fn folder_name() -> FolderName {
+    named("shared")
+}
+
+fn landing() -> FolderName {
+    named("landing")
+}
+
 pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
@@ -158,7 +241,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
         let entries = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .list_folder(&duo.right.fingerprint())
+                .list_folder(&duo.right.fingerprint(), &folder_name())
                 .await
         })
         .await?
@@ -179,7 +262,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
         let part = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .read_file(&duo.right.fingerprint(), &name, 1, 2)
+                .read_file(&duo.right.fingerprint(), &folder_name(), &name, 1, 2)
                 .await
         })
         .await?
@@ -193,7 +276,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
         let whole = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .read_file(&duo.right.fingerprint(), &name, 0, 64)
+                .read_file(&duo.right.fingerprint(), &folder_name(), &name, 0, 64)
                 .await
         })
         .await?
@@ -210,7 +293,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
         let missing = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .read_file(&duo.right.fingerprint(), &absent, 0, 64)
+                .read_file(&duo.right.fingerprint(), &folder_name(), &absent, 0, 64)
                 .await
         })
         .await?;
@@ -233,6 +316,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
                 .machine
                 .write_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     new_name,
                     source,
                     pushed.len() as u64,
@@ -251,6 +335,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
                 .machine
                 .write_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     empty_name,
                     BytesSource::new(Vec::new()),
                     0,
@@ -264,20 +349,38 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
             return Err("an empty file did not land".to_owned());
         }
         let acts = duo.acts()?;
-        if !acts
-            .iter()
-            .any(|act| matches!(act, Act::FolderListed { .. }))
-        {
-            return Err("the listing left no audit row".to_owned());
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FolderListed {
+                    folder: Some(folder),
+                    ..
+                } if folder == &folder_name()
+            )
+        }) {
+            return Err("the listing left no audit row naming the folder".to_owned());
         }
-        if !acts.iter().any(|act| matches!(act, Act::FileRead { .. })) {
-            return Err("the read left no audit row".to_owned());
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FileRead {
+                    folder,
+                    ..
+                } if folder == &folder_name()
+            )
+        }) {
+            return Err("the read left no audit row naming the folder".to_owned());
         }
-        if !acts
-            .iter()
-            .any(|act| matches!(act, Act::FileWritten { .. }))
-        {
-            return Err("the write left no audit row".to_owned());
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FileWritten {
+                    folder,
+                    ..
+                } if folder == &folder_name()
+            )
+        }) {
+            return Err("the write left no audit row naming the folder".to_owned());
         }
         Ok(())
     })
@@ -295,6 +398,7 @@ pub(crate) fn folder_write_never_overwrites_and_replace_does() -> Result<(), Str
                 .machine
                 .write_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     name.clone(),
                     BytesSource::new(fresh.to_vec()),
                     fresh.len() as u64,
@@ -316,6 +420,7 @@ pub(crate) fn folder_write_never_overwrites_and_replace_does() -> Result<(), Str
                 .machine
                 .replace_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     name,
                     BytesSource::new(fresh.to_vec()),
                     fresh.len() as u64,
@@ -329,11 +434,16 @@ pub(crate) fn folder_write_never_overwrites_and_replace_does() -> Result<(), Str
             return Err("a replacement did not overwrite the file".to_owned());
         }
         let acts = duo.acts()?;
-        if !acts
-            .iter()
-            .any(|act| matches!(act, Act::FileReplaced { .. }))
-        {
-            return Err("the replacement left no audit row".to_owned());
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FileReplaced {
+                    folder,
+                    ..
+                } if folder == &folder_name()
+            )
+        }) {
+            return Err("the replacement left no audit row naming the folder".to_owned());
         }
         Ok(())
     })
@@ -350,7 +460,7 @@ pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
         within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .delete_file(&duo.right.fingerprint(), &gone)
+                .delete_file(&duo.right.fingerprint(), &folder_name(), &gone)
                 .await
         })
         .await?
@@ -361,7 +471,7 @@ pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
         let missing = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .delete_file(&duo.right.fingerprint(), &gone)
+                .delete_file(&duo.right.fingerprint(), &folder_name(), &gone)
                 .await
         })
         .await?;
@@ -373,7 +483,7 @@ pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
         within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .rename_file(&duo.right.fingerprint(), &from, &to)
+                .rename_file(&duo.right.fingerprint(), &folder_name(), &from, &to)
                 .await
         })
         .await?
@@ -387,7 +497,7 @@ pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
         let conflict = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .rename_file(&duo.right.fingerprint(), &to, &taken)
+                .rename_file(&duo.right.fingerprint(), &folder_name(), &to, &taken)
                 .await
         })
         .await?;
@@ -395,17 +505,27 @@ pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
             return Err(format!("a rename over a file answered {conflict:?}"));
         }
         let acts = duo.acts()?;
-        if !acts
-            .iter()
-            .any(|act| matches!(act, Act::FileDeleted { .. }))
-        {
-            return Err("the delete left no audit row".to_owned());
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FileDeleted {
+                    folder,
+                    ..
+                } if folder == &folder_name()
+            )
+        }) {
+            return Err("the delete left no audit row naming the folder".to_owned());
         }
-        if !acts
-            .iter()
-            .any(|act| matches!(act, Act::FileRenamed { .. }))
-        {
-            return Err("the rename left no audit row".to_owned());
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FileRenamed {
+                    folder,
+                    ..
+                } if folder == &folder_name()
+            )
+        }) {
+            return Err("the rename left no audit row naming the folder".to_owned());
         }
         Ok(())
     })
@@ -419,7 +539,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let listed = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .list_folder(&duo.right.fingerprint())
+                .list_folder(&duo.right.fingerprint(), &folder_name())
                 .await
         })
         .await?;
@@ -434,6 +554,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
                 .machine
                 .write_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     name.clone(),
                     BytesSource::new(b"x".to_vec()),
                     1,
@@ -451,7 +572,13 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let fetched = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .fetch(&duo.right.fingerprint(), &name, OnStale::Refuse)
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
                 .await
         })
         .await?;
@@ -464,7 +591,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let watched = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .watch_folder(&duo.right.fingerprint())
+                .watch_folder(&duo.right.fingerprint(), &folder_name())
                 .await
         })
         .await?;
@@ -486,7 +613,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let listed = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .list_folder(&duo.right.fingerprint())
+                .list_folder(&duo.right.fingerprint(), &folder_name())
                 .await
         })
         .await?
@@ -497,7 +624,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
         let denied = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .delete_file(&duo.right.fingerprint(), &name)
+                .delete_file(&duo.right.fingerprint(), &folder_name(), &name)
                 .await
         })
         .await?;
@@ -569,6 +696,7 @@ pub(crate) fn folder_bounds_hold() -> Result<(), String> {
                 .machine
                 .write_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     name.clone(),
                     BytesSource::new(Vec::new()),
                     too_big,
@@ -583,7 +711,13 @@ pub(crate) fn folder_bounds_hold() -> Result<(), String> {
         let read = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .read_file(&duo.right.fingerprint(), &name, 0, MAX_FILE_READ_BYTES + 1)
+                .read_file(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    0,
+                    MAX_FILE_READ_BYTES + 1,
+                )
                 .await
         })
         .await?;
@@ -608,7 +742,13 @@ pub(crate) fn fetch_resumes_from_partial() -> Result<(), String> {
         let fetched = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .fetch(&duo.right.fingerprint(), &name, OnStale::Refuse)
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
                 .await
         })
         .await?
@@ -623,18 +763,29 @@ pub(crate) fn fetch_resumes_from_partial() -> Result<(), String> {
             return Err("a resumed fetch wrote no chunk".to_owned());
         }
         let acts = duo.acts()?;
-        if !acts
-            .iter()
-            .any(|act| matches!(act, Act::FileFetched { .. }))
-        {
-            return Err("the fetch left no audit row".to_owned());
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FileFetched {
+                    folder,
+                    ..
+                } if folder == &folder_name()
+            )
+        }) {
+            return Err("the fetch left no audit row naming the folder".to_owned());
         }
         duo.right_folder.put("empty.bin", b"")?;
         let empty_name = path("empty.bin")?;
         let empty = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .fetch(&duo.right.fingerprint(), &empty_name, OnStale::Refuse)
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &empty_name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
                 .await
         })
         .await?
@@ -663,7 +814,13 @@ pub(crate) fn fetch_stale_partial_refuses_or_restarts() -> Result<(), String> {
         let refused = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .fetch(&duo.right.fingerprint(), &name, OnStale::Refuse)
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
                 .await
         })
         .await?;
@@ -676,7 +833,13 @@ pub(crate) fn fetch_stale_partial_refuses_or_restarts() -> Result<(), String> {
         let restarted = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .fetch(&duo.right.fingerprint(), &name, OnStale::Restart)
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Restart,
+                )
                 .await
         })
         .await?
@@ -707,7 +870,13 @@ pub(crate) fn fetch_verifies_the_digest() -> Result<(), String> {
         let fetched = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .fetch(&duo.right.fingerprint(), &name, OnStale::Refuse)
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
                 .await
         })
         .await?;
@@ -733,16 +902,22 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
         let watch = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .watch_folder(&duo.right.fingerprint())
+                .watch_folder(&duo.right.fingerprint(), &folder_name())
                 .await
         })
         .await?
         .map_err(|error| error.to_string())?;
         let name = path("a.txt")?;
-        duo.right_runner.machine.folder_changed(FolderChange {
-            name: name.clone(),
-            kind: ChangeKind::Changed,
-        });
+        duo.right_runner
+            .machine
+            .folder_changed(
+                &folder_name(),
+                &FolderChange {
+                    name: name.clone(),
+                    kind: ChangeKind::Changed,
+                },
+            )
+            .map_err(|error| error.to_string())?;
         let first = within(&duo.sim, BUDGET, async { watch.next().await })
             .await?
             .map_err(|error| error.to_string())?;
@@ -756,6 +931,7 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
                 .machine
                 .write_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     watched_name,
                     BytesSource::new(pushed.to_vec()),
                     pushed.len() as u64,
@@ -779,7 +955,7 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
         let watch = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .watch_folder(&duo.right.fingerprint())
+                .watch_folder(&duo.right.fingerprint(), &folder_name())
                 .await
         })
         .await?
@@ -790,11 +966,16 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
             return Err(format!("a withdrawn watch answered {ended:?}"));
         }
         let acts = duo.acts()?;
-        if !acts
-            .iter()
-            .any(|act| matches!(act, Act::FolderWatched { .. }))
-        {
-            return Err("the watch left no audit row".to_owned());
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FolderWatched {
+                    folder,
+                    ..
+                } if folder == &folder_name()
+            )
+        }) {
+            return Err("the watch left no audit row naming the folder".to_owned());
         }
         Ok(())
     })
@@ -975,6 +1156,7 @@ pub(crate) fn folder_write_without_streams_or_sink_is_served() -> Result<(), Str
                 .machine
                 .write_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     name,
                     BytesSource::new(bytes.to_vec()),
                     bytes.len() as u64,
@@ -1019,6 +1201,7 @@ pub(crate) fn folder_write_verifies_the_digest() -> Result<(), String> {
                 .machine
                 .write_file(
                     &duo.right.fingerprint(),
+                    &folder_name(),
                     name,
                     BytesSource::new(bytes.clone()),
                     bytes.len() as u64,
@@ -1043,7 +1226,13 @@ pub(crate) fn fetch_without_a_sink_refuses() -> Result<(), String> {
         let fetched = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .fetch(&duo.right.fingerprint(), &name, OnStale::Refuse)
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
                 .await
         })
         .await?;
@@ -1149,7 +1338,7 @@ pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
         let watch = within(&duo.sim, BUDGET, async {
             duo.left_runner
                 .machine
-                .watch_folder(&duo.right.fingerprint())
+                .watch_folder(&duo.right.fingerprint(), &folder_name())
                 .await
         })
         .await?
@@ -1190,4 +1379,788 @@ pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
         }
         Ok(())
     })
+}
+
+pub(crate) fn multiple_named_folders_are_listed_and_independent() -> Result<(), String> {
+    block_on(async {
+        let shared = folder_name();
+        let other = named("other");
+        let first = MemoryFolder::new();
+        let second = MemoryFolder::new();
+        let first_sink = MemorySink::new();
+        let second_sink = MemorySink::new();
+        let second_landing = named("second-landing");
+        let duo = Duo::start_with_folders(
+            vec![
+                (shared.clone(), Arc::clone(&first)),
+                (other.clone(), Arc::clone(&second)),
+            ],
+            vec![
+                (landing(), Arc::clone(&first_sink)),
+                (second_landing.clone(), Arc::clone(&second_sink)),
+            ],
+        )
+        .await?;
+        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(Capability::PUT_FILES)?;
+        first.put("one.txt", b"first")?;
+        second.put("two.txt", b"second")?;
+        let names = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folders(&duo.right.fingerprint())
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if names.len() != 2 || !names.contains(&shared) || !names.contains(&other) {
+            return Err(format!("list_folders answered {names:?}"));
+        }
+        let first_entries = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folder(&duo.right.fingerprint(), &shared)
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if first_entries.len() != 1
+            || first_entries[0].name.as_str() != "one.txt"
+            || first_entries[0].size != 5
+        {
+            return Err(format!("the shared listing answered {first_entries:?}"));
+        }
+        let second_entries = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folder(&duo.right.fingerprint(), &other)
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if second_entries.len() != 1
+            || second_entries[0].name.as_str() != "two.txt"
+            || second_entries[0].size != 6
+        {
+            return Err(format!("the other listing answered {second_entries:?}"));
+        }
+        let one = path("one.txt")?;
+        let two = path("two.txt")?;
+        within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &shared,
+                    &one,
+                    &landing(),
+                    OnStale::Refuse,
+                )
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if first_sink.get("one.txt").as_deref() != Some(b"first".as_slice())
+            || second_sink.get("one.txt").is_some()
+        {
+            return Err("fetching from shared landed in the wrong destination".to_owned());
+        }
+        within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &other,
+                    &two,
+                    &second_landing,
+                    OnStale::Refuse,
+                )
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if second_sink.get("two.txt").as_deref() != Some(b"second".as_slice())
+            || first_sink.get("two.txt").is_some()
+        {
+            return Err("fetching from other landed in the wrong destination".to_owned());
+        }
+        let pushed = b"only shared";
+        let pushed_name = path("pushed.txt")?;
+        within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .write_file(
+                    &duo.right.fingerprint(),
+                    &shared,
+                    pushed_name,
+                    BytesSource::new(pushed.to_vec()),
+                    pushed.len() as u64,
+                    digest_of(pushed),
+                )
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if first.get("pushed.txt").as_deref() != Some(pushed.as_slice()) || second.has("pushed.txt")
+        {
+            return Err("a write to one folder reached the other".to_owned());
+        }
+        within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .delete_file(&duo.right.fingerprint(), &shared, &one)
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if first.has("one.txt") || !second.has("two.txt") {
+            return Err("deleting from one folder changed the other".to_owned());
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn folder_name_listing_is_gated_and_audited() -> Result<(), String> {
+    block_on(async {
+        let duo = Duo::start(true, true).await?;
+        let refused = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folders(&duo.right.fingerprint())
+                .await
+        })
+        .await?;
+        if !matches!(
+            &refused,
+            Err(FolderError::RefusedByPeer { step: Step::Right })
+        ) {
+            return Err(format!("list_folders with no right answered {refused:?}"));
+        }
+        let acts = duo.acts()?;
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    capability: Capability::TAKE_FILES,
+                    refusal: Refusal::NoRight {
+                        capability: Capability::TAKE_FILES,
+                    },
+                    folder: None,
+                    ..
+                }
+            )
+        }) {
+            return Err(
+                "a refused folder-name listing was not audited with folder None".to_owned(),
+            );
+        }
+        duo.grant(Capability::TAKE_FILES)?;
+        let listed = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folders(&duo.right.fingerprint())
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if listed != vec![folder_name()] {
+            return Err(format!("list_folders answered {listed:?}"));
+        }
+        let acts = duo.acts()?;
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::FolderListed {
+                    capability: Capability::TAKE_FILES,
+                    folder: None,
+                    count: 1,
+                    ..
+                }
+            )
+        }) {
+            return Err("a folder-name listing was not audited with folder None".to_owned());
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn unknown_folder_refuses_and_is_audited() -> Result<(), String> {
+    block_on(async {
+        let duo = Duo::start(true, true).await?;
+        let missing = named("missing");
+        let name = path("a.txt")?;
+        let other = path("b.txt")?;
+        let unauthorised = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folder(&duo.right.fingerprint(), &missing)
+                .await
+        })
+        .await?;
+        if !matches!(
+            &unauthorised,
+            Err(FolderError::RefusedByPeer { step: Step::Right })
+        ) {
+            return Err(format!(
+                "an unauthorised unknown-folder listing answered {unauthorised:?}"
+            ));
+        }
+        let acts = duo.acts()?;
+        if acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::UnknownFolder,
+                    ..
+                }
+            )
+        }) {
+            return Err("an unauthorised caller learned a folder is unknown".to_owned());
+        }
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    capability: Capability::TAKE_FILES,
+                    refusal: Refusal::NoRight {
+                        capability: Capability::TAKE_FILES,
+                    },
+                    folder: Some(folder),
+                    ..
+                } if folder == &missing
+            )
+        }) {
+            return Err("the unauthorised probe was not audited as a right refusal".to_owned());
+        }
+        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(Capability::PUT_FILES)?;
+        let listed = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folder(&duo.right.fingerprint(), &missing)
+                .await
+        })
+        .await?;
+        if !matches!(&listed, Err(FolderError::UnknownFolder)) {
+            return Err(format!("listing an unknown folder answered {listed:?}"));
+        }
+        if listed
+            .as_ref()
+            .err()
+            .is_some_and(FolderError::person_can_help)
+        {
+            return Err("an unknown folder said a person can help".to_owned());
+        }
+        let read = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .read_file(&duo.right.fingerprint(), &missing, &name, 0, 64)
+                .await
+        })
+        .await?;
+        if !matches!(&read, Err(FolderError::UnknownFolder)) {
+            return Err(format!("reading an unknown folder answered {read:?}"));
+        }
+        let pushed = b"pushed";
+        let pushed_digest = digest_of(pushed);
+        for replace in [false, true] {
+            let written = within(&duo.sim, BUDGET, async {
+                let source = BytesSource::new(pushed.to_vec());
+                if replace {
+                    duo.left_runner
+                        .machine
+                        .replace_file(
+                            &duo.right.fingerprint(),
+                            &missing,
+                            name.clone(),
+                            source,
+                            pushed.len() as u64,
+                            pushed_digest,
+                        )
+                        .await
+                } else {
+                    duo.left_runner
+                        .machine
+                        .write_file(
+                            &duo.right.fingerprint(),
+                            &missing,
+                            name.clone(),
+                            source,
+                            pushed.len() as u64,
+                            pushed_digest,
+                        )
+                        .await
+                }
+            })
+            .await?;
+            if !matches!(&written, Err(FolderError::UnknownFolder)) {
+                return Err(format!(
+                    "writing to an unknown folder (replace {replace}) answered {written:?}"
+                ));
+            }
+        }
+        let fetched = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &missing,
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
+                .await
+        })
+        .await?;
+        if !matches!(&fetched, Err(FolderError::UnknownFolder)) {
+            return Err(format!(
+                "fetching from an unknown folder answered {fetched:?}"
+            ));
+        }
+        let deleted = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .delete_file(&duo.right.fingerprint(), &missing, &name)
+                .await
+        })
+        .await?;
+        if !matches!(&deleted, Err(FolderError::UnknownFolder)) {
+            return Err(format!(
+                "deleting from an unknown folder answered {deleted:?}"
+            ));
+        }
+        let renamed = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .rename_file(&duo.right.fingerprint(), &missing, &name, &other)
+                .await
+        })
+        .await?;
+        if !matches!(&renamed, Err(FolderError::UnknownFolder)) {
+            return Err(format!(
+                "renaming in an unknown folder answered {renamed:?}"
+            ));
+        }
+        let watched = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .watch_folder(&duo.right.fingerprint(), &missing)
+                .await
+        })
+        .await?;
+        if !matches!(&watched, Err(FolderError::UnknownFolder)) {
+            return Err(format!("watching an unknown folder answered {watched:?}"));
+        }
+        let acts = duo.acts()?;
+        let unknown_rows = acts
+            .iter()
+            .filter(|act| {
+                matches!(
+                    act,
+                    Act::Refused {
+                        refusal: Refusal::UnknownFolder,
+                        folder: Some(folder),
+                        ..
+                    } if folder == &missing
+                )
+            })
+            .count();
+        if unknown_rows != 8 {
+            return Err(format!(
+                "eight unknown-folder operations left {unknown_rows} audit rows"
+            ));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn fetch_unknown_destination_refuses_locally() -> Result<(), String> {
+    block_on(async {
+        let duo = Duo::start(true, true).await?;
+        duo.grant(Capability::TAKE_FILES)?;
+        duo.right_folder.put("a.txt", b"hello")?;
+        let name = path("a.txt")?;
+        let unknown = named("nowhere");
+        duo.sim.link().blocks(duo.left.addr(), duo.right.addr());
+        duo.sim.link().blocks(duo.right.addr(), duo.left.addr());
+        let fetched = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &unknown,
+                    OnStale::Refuse,
+                )
+                .await
+        })
+        .await?;
+        if !matches!(&fetched, Err(FolderError::UnknownDestination)) {
+            return Err(format!("an unknown fetch destination answered {fetched:?}"));
+        }
+        if fetched
+            .as_ref()
+            .err()
+            .is_some_and(FolderError::person_can_help)
+        {
+            return Err("an unknown fetch destination said a person can help".to_owned());
+        }
+        if duo
+            .acts()?
+            .iter()
+            .any(|act| matches!(act, Act::FileFetched { .. }))
+        {
+            return Err("an unknown fetch destination reached the peer".to_owned());
+        }
+        let sinkless = Duo::start_with(true, true, false).await?;
+        sinkless.grant(Capability::TAKE_FILES)?;
+        sinkless.right_folder.put("a.txt", b"hello")?;
+        let fetched = within(&sinkless.sim, BUDGET, async {
+            sinkless
+                .left_runner
+                .machine
+                .fetch(
+                    &sinkless.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
+                .await
+        })
+        .await?;
+        if !matches!(&fetched, Err(FolderError::NoFetchSink)) {
+            return Err(format!("a fetch with no destinations answered {fetched:?}"));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
+    block_on(async {
+        let shared = folder_name();
+        let other = named("other");
+        let duo = Duo::start_with_folders(
+            vec![
+                (shared.clone(), MemoryFolder::new()),
+                (other.clone(), MemoryFolder::new()),
+            ],
+            Vec::new(),
+        )
+        .await?;
+        duo.grant(Capability::TAKE_FILES)?;
+        let unknown = named("missing");
+        let change = FolderChange {
+            name: path("a.txt")?,
+            kind: ChangeKind::Changed,
+        };
+        let refused = duo.right_runner.machine.folder_changed(&unknown, &change);
+        if !matches!(&refused, Err(FolderError::UnknownFolder)) {
+            return Err(format!("announcing an unknown folder answered {refused:?}"));
+        }
+        if refused
+            .as_ref()
+            .err()
+            .is_some_and(FolderError::person_can_help)
+        {
+            return Err("an unknown folder announce said a person can help".to_owned());
+        }
+        let watch_a = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .watch_folder(&duo.right.fingerprint(), &shared)
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if watch_a.folder() != &shared {
+            return Err(format!("the shared watch names {}", watch_a.folder()));
+        }
+        let watch_b = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .watch_folder(&duo.right.fingerprint(), &other)
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        if watch_b.folder() != &other {
+            return Err(format!("the other watch names {}", watch_b.folder()));
+        }
+        let a_change = FolderChange {
+            name: path("a.txt")?,
+            kind: ChangeKind::Changed,
+        };
+        let b_change = FolderChange {
+            name: path("b.txt")?,
+            kind: ChangeKind::Removed,
+        };
+        duo.right_runner
+            .machine
+            .folder_changed(&shared, &a_change)
+            .map_err(|error| error.to_string())?;
+        let got_a = within(&duo.sim, BUDGET, async { watch_a.next().await })
+            .await?
+            .map_err(|error| error.to_string())?;
+        if got_a != a_change {
+            return Err(format!("the shared watch answered {got_a:?}"));
+        }
+        duo.right_runner
+            .machine
+            .folder_changed(&other, &b_change)
+            .map_err(|error| error.to_string())?;
+        let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
+            .await?
+            .map_err(|error| error.to_string())?;
+        if got_b != b_change {
+            return Err(format!("the other watch answered {got_b:?}"));
+        }
+        let replacement = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .watch_folder(&duo.right.fingerprint(), &shared)
+                .await
+        })
+        .await?
+        .map_err(|error| error.to_string())?;
+        let ended = within(&duo.sim, BUDGET, async { watch_a.next().await }).await?;
+        if !matches!(ended, Err(FolderError::Ended | FolderError::Lost)) {
+            return Err(format!("a replaced watch answered {ended:?}"));
+        }
+        let after = FolderChange {
+            name: path("c.txt")?,
+            kind: ChangeKind::Changed,
+        };
+        duo.right_runner
+            .machine
+            .folder_changed(&shared, &after)
+            .map_err(|error| error.to_string())?;
+        let got = within(&duo.sim, BUDGET, async { replacement.next().await })
+            .await?
+            .map_err(|error| error.to_string())?;
+        if got != after {
+            return Err(format!("the replacement watch answered {got:?}"));
+        }
+        let b_after = FolderChange {
+            name: path("d.txt")?,
+            kind: ChangeKind::Changed,
+        };
+        duo.right_runner
+            .machine
+            .folder_changed(&other, &b_after)
+            .map_err(|error| error.to_string())?;
+        let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
+            .await?
+            .map_err(|error| error.to_string())?;
+        if got_b != b_after {
+            return Err(format!("the independent watch answered {got_b:?}"));
+        }
+        let overflow = FolderChange {
+            name: path("overflow.txt")?,
+            kind: ChangeKind::Changed,
+        };
+        for _ in 0..=MAX_WATCH_QUEUE {
+            duo.right_runner
+                .machine
+                .folder_changed(&shared, &overflow)
+                .map_err(|error| error.to_string())?;
+        }
+        let lagged = within(&duo.sim, BUDGET, async { replacement.next().await }).await?;
+        if !matches!(lagged, Err(FolderError::Lagged)) {
+            return Err(format!("an overflowing watch answered {lagged:?}"));
+        }
+        let b_after_overflow = FolderChange {
+            name: path("e.txt")?,
+            kind: ChangeKind::Changed,
+        };
+        duo.right_runner
+            .machine
+            .folder_changed(&other, &b_after_overflow)
+            .map_err(|error| error.to_string())?;
+        let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
+            .await?
+            .map_err(|error| error.to_string())?;
+        if got_b != b_after_overflow {
+            return Err(format!(
+                "the other watch after an overflow answered {got_b:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn folder_config_refuses_duplicate_names_and_excess() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(|error| error.to_string())?;
+        let machine = sim.machine().map_err(|error| error.to_string())?;
+        let shared = folder_name();
+        let landing_name = landing();
+        let folder = MemoryFolder::new();
+        let sink = MemorySink::new();
+        let duplicate_folders = Supplies {
+            folders: vec![
+                (shared.clone(), Arc::clone(&folder) as Arc<dyn Folder>),
+                (shared.clone(), Arc::clone(&folder) as Arc<dyn Folder>),
+            ],
+            ..Supplies::default()
+        };
+        let result = open_with_config(&sim, &machine, duplicate_folders);
+        if !matches!(
+            &result,
+            Err(MachineError::Folders(FolderConfigError::DuplicateFolder { name }))
+                if name == &shared
+        ) {
+            return Err(format!("duplicate folder names answered {result:?}"));
+        }
+        let duplicate_sinks = Supplies {
+            fetch_sinks: vec![
+                (
+                    landing_name.clone(),
+                    Arc::clone(&sink) as Arc<dyn FolderSink>,
+                ),
+                (
+                    landing_name.clone(),
+                    Arc::clone(&sink) as Arc<dyn FolderSink>,
+                ),
+            ],
+            ..Supplies::default()
+        };
+        let result = open_with_config(&sim, &machine, duplicate_sinks);
+        if !matches!(
+            &result,
+            Err(MachineError::Folders(FolderConfigError::DuplicateFetchDestination { name }))
+                if name == &landing_name
+        ) {
+            return Err(format!("duplicate fetch destinations answered {result:?}"));
+        }
+        let too_many_folders = Supplies {
+            folders: (0..=MAX_FOLDERS)
+                .map(|index| {
+                    (
+                        named(&format!("folder-{index}")),
+                        Arc::clone(&folder) as Arc<dyn Folder>,
+                    )
+                })
+                .collect(),
+            ..Supplies::default()
+        };
+        let result = open_with_config(&sim, &machine, too_many_folders);
+        if !matches!(
+            &result,
+            Err(MachineError::Folders(FolderConfigError::TooManyFolders { limit }))
+                if *limit == MAX_FOLDERS
+        ) {
+            return Err(format!("too many folders answered {result:?}"));
+        }
+        let too_many_sinks = Supplies {
+            fetch_sinks: (0..=MAX_FETCH_DESTINATIONS)
+                .map(|index| {
+                    (
+                        named(&format!("destination-{index}")),
+                        Arc::clone(&sink) as Arc<dyn FolderSink>,
+                    )
+                })
+                .collect(),
+            ..Supplies::default()
+        };
+        let result = open_with_config(&sim, &machine, too_many_sinks);
+        if !matches!(
+            &result,
+            Err(MachineError::Folders(
+                FolderConfigError::TooManyFetchDestinations { limit }
+            )) if *limit == MAX_FETCH_DESTINATIONS
+        ) {
+            return Err(format!("too many fetch destinations answered {result:?}"));
+        }
+        if !matches!(FolderName::new(""), Err(FolderNameError::Empty))
+            || !matches!(FolderName::new("   "), Err(FolderNameError::Empty))
+        {
+            return Err("an empty folder name was accepted".to_owned());
+        }
+        let long = "a".repeat(MAX_FOLDER_NAME_BYTES + 1);
+        if !matches!(
+            FolderName::new(&long),
+            Err(FolderNameError::TooLong { bytes }) if bytes == long.len()
+        ) {
+            return Err("an overlong folder name was accepted".to_owned());
+        }
+        if !matches!(
+            FolderName::new("a\nb"),
+            Err(FolderNameError::Character { character: '\n' })
+        ) {
+            return Err("a folder name with a control character was accepted".to_owned());
+        }
+        for error in [
+            FolderNameError::Empty,
+            FolderNameError::TooLong {
+                bytes: MAX_FOLDER_NAME_BYTES + 1,
+            },
+            FolderNameError::Character { character: '\n' },
+        ] {
+            if error.person_can_help() {
+                return Err(format!(
+                    "a folder name error said a person can help: {error}"
+                ));
+            }
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn the_watch_ceiling_is_machine_wide() -> Result<(), String> {
+    block_on(async {
+        let duo = Duo::start(true, true).await?;
+        duo.grant(Capability::TAKE_FILES)?;
+        let pair = duo.pair_right()?;
+        let left = duo.left.fingerprint();
+        let other = PeerId::from_hex(&"1".repeat(64)).ok_or("a peer id is 64 hex digits")?;
+        for index in 0..MAX_WATCHES {
+            let peer = if index % 2 == 0 { left } else { other };
+            let folder = named(&format!("seeded-{index}"));
+            if !seed_live_watch(&duo.right_runner.machine, peer, folder, pair.clone()) {
+                return Err(format!(
+                    "seeding watch {} of {MAX_WATCHES} was refused",
+                    index + 1
+                ));
+            }
+        }
+        let refused = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .watch_folder(&duo.right.fingerprint(), &folder_name())
+                .await
+        })
+        .await?;
+        if !matches!(&refused, Err(FolderError::Limit { .. })) {
+            return Err(format!(
+                "a watch past the machine-wide ceiling answered {refused:?}"
+            ));
+        }
+        if duo.acts()?.iter().any(|act| {
+            matches!(
+                act,
+                Act::FolderWatched { folder: name, .. } if name == &folder_name()
+            )
+        }) {
+            return Err("a refused watch still wrote a FolderWatched audit row".to_owned());
+        }
+        Ok(())
+    })
+}
+
+fn open_with_config(sim: &Sim, machine: &Machine, supplies: Supplies) -> Result<(), MachineError> {
+    let config = Runner::config(
+        sim,
+        None,
+        machine,
+        machine.root.path().to_owned(),
+        supplies,
+        None,
+        None,
+        Limits::default(),
+        Transport::default(),
+        sim.clock().runtime(),
+    );
+    mahbot_peers::peer::Machine::open(config).map(|_| ())
 }
