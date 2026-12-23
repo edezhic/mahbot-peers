@@ -9,7 +9,6 @@
 use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::transfer::{Digest, TransferAnswer, TransferLimit, TransferName};
 use crate::peer::{Step, tlv};
-use std::time::Duration;
 
 /// The most bytes one offer frame may have: a name at its bound, a length, a digest, their tags.
 pub(super) const OFFER_CAP: usize = 512;
@@ -147,9 +146,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
         match tag {
             answer_tag::STATUS => status = Some(tlv::one_byte(body)?),
             answer_tag::OFFSET => offset = Some(tlv::u64_of(tag, body).ok()?),
-            answer_tag::RETRY_AFTER => {
-                retry_after = Some(u64::from(tlv::u32_of(tag, body).ok()?));
-            }
+            answer_tag::RETRY_AFTER => retry_after = Some(tlv::duration_of(tag, body).ok()?),
             answer_tag::WHICH => which = Some(tlv::one_byte(body)?),
             _ => return None,
         }
@@ -166,12 +163,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
             // Only the two rates carry a delay; a count or a full place is terminal and drops it.
             TransferAnswer::Limit {
                 which,
-                retry_after: match which {
-                    TransferLimit::Starts | TransferLimit::Resumes => {
-                        retry_after.map(Duration::from_secs)
-                    }
-                    TransferLimit::Transfers | TransferLimit::Unfinished => None,
-                },
+                retry_after: if which.throttles() { retry_after } else { None },
             }
         }
         status::CONFLICT => TransferAnswer::Conflict,

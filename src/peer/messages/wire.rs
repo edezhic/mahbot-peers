@@ -7,8 +7,6 @@
 //! status (1 taken, 2 refused, 3 throttled, 4 unreadable, 5 already taken, 6 refused by the
 //! product), `0x02` the delay, in the shared two-byte durable framing.
 
-use std::time::Duration;
-
 use crate::peer::FORM;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::messages::{
@@ -154,9 +152,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
                     Some(tlv::one_byte(field).ok_or_else(|| field_fault(tag, "is not one byte"))?);
             }
             answer_tag::RETRY_AFTER => {
-                retry_after = Some(Duration::from_secs(u64::from(
-                    tlv::u32_of(tag, field).map_err(field_error)?,
-                )));
+                retry_after = Some(tlv::duration_of(tag, field).map_err(field_error)?);
             }
             _ => return Err(field_fault(tag, "is not a field this build reads")),
         }

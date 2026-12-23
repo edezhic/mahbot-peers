@@ -84,11 +84,7 @@ impl Projection {
 }
 
 pub(crate) fn encode_push(projection: &Projection) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    tlv::open_frame(&mut bytes, PUSH_MAGIC);
-    bytes.extend_from_slice(&projection.encode());
-    tlv::close_frame(&mut bytes, PUSH_MAGIC);
-    bytes
+    tlv::framed(PUSH_MAGIC, &projection.encode())
 }
 
 pub(crate) fn decode_push(bytes: &[u8]) -> Option<Projection> {

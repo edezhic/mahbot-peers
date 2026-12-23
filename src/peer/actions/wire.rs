@@ -7,8 +7,6 @@
 //! `[tag][len u32 big-endian][body]`, wide enough for a four-mebibyte body or result; unknown tags
 //! refused. The shared durable TLV stays a `u16`.
 
-use std::time::Duration;
-
 use crate::peer::FramingFault;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::actions::{
@@ -211,9 +209,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
                 result = Some(field.to_vec());
             }
             answer_tag::RETRY_AFTER => {
-                retry_after = Some(Duration::from_secs(u64::from(
-                    tlv::u32_of(tag, field).map_err(field_error)?,
-                )));
+                retry_after = Some(tlv::duration_of(tag, field).map_err(field_error)?);
             }
             _ => return Err(field_fault(tag, "is not a field this build reads")),
         }

@@ -5,6 +5,7 @@
 //! runs past the end the same way.
 
 use std::fmt;
+use std::time::Duration;
 
 use crate::peer::FORM;
 use crate::peer::stream::FRAME_HEADER_BYTES;
@@ -105,27 +106,29 @@ pub(crate) fn one_byte(body: &[u8]) -> Option<u8> {
     }
 }
 
+fn fixed<const N: usize>(
+    tag: u8,
+    body: &[u8],
+    detail: &'static str,
+) -> Result<[u8; N], FieldError> {
+    body.try_into().map_err(|_| FieldError { tag, detail })
+}
+
 pub(crate) fn u64_of(tag: u8, body: &[u8]) -> Result<u64, FieldError> {
-    let bytes: [u8; 8] = body.try_into().map_err(|_| FieldError {
-        tag,
-        detail: "is not eight bytes",
-    })?;
-    Ok(u64::from_be_bytes(bytes))
+    fixed(tag, body, "is not eight bytes").map(u64::from_be_bytes)
 }
 
 pub(crate) fn u32_of(tag: u8, body: &[u8]) -> Result<u32, FieldError> {
-    let bytes: [u8; 4] = body.try_into().map_err(|_| FieldError {
-        tag,
-        detail: "is not four bytes",
-    })?;
-    Ok(u32::from_be_bytes(bytes))
+    fixed(tag, body, "is not four bytes").map(u32::from_be_bytes)
+}
+
+/// A wait in whole seconds; screen intervals are milliseconds and do not come through here.
+pub(crate) fn duration_of(tag: u8, body: &[u8]) -> Result<Duration, FieldError> {
+    u32_of(tag, body).map(|seconds| Duration::from_secs(u64::from(seconds)))
 }
 
 pub(crate) fn id_of(tag: u8, body: &[u8]) -> Result<[u8; 16], FieldError> {
-    body.try_into().map_err(|_| FieldError {
-        tag,
-        detail: "is not 16 bytes",
-    })
+    fixed(tag, body, "is not 16 bytes")
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,9 +199,10 @@ impl<'a> Iterator for Fields<'a> {
 }
 
 /// Tracks which tags a decoder has read so the caller can refuse a second occurrence itself.
-/// Opt-in per decoder: `first` only reports whether the tag is new; the caller performs the
-/// refusal and skips list tags before calling it. Decoders that do not call it let a repeated
-/// field keep its last value.
+/// Opt-in per decoder: `first` reports whether the tag is new and `once` turns that into an
+/// `Option` for decoders that answer `None`; the caller performs the refusal and skips list tags
+/// before calling either. Decoders that do not track repeats let a repeated field keep its last
+/// value; a malformed body is still refused at once.
 #[derive(Default)]
 pub(crate) struct Seen(Vec<u8>);
 
@@ -210,6 +214,10 @@ impl Seen {
             self.0.push(tag);
             true
         }
+    }
+
+    pub(crate) fn once(&mut self, tag: u8) -> Option<()> {
+        self.first(tag).then_some(())
     }
 
     pub(crate) fn has(&self, tag: u8) -> bool {

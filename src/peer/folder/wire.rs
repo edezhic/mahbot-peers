@@ -363,9 +363,7 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.ok()?;
-        if !seen.first(tag) {
-            return None;
-        }
+        seen.once(tag)?;
         match tag {
             request_tag::OP => which = Some(tlv::one_byte(body)?),
             request_tag::FOLDER => {
@@ -566,16 +564,13 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
         if !matches!(
             tag,
             answer_tag::ENTRIES | answer_tag::BYTES | answer_tag::FOLDERS
-        ) && !seen.first(tag)
-        {
-            return None;
+        ) {
+            seen.once(tag)?;
         }
         match tag {
             answer_tag::STATUS => status = Some(tlv::one_byte(body)?),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(body)?)?),
-            answer_tag::RETRY_AFTER => {
-                retry_after = Some(Duration::from_secs(u64::from(tlv::u32_of(tag, body).ok()?)));
-            }
+            answer_tag::RETRY_AFTER => retry_after = Some(tlv::duration_of(tag, body).ok()?),
             answer_tag::ENTRIES => entries.push(decode_entry(body)?),
             answer_tag::FOLDERS => {
                 folders.push(FolderName::new(std::str::from_utf8(body).ok()?).ok()?);
@@ -667,9 +662,7 @@ fn decode_entry(bytes: &[u8]) -> Option<FolderEntry> {
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(bytes) {
         let (tag, body) = field.ok()?;
-        if !seen.first(tag) {
-            return None;
-        }
+        seen.once(tag)?;
         match tag {
             entry_tag::NAME => {
                 name = Some(FolderPath::new(std::str::from_utf8(body).ok()?).ok()?);
@@ -735,9 +728,7 @@ pub(super) fn decode_event(bytes: &[u8]) -> Option<Event> {
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.ok()?;
-        if !seen.first(tag) {
-            return None;
-        }
+        seen.once(tag)?;
         match tag {
             event_tag::KIND => kind = Some(tlv::one_byte(body)?),
             event_tag::NAME => {

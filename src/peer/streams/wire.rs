@@ -78,9 +78,7 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Capability> {
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
-        if !seen.first(tag) {
-            return None;
-        }
+        seen.once(tag)?;
         match tag {
             request_tag::CAPABILITY => {
                 capability = Some(Capability::from_byte(tlv::one_byte(value)?)?);
@@ -122,17 +120,11 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<Answer> {
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
-        if !seen.first(tag) {
-            return None;
-        }
+        seen.once(tag)?;
         match tag {
             answer_tag::STATUS => status = tlv::one_byte(value),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(value)?)?),
-            answer_tag::RETRY_AFTER => {
-                retry = Some(Duration::from_secs(u64::from(
-                    tlv::u32_of(tag, value).ok()?,
-                )));
-            }
+            answer_tag::RETRY_AFTER => retry = Some(tlv::duration_of(tag, value).ok()?),
             _ => return None,
         }
     }

@@ -97,11 +97,9 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
     for field in tlv::Fields::new(tlv::open_form(bytes, ANSWER_MAGIC).ok()?) {
         let (tag, body) = field.ok()?;
         match tag {
-            answer_tag::STATUS => status = tlv::one_byte(body),
+            answer_tag::STATUS => status = Some(tlv::one_byte(body)?),
             answer_tag::CATALOGUE => catalogue = Some(body),
-            answer_tag::RETRY_AFTER => {
-                retry_after = Some(tlv::u32_of(tag, body).ok()?);
-            }
+            answer_tag::RETRY_AFTER => retry_after = Some(tlv::duration_of(tag, body).ok()?),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(body)?)?),
             _ => return None,
         }
@@ -110,8 +108,7 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
         status::CATALOGUE => Listing::Catalogue(Catalogue::decode(catalogue?)?),
         status::NOT_READY => Listing::NotReady,
         status::SLOW_DOWN => Listing::SlowDown {
-            retry_after: Duration::from_secs(u64::from(retry_after?))
-                .clamp(MIN_THROTTLE_WAIT, LISTING_WINDOW),
+            retry_after: retry_after?.clamp(MIN_THROTTLE_WAIT, LISTING_WINDOW),
         },
         status::REFUSED => Listing::Refused { step: step? },
         status::PRODUCT_REFUSED => Listing::RefusedByProduct,

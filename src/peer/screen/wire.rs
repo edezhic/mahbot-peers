@@ -150,8 +150,8 @@ pub(super) fn decode_request(body: &[u8]) -> Option<Want> {
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         match tag {
-            request_tag::BYTES => bytes_asked = tlv::u32_of(tag, value).ok(),
-            request_tag::EVERY => every = tlv::u32_of(tag, value).ok(),
+            request_tag::BYTES => bytes_asked = Some(tlv::u32_of(tag, value).ok()?),
+            request_tag::EVERY => every = Some(tlv::u32_of(tag, value).ok()?),
             _ => return None,
         }
     }
@@ -201,11 +201,11 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         match tag {
-            answer_tag::STATUS => status = tlv::one_byte(value),
-            answer_tag::BYTES => bytes_allowed = tlv::u32_of(tag, value).ok(),
-            answer_tag::EVERY => every = tlv::u32_of(tag, value).ok(),
-            answer_tag::RETRY => retry = tlv::u32_of(tag, value).ok(),
-            answer_tag::STEP => step = Step::from_byte(tlv::one_byte(value)?),
+            answer_tag::STATUS => status = Some(tlv::one_byte(value)?),
+            answer_tag::BYTES => bytes_allowed = Some(tlv::u32_of(tag, value).ok()?),
+            answer_tag::EVERY => every = Some(tlv::u32_of(tag, value).ok()?),
+            answer_tag::RETRY => retry = Some(tlv::u32_of(tag, value).ok()?),
+            answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(value)?)?),
             answer_tag::VIEW => view = Some(ViewId(value.try_into().ok()?)),
             _ => return None,
         }
@@ -263,7 +263,7 @@ pub(super) fn decode_end(body: &[u8]) -> Option<End> {
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         match tag {
-            end_tag::REASON => reason = tlv::one_byte(value),
+            end_tag::REASON => reason = Some(tlv::one_byte(value)?),
             end_tag::AT => at = Some(Timestamp::from_unix_seconds(tlv::u64_of(tag, value).ok()?)),
             _ => return None,
         }
