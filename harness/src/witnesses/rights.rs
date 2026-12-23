@@ -900,6 +900,50 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
             "a trust withdrawal by egor",
             |act| matches!(act, Act::TrustWithdrawn { by, rights: 2, .. } if *by == egor),
         )?;
+        if record.last_withdrawn_at() != Some(NOW) {
+            return Err(format!(
+                "the first withdrawal recorded {:?}, not {NOW}",
+                record.last_withdrawn_at()
+            ));
+        }
+        let before = main
+            .storage()
+            .read_record(&laptop.fingerprint())
+            .map_err(io_error)?;
+        let entries_before = entries.len();
+        sim.clock().advance(Duration::from_secs(1)).await;
+        let again = rights
+            .withdraw_trust(&laptop.fingerprint(), egor)
+            .map_err(|error| error.to_string())?;
+        if again != 0 {
+            return Err(format!(
+                "the repeated withdrawal removed {again} rights, not none"
+            ));
+        }
+        let after = main
+            .storage()
+            .read_record(&laptop.fingerprint())
+            .map_err(io_error)?;
+        if after != before {
+            return Err("the repeated withdrawal rewrote the record".to_owned());
+        }
+        let entries = acts(&rights)?;
+        if entries.len() != entries_before {
+            return Err(format!(
+                "the repeated withdrawal wrote {} audit rows, not none",
+                entries.len() - entries_before
+            ));
+        }
+        let record = main
+            .reopen_records()?
+            .get(&laptop.fingerprint())
+            .ok_or("the withdrawn machine's record vanished")?;
+        if record.last_withdrawn_at() != Some(NOW) {
+            return Err(format!(
+                "the repeated withdrawal moved the last withdrawal to {:?}, not {NOW}",
+                record.last_withdrawn_at()
+            ));
+        }
         Ok(())
     })
 }

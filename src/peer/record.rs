@@ -78,7 +78,8 @@ mod tag {
     pub const CLAIM: u8 = 0x07;
     pub const DEFAULT: u8 = 0x08;
     pub const RIGHT: u8 = 0x09;
-    /// Kept after a return, so the action memory knows what to forget.
+    /// The moment of the fresh withdrawal that withdrew trust; a repeat while withdrawn leaves it
+    /// alone. Kept after a return, so the action memory knows what to forget.
     pub const LAST_WITHDRAWN: u8 = 0x0a;
     pub const ADDRESSES: u8 = 0x0b;
     pub const ADDRESS_MOMENTS: u8 = 0x0c;
@@ -238,7 +239,9 @@ pub struct PeerRecord {
     /// The rights the peer held are removed by the same act; the binding is kept, so a return
     /// needs no new comparison.
     withdrawn_at: Option<Timestamp>,
-    /// Kept after a return: the action layer forgets anything recorded before this moment.
+    /// The moment of the fresh withdrawal that withdrew trust; a repeat while withdrawn leaves it
+    /// alone, so action marks recorded after the first withdrawal are not forgotten. Kept after a
+    /// return: the action layer forgets anything recorded before this moment.
     last_withdrawn_at: Option<Timestamp>,
     binding: Option<Binding>,
     claim: Option<Vec<u8>>,
@@ -1355,19 +1358,15 @@ impl Locked<'_> {
     /// One publish is what makes the withdrawal one act: the flag without the removal would be a
     /// withdrawal whose rights still stand, and a return would find the default already spent.
     /// A right a person withdrew stays on file, because its presence is what stops the default
-    /// re-creating it.
+    /// re-creating it. A repeat while already withdrawn changes nothing, keeping the last
+    /// withdrawal moment so action marks recorded after the first withdrawal are not forgotten.
     pub(crate) fn withdraw_trust(&mut self, at: Timestamp) -> Result<(), RecordError> {
         self.change(Absent::Refuse("withdrawal"), |record, _| {
-            let last = record.last_withdrawn_at.map_or(at, |old| old.max(at));
-            if record.withdrawn_at.is_some()
-                && record.rights.is_empty()
-                && record.defaults.is_empty()
-                && record.last_withdrawn_at == Some(last)
-            {
+            if record.withdrawn_at.is_some() {
                 return Ok(Change::Nothing);
             }
-            record.withdrawn_at = Some(record.withdrawn_at.unwrap_or(at));
-            record.last_withdrawn_at = Some(last);
+            record.withdrawn_at = Some(at);
+            record.last_withdrawn_at = Some(record.last_withdrawn_at.map_or(at, |old| old.max(at)));
             record.rights.clear();
             record.defaults.clear();
             Ok(kept(record))
