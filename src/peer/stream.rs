@@ -42,8 +42,8 @@ pub(crate) fn is_open_magic(magic: &[u8], bytes: &[u8]) -> bool {
     magic.get(..open) == bytes.get(..open)
 }
 
-/// The body length a frame header states; `header` is the magic plus the form and the four length
-/// bytes.
+/// The body length a frame header states; `header` is the magic plus `FRAME_HEADER_BYTES` (the
+/// form and the four length bytes).
 pub(crate) fn body_length(bytes: &[u8], header: usize) -> Option<usize> {
     if header < FRAME_HEADER_BYTES {
         return None;
@@ -78,7 +78,9 @@ pub(crate) async fn read_frame(
     let Some(length) = body_length(&bytes, header) else {
         return Err(FrameFault::Malformed);
     };
-    let total = header + length;
+    let Some(total) = header.checked_add(length) else {
+        return Err(FrameFault::Malformed);
+    };
     if total > cap || bytes.len() > total {
         return Err(FrameFault::Malformed);
     }

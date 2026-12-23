@@ -2440,7 +2440,7 @@ async fn read_frame(
     if partial.len() < header {
         return if ended { Frame::Gone } else { Frame::Quiet };
     }
-    let Some(body) = wire::body_length(partial, header) else {
+    let Some(body) = stream::body_length(partial, header) else {
         return Frame::Broken;
     };
     if body > cap {

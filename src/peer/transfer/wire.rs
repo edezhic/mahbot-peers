@@ -6,6 +6,7 @@
 //! A status or tag this build does not write is refused, never guessed.
 //! A `running` answer is the first frame on a stream, or one that follows a `resume`.
 
+use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::transfer::{Digest, TransferAnswer, TransferLimit, TransferName};
 use crate::peer::{Step, tlv};
 use std::time::Duration;
@@ -24,9 +25,9 @@ pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-transfer-answer";
 // An answer's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads.
 const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
-pub(super) const HEADER_BYTES: usize = OFFER_MAGIC.len() + 1 + 4;
+pub(super) const HEADER_BYTES: usize = OFFER_MAGIC.len() + FRAME_HEADER_BYTES;
 
-pub(super) const ANSWER_HEADER_BYTES: usize = ANSWER_MAGIC.len() + 1 + 4;
+pub(super) const ANSWER_HEADER_BYTES: usize = ANSWER_MAGIC.len() + FRAME_HEADER_BYTES;
 
 mod offer_tag {
     pub const NAME: u8 = 0x01;
@@ -184,11 +185,6 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
         status::PRODUCT_REFUSED => TransferAnswer::RefusedByProduct,
         _ => return None,
     })
-}
-
-pub(super) fn body_length(bytes: &[u8], header: usize) -> Option<usize> {
-    let rest = bytes.get(header.checked_sub(4)?..header)?;
-    usize::try_from(u32::from_be_bytes(<[u8; 4]>::try_from(rest).ok()?)).ok()
 }
 
 const fn limit_byte(which: TransferLimit) -> u8 {

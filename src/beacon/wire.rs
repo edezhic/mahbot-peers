@@ -144,13 +144,7 @@ impl Frame {
         recv.read_exact(&mut header)
             .await
             .map_err(|error| read_error(&error))?;
-        let body_len = usize::try_from(u32::from_be_bytes([
-            header[2], header[3], header[4], header[5],
-        ]))
-        .unwrap_or(usize::MAX);
-        if body_len > MAX_FRAME_BYTES - HEADER_BYTES {
-            return Err(BeaconError::Malformed);
-        }
+        let body_len = body_length(header)?;
         let mut bytes = vec![0u8; HEADER_BYTES + body_len];
         bytes[..HEADER_BYTES].copy_from_slice(&header);
         recv.read_exact(&mut bytes[HEADER_BYTES..])
@@ -160,13 +154,10 @@ impl Frame {
     }
 
     pub fn parse(bytes: &[u8]) -> Result<Self, BeaconError> {
-        if bytes.len() < HEADER_BYTES || bytes.len() > MAX_FRAME_BYTES {
+        let Some(header) = bytes.first_chunk::<HEADER_BYTES>() else {
             return Err(BeaconError::Malformed);
-        }
-        let body_len =
-            usize::try_from(u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]))
-                .unwrap_or(usize::MAX);
-        if bytes.len() != HEADER_BYTES + body_len {
+        };
+        if bytes.len() > MAX_FRAME_BYTES || bytes.len() - HEADER_BYTES != body_length(*header)? {
             return Err(BeaconError::Malformed);
         }
         Ok(Self {
@@ -175,6 +166,18 @@ impl Frame {
             body: bytes[HEADER_BYTES..].to_vec(),
         })
     }
+}
+
+/// The body length a frame header states, refusing one too long for a whole frame.
+fn body_length(header: [u8; HEADER_BYTES]) -> Result<usize, BeaconError> {
+    let len = usize::try_from(u32::from_be_bytes([
+        header[2], header[3], header[4], header[5],
+    ]))
+    .map_err(|_| BeaconError::Malformed)?;
+    if len > MAX_FRAME_BYTES - HEADER_BYTES {
+        return Err(BeaconError::Malformed);
+    }
+    Ok(len)
 }
 
 /// A stream that ended early is malformed; one reset or lost is a dead exchange, not a frame
