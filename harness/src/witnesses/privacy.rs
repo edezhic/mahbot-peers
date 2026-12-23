@@ -20,7 +20,7 @@ use crate::link::FaultPlan;
 use crate::machine::Machine;
 use crate::sim::{Sim, within};
 
-use super::peer::{NOW, Pairing, Shown, pair_together, paired};
+use super::peer::{NOW, Pairing, Shown, initiate_opening, pair_together, paired};
 use super::support::{
     BUDGET, holds_bytes, io_error, keep_findable, moment_now, open_session, register, rendered,
     snapshot, world,
@@ -121,8 +121,6 @@ pub(crate) fn beacon_cannot_compute_the_pairing_symbols() -> Result<(), String> 
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        let left_store = left.records();
-        let right_store = right.records();
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         let left_shown = Shown::accepting();
@@ -138,8 +136,6 @@ pub(crate) fn beacon_cannot_compute_the_pairing_symbols() -> Result<(), String> 
                 right_opens: mahbot_peers::peer::Opening::Respond,
                 left_person: left_shown.clone(),
                 right_person: right_shown.clone(),
-                left_store: &left_store,
-                right_store: &right_store,
             },
         )
         .await?;
@@ -167,14 +163,7 @@ pub(crate) fn beacon_cannot_compute_the_pairing_symbols() -> Result<(), String> 
                 return Err("the beacon's state carries a machine's identity".to_owned());
             }
         }
-        let (_, opening) = mahbot_peers::internals::peer::pair::Ceremony::initiate(
-            left.identity.public_key(),
-            right.fingerprint(),
-            Some(left.addr()),
-            false,
-            NOW,
-        )
-        .map_err(|error| error.to_string())?;
+        let opening = initiate_opening(&left, &right, Some(left.addr()), NOW)?;
         let blob = Introduction::sealed(
             &left.identity,
             right.fingerprint(),

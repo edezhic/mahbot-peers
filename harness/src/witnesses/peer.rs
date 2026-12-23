@@ -119,8 +119,6 @@ pub(super) struct Pairing<'a> {
     pub right_opens: Opening,
     pub left_person: Shown,
     pub right_person: Shown,
-    pub left_store: &'a RecordStore,
-    pub right_store: &'a RecordStore,
 }
 
 pub(super) async fn pair_together(
@@ -136,9 +134,9 @@ pub(super) async fn pair_together(
         right_opens,
         left_person,
         right_person,
-        left_store,
-        right_store,
     } = pairing;
+    let left_store = left.records();
+    let right_store = right.records();
     let (left_outcome, right_outcome) = within(sim, PAIRING_BUDGET, async {
         let moment = FixedMoment(NOW);
         tokio::join!(
@@ -146,7 +144,7 @@ pub(super) async fn pair_together(
                 left_presence,
                 &left.identity,
                 left_opens,
-                left_store,
+                &left_store,
                 &moment,
                 left_person,
                 write_grants,
@@ -155,7 +153,7 @@ pub(super) async fn pair_together(
                 right_presence,
                 &right.identity,
                 right_opens,
-                right_store,
+                &right_store,
                 &moment,
                 right_person,
                 write_grants,
@@ -167,6 +165,71 @@ pub(super) async fn pair_together(
         left_outcome.map_err(|error| error.to_string()),
         right_outcome.map_err(|error| error.to_string()),
     ))
+}
+
+pub(super) async fn run_both(
+    sim: &Sim,
+    left: &Machine,
+    right: &Machine,
+    left_presence: &Presence,
+    right_presence: &Presence,
+) -> Result<(Result<Outcome, String>, Result<Outcome, String>), String> {
+    pair_together(
+        sim,
+        Pairing {
+            left,
+            right,
+            left_presence,
+            right_presence,
+            left_opens: Opening::Initiate(right.fingerprint()),
+            right_opens: Opening::Respond,
+            left_person: Shown::accepting(),
+            right_person: Shown::accepting(),
+        },
+    )
+    .await
+}
+
+pub(super) async fn run_one(
+    sim: &Sim,
+    budget: Duration,
+    presence: &Presence,
+    machine: &Machine,
+    opening: Opening,
+) -> Result<Result<Outcome, PairError>, String> {
+    let moment = FixedMoment(NOW);
+    let store = machine.records();
+    within(
+        sim,
+        budget,
+        pair::run(
+            presence,
+            &machine.identity,
+            opening,
+            &store,
+            &moment,
+            Shown::accepting(),
+            write_grants,
+        ),
+    )
+    .await
+}
+
+pub(super) fn initiate_opening(
+    from: &Machine,
+    to: &Machine,
+    address: Option<SocketAddr>,
+    at: Timestamp,
+) -> Result<Vec<u8>, String> {
+    Ceremony::initiate(
+        from.identity.public_key(),
+        to.fingerprint(),
+        address,
+        false,
+        at,
+    )
+    .map_err(|error| error.to_string())
+    .map(|(_, opening)| opening)
 }
 
 pub(super) fn paired(outcome: &Result<Outcome, String>) -> bool {
@@ -202,8 +265,6 @@ pub(super) async fn pair_with_delay(
 ) -> Result<(Machine, Machine, Presence, Presence), String> {
     let left = sim.machine().map_err(io_error)?;
     let right = sim.machine().map_err(io_error)?;
-    let left_store = left.records();
-    let right_store = right.records();
     let left_presence = keep_findable(sim, beacon, &left).await?;
     let right_presence = keep_findable(sim, beacon, &right).await?;
     let expected = [
@@ -222,8 +283,6 @@ pub(super) async fn pair_with_delay(
             right_opens: Opening::Respond,
             left_person: Shown::taking(sim.clock(), left_by),
             right_person: Shown::taking(sim.clock(), right_by),
-            left_store: &left_store,
-            right_store: &right_store,
         },
     )
     .await?;
@@ -1624,8 +1683,6 @@ pub(crate) fn pairing_computes_one_string() -> Result<(), String> {
                 right_opens: Opening::Respond,
                 left_person: left_shown.clone(),
                 right_person: right_shown.clone(),
-                left_store: &left_store,
-                right_store: &right_store,
             },
         )
         .await?;
@@ -1698,8 +1755,6 @@ pub(crate) fn pairing_records_only_after_both_confirm() -> Result<(), String> {
                 right_opens: Opening::Respond,
                 left_person: Shown::rejecting(),
                 right_person: Shown::accepting(),
-                left_store: &left_store,
-                right_store: &right_store,
             },
         )
         .await?;
@@ -1735,7 +1790,6 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        let left_store = left.records();
         let right_store = right.records();
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
@@ -1750,8 +1804,6 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
                 right_opens: Opening::Respond,
                 left_person: Shown::accepting(),
                 right_person: Shown::accepting(),
-                left_store: &left_store,
-                right_store: &right_store,
             },
         )
         .await?;
@@ -1779,8 +1831,6 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
                 right_opens: Opening::Respond,
                 left_person: left_shown.clone(),
                 right_person: right_shown.clone(),
-                left_store: &left_store,
-                right_store: &right_store,
             },
         )
         .await?;
@@ -1805,8 +1855,6 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
                 right_opens: Opening::Respond,
                 left_person: left_shown.clone(),
                 right_person: right_shown.clone(),
-                left_store: &left_store,
-                right_store: &right_store,
             },
         )
         .await?;
@@ -1830,19 +1878,12 @@ pub(crate) fn pairing_refuses_own_identity() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let store = machine.records();
         let presence = keep_findable(&sim, &beacon, &machine).await?;
-        let moment = FixedMoment(NOW);
-        let outcome = within(
+        let outcome = run_one(
             &sim,
             BUDGET,
-            pair::run(
-                &presence,
-                &machine.identity,
-                Opening::Initiate(machine.fingerprint()),
-                &store,
-                &moment,
-                Shown::accepting(),
-                write_grants,
-            ),
+            &presence,
+            &machine,
+            Opening::Initiate(machine.fingerprint()),
         )
         .await?
         .map_err(|error| error.to_string());
@@ -1864,7 +1905,6 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
-        let right_store = right.records();
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         for attempt in 1..=3 {
@@ -1879,8 +1919,6 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
                     right_opens: Opening::Respond,
                     left_person: Shown::rejecting(),
                     right_person: Shown::accepting(),
-                    left_store: &left_store,
-                    right_store: &right_store,
                 },
             )
             .await?;
@@ -2075,15 +2113,7 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
         let sim = Sim::new().map_err(io_error)?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        let (_, opening) = Ceremony::initiate(
-            left.identity.public_key(),
-            right.fingerprint(),
-            Some(left.addr()),
-            false,
-            NOW,
-        )
-        .map_err(|error| error.to_string())?;
-        let mut tampered = opening;
+        let mut tampered = initiate_opening(&left, &right, Some(left.addr()), NOW)?;
         tampered[2] = 2;
         match Ceremony::respond(
             right.identity.public_key(),
@@ -2159,7 +2189,6 @@ pub(crate) fn pairing_comparison_covers_the_keys() -> Result<(), String> {
             return Err("the two peers hold the same key".to_owned());
         }
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
-        let left_store = left.records();
         let mut comparisons = Vec::new();
         for (peer, peer_presence) in [
             (
@@ -2184,8 +2213,6 @@ pub(crate) fn pairing_comparison_covers_the_keys() -> Result<(), String> {
                     right_opens: Opening::Respond,
                     left_person: left_shown.clone(),
                     right_person: peer_shown.clone(),
-                    left_store: &left_store,
-                    right_store: &peer.records(),
                 },
             )
             .await?;
@@ -2221,22 +2248,14 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
-        let right_store = right.records();
         let dead_presence = keep_findable(&sim, &dead, &left).await?;
         dead.close();
-        let moment = FixedMoment(NOW);
-        let failed = within(
+        let failed = run_one(
             &sim,
             Duration::from_secs(60),
-            pair::run(
-                &dead_presence,
-                &left.identity,
-                Opening::Initiate(right.fingerprint()),
-                &left_store,
-                &moment,
-                Shown::accepting(),
-                write_grants,
-            ),
+            &dead_presence,
+            &left,
+            Opening::Initiate(right.fingerprint()),
         )
         .await?
         .map_err(|error| error.to_string());
@@ -2263,8 +2282,6 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
                 right_opens: Opening::Respond,
                 left_person: Shown::accepting(),
                 right_person: Shown::accepting(),
-                left_store: &left_store,
-                right_store: &right_store,
             },
         )
         .await?;
@@ -2285,19 +2302,12 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
         let left_store = left.records();
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let _right_presence = keep_findable(&sim, &beacon, &right).await?;
-        let moment = FixedMoment(NOW);
-        let failed = within(
+        let failed = run_one(
             &sim,
             Duration::from_secs(120),
-            pair::run(
-                &left_presence,
-                &left.identity,
-                Opening::Initiate(right.fingerprint()),
-                &left_store,
-                &moment,
-                Shown::accepting(),
-                write_grants,
-            ),
+            &left_presence,
+            &left,
+            Opening::Initiate(right.fingerprint()),
         )
         .await?
         .map_err(|error| error.to_string());
@@ -2610,14 +2620,7 @@ pub(crate) fn a_stranger_cannot_evict_a_known_peer_at_the_beacon() -> Result<(),
             .map_err(|error| error.to_string())?;
         let presence = keep_findable(&sim, &beacon, &left).await?;
 
-        let (_, opening) = Ceremony::initiate(
-            known.identity.public_key(),
-            left.fingerprint(),
-            None,
-            false,
-            NOW,
-        )
-        .map_err(|error| error.to_string())?;
+        let opening = initiate_opening(&known, &left, None, NOW)?;
         send_via_beacon(&sim, &beacon, &known, &left, &opening).await?;
         let coordinated =
             coordination_payload(&[known.addr()]).ok_or("the known candidate did not encode")?;
@@ -2627,14 +2630,7 @@ pub(crate) fn a_stranger_cannot_evict_a_known_peer_at_the_beacon() -> Result<(),
         for index in 0..9 {
             let stranger = sim.machine().map_err(io_error)?;
             if index < 4 {
-                let (_, opening) = Ceremony::initiate(
-                    stranger.identity.public_key(),
-                    left.fingerprint(),
-                    None,
-                    false,
-                    NOW,
-                )
-                .map_err(|error| error.to_string())?;
+                let opening = initiate_opening(&stranger, &left, None, NOW)?;
                 send_via_beacon(&sim, &beacon, &stranger, &left, &opening).await?;
             }
             let coordinated = coordination_payload(&[stranger.addr()])
@@ -2776,14 +2772,7 @@ pub(crate) fn a_replayed_pairing_opening_is_stale() -> Result<(), String> {
             NOW.unix_seconds()
                 .saturating_sub(PAIR_OPENING_WINDOW.as_secs() + PAIR_CLOCK_SKEW.as_secs() + 1),
         );
-        let (_, opening) = Ceremony::initiate(
-            left.identity.public_key(),
-            right.fingerprint(),
-            None,
-            false,
-            stale_at,
-        )
-        .map_err(|error| error.to_string())?;
+        let opening = initiate_opening(&left, &right, None, stale_at)?;
         let introduction = signed_introduction(&left, &right, opening)?;
         if (PairError::Stale {
             peer: left.fingerprint(),
@@ -2797,28 +2786,14 @@ pub(crate) fn a_replayed_pairing_opening_is_stale() -> Result<(), String> {
             other => return Err(format!("a replayed opening answered {other:?}")),
         }
         let future_at = NOW.plus(Duration::from_secs(PAIR_CLOCK_SKEW.as_secs() + 1));
-        let (_, opening) = Ceremony::initiate(
-            left.identity.public_key(),
-            right.fingerprint(),
-            None,
-            false,
-            future_at,
-        )
-        .map_err(|error| error.to_string())?;
+        let opening = initiate_opening(&left, &right, None, future_at)?;
         let introduction = signed_introduction(&left, &right, opening)?;
         match Ceremony::respond(right.identity.public_key(), &introduction, None, false, NOW) {
             Err(PairError::Stale { .. }) => {}
             other => return Err(format!("a future-dated opening answered {other:?}")),
         }
         let inside = NOW.plus(Duration::from_secs(PAIR_CLOCK_SKEW.as_secs()));
-        let (_, opening) = Ceremony::initiate(
-            left.identity.public_key(),
-            right.fingerprint(),
-            None,
-            false,
-            inside,
-        )
-        .map_err(|error| error.to_string())?;
+        let opening = initiate_opening(&left, &right, None, inside)?;
         let introduction = signed_introduction(&left, &right, opening)?;
         Ceremony::respond(right.identity.public_key(), &introduction, None, false, NOW)
             .map_err(|error| format!("an opening inside the window was refused: {error}"))?;
@@ -2848,47 +2823,16 @@ pub(crate) fn a_replayed_opening_does_not_end_the_responders_wait() -> Result<()
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        let left_store = left.records();
-        let right_store = right.records();
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
-        let moment = FixedMoment(NOW);
         let stale_at = Timestamp::from_unix_seconds(
             NOW.unix_seconds()
                 .saturating_sub(PAIR_OPENING_WINDOW.as_secs() + PAIR_CLOCK_SKEW.as_secs() + 1),
         );
-        let (_, stale) = Ceremony::initiate(
-            left.identity.public_key(),
-            right.fingerprint(),
-            None,
-            false,
-            stale_at,
-        )
-        .map_err(|error| error.to_string())?;
+        let stale = initiate_opening(&left, &right, None, stale_at)?;
         route_push(&right_presence, signed_introduction(&left, &right, stale)?);
-        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
-            tokio::join!(
-                pair::run(
-                    &left_presence,
-                    &left.identity,
-                    Opening::Initiate(right.fingerprint()),
-                    &left_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-                pair::run(
-                    &right_presence,
-                    &right.identity,
-                    Opening::Respond,
-                    &right_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-            )
-        })
-        .await?;
+        let (left_outcome, right_outcome) =
+            run_both(&sim, &left, &right, &left_presence, &right_presence).await?;
         if !matches!(left_outcome, Ok(Outcome::Paired { .. })) {
             return Err(format!(
                 "a stale opening ended the responder's wait: {left_outcome:?} / {right_outcome:?}"
@@ -3079,38 +3023,23 @@ pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), Str
 pub(crate) fn a_foreign_version_opening_is_refused_as_version() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let moment = FixedMoment(NOW);
         let old_version = PROTOCOL_VERSION.wrapping_sub(1);
 
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
-        let (_, mut opening) = Ceremony::initiate(
-            left.identity.public_key(),
-            right.fingerprint(),
-            None,
-            false,
-            NOW,
-        )
-        .map_err(|error| error.to_string())?;
+        let mut opening = initiate_opening(&left, &right, None, NOW)?;
         opening[0] = old_version;
         route_push(
             &right_presence,
             signed_introduction(&left, &right, opening)?,
         );
-        let right_store = right.records();
-        let outcome = within(
+        let outcome = run_one(
             &sim,
             PAIRING_BUDGET,
-            pair::run(
-                &right_presence,
-                &right.identity,
-                Opening::Respond,
-                &right_store,
-                &moment,
-                Shown::accepting(),
-                write_grants,
-            ),
+            &right_presence,
+            &right,
+            Opening::Respond,
         )
         .await?;
         match outcome {
@@ -3127,41 +3056,11 @@ pub(crate) fn a_foreign_version_opening_is_refused_as_version() -> Result<(), St
         let right = sim.machine().map_err(io_error)?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
-        let (_, mut opening) = Ceremony::initiate(
-            right.identity.public_key(),
-            left.fingerprint(),
-            None,
-            false,
-            NOW,
-        )
-        .map_err(|error| error.to_string())?;
+        let mut opening = initiate_opening(&right, &left, None, NOW)?;
         opening[0] = old_version;
         route_push(&left_presence, signed_introduction(&right, &left, opening)?);
-        let left_store = left.records();
-        let right_store = right.records();
-        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
-            tokio::join!(
-                pair::run(
-                    &left_presence,
-                    &left.identity,
-                    Opening::Initiate(right.fingerprint()),
-                    &left_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-                pair::run(
-                    &right_presence,
-                    &right.identity,
-                    Opening::Respond,
-                    &right_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-            )
-        })
-        .await?;
+        let (left_outcome, right_outcome) =
+            run_both(&sim, &left, &right, &left_presence, &right_presence).await?;
         if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
             || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
         {
@@ -3185,31 +3084,8 @@ pub(crate) fn a_foreign_version_opening_is_refused_as_version() -> Result<(), St
                 signed_introduction(&left, &right, foreign)?,
             );
         }
-        let left_store = left.records();
-        let right_store = right.records();
-        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
-            tokio::join!(
-                pair::run(
-                    &left_presence,
-                    &left.identity,
-                    Opening::Initiate(right.fingerprint()),
-                    &left_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-                pair::run(
-                    &right_presence,
-                    &right.identity,
-                    Opening::Respond,
-                    &right_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-            )
-        })
-        .await?;
+        let (left_outcome, right_outcome) =
+            run_both(&sim, &left, &right, &left_presence, &right_presence).await?;
         if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
             || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
         {
@@ -3236,45 +3112,14 @@ pub(crate) fn a_replayed_commit_does_not_end_the_initiators_wait() -> Result<(),
         };
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
-        let moment = FixedMoment(NOW);
         let stale_at = Timestamp::from_unix_seconds(
             NOW.unix_seconds()
                 .saturating_sub(PAIR_OPENING_WINDOW.as_secs() + PAIR_CLOCK_SKEW.as_secs() + 1),
         );
-        let (_, stale) = Ceremony::initiate(
-            right.identity.public_key(),
-            left.fingerprint(),
-            None,
-            false,
-            stale_at,
-        )
-        .map_err(|error| error.to_string())?;
+        let stale = initiate_opening(&right, &left, None, stale_at)?;
         route_push(&left_presence, signed_introduction(&right, &left, stale)?);
-        let left_store = left.records();
-        let right_store = right.records();
-        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
-            tokio::join!(
-                pair::run(
-                    &left_presence,
-                    &left.identity,
-                    Opening::Initiate(right.fingerprint()),
-                    &left_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-                pair::run(
-                    &right_presence,
-                    &right.identity,
-                    Opening::Respond,
-                    &right_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-            )
-        })
-        .await?;
+        let (left_outcome, right_outcome) =
+            run_both(&sim, &left, &right, &left_presence, &right_presence).await?;
         if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
             || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
         {
@@ -3296,45 +3141,14 @@ pub(crate) fn a_replayed_answer_does_not_end_the_initiators_wait() -> Result<(),
         let right = sim.machine().map_err(io_error)?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
-        let moment = FixedMoment(NOW);
-        let (_, earlier) = Ceremony::initiate(
-            left.identity.public_key(),
-            right.fingerprint(),
-            None,
-            false,
-            NOW,
-        )
-        .map_err(|error| error.to_string())?;
+        let earlier = initiate_opening(&left, &right, None, NOW)?;
         let earlier = signed_introduction(&left, &right, earlier)?;
         let (_, turn) = Ceremony::respond(right.identity.public_key(), &earlier, None, false, NOW)
             .map_err(|error| error.to_string())?;
         let answer = turn.send.ok_or("the responder sent no answer")?;
         route_push(&left_presence, signed_introduction(&right, &left, answer)?);
-        let left_store = left.records();
-        let right_store = right.records();
-        let (left_outcome, right_outcome) = within(&sim, PAIRING_BUDGET, async {
-            tokio::join!(
-                pair::run(
-                    &left_presence,
-                    &left.identity,
-                    Opening::Initiate(right.fingerprint()),
-                    &left_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-                pair::run(
-                    &right_presence,
-                    &right.identity,
-                    Opening::Respond,
-                    &right_store,
-                    &moment,
-                    Shown::accepting(),
-                    write_grants,
-                ),
-            )
-        })
-        .await?;
+        let (left_outcome, right_outcome) =
+            run_both(&sim, &left, &right, &left_presence, &right_presence).await?;
         if !matches!(left_outcome, Ok(Outcome::Paired { .. }))
             || !matches!(right_outcome, Ok(Outcome::Paired { .. }))
         {
@@ -3364,28 +3178,14 @@ pub(crate) fn a_freshly_paired_sender_is_held_as_known() -> Result<(), String> {
         store
             .record_pairing(sender.identity.public_key(), NOW)
             .map_err(|error| error.to_string())?;
-        let (_, opening) = Ceremony::initiate(
-            sender.identity.public_key(),
-            recipient.fingerprint(),
-            None,
-            false,
-            NOW,
-        )
-        .map_err(|error| error.to_string())?;
+        let opening = initiate_opening(&sender, &recipient, None, NOW)?;
         route_push(
             &presence,
             signed_introduction(&sender, &recipient, opening)?,
         );
         for _ in 0..MAX_STRANGER_HELD {
             let stranger = sim.machine().map_err(io_error)?;
-            let (_, opening) = Ceremony::initiate(
-                stranger.identity.public_key(),
-                recipient.fingerprint(),
-                None,
-                false,
-                NOW,
-            )
-            .map_err(|error| error.to_string())?;
+            let opening = initiate_opening(&stranger, &recipient, None, NOW)?;
             route_push(
                 &presence,
                 signed_introduction(&stranger, &recipient, opening)?,
