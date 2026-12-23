@@ -375,74 +375,48 @@ impl Streams {
             return Err(StreamError::NotReached);
         };
         let request = wire::encode_request(capability);
-        if !stream::write_whole(&*runtime, &mut send, &request, left()).await {
-            stream::abandon(send, recv, STREAM_STOP_CODE);
-            return Err(StreamError::NotReached);
-        }
-        let frame = match stream::read_frame(
-            &*runtime,
-            &mut recv,
-            wire::ANSWER_MAGIC,
-            wire::FRAME_CAP,
-            Vec::new(),
-            start,
-        )
-        .await
-        {
-            Ok(frame) => frame,
-            Err(stream::FrameFault::Malformed) => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                return Err(StreamError::Malformed);
+        let answer = if stream::write_whole(&*runtime, &mut send, &request, left()).await {
+            match stream::read_frame(
+                &*runtime,
+                &mut recv,
+                wire::ANSWER_MAGIC,
+                wire::FRAME_CAP,
+                Vec::new(),
+                start,
+            )
+            .await
+            {
+                Ok(frame) => wire::decode_answer(&frame).ok_or(StreamError::Malformed),
+                Err(stream::FrameFault::Malformed) => Err(StreamError::Malformed),
+                Err(stream::FrameFault::Lost) => Err(StreamError::Lost),
+                Err(stream::FrameFault::NotReached) => Err(StreamError::NotReached),
             }
-            Err(stream::FrameFault::Lost) => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                return Err(StreamError::Lost);
-            }
-            Err(stream::FrameFault::NotReached) => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                return Err(StreamError::NotReached);
-            }
+        } else {
+            Err(StreamError::NotReached)
         };
-        let Some(answer) = wire::decode_answer(&frame) else {
-            stream::abandon(send, recv, STREAM_STOP_CODE);
-            return Err(StreamError::Malformed);
-        };
-        match &answer {
-            Answer::Allowed => {
+        let error = match answer {
+            Ok(Answer::Allowed) => {
                 traffic.took();
-                let inner = Arc::new(StreamInner::caller(
+                let inner = Arc::new(StreamInner::new(
                     *peer,
                     capability,
                     Arc::clone(&self.runtime),
                     Arc::clone(&self.moment),
+                    None,
                     send,
                     recv,
                 ));
-                Ok(Stream { inner })
+                return Ok(Stream { inner });
             }
-            Answer::Refused { step } => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                Err(StreamError::RefusedByPeer { step: *step })
-            }
-            Answer::RefusedByProduct => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                Err(StreamError::RefusedByProduct)
-            }
-            Answer::SlowDown { retry_after } => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                Err(StreamError::TooManyStarts {
-                    retry_after: *retry_after,
-                })
-            }
-            Answer::Malformed => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                Err(StreamError::Malformed)
-            }
-            Answer::Unauthorised => {
-                stream::abandon(send, recv, STREAM_STOP_CODE);
-                Err(StreamError::Unauthorised)
-            }
-        }
+            Ok(Answer::Refused { step }) => StreamError::RefusedByPeer { step },
+            Ok(Answer::RefusedByProduct) => StreamError::RefusedByProduct,
+            Ok(Answer::SlowDown { retry_after }) => StreamError::TooManyStarts { retry_after },
+            Ok(Answer::Malformed) => StreamError::Malformed,
+            Ok(Answer::Unauthorised) => StreamError::Unauthorised,
+            Err(error) => error,
+        };
+        stream::abandon(send, recv, STREAM_STOP_CODE);
+        Err(error)
     }
 
     /// Serve one request a peer opened on this machine; the handler owns the stream that follows.
@@ -519,12 +493,12 @@ impl Streams {
             capability,
             checked: Mutex::new(self.runtime.now()),
         };
-        let inner = Arc::new(StreamInner::served(
+        let inner = Arc::new(StreamInner::new(
             peer,
             capability,
             Arc::clone(&self.runtime),
             Arc::clone(&self.moment),
-            guard,
+            Some(guard),
             send,
             recv,
         ));
@@ -597,11 +571,7 @@ impl Streams {
                 if inner.stopped.load(Ordering::SeqCst) {
                     break;
                 }
-                let due = match &inner.guard {
-                    Some(guard) => recheck_due(guard, runtime.now(), inner.moment.now()),
-                    None => Ok(()),
-                };
-                if let Err(reason) = due {
+                if let Err(reason) = inner.due() {
                     inner.end_with(reason);
                     break;
                 }
@@ -679,11 +649,12 @@ struct StreamInner {
 }
 
 impl StreamInner {
-    fn caller(
+    fn new(
         peer: Fingerprint,
         capability: Capability,
         runtime: Arc<dyn Runtime>,
         moment: Arc<dyn Moment>,
+        guard: Option<StreamGuard>,
         send: SendStream,
         recv: RecvStream,
     ) -> Self {
@@ -692,7 +663,7 @@ impl StreamInner {
             capability,
             runtime,
             moment,
-            guard: None,
+            guard,
             send: Mutex::new(Some(send)),
             recv: Mutex::new(Some(recv)),
             reading: AtomicBool::new(false),
@@ -702,28 +673,23 @@ impl StreamInner {
         }
     }
 
-    fn served(
-        peer: Fingerprint,
-        capability: Capability,
-        runtime: Arc<dyn Runtime>,
-        moment: Arc<dyn Moment>,
-        guard: StreamGuard,
-        send: SendStream,
-        recv: RecvStream,
-    ) -> Self {
-        Self {
-            peer,
-            capability,
-            runtime,
-            moment,
-            guard: Some(guard),
-            send: Mutex::new(Some(send)),
-            recv: Mutex::new(Some(recv)),
-            reading: AtomicBool::new(false),
-            writing: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
-            ended: Mutex::new(None),
+    /// Re-read the right when a `TRUST_POLL` has passed; a caller-side stream has no guard.
+    fn due(&self) -> Result<(), StreamError> {
+        match &self.guard {
+            Some(guard) => recheck_due(guard, self.runtime.now(), self.moment.now()),
+            None => Ok(()),
         }
+    }
+
+    /// Record `reason` as the ending unless one already stands, and return the ending that now
+    /// applies: the first ending wins.
+    fn end(&self, reason: StreamError) -> StreamError {
+        if let Some(error) = self.ended_error() {
+            return error;
+        }
+        let error = repeated(&reason);
+        self.end_with(reason);
+        error
     }
 
     fn ended_error(&self) -> Option<StreamError> {
@@ -823,12 +789,9 @@ impl StreamInner {
                 half.stop();
                 return Err(error);
             }
-            let due = match &self.guard {
-                Some(guard) => recheck_due(guard, self.runtime.now(), self.moment.now()),
-                None => Ok(()),
-            };
-            if let Err(reason) = due {
+            if let Err(reason) = self.due() {
                 half.stop();
+                // A due recheck reports its own reason, even when an ending already stands.
                 let error = repeated(&reason);
                 self.end_with(reason);
                 return Err(error);
@@ -848,26 +811,16 @@ impl StreamInner {
                 }
                 Some(Err(ReadError::Reset(code))) => {
                     half.stop();
-                    if let Some(error) = self.ended_error() {
-                        return Err(error);
-                    }
-                    let stopped = code == VarInt::from_u32(STREAM_STOP_CODE);
-                    let reason = if stopped {
+                    let reason = if code == VarInt::from_u32(STREAM_STOP_CODE) {
                         StreamError::Stopped
                     } else {
                         StreamError::Lost
                     };
-                    let error = repeated(&reason);
-                    self.end_with(reason);
-                    return Err(error);
+                    return Err(self.end(reason));
                 }
                 Some(Err(_)) => {
                     half.stop();
-                    if let Some(error) = self.ended_error() {
-                        return Err(error);
-                    }
-                    self.end_with(StreamError::Lost);
-                    return Err(StreamError::Lost);
+                    return Err(self.end(StreamError::Lost));
                 }
                 None => {}
             }
@@ -906,12 +859,9 @@ impl StreamInner {
                 half.reset();
                 return Err(error);
             }
-            let due = match &self.guard {
-                Some(guard) => recheck_due(guard, self.runtime.now(), self.moment.now()),
-                None => Ok(()),
-            };
-            if let Err(reason) = due {
+            if let Err(reason) = self.due() {
                 half.reset();
+                // A due recheck reports its own reason, even when an ending already stands.
                 let error = repeated(&reason);
                 self.end_with(reason);
                 return Err(error);
@@ -925,35 +875,20 @@ impl StreamInner {
             {
                 Some(Ok(0)) => {
                     half.reset();
-                    if let Some(error) = self.ended_error() {
-                        return Err(error);
-                    }
-                    self.end_with(StreamError::Lost);
-                    return Err(StreamError::Lost);
+                    return Err(self.end(StreamError::Lost));
                 }
                 Some(Ok(n)) => offset += n,
                 Some(Err(WriteError::ClosedStream)) => {
                     half.reset();
-                    if let Some(error) = self.ended_error() {
-                        return Err(error);
-                    }
-                    return Err(StreamError::Closed);
+                    return Err(self.ended_error().unwrap_or(StreamError::Closed));
                 }
                 Some(Err(WriteError::Stopped(_))) => {
                     half.reset();
-                    if let Some(error) = self.ended_error() {
-                        return Err(error);
-                    }
-                    self.end_with(StreamError::Stopped);
-                    return Err(StreamError::Stopped);
+                    return Err(self.end(StreamError::Stopped));
                 }
                 Some(Err(_)) => {
                     half.reset();
-                    if let Some(error) = self.ended_error() {
-                        return Err(error);
-                    }
-                    self.end_with(StreamError::Lost);
-                    return Err(StreamError::Lost);
+                    return Err(self.end(StreamError::Lost));
                 }
                 None => {}
             }
@@ -1083,7 +1018,8 @@ impl Drop for Claim<'_> {
     }
 }
 
-/// Answer a request that will not open a stream, then stop both halves with this layer's code.
+/// Answer a request that will not open a stream, finish the send half and stop the receive half
+/// with this layer's code.
 async fn refuse(
     runtime: &dyn Runtime,
     send: SendStream,
