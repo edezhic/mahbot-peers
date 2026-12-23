@@ -41,6 +41,15 @@ pub(super) struct Managed {
 }
 
 impl Managed {
+    /// Close the pair's live connection, or report that there was none to close.
+    pub(super) fn disconnect(&self, peer: &PeerId) -> Result<(), String> {
+        if self.connections.disconnect(peer) {
+            Ok(())
+        } else {
+            Err("the pair had no live connection to close".to_owned())
+        }
+    }
+
     pub(super) fn start(
         sim: &Sim,
         beacon: &TestBeacon,

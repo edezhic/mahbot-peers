@@ -321,6 +321,15 @@ async fn duo(
     Ok(duo)
 }
 
+/// A duo whose receiver takes files into a hashing store, with "put files on me" granted.
+async fn hashing_duo(sim: &Sim, beacon: &TestBeacon) -> Result<(Arc<Store>, Duo), String> {
+    let hashing = Store::hashing();
+    let sink: Arc<dyn Sink> = hashing.clone();
+    let duo = duo(sim, beacon, Files::sending(), Files::taking(sink)).await?;
+    allow_files(&duo)?;
+    Ok((hashing, duo))
+}
+
 /// The receiving machine's person grants "put files on me" to the sending pair.
 fn allow_files(duo: &Duo) -> Result<(), String> {
     duo.receiver
@@ -451,10 +460,7 @@ fn incoming_state(duo: &Duo, name: &TransferName) -> Result<Option<TransferState
 pub(crate) fn a_file_arrives_byte_exact() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
@@ -486,10 +492,7 @@ pub(crate) fn a_file_arrives_byte_exact() -> Result<(), String> {
 pub(crate) fn a_transfer_is_not_a_message() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (_, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
@@ -563,14 +566,9 @@ pub(crate) fn a_transfer_resumes_after_a_reconnect() -> Result<(), String> {
             )
         })?;
         sim.link().silence(duo.receiver.addr());
-        if !duo
-            .sending
+        duo.sending
             .managed
-            .connections
-            .disconnect(&duo.receiver.fingerprint())
-        {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+            .disconnect(&duo.receiver.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             transfer.state() == TransferState::Waiting
         })
@@ -783,9 +781,7 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
         )
     })?;
     sim.link().silence(duo.receiver.addr());
-    if !duo.arriving.managed.connections.disconnect(&from) {
-        return Err("the pair had no live connection to close".to_owned());
-    }
+    duo.arriving.managed.disconnect(&from)?;
     advance_until(&sim, BUDGET, Duration::from_secs(1), || {
         incoming_state(&duo, &name) == Ok(Some(TransferState::Waiting))
     })
@@ -901,10 +897,7 @@ pub(crate) fn a_restart_removes_what_it_left() -> Result<(), String> {
 pub(crate) fn a_stalled_transfer_is_abandoned() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (_, duo) = hashing_duo(&sim, &beacon).await?;
         stalled(&sim, &duo, "on a live connection").await
     })
 }
@@ -992,10 +985,7 @@ async fn stalled(sim: &Sim, duo: &Duo, over: &str) -> Result<(), String> {
 pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (_, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         file.stall_every(1);
@@ -1014,14 +1004,7 @@ pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), 
                 incoming_state(&duo, &name)
             )
         })?;
-        if !duo
-            .arriving
-            .managed
-            .connections
-            .disconnect(&duo.sender.fingerprint())
-        {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        duo.arriving.managed.disconnect(&duo.sender.fingerprint())?;
         sim.link().silence(duo.receiver.addr());
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             incoming_state(&duo, &name) == Ok(Some(TransferState::Waiting))
@@ -1077,10 +1060,7 @@ pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), 
 pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
@@ -1100,9 +1080,7 @@ pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
             )
         })?;
         sim.link().silence(duo.receiver.addr());
-        if !duo.arriving.managed.connections.disconnect(&from) {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        duo.arriving.managed.disconnect(&from)?;
         advance_until(&sim, BUDGET, Duration::from_secs(5), || {
             incoming_state(&duo, &name) == Ok(Some(TransferState::Waiting))
         })
@@ -1135,10 +1113,7 @@ pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
 pub(crate) fn a_stop_is_visible_from_the_stop() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (_, duo) = hashing_duo(&sim, &beacon).await?;
         let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
@@ -1152,9 +1127,7 @@ pub(crate) fn a_stop_is_visible_from_the_stop() -> Result<(), String> {
         })
         .await?;
         sim.link().silence(duo.receiver.addr());
-        if !duo.arriving.managed.connections.disconnect(&from) {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        duo.arriving.managed.disconnect(&from)?;
         sim.clock().advance(TRANSFER_WAIT / 3).await;
         if !duo.arriving.transfers().stop_incoming(&from, &name) {
             return Err("the receiving machine let a waiting transfer be stopped".to_owned());
@@ -1196,10 +1169,7 @@ pub(crate) fn a_transfer_without_a_pair_ends() -> Result<(), String> {
 pub(crate) fn an_already_complete_transfer_is_not_sent_again() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let first = offer(&duo, &file)?;
         ended(
@@ -1317,10 +1287,7 @@ pub(crate) fn a_partial_name_with_no_digest_is_a_conflict() -> Result<(), String
 pub(crate) fn a_second_offer_of_a_running_name_is_answered_running() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         hashing.accept_burst(1);
@@ -1425,10 +1392,7 @@ pub(crate) fn a_digest_mismatch_is_never_complete() -> Result<(), String> {
 pub(crate) fn a_finished_transfer_tells_the_sink_matched() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
@@ -1643,10 +1607,7 @@ pub(crate) fn a_failed_publish_is_a_failed_transfer() -> Result<(), String> {
 pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
@@ -1664,9 +1625,7 @@ pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> R
             )
         })?;
         sim.link().silence(duo.receiver.addr());
-        if !duo.arriving.managed.connections.disconnect(&from) {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        duo.arriving.managed.disconnect(&from)?;
         advance_until(&sim, BUDGET, Duration::from_secs(1), || {
             incoming_state(&duo, &name) == Ok(Some(TransferState::Waiting))
         })
@@ -1753,10 +1712,7 @@ pub(crate) fn the_receiver_states_its_offset_only_after_the_right() -> Result<()
 pub(crate) fn a_withdrawn_right_does_not_stop_a_running_transfer() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         hashing.stop_accepting();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
@@ -1786,10 +1742,7 @@ pub(crate) fn a_withdrawn_right_does_not_stop_a_running_transfer() -> Result<(),
 pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         let from = duo.sender.fingerprint();
@@ -1806,14 +1759,9 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
                 transfer.state()
             )
         })?;
-        if !duo
-            .sending
+        duo.sending
             .managed
-            .connections
-            .disconnect(&duo.receiver.fingerprint())
-        {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+            .disconnect(&duo.receiver.fingerprint())?;
         let moved = label("another-assistant")?;
         duo.receiver
             .rights()?
@@ -1862,10 +1810,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
 pub(crate) fn a_withdrawn_trust_ends_the_transfer() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         hashing.stop_accepting();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
@@ -1891,10 +1836,7 @@ pub(crate) fn a_withdrawn_trust_ends_the_transfer() -> Result<(), String> {
 pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         file.stall_reads(usize::MAX);
@@ -1978,10 +1920,7 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
 pub(crate) fn a_stop_during_a_stalled_write_is_stopped() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, PAST_A_WINDOW);
         hashing.stop_accepting();
         let transfer = offer(&duo, &file)?;
@@ -2016,10 +1955,7 @@ pub(crate) fn a_receiver_learns_the_senders_stop_while_its_sink_says_not_now() -
 {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         let from = duo.sender.fingerprint();
@@ -2069,10 +2005,7 @@ pub(crate) fn a_receiver_learns_the_senders_stop_while_its_sink_says_not_now() -
 pub(crate) fn a_zero_length_file_and_an_empty_name_are_refused_locally() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let empty = Generated::new(FILE_NAME, 0);
         let refused = transfer::send(
             duo.sending.transfers(),
@@ -2489,9 +2422,7 @@ pub(crate) fn a_pair_that_comes_back_and_moves_nothing_spends_the_wait() -> Resu
         .map_err(|error| error.to_string())?;
         let start = sim.clock().elapsed();
         sim.link().silence(receiver.addr());
-        if !managed.connections.disconnect(&receiver.fingerprint()) {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        managed.disconnect(&receiver.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             transfer.state() == TransferState::Waiting
         })
@@ -2526,10 +2457,7 @@ pub(crate) fn a_pair_that_comes_back_and_moves_nothing_spends_the_wait() -> Resu
 pub(crate) fn a_clean_stream_end_at_a_slow_sink_is_a_store_failure() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         let from = duo.sender.fingerprint();
@@ -2630,10 +2558,7 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
 pub(crate) fn a_source_that_ends_early_is_its_own_answer() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (_, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         file.end_after(FILE_BYTES / 2);
         let transfer = offer(&duo, &file)?;
@@ -2651,10 +2576,7 @@ pub(crate) fn a_source_that_ends_early_is_its_own_answer() -> Result<(), String>
 pub(crate) fn a_slow_sink_slows_the_sender() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         hashing.stop_accepting();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
@@ -2698,10 +2620,7 @@ pub(crate) fn a_slow_sink_slows_the_sender() -> Result<(), String> {
 pub(crate) fn a_transfer_that_makes_progress_is_never_abandoned() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let from = duo.sender.fingerprint();
         let length = 2 * 1024 * 1024;
         let file = Generated::new(FILE_NAME, length);
@@ -2741,10 +2660,7 @@ pub(crate) fn a_transfer_that_makes_progress_is_never_abandoned() -> Result<(), 
 pub(crate) fn a_slow_sink_never_makes_the_sender_abandon_the_file() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let from = duo.sender.fingerprint();
         let file = Generated::new(FILE_NAME, PAST_A_WINDOW);
         let name = file.name().clone();
@@ -2801,10 +2717,7 @@ pub(crate) fn a_slow_sink_never_makes_the_sender_abandon_the_file() -> Result<()
 pub(crate) fn the_transfer_state_is_visible() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (_, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         let transfer = offer(&duo, &file)?;
@@ -2852,10 +2765,7 @@ pub(crate) fn the_transfer_state_is_visible() -> Result<(), String> {
 pub(crate) fn a_transfer_frame_is_not_an_action() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (_, duo) = hashing_duo(&sim, &beacon).await?;
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
@@ -2888,10 +2798,7 @@ pub(crate) fn a_hundred_mebibytes_arrive_within_thirty_round_trips() -> Result<(
         let (sim, beacon) = world()?;
         sim.link()
             .set_plan(FaultPlan::Latency(Duration::from_millis(5)));
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         wait_live(
             &sim,
             &duo.arriving.managed.connections,
@@ -2939,10 +2846,7 @@ pub(crate) fn a_file_beyond_every_window_arrives_in_one_transfer() -> Result<(),
     block_on(async {
         let (sim, beacon) = world()?;
         sim.link().record_trace(false);
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, ONE_GO_BYTES);
         let name = file.name().clone();
         let from = duo.sender.fingerprint();
@@ -3070,10 +2974,7 @@ pub(crate) fn the_peer_connection_advertises_only_what_it_serves() -> Result<(),
 pub(crate) fn a_transfer_beyond_the_running_limit_is_refused() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         hashing.stop_accepting();
         let held: Vec<Arc<Generated>> = (0..3)
             .map(|index| Generated::new(&format!("held-{index}.bin"), FILE_BYTES))
@@ -3362,14 +3263,9 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
                 fields.status, fields.which
             ));
         }
-        if !duo
-            .sending
+        duo.sending
             .managed
-            .connections
-            .disconnect(&duo.receiver.fingerprint())
-        {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+            .disconnect(&duo.receiver.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             transfer.state() == TransferState::Waiting
         })
@@ -3533,14 +3429,10 @@ pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
                 )
             })?;
             sim.link().silence(flaky_duo.receiver.addr());
-            if !flaky_duo
+            flaky_duo
                 .arriving
                 .managed
-                .connections
-                .disconnect(&flaky_duo.sender.fingerprint())
-            {
-                return Err("the pair had no live connection to close".to_owned());
-            }
+                .disconnect(&flaky_duo.sender.fingerprint())?;
             advance_until(&sim, BUDGET, Duration::from_secs(1), || {
                 matches!(transfer.state(), TransferState::Waiting)
             })
@@ -3592,14 +3484,7 @@ pub(crate) fn the_unfinished_place_is_bounded() -> Result<(), String> {
             )
         })?;
         sim.link().silence(duo.receiver.addr());
-        if !duo
-            .arriving
-            .managed
-            .connections
-            .disconnect(&duo.sender.fingerprint())
-        {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        duo.arriving.managed.disconnect(&duo.sender.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_secs(1), || {
             matches!(transfer.state(), TransferState::Waiting)
         })
@@ -3671,10 +3556,7 @@ pub(crate) fn the_unfinished_place_is_bounded() -> Result<(), String> {
 pub(crate) fn a_panicking_source_or_sink_ends_the_transfer() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         hashing.panic_on_held();
         let file = Generated::new("a-panicking-sink.bin", FILE_BYTES);
         let transfer = offer(&duo, &file)?;
@@ -3696,10 +3578,7 @@ pub(crate) fn a_panicking_source_or_sink_ends_the_transfer() -> Result<(), Strin
 pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (_, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
@@ -3803,10 +3682,7 @@ pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), S
 pub(crate) fn a_transfer_that_cannot_be_recorded_is_not_run() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
@@ -3853,11 +3729,11 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
             let transfer = offer(&refusing, &file)?;
             let state = drive_transfer(&sim, BUDGET, &transfer).await?;
             failed(state, TransferFailure::Refused { step: Step::Right })?;
-            if !refusing.sending.managed.connections.disconnect(&peer) {
-                return Err(format!(
-                    "round {round}: the pair had no live connection to close"
-                ));
-            }
+            refusing
+                .sending
+                .managed
+                .disconnect(&peer)
+                .map_err(|_| format!("round {round}: the pair had no live connection to close"))?;
             let counted = counted_dial(&sim, &refusing.sending.managed.connections, &peer).await?;
             if counted != round {
                 return Err(format!(
@@ -3890,9 +3766,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
         let transfer = offer(&second, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        if !second.sending.managed.connections.disconnect(&peer) {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        second.sending.managed.disconnect(&peer)?;
         redialled_without_a_strike(&sim, &second, first.stable_id(), "a whole file").await?;
         keeper.abort();
         let failing = Store::hashing();
@@ -3915,9 +3789,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
                 failing.held_bytes(&third.sender.fingerprint(), file.name())
             ));
         }
-        if !third.sending.managed.connections.disconnect(&peer) {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        third.sending.managed.disconnect(&peer)?;
         redialled_without_a_strike(&sim, &third, first.stable_id(), "a byte and then a failure")
             .await?;
         keeper.abort();
@@ -3958,9 +3830,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
                 "a connection with {half} bytes of a file on the wire counted no use of the pair"
             ));
         }
-        if !fourth.sending.managed.connections.disconnect(&peer) {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+        fourth.sending.managed.disconnect(&peer)?;
         redialled_without_a_strike(&sim, &fourth, first.stable_id(), "a byte mid-attempt").await?;
         keeper.abort();
         transfer.stop();
@@ -4121,10 +3991,7 @@ pub(crate) fn a_transfer_causes_a_dial() -> Result<(), String> {
 pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
         let allowed = allowed_transfers(&duo.receiver)?;
         let file = Generated::new("too-large.bin", 1);
@@ -4911,10 +4778,7 @@ pub(crate) fn the_hosts_floor_can_allow_messages_and_refuse_files() -> Result<()
 pub(crate) fn a_sink_that_refuses_is_its_own_answer() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         hashing.refuse();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
@@ -5476,10 +5340,7 @@ pub(crate) fn a_name_that_appears_during_a_transfer_is_not_replaced() -> Result<
 pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let length = 2 * 1024 * 1024;
         let file = Generated::new(FILE_NAME, length);
         let name = file.name().clone();
@@ -5507,14 +5368,9 @@ pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<
             ));
         }
         sim.link().silence(duo.receiver.addr());
-        if !duo
-            .sending
+        duo.sending
             .managed
-            .connections
-            .disconnect(&duo.receiver.fingerprint())
-        {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+            .disconnect(&duo.receiver.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             transfer.state() == TransferState::Waiting
         })
@@ -5546,10 +5402,7 @@ pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<
 pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         let from = duo.sender.fingerprint();
@@ -5567,14 +5420,9 @@ pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String>
             )
         })?;
         sim.link().silence(duo.receiver.addr());
-        if !duo
-            .sending
+        duo.sending
             .managed
-            .connections
-            .disconnect(&duo.receiver.fingerprint())
-        {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+            .disconnect(&duo.receiver.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             transfer.state() == TransferState::Waiting
         })
@@ -5612,10 +5460,7 @@ pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String>
 pub(crate) fn a_record_that_cannot_be_read_ends_the_transfer() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         let from = duo.sender.fingerprint();
@@ -5659,10 +5504,7 @@ pub(crate) fn a_record_that_cannot_be_read_ends_the_transfer() -> Result<(), Str
 pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         hashing.accept_burst(1);
         let length = 9 * 1024 * 1024;
         let file = Generated::new(FILE_NAME, length);
@@ -5681,14 +5523,9 @@ pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), 
             )
         })?;
         sim.clock().advance(Duration::from_secs(10)).await;
-        if !duo
-            .sending
+        duo.sending
             .managed
-            .connections
-            .disconnect(&duo.receiver.fingerprint())
-        {
-            return Err("the pair had no live connection to close".to_owned());
-        }
+            .disconnect(&duo.receiver.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             transfer.state() == TransferState::Waiting
         })
@@ -5742,10 +5579,7 @@ pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), 
 pub(crate) fn a_sink_that_cannot_answer_the_digest_is_a_store_failure() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, duo) = hashing_duo(&sim, &beacon).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         let from = duo.sender.fingerprint();
@@ -6649,10 +6483,7 @@ pub(crate) fn the_sink_directory_is_private() -> Result<(), String> {
 pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let hashing = Store::hashing();
-        let sink: Arc<dyn Sink> = hashing.clone();
-        let mut duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
-        allow_files(&duo)?;
+        let (hashing, mut duo) = hashing_duo(&sim, &beacon).await?;
         hashing.refuse_offer();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
