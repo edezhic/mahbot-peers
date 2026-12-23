@@ -119,16 +119,6 @@ pub(crate) async fn read_frame(
     Ok(bytes)
 }
 
-/// Write an encoded answer back under a bound and finish the send half.
-pub(crate) async fn reply(
-    runtime: &dyn Runtime,
-    send: SendStream,
-    encoded: Vec<u8>,
-    budget: Duration,
-) {
-    write_reply(runtime, send, &encoded, budget).await;
-}
-
 /// Give up a stream without answering, resetting both halves with the layer's code.
 pub(crate) fn abandon(mut send: SendStream, mut recv: RecvStream, code: u32) {
     let _ = send.reset(VarInt::from_u32(code));

@@ -1100,6 +1100,6 @@ async fn refuse(
     answer: &Answer,
     budget: Duration,
 ) {
-    stream::reply(runtime, send, wire::encode_answer(answer), budget).await;
+    stream::write_reply(runtime, send, &wire::encode_answer(answer), budget).await;
     let _ = recv.stop(VarInt::from_u32(STREAM_STOP_CODE));
 }

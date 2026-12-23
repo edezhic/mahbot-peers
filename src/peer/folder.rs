@@ -1322,6 +1322,17 @@ impl Folders {
         .await;
     }
 
+    /// Write one answer back and finish the stream.
+    async fn answer(&self, send: SendStream, answer: &wire::Answer) {
+        stream::write_reply(
+            &*self.runtime,
+            send,
+            &wire::encode_answer(answer),
+            FOLDER_ANSWER_BUDGET,
+        )
+        .await;
+    }
+
     fn admit(admission: Result<Admission, RightsError>) -> Gate {
         match admission {
             Ok(Admission::Allowed { pair, right, .. }) => Gate::Allowed(pair, right),
@@ -2226,13 +2237,8 @@ impl Folders {
                 .admit(&peer, now, FOLDER_START_WINDOW, MAX_FOLDER_STARTS)
         {
             let retry_after = retry_after.clamp(MIN_THROTTLE_WAIT, FOLDER_THROTTLE_CAP);
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::SlowDown { retry_after }),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::SlowDown { retry_after })
+                .await;
             return Ok(());
         }
         let request = match stream::read_frame(
@@ -2248,25 +2254,13 @@ impl Folders {
         {
             Ok(frame) => frame,
             Err(FolderError::Malformed) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&wire::Answer::Malformed),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &wire::Answer::Malformed).await;
                 return Ok(());
             }
             Err(_) => return Ok(()),
         };
         let Some(request) = wire::decode_request(&request) else {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Malformed),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Malformed).await;
             return Ok(());
         };
         let now = self.moment.now();
@@ -2305,13 +2299,7 @@ impl Folders {
                 self.watch_op(peer, traffic, now, folder, send, recv).await
             }
             wire::Request::FetchStart { .. } => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&wire::Answer::Malformed),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &wire::Answer::Malformed).await;
                 Ok(())
             }
         }
@@ -2344,25 +2332,13 @@ impl Folders {
         let mut entries = match folder_listing(backing) {
             Ok(entries) => entries,
             Err(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &answer).await;
                 return Ok(());
             }
         };
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let Ok(listing) = wire::encode_listing(&entries) else {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::TooLarge),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::TooLarge).await;
             return Ok(());
         };
         let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
@@ -2377,13 +2353,7 @@ impl Folders {
                 expires_at: right.expires_at(),
             },
         }) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
         let answer = wire::encode_listing_answer(&listing);
@@ -2400,23 +2370,11 @@ impl Folders {
         match Self::admit(admission) {
             Gate::Allowed(pair, right) => Ok(Some((pair, right, send))),
             Gate::Answer(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &answer).await;
                 Ok(None)
             }
             Gate::Failed { answer, error } => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &answer).await;
                 Err(*error)
             }
         }
@@ -2474,22 +2432,10 @@ impl Folders {
                 folder: folder.cloned(),
             },
         ) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Rights(error));
         }
-        stream::reply(
-            &*self.runtime,
-            send,
-            wire::encode_answer(&wire::Answer::RefusedByProduct),
-            FOLDER_ANSWER_BUDGET,
-        )
-        .await;
+        self.answer(send, &wire::Answer::RefusedByProduct).await;
         Ok(())
     }
 
@@ -2511,22 +2457,10 @@ impl Folders {
                 folder: Some(folder.clone()),
             },
         }) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
-        stream::reply(
-            &*self.runtime,
-            send,
-            wire::encode_answer(&wire::Answer::UnknownFolder),
-            FOLDER_ANSWER_BUDGET,
-        )
-        .await;
+        self.answer(send, &wire::Answer::UnknownFolder).await;
         Ok(())
     }
 
@@ -2562,13 +2496,7 @@ impl Folders {
                 expires_at: right.expires_at(),
             },
         }) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
         let answer = wire::encode_folders_answer(&names);
@@ -2576,11 +2504,6 @@ impl Folders {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one read is the right and the row, then the loop over the product's three \
-                  answers, each with the bound that ends it"
-    )]
     #[expect(
         clippy::too_many_arguments,
         reason = "the peer, the moment, the folder, the name, the two bounds and the stream are \
@@ -2615,23 +2538,11 @@ impl Folders {
         }
         let want_usize = usize::try_from(want).unwrap_or(0);
         if want_usize == 0 {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Malformed),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Malformed).await;
             return Ok(());
         }
         if want_usize > MAX_FILE_READ_BYTES {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::TooLarge),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::TooLarge).await;
             return Ok(());
         }
         let mut bytes = Vec::with_capacity(want_usize);
@@ -2657,13 +2568,7 @@ impl Folders {
                 }
                 Read::NotNow => {
                     if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
-                        stream::reply(
-                            &*self.runtime,
-                            send,
-                            wire::encode_answer(&wire::Answer::StoreFailed),
-                            FOLDER_ANSWER_BUDGET,
-                        )
-                        .await;
+                        self.answer(send, &wire::Answer::StoreFailed).await;
                         return Ok(());
                     }
                     sleep(&*self.runtime, FOLDER_POLL).await;
@@ -2674,13 +2579,7 @@ impl Folders {
                         .await;
                 }
                 Read::Bytes(_) | Read::Failed => {
-                    stream::reply(
-                        &*self.runtime,
-                        send,
-                        wire::encode_answer(&wire::Answer::StoreFailed),
-                        FOLDER_ANSWER_BUDGET,
-                    )
-                    .await;
+                    self.answer(send, &wire::Answer::StoreFailed).await;
                     return Ok(());
                 }
             }
@@ -2691,13 +2590,7 @@ impl Folders {
             } else {
                 wire::Answer::StoreFailed
             };
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&answer),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &answer).await;
             return Ok(());
         }
         if let Err(error) = self.rights.audit().append(&Entry {
@@ -2713,22 +2606,10 @@ impl Folders {
                 expires_at: right.expires_at(),
             },
         }) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
-        stream::reply(
-            &*self.runtime,
-            send,
-            wire::encode_answer(&wire::Answer::Read { bytes, eof }),
-            FOLDER_ANSWER_BUDGET,
-        )
-        .await;
+        self.answer(send, &wire::Answer::Read { bytes, eof }).await;
         Ok(())
     }
 
@@ -2777,56 +2658,27 @@ impl Folders {
                 .await;
         }
         if length > MAX_TRANSFER_BYTES {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::TooLarge),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::TooLarge).await;
             return Ok(());
         }
         let Some(held) = stream::held_of(|| folder.held(&name, length, replace)) else {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::StoreFailed),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
         };
         if held.taken
             || held.toward.is_some_and(|toward| toward != digest)
             || (held.toward.is_none() && held.bytes > 0)
         {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Conflict),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Conflict).await;
             return Ok(());
         }
         if held.full {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Limit { retry_after: None }),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Limit { retry_after: None })
+                .await;
             return Ok(());
         }
         if held.bytes > length {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Malformed),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Malformed).await;
             return Ok(());
         }
         let act = if replace {
@@ -2853,13 +2705,7 @@ impl Folders {
             }
         };
         if let Err(error) = self.rights.audit().append(&Entry { at: now, act }) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
         let have = held.bytes;
@@ -2877,13 +2723,7 @@ impl Folders {
                             let _ = stream::settled_of(|| {
                                 folder.ended(&name, TransferOutcome::Unfinished)
                             });
-                            stream::reply(
-                                &*self.runtime,
-                                send,
-                                wire::encode_answer(&wire::Answer::StoreFailed),
-                                FOLDER_ANSWER_BUDGET,
-                            )
-                            .await;
+                            self.answer(send, &wire::Answer::StoreFailed).await;
                             return Ok(());
                         }
                         sleep(&*self.runtime, FOLDER_POLL).await;
@@ -2898,13 +2738,7 @@ impl Folders {
                     Stored::Failed => {
                         let _ =
                             stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
-                        stream::reply(
-                            &*self.runtime,
-                            send,
-                            wire::encode_answer(&wire::Answer::StoreFailed),
-                            FOLDER_ANSWER_BUDGET,
-                        )
-                        .await;
+                        self.answer(send, &wire::Answer::StoreFailed).await;
                         return Ok(());
                     }
                 }
@@ -2937,13 +2771,7 @@ impl Folders {
                             let _ = stream::settled_of(|| {
                                 folder.ended(&name, TransferOutcome::Unfinished)
                             });
-                            stream::reply(
-                                &*self.runtime,
-                                send,
-                                wire::encode_answer(&wire::Answer::StoreFailed),
-                                FOLDER_ANSWER_BUDGET,
-                            )
-                            .await;
+                            self.answer(send, &wire::Answer::StoreFailed).await;
                             return Ok(());
                         }
                         sleep(&*self.runtime, FOLDER_POLL).await;
@@ -2958,13 +2786,7 @@ impl Folders {
                     Stored::Failed => {
                         let _ =
                             stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
-                        stream::reply(
-                            &*self.runtime,
-                            send,
-                            wire::encode_answer(&wire::Answer::StoreFailed),
-                            FOLDER_ANSWER_BUDGET,
-                        )
-                        .await;
+                        self.answer(send, &wire::Answer::StoreFailed).await;
                         return Ok(());
                     }
                 }
@@ -2996,13 +2818,7 @@ impl Folders {
                 },
             );
         }
-        stream::reply(
-            &*self.runtime,
-            send,
-            wire::encode_answer(&verdict),
-            FOLDER_ANSWER_BUDGET,
-        )
-        .await;
+        self.answer(send, &verdict).await;
         Ok(())
     }
 
@@ -3034,23 +2850,11 @@ impl Folders {
         match stream::caught(|| Some(folder.holds(&name)), None) {
             Some(true) => {}
             Some(false) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&wire::Answer::Missing),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &wire::Answer::Missing).await;
                 return Ok(());
             }
             None => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&wire::Answer::StoreFailed),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &wire::Answer::StoreFailed).await;
                 return Ok(());
             }
         }
@@ -3065,23 +2869,11 @@ impl Folders {
                 expires_at: right.expires_at(),
             },
         }) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
         let Some(done) = stream::caught(|| Some(folder.remove(&name)), None) else {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::StoreFailed),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
         };
         let answer = match done {
@@ -3104,21 +2896,10 @@ impl Folders {
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
         };
-        stream::reply(
-            &*self.runtime,
-            send,
-            wire::encode_answer(&answer),
-            FOLDER_ANSWER_BUDGET,
-        )
-        .await;
+        self.answer(send, &answer).await;
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one rename is the right, the source and destination checks, the row and the one \
-                  verdict, each with its own answer"
-    )]
     async fn rename_op(
         &self,
         peer: PeerId,
@@ -3148,47 +2929,23 @@ impl Folders {
         match stream::caught(|| Some(folder.holds(&from)), None) {
             Some(true) => {}
             Some(false) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&wire::Answer::Missing),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &wire::Answer::Missing).await;
                 return Ok(());
             }
             None => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&wire::Answer::StoreFailed),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &wire::Answer::StoreFailed).await;
                 return Ok(());
             }
         }
         if from != to {
             match stream::caught(|| Some(folder.holds(&to)), None) {
                 Some(true) => {
-                    stream::reply(
-                        &*self.runtime,
-                        send,
-                        wire::encode_answer(&wire::Answer::Conflict),
-                        FOLDER_ANSWER_BUDGET,
-                    )
-                    .await;
+                    self.answer(send, &wire::Answer::Conflict).await;
                     return Ok(());
                 }
                 Some(false) => {}
                 None => {
-                    stream::reply(
-                        &*self.runtime,
-                        send,
-                        wire::encode_answer(&wire::Answer::StoreFailed),
-                        FOLDER_ANSWER_BUDGET,
-                    )
-                    .await;
+                    self.answer(send, &wire::Answer::StoreFailed).await;
                     return Ok(());
                 }
             }
@@ -3205,23 +2962,11 @@ impl Folders {
                 expires_at: right.expires_at(),
             },
         }) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
         let Some(done) = stream::caught(|| Some(folder.rename(&from, &to)), None) else {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::StoreFailed),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
         };
         let answer = match done {
@@ -3244,13 +2989,7 @@ impl Folders {
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
         };
-        stream::reply(
-            &*self.runtime,
-            send,
-            wire::encode_answer(&answer),
-            FOLDER_ANSWER_BUDGET,
-        )
-        .await;
+        self.answer(send, &answer).await;
         Ok(())
     }
 
@@ -3288,34 +3027,16 @@ impl Folders {
         let entries = match folder_listing(folder) {
             Ok(entries) => entries,
             Err(answer) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&answer),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &answer).await;
                 return Ok(());
             }
         };
         let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Missing),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Missing).await;
             return Ok(());
         };
         if entry.size > MAX_TRANSFER_BYTES {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::TooLarge),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::TooLarge).await;
             return Ok(());
         }
         if let Err(error) = self.rights.audit().append(&Entry {
@@ -3331,13 +3052,7 @@ impl Folders {
                 expires_at: right.expires_at(),
             },
         }) {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
         let file = wire::encode_answer(&wire::Answer::File {
@@ -3360,35 +3075,17 @@ impl Folders {
         {
             Ok(frame) => frame,
             Err(FolderError::Malformed) => {
-                stream::reply(
-                    &*self.runtime,
-                    send,
-                    wire::encode_answer(&wire::Answer::Malformed),
-                    FOLDER_ANSWER_BUDGET,
-                )
-                .await;
+                self.answer(send, &wire::Answer::Malformed).await;
                 return Ok(());
             }
             Err(_) => return Ok(()),
         };
         let Some(wire::Request::FetchStart { offset }) = wire::decode_request(&frame) else {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Malformed),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Malformed).await;
             return Ok(());
         };
         if offset > entry.size {
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Malformed),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Malformed).await;
             return Ok(());
         }
         let mut pos = offset;
@@ -3482,13 +3179,11 @@ impl Folders {
             watches.reserve(key.clone())
         };
         if !reserved {
-            stream::reply(
-                &*self.runtime,
+            self.answer(
                 send,
-                wire::encode_answer(&wire::Answer::Limit {
+                &wire::Answer::Limit {
                     retry_after: Some(MIN_THROTTLE_WAIT),
-                }),
-                FOLDER_ANSWER_BUDGET,
+                },
             )
             .await;
             return Ok(());
@@ -3504,13 +3199,7 @@ impl Folders {
             },
         }) {
             self.release_watch(&key);
-            stream::reply(
-                &*self.runtime,
-                send,
-                wire::encode_answer(&wire::Answer::Unauthorised),
-                FOLDER_ANSWER_BUDGET,
-            )
-            .await;
+            self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
         let allowed = wire::encode_answer(&wire::Answer::Allowed);
