@@ -26,7 +26,7 @@ use quinn::Connection;
 use crate::beacon::TestBeacon;
 use crate::invariants::Source;
 use crate::machine::Machine;
-use crate::messages::Messaging;
+use crate::messages::{Messaging, wait_empty};
 use crate::sim::{Sim, within};
 
 use super::connection::Managed;
@@ -237,6 +237,27 @@ pub(super) struct Ready {
     pub(super) main_messages: Messaging,
     pub(super) laptop_messages: Messaging,
     pub(super) keeper: tokio::task::JoinHandle<StopCause>,
+}
+
+impl Ready {
+    pub(super) fn serve_main(&self) {
+        self.main_messages
+            .serve(&self.main_managed.connections, &self.laptop);
+    }
+
+    pub(super) fn serve_laptop(&self) {
+        self.laptop_messages
+            .serve(&self.laptop_managed.connections, &self.main);
+    }
+
+    pub(super) async fn wait_laptop_empty(
+        &self,
+        sim: &Sim,
+        peer: &PeerId,
+        budget: Duration,
+    ) -> Result<(), String> {
+        wait_empty(sim, &self.laptop_messages.messages, peer, budget).await
+    }
 }
 
 /// Which path a ready pair may use: direct only, any, or only the beacon tunnel.

@@ -334,23 +334,21 @@ async fn wait_until(
     }
 }
 
-pub async fn wait_for_state(
+pub async fn wait_empty(
     sim: &Sim,
     messages: &Messages,
     peer: &mahbot_peers::identity::PeerId,
-    holds: impl Fn(&QueueState) -> bool,
     budget: Duration,
-) -> Result<QueueState, String> {
+) -> Result<(), String> {
     let mut spent = Duration::ZERO;
     loop {
         let state = messages.state(peer).map_err(|error| error.to_string())?;
-        if holds(&state) {
-            return Ok(state);
+        if state == QueueState::Empty {
+            return Ok(());
         }
         if spent >= budget {
             return Err(format!(
-                "the queue was `{state:?}` after {budget:?} of virtual time, not the state the \
-                 case waits for"
+                "the queue was `{state:?}` after {budget:?} of virtual time, not empty"
             ));
         }
         for _ in 0..WAIT_YIELDS {

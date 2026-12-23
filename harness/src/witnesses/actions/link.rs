@@ -73,12 +73,8 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
         .map_err(|error| error.to_string())?;
         ready.main_messages.executions.run(b"done");
         ready.laptop_messages.executions.run(b"other");
-        ready
-            .laptop_messages
-            .serve(&ready.laptop_managed.connections, &ready.main);
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_laptop();
+        ready.serve_main();
         let there = within(&sim, LONG, request(&ready, id(1), b"a command")).await??;
         if !ran_with(&there, b"done") {
             return Err(format!(
@@ -142,9 +138,7 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let connection = wait_live(
             &sim,
             &ready.laptop_managed.connections,
@@ -211,9 +205,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
             Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]);
         let ready = ready_with_tools(&sim, &beacon, Arc::new(NoFloor), catalogue).await?;
         ready.main_messages.executions.run(b"ok");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         // A burst of hundreds of tool calls in one minute is admitted and run.
         const BURST: usize = 300;
         for n in 1..=BURST {
@@ -278,9 +270,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
                 ready.main_messages.executions.count()
             ));
         }
-        ready
-            .laptop_messages
-            .serve(&ready.laptop_managed.connections, &ready.main);
+        ready.serve_laptop();
         messages::send(
             &ready.laptop_messages.messages,
             &ready.main.fingerprint(),
@@ -448,9 +438,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
         let _third_keeper = spawn_keeper(&third_managed, &ready.main);
         wait_live(&sim, &third_managed.connections, &ready.main.fingerprint()).await?;
         wait_live(&sim, &ready.main_managed.connections, &third.fingerprint()).await?;
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         ready
             .main_messages
             .serve(&ready.main_managed.connections, &third);
@@ -546,9 +534,7 @@ pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let first = within(&sim, LONG, request(&ready, id(1), b"echo")).await??;
         if !ran_with(&first, b"done") {
             return Err(format!(
@@ -600,9 +586,7 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let connection = ready
             .laptop_managed
             .connections
@@ -709,9 +693,7 @@ pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> 
     block_on_slow(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let record = ready
             .laptop
             .storage()
@@ -931,9 +913,7 @@ async fn near_budget(tunnel: bool) -> Result<(), String> {
         .main_messages
         .executions
         .hold(held, b"nearly the whole budget");
-    ready
-        .main_messages
-        .serve(&ready.main_managed.connections, &ready.laptop);
+    ready.serve_main();
     let ran = within_by(
         &sim,
         ACTION_BUDGET + PROMPT,
@@ -963,9 +943,7 @@ async fn large_action(sim: &Sim, ready: &Ready, route: &str, slow: bool) -> Resu
     let result = vec![b'r'; MAX_RESULT_BYTES];
     let body = vec![b'q'; MAX_ACTION_BODY_BYTES];
     ready.main_messages.executions.run(result.clone());
-    ready
-        .main_messages
-        .serve(&ready.main_managed.connections, &ready.laptop);
+    ready.serve_main();
     let ran = if slow {
         // Four seconds each way keeps the first bytes inside the shared prefix budget and makes
         // the four-mebibyte transfer outlast the shared request budget.
@@ -1035,9 +1013,7 @@ pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result
     block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let pair = pair(&ready.laptop, &label("admin")?);
         ready
             .main

@@ -16,9 +16,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let pair = pair(&ready.laptop, &label("admin")?);
         let egor = person("egor")?;
         ready
@@ -81,9 +79,7 @@ pub(crate) fn a_declined_action_is_not_remembered_and_answered_as_not_run() -> R
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.decline();
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let declined = request(&ready, id(1), b"echo").await?;
         if declined != ActionAnswer::NotRun {
             return Err(format!(
@@ -118,9 +114,7 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let pair = pair(&ready.laptop, &label("admin")?);
         let before = ready
             .main
@@ -217,9 +211,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let connection = wait_live(
             &sim,
             &ready.laptop_managed.connections,
@@ -299,9 +291,7 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let body = b"body-that-is-never-logged";
         ready
             .main

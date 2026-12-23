@@ -106,9 +106,7 @@ pub(crate) fn an_action_runs_once_when_the_operation_is_offered_three_times() ->
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let first = request(&ready, id(1), b"echo").await?;
         if !ran_with(&first, b"done") {
             return Err(format!(
@@ -155,9 +153,7 @@ pub(crate) fn a_reused_identifier_is_a_repeat_whatever_the_body() -> Result<(), 
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let first = request(&ready, id(1), b"echo one").await?;
         if !ran_with(&first, b"done") {
             return Err(format!(
@@ -190,9 +186,7 @@ pub(crate) fn an_action_remembers_across_the_receivers_restart() -> Result<(), S
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let first = request(&ready, id(1), b"echo").await?;
         if !ran_with(&first, b"done") {
             return Err(format!(
@@ -247,9 +241,7 @@ pub(crate) fn a_repeat_after_the_week_runs_again() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let first = request(&ready, id(1), b"echo").await?;
         if !ran_with(&first, b"done") {
             return Err(format!(
@@ -284,9 +276,7 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
             .main_messages
             .executions
             .hold(Duration::from_secs(1), b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
@@ -370,9 +360,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.hold(PROMPT * 2, b"late");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let actions = Arc::clone(&ready.laptop_messages.actions);
         let connections = Arc::clone(&ready.laptop_managed.connections);
         let endpoint = ready.laptop_managed.endpoint.clone();
@@ -438,9 +426,7 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let full = memory(&journal(NOW, MAX_EXECUTED), &[], &[]);
         ready
             .main
@@ -503,9 +489,7 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
             .main_messages
             .executions
             .run(vec![b'x'; MAX_RESULT_BYTES + 1]);
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let ran = request(&ready, id(1), b"echo").await?;
         if ran != ActionAnswer::RanNotCarried {
             return Err(format!(
@@ -573,9 +557,7 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         let body = "line\ncaf\u{e9}\tand a tab\n".as_bytes();
         ready.main_messages.executions.run(b"ok");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let ran = request(&ready, id(1), body).await?;
         if !ran_with(&ran, b"ok") {
             return Err(format!("the action was answered `{ran:?}`, not a run"));
@@ -657,9 +639,7 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let ran = request(&ready, id(1), b"echo").await?;
         if !ran_with(&ran, b"done") {
             return Err(format!(
@@ -716,9 +696,7 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
                 since.unix_seconds()
             ));
         }
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let again = request(&ready, id(1), b"echo").await?;
         if !ran_with(&again, b"done") {
             return Err(format!(
@@ -740,9 +718,7 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
     block_on(async {
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         ready.main_messages.executions.hold_for(
             &ready.laptop.fingerprint(),
             EXECUTION_BUDGET * 2,
@@ -881,9 +857,7 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let peer = ready.laptop.fingerprint();
         let path = mahbot_peers::peer::paths::action_memory(ready.main.root.path(), &peer);
         let mut newer = memory(&[], &[], &[]);
@@ -1067,9 +1041,7 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
-        ready
-            .main_messages
-            .serve(&ready.main_managed.connections, &ready.laptop);
+        ready.serve_main();
         let peer = ready.laptop.fingerprint();
         let actions = &ready.main_messages.actions;
         const DAY: u64 = 24 * 60 * 60;

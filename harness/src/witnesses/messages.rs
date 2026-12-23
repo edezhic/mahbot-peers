@@ -22,7 +22,7 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::connect::TrustSet;
 use crate::machine::Machine;
-use crate::messages::{Messaging, NOW, wait_for, wait_for_refused, wait_for_state};
+use crate::messages::{Messaging, NOW, wait_for, wait_for_refused};
 use crate::sim::{Sim, within};
 
 use super::connection::Managed;
@@ -289,12 +289,8 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
         }
         let (sim2, beacon) = world()?;
         let connected = ready(&sim2, &beacon, false, Arc::new(NoFloor)).await?;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_laptop();
+        connected.serve_main();
         let full = vec![b'z'; MAX_BODY_BYTES];
         messages::send(
             &connected.laptop_messages.messages,
@@ -659,9 +655,7 @@ pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
             b"for a machine this one stops trusting",
         )
         .map_err(|error| error.to_string())?;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
+        connected.serve_laptop();
         connected
             .laptop
             .rights()?
@@ -1012,12 +1006,8 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
             .storage()
             .read_message(&connected.main.fingerprint())
             .map_err(io_error)?;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_laptop();
+        connected.serve_main();
         wait_for(
             &sim,
             &connected.main_messages.collected,
@@ -1025,27 +1015,25 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
             Duration::from_secs(120),
         )
         .await?;
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &connected.main.fingerprint(),
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(120),
-        )
-        .await?;
+        connected
+            .wait_laptop_empty(
+                &sim,
+                &connected.main.fingerprint(),
+                Duration::from_secs(120),
+            )
+            .await?;
         connected
             .laptop
             .storage()
             .write_message(&connected.main.fingerprint(), &queue)
             .map_err(io_error)?;
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &connected.main.fingerprint(),
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(120),
-        )
-        .await?;
+        connected
+            .wait_laptop_empty(
+                &sim,
+                &connected.main.fingerprint(),
+                Duration::from_secs(120),
+            )
+            .await?;
         if connected.main_messages.collected.len() != 1 {
             return Err(format!(
                 "the receiver's caller was handed the message {} times, not once",
@@ -1074,12 +1062,8 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_laptop();
+        connected.serve_main();
         let first = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
@@ -1146,14 +1130,13 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
         {
             return Err("a rewound message was recorded as dropped".to_owned());
         }
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &connected.main.fingerprint(),
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(120),
-        )
-        .await?;
+        connected
+            .wait_laptop_empty(
+                &sim,
+                &connected.main.fingerprint(),
+                Duration::from_secs(120),
+            )
+            .await?;
         Ok(())
     })
 }
@@ -1387,9 +1370,7 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
             .storage()
             .write_message(&connected.laptop.fingerprint(), b"not a queue")
             .map_err(io_error)?;
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_main();
         let envelope = connected
             .laptop_messages
             .messages
@@ -1435,9 +1416,7 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
             .storage()
             .write_message(&connected.main.fingerprint(), b"not a queue")
             .map_err(io_error)?;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
+        connected.serve_laptop();
         let ending = single_ending(&sim, &connected.laptop_messages, LONG).await?;
         let Err(text) = ending else {
             return Err(
@@ -1652,12 +1631,8 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_laptop();
+        connected.serve_main();
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
@@ -1813,12 +1788,8 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             .storage()
             .set_message_mode(&connected.main.fingerprint(), 0o400)
             .map_err(io_error)?;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_laptop();
+        connected.serve_main();
         wait_for(
             &sim,
             &connected.main_messages.collected,
@@ -1850,14 +1821,13 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             .storage()
             .set_message_mode(&connected.main.fingerprint(), 0o600)
             .map_err(io_error)?;
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &connected.main.fingerprint(),
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(120),
-        )
-        .await?;
+        connected
+            .wait_laptop_empty(
+                &sim,
+                &connected.main.fingerprint(),
+                Duration::from_secs(120),
+            )
+            .await?;
         if connected.main_messages.collected.len() != 1 {
             return Err(format!(
                 "the caller was handed {} messages, not the one the receiver took once",
@@ -1874,9 +1844,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             .storage()
             .record_name(&second.main.fingerprint())
             .map_err(io_error)?;
-        second
-            .laptop_messages
-            .serve(&second.laptop_managed.connections, &second.main);
+        second.serve_laptop();
         sim.clock().advance(Duration::from_secs(3)).await;
         second
             .laptop
@@ -1910,20 +1878,15 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
             b"will you take this?",
         )
         .map_err(|error| error.to_string())?;
+        connected.serve_laptop();
+        connected.serve_main();
         connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &connected.main.fingerprint(),
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(120),
-        )
-        .await?;
+            .wait_laptop_empty(
+                &sim,
+                &connected.main.fingerprint(),
+                Duration::from_secs(120),
+            )
+            .await?;
         if !connected.main_messages.collected.is_empty() {
             return Err(format!(
                 "a host whose floor refuses messages was handed {} of them",
@@ -1986,20 +1949,15 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
                 .map_err(|error| error.to_string())?,
             );
         }
+        connected.serve_laptop();
+        connected.serve_main();
         connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &connected.main.fingerprint(),
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(120),
-        )
-        .await?;
+            .wait_laptop_empty(
+                &sim,
+                &connected.main.fingerprint(),
+                Duration::from_secs(120),
+            )
+            .await?;
         let refused_here = connected
             .laptop
             .audit()?
@@ -2118,9 +2076,7 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
             &connected.main.fingerprint(),
         )
         .await?;
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_main();
         let envelope = messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
@@ -2191,12 +2147,8 @@ pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         let keeper = &connected.keeper;
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_laptop();
+        connected.serve_main();
         let mut delivered = 0usize;
         for round in 0..=RECOVERY_DIALS {
             messages::send(
@@ -2214,14 +2166,13 @@ pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
                 Duration::from_secs(120),
             )
             .await?;
-            wait_for_state(
-                &sim,
-                &connected.laptop_messages.messages,
-                &connected.main.fingerprint(),
-                |state| *state == QueueState::Empty,
-                Duration::from_secs(120),
-            )
-            .await?;
+            connected
+                .wait_laptop_empty(
+                    &sim,
+                    &connected.main.fingerprint(),
+                    Duration::from_secs(120),
+                )
+                .await?;
 
             connected
                 .main_managed
@@ -2536,12 +2487,8 @@ fn refused_and_kept(
 
 async fn serving(sim: &Sim, beacon: &TestBeacon) -> Result<(Ready, Fingerprint), String> {
     let connected = ready(sim, beacon, false, Arc::new(NoFloor)).await?;
-    connected
-        .laptop_messages
-        .serve(&connected.laptop_managed.connections, &connected.main);
-    connected
-        .main_messages
-        .serve(&connected.main_managed.connections, &connected.laptop);
+    connected.serve_laptop();
+    connected.serve_main();
     let peer = connected.main.fingerprint();
     Ok((connected, peer))
 }
@@ -2562,14 +2509,9 @@ async fn send_and_settle(
         Duration::from_secs(60),
     )
     .await?;
-    wait_for_state(
-        sim,
-        &connected.laptop_messages.messages,
-        peer,
-        |state| *state == QueueState::Empty,
-        Duration::from_secs(60),
-    )
-    .await?;
+    connected
+        .wait_laptop_empty(sim, peer, Duration::from_secs(60))
+        .await?;
     Ok(envelope)
 }
 
@@ -2597,14 +2539,9 @@ pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
             Duration::from_secs(60),
         )
         .await?;
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &peer,
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(60),
-        )
-        .await?;
+        connected
+            .wait_laptop_empty(&sim, &peer, Duration::from_secs(60))
+            .await?;
         let receipts = connected
             .laptop_messages
             .messages
@@ -2659,20 +2596,11 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
             b"refused, not taken",
         )
         .map_err(|error| error.to_string())?;
+        connected.serve_laptop();
+        connected.serve_main();
         connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &peer,
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(120),
-        )
-        .await?;
+            .wait_laptop_empty(&sim, &peer, Duration::from_secs(120))
+            .await?;
         if !connected
             .laptop_messages
             .messages
@@ -2925,9 +2853,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         let peer = connected.main.fingerprint();
         let connection = wait_live(&sim, &connected.laptop_managed.connections, &peer).await?;
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_main();
         connected.main_messages.collected.refuse();
         let envelope = messages::send(
             &connected.laptop_messages.messages,
@@ -2971,17 +2897,10 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         }) {
             return Err("the receiving product's refusal left no refusal row".to_owned());
         }
+        connected.serve_laptop();
         connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &peer,
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(60),
-        )
-        .await?;
+            .wait_laptop_empty(&sim, &peer, Duration::from_secs(60))
+            .await?;
         if !connected
             .laptop_messages
             .messages
@@ -3082,17 +3001,10 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             .storage()
             .write_audit(&laptop_audit)
             .map_err(io_error)?;
+        connected.serve_laptop();
         connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        wait_for_state(
-            &sim,
-            &connected.laptop_messages.messages,
-            &peer,
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(60),
-        )
-        .await?;
+            .wait_laptop_empty(&sim, &peer, Duration::from_secs(60))
+            .await?;
         let main_audit = connected.main.storage().read_audit().map_err(io_error)?;
         connected
             .main
@@ -3125,9 +3037,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             .storage()
             .write_audit(&main_audit)
             .map_err(io_error)?;
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_main();
         let refused = wait_for_refused(
             &sim,
             &connected.main_messages.collected,
@@ -3226,12 +3136,8 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
             use std::os::unix::fs::MetadataExt;
             std::fs::metadata(&taken_path).map_err(io_error)?.ino()
         };
-        connected
-            .laptop_messages
-            .serve(&connected.laptop_managed.connections, &connected.main);
-        connected
-            .main_messages
-            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.serve_laptop();
+        connected.serve_main();
         wait_for(
             &sim2,
             &connected.main_messages.collected,
@@ -3239,14 +3145,9 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
             Duration::from_secs(60),
         )
         .await?;
-        wait_for_state(
-            &sim2,
-            &connected.laptop_messages.messages,
-            &taken_peer,
-            |state| *state == QueueState::Empty,
-            Duration::from_secs(60),
-        )
-        .await?;
+        connected
+            .wait_laptop_empty(&sim2, &taken_peer, Duration::from_secs(60))
+            .await?;
         let after_take = std::fs::read(&taken_path).map_err(io_error)?;
         if !after_take[header..].starts_with(&before_take[header..])
             || after_take.len() <= before_take.len()
