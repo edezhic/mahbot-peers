@@ -134,6 +134,8 @@ pub(crate) struct FieldError {
     pub detail: &'static str,
 }
 
+/// Iterates a frame's fields in order and does not track duplicates; a decoder that refuses
+/// repeats does so itself using `Seen`.
 pub(crate) struct Fields<'a> {
     rest: &'a [u8],
     wide: bool,
@@ -193,8 +195,10 @@ impl<'a> Iterator for Fields<'a> {
     }
 }
 
-/// A field this build writes at most once is refused when it appears twice; one it writes
-/// as a list may repeat.
+/// Tracks which tags a decoder has read so the caller can refuse a second occurrence itself.
+/// Opt-in per decoder: `first` only reports whether the tag is new; the caller performs the
+/// refusal and skips list tags before calling it. Decoders that do not call it let a repeated
+/// field keep its last value.
 #[derive(Default)]
 pub(crate) struct Seen(Vec<u8>);
 

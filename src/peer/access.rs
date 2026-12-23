@@ -621,7 +621,8 @@ impl Fact {
     }
 
     /// A missing field, a bad label, a field with bytes after its value, an unknown tag, or another
-    /// version is a refusal.
+    /// version is a refusal. A repeated field keeps its last value; `decode_stored` requires
+    /// canonical bytes instead.
     pub fn decode(bytes: &[u8]) -> Result<Self, FactError> {
         let rest = bytes.strip_prefix(FACT_MAGIC).ok_or(FactError::Magic)?;
         let (&version, rest) = rest.split_first().ok_or(FactError::Magic)?;
