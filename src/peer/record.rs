@@ -391,9 +391,10 @@ impl PeerRecord {
     }
 
     /// Facts are applied oldest first, so each prepended to the record's lists leaves them newest
-    /// first.
+    /// first. `held` is newest-arrival-first (see `hold`), so reversing it before the stable sort
+    /// makes the later arrival of one whole second apply last and end at the front.
     fn absorb(&mut self, stated: Option<AddressFact>, held: &[AddressFact]) -> bool {
-        let mut facts = held.to_vec();
+        let mut facts: Vec<AddressFact> = held.iter().rev().copied().collect();
         if let Some(stated) = stated {
             // A strictly newer held fact is the newer news and outranks the stated one.
             if !held

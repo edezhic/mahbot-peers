@@ -926,6 +926,53 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 record.learned_at(guarded)
             ));
         }
+        let earlier = SocketAddr::from(([10, 0, 0, 57], 4_517));
+        let later = SocketAddr::from(([10, 0, 0, 58], 4_518));
+        let tied_at = NOW.plus(Duration::from_secs(40));
+        let held = machine.storage().lock_record().map_err(io_error)?;
+        match store.record_address(&peer.fingerprint(), earlier, tied_at) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        match store.record_address(&peer.fingerprint(), later, tied_at) {
+            Err(RecordError::Busy { .. }) => {}
+            other => return Err(format!("a held record lock answers {other:?}")),
+        }
+        let record = store
+            .reread(&peer.fingerprint())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone while two tied facts are held")?;
+        if record.last_address() != Some(later) {
+            return Err(format!(
+                "two proofs at {tied_at} left {:?} at the head instead of the later arrival \
+                 {later}",
+                record.last_address()
+            ));
+        }
+        drop(held);
+        store
+            .record_failure(&peer.fingerprint())
+            .map_err(|error| error.to_string())?;
+        let record = store
+            .reread(&peer.fingerprint())
+            .map_err(|error| error.to_string())?
+            .ok_or("the record is gone after the tied facts were published")?;
+        if record.last_address() != Some(later) {
+            return Err(format!(
+                "the published tied facts left {:?} at the head instead of {later}",
+                record.last_address()
+            ));
+        }
+        let reopened = machine.reopen_records()?;
+        let record = reopened
+            .get(&peer.fingerprint())
+            .ok_or("the record of the tied facts is not in the file")?;
+        if record.last_address() != Some(later) {
+            return Err(format!(
+                "the file left {:?} at the head of the tied facts instead of {later}",
+                record.last_address()
+            ));
+        }
         Ok(())
     })
 }
