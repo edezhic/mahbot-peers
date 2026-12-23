@@ -97,6 +97,17 @@ mod request_tag {
     pub const FOLDER: u8 = 0x08;
 }
 
+mod field_bit {
+    pub const NONE: u16 = 0;
+    pub const FOLDER: u16 = 1 << 0;
+    pub const NAME: u16 = 1 << 1;
+    pub const TO: u16 = 1 << 2;
+    pub const OFFSET: u16 = 1 << 3;
+    pub const LENGTH: u16 = 1 << 4;
+    pub const DIGEST: u16 = 1 << 5;
+    pub const WANT: u16 = 1 << 6;
+}
+
 mod entry_tag {
     pub const NAME: u8 = 0x01;
     pub const SIZE: u8 = 0x02;
@@ -335,8 +346,8 @@ pub(super) fn encode_request(request: &Request) -> Vec<u8> {
 /// malformed before it is used.
 #[expect(
     clippy::too_many_lines,
-    reason = "every op names exactly the tags it carries, and one table of those checks is \
-              clearer than seven helpers"
+    reason = "every op lists its allowed tags in one table, and one match is clearer than seven \
+              helpers"
 )]
 pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
     let body = tlv::open_fields(bytes, REQUEST_MAGIC).ok()?;
@@ -348,6 +359,7 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
     let mut length = None;
     let mut digest = None;
     let mut want = None;
+    let mut present = field_bit::NONE;
     let mut seen = tlv::Seen::default();
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.ok()?;
@@ -358,51 +370,50 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             request_tag::OP => which = Some(tlv::one_byte(body)?),
             request_tag::FOLDER => {
                 folder = Some(FolderName::new(std::str::from_utf8(body).ok()?).ok()?);
+                present |= field_bit::FOLDER;
             }
             request_tag::NAME => {
                 name = Some(FolderPath::new(std::str::from_utf8(body).ok()?).ok()?);
+                present |= field_bit::NAME;
             }
             request_tag::TO => {
                 to = Some(FolderPath::new(std::str::from_utf8(body).ok()?).ok()?);
+                present |= field_bit::TO;
             }
-            request_tag::OFFSET => offset = Some(tlv::u64_of(tag, body).ok()?),
-            request_tag::LENGTH => length = Some(tlv::u64_of(tag, body).ok()?),
-            request_tag::DIGEST => digest = Some(Digest::from_slice(body)?),
-            request_tag::WANT => want = Some(tlv::u32_of(tag, body).ok()?),
+            request_tag::OFFSET => {
+                offset = Some(tlv::u64_of(tag, body).ok()?);
+                present |= field_bit::OFFSET;
+            }
+            request_tag::LENGTH => {
+                length = Some(tlv::u64_of(tag, body).ok()?);
+                present |= field_bit::LENGTH;
+            }
+            request_tag::DIGEST => {
+                digest = Some(Digest::from_slice(body)?);
+                present |= field_bit::DIGEST;
+            }
+            request_tag::WANT => {
+                want = Some(tlv::u32_of(tag, body).ok()?);
+                present |= field_bit::WANT;
+            }
             _ => return None,
         }
     }
     let which = which?;
     match which {
         op::LIST => {
-            if name.is_some()
-                || to.is_some()
-                || offset.is_some()
-                || length.is_some()
-                || digest.is_some()
-                || want.is_some()
-            {
-                return None;
-            }
+            only(present, field_bit::FOLDER)?;
             Some(Request::List { folder: folder? })
         }
         op::LIST_FOLDERS => {
-            if folder.is_some()
-                || name.is_some()
-                || to.is_some()
-                || offset.is_some()
-                || length.is_some()
-                || digest.is_some()
-                || want.is_some()
-            {
-                return None;
-            }
+            only(present, field_bit::NONE)?;
             Some(Request::ListFolders)
         }
         op::READ => {
-            if to.is_some() || length.is_some() || digest.is_some() {
-                return None;
-            }
+            only(
+                present,
+                field_bit::FOLDER | field_bit::NAME | field_bit::OFFSET | field_bit::WANT,
+            )?;
             Some(Request::Read {
                 folder: folder?,
                 name: name?,
@@ -411,9 +422,10 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             })
         }
         op::WRITE | op::REPLACE => {
-            if to.is_some() || offset.is_some() || want.is_some() {
-                return None;
-            }
+            only(
+                present,
+                field_bit::FOLDER | field_bit::NAME | field_bit::LENGTH | field_bit::DIGEST,
+            )?;
             Some(Request::Write {
                 folder: folder?,
                 name: name?,
@@ -423,23 +435,14 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             })
         }
         op::DELETE => {
-            if to.is_some()
-                || offset.is_some()
-                || length.is_some()
-                || digest.is_some()
-                || want.is_some()
-            {
-                return None;
-            }
+            only(present, field_bit::FOLDER | field_bit::NAME)?;
             Some(Request::Delete {
                 folder: folder?,
                 name: name?,
             })
         }
         op::RENAME => {
-            if offset.is_some() || length.is_some() || digest.is_some() || want.is_some() {
-                return None;
-            }
+            only(present, field_bit::FOLDER | field_bit::NAME | field_bit::TO)?;
             Some(Request::Rename {
                 folder: folder?,
                 from: name?,
@@ -447,45 +450,26 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             })
         }
         op::FETCH => {
-            if to.is_some()
-                || offset.is_some()
-                || length.is_some()
-                || digest.is_some()
-                || want.is_some()
-            {
-                return None;
-            }
+            only(present, field_bit::FOLDER | field_bit::NAME)?;
             Some(Request::Fetch {
                 folder: folder?,
                 name: name?,
             })
         }
         op::WATCH => {
-            if name.is_some()
-                || to.is_some()
-                || offset.is_some()
-                || length.is_some()
-                || digest.is_some()
-                || want.is_some()
-            {
-                return None;
-            }
+            only(present, field_bit::FOLDER)?;
             Some(Request::Watch { folder: folder? })
         }
         op::FETCH_START => {
-            if folder.is_some()
-                || name.is_some()
-                || to.is_some()
-                || length.is_some()
-                || digest.is_some()
-                || want.is_some()
-            {
-                return None;
-            }
+            only(present, field_bit::OFFSET)?;
             Some(Request::FetchStart { offset: offset? })
         }
         _ => None,
     }
+}
+
+fn only(present: u16, allowed: u16) -> Option<()> {
+    (present & !allowed == 0).then_some(())
 }
 
 /// Encode one answer.
