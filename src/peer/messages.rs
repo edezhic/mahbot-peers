@@ -953,13 +953,7 @@ impl fmt::Display for MessageError {
                 path.display()
             ),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
-            Self::Insecure { path, reason } => {
-                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
-                match reason.remedy(path) {
-                    Some(command) => write!(f, "; {command}"),
-                    None => Ok(()),
-                }
-            }
+            Self::Insecure { path, reason } => reason.write_finding(f, path),
             Self::Malformed { path, reason } => {
                 write!(f, "{} is not a message queue: {reason}", path.display())
             }

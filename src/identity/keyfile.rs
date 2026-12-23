@@ -103,14 +103,7 @@ impl fmt::Display for KeyFileError {
                 path.display()
             ),
             Self::Root(refusal) => refusal.fmt(f),
-            Self::Insecure { path, reason } => {
-                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
-                // The command names this file: one with "it" in place of a path is not runnable.
-                match reason.remedy(path) {
-                    Some(command) => write!(f, "; {command}"),
-                    None => Ok(()),
-                }
-            }
+            Self::Insecure { path, reason } => reason.write_finding(f, path),
             Self::RootNotPrivate { root, reason } => {
                 write!(
                     f,

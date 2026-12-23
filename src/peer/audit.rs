@@ -2430,13 +2430,7 @@ impl fmt::Display for AuditError {
             Self::Unreadable { path, source } => {
                 write!(f, "{} cannot be read: {source}", path.display())
             }
-            Self::Insecure { path, reason } => {
-                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
-                if let Some(remedy) = reason.remedy(path) {
-                    write!(f, "; {remedy}")?;
-                }
-                Ok(())
-            }
+            Self::Insecure { path, reason } => reason.write_finding(f, path),
             Self::Malformed { path, detail } => {
                 write!(
                     f,

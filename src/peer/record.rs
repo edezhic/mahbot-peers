@@ -1579,13 +1579,7 @@ impl fmt::Display for RecordError {
                 "{peer}'s record was not written: another writer holds this machine's records at \
                  this instant, and the call is worth making again"
             ),
-            Self::Insecure { path, reason } => {
-                write!(f, "{} {}: {reason}", path.display(), reason.fault())?;
-                match reason.remedy(path) {
-                    Some(command) => write!(f, "; {command}"),
-                    None => Ok(()),
-                }
-            }
+            Self::Insecure { path, reason } => reason.write_finding(f, path),
             Self::Malformed { path, reason } => {
                 write!(f, "{} is not a peer record: {reason}", path.display())
             }

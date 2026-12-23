@@ -18,7 +18,8 @@ mod windows;
 use windows as platform;
 
 /// The fact in words and the repair where the rule can build one. `Display` prints the fact alone:
-/// the command needs the path, so it is built when the message is printed.
+/// the command needs the path, so it is built when the message is printed. `write_finding` prints
+/// the whole file-error form, `"{path} {fault}: {fact}"` with its optional `; {remedy}`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Insecurity {
     fact: String,
@@ -72,6 +73,18 @@ impl Insecurity {
     /// The one accessor, so the command built from it and the key-file refusal cannot disagree.
     pub(crate) const fn repair(&self) -> Option<Repair> {
         self.repair
+    }
+
+    /// Write the file-error form `"{path} {fault}: {fact}"`, then the repair command when the rule
+    /// has one. The command names the path: one with "it" in place of a path is not runnable. Only
+    /// the file errors use this form; `RootRefusal` and `SinkError` lead with different words and
+    /// keep their own remedy tails.
+    pub(crate) fn write_finding(&self, f: &mut fmt::Formatter<'_>, path: &Path) -> fmt::Result {
+        write!(f, "{} {}: {self}", path.display(), self.fault())?;
+        match self.remedy(path) {
+            Some(command) => write!(f, "; {command}"),
+            None => Ok(()),
+        }
     }
 
     /// The quoting is the shell of the platform that produced the refusal, decided by the cause
