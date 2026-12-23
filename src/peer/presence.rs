@@ -3,8 +3,9 @@
 //! that session and refreshes at a third of the answered lifetime before the beacon forgets it, so
 //! registrations in different epochs share no handle; a lookup tries the epochs around its own
 //! clock. Every flight is sealed to its recipient and signed by its sender, so the beacon carries
-//! only handles and blobs. No request dials: a request rides the registration and answers
-//! `Unavailable` at `BEACON_REQUEST_TIMEOUT`. A payload this build does not know is dropped.
+//! only handles and blobs. No request dials: a request rides the registration and, at
+//! `BEACON_REQUEST_TIMEOUT`, answers the last recorded fact — `Full`, `VersionMismatch` or
+//! `Unavailable`. A payload this build does not know is dropped.
 
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
@@ -356,7 +357,7 @@ impl Presence {
 
     /// A request rides the machine's registration and never dials a second. When the wait runs out
     /// the answer is the last fact recorded: `Full` if the last dial was answered with no room,
-    /// `Unavailable` otherwise.
+    /// `VersionMismatch` if it was answered by another protocol version, `Unavailable` otherwise.
     async fn session(&self) -> Result<Session, BeaconError> {
         self.bounded(self.session_wait()).await
     }
@@ -387,6 +388,9 @@ impl Presence {
     fn timed_out(&self) -> BeaconError {
         match self.inner.state() {
             Status::Full { .. } => BeaconError::Full,
+            Status::VersionMismatch { beacon, spoken, .. } => {
+                BeaconError::VersionMismatch { beacon, spoken }
+            }
             _ => BeaconError::Unavailable,
         }
     }

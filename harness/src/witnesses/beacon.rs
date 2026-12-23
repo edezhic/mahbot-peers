@@ -14,15 +14,16 @@ use mahbot_beacon::core::{
 use mahbot_beacon::server::SHUTDOWN_BOUND;
 use mahbot_peers::identity::PeerId;
 use mahbot_peers::internals::beacon::{
-    Beacon, BeaconError, Found, Frame, HANDLE_EPOCH_SECS, HANDLE_LEN, Handle, Introduction,
-    MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response, Session,
-    TUNNEL_LIMIT_CODE, handle_of, handles_for, tunnel_handles_for,
+    BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Found, Frame, HANDLE_EPOCH_SECS, HANDLE_LEN,
+    Handle, Introduction, MAX_FRAME_BYTES, PROTOCOL_VERSION, Push, Refusal, Request, Response,
+    Session, TUNNEL_LIMIT_CODE, handle_of, handles_for, tunnel_handles_for,
 };
 use mahbot_peers::internals::identity::{open_sealed_key, sealed_key};
 use mahbot_peers::internals::net::{self, Transport};
 use mahbot_peers::internals::peer::presence::coordination_generation;
 use mahbot_peers::internals::peer::{
-    ACCEPT_IN_FLIGHT, HANDSHAKE_SOURCE_BURST, PUSH_FLOOR, READ_BURST, coordination_payload,
+    ACCEPT_IN_FLIGHT, HANDSHAKE_SOURCE_BURST, PUSH_FLOOR, READ_BURST, Registration,
+    coordination_payload,
 };
 
 use crate::beacon::TestBeacon;
@@ -578,9 +579,52 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
             Err(BeaconError::VersionMismatch {
                 beacon: found,
                 spoken,
+            }) if found == other && spoken == PROTOCOL_VERSION => {}
+            answered => {
+                return Err(format!(
+                    "a version-{other} answer was not reported as a mismatch: {answered:?}"
+                ));
+            }
+        }
+        drop(session);
+
+        // A request that waits out its timeout while the presence holds the mismatch answers the
+        // same disagreement. Wait for a retry gap longer than the request timeout so no session is
+        // installed while the request waits.
+        let moment = crate::messages::layer_moment(sim.clock().clone());
+        let presence =
+            mahbot_peers::internals::peer::presence::open(client, machine.records(), moment);
+        within(&sim, Duration::from_secs(90), async {
+            loop {
+                if let Registration::VersionMismatch {
+                    after,
+                    beacon: found,
+                    spoken,
+                } = presence.state()
+                    && found == other
+                    && spoken == PROTOCOL_VERSION
+                    && after > BEACON_REQUEST_TIMEOUT + Duration::from_secs(1)
+                {
+                    return Ok::<(), String>(());
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await??;
+        let refused = within(
+            &sim,
+            BEACON_REQUEST_TIMEOUT + Duration::from_secs(5),
+            presence.observed_address(),
+        )
+        .await?;
+        match refused {
+            Err(BeaconError::VersionMismatch {
+                beacon: found,
+                spoken,
             }) if found == other && spoken == PROTOCOL_VERSION => Ok(()),
             answered => Err(format!(
-                "a version-{other} answer was not reported as a mismatch: {answered:?}"
+                "a request during a version-{other} mismatch answered {answered:?}, not the \
+                 version disagreement"
             )),
         }
     })
