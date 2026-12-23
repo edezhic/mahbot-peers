@@ -1061,12 +1061,8 @@ impl Connections {
         &self,
         endpoint: &Endpoint,
         peer: &Fingerprint,
-        standing: Option<RecordRead>,
+        standing: RecordRead,
     ) -> Result<Connection, ConnectFailure> {
-        let standing = match standing {
-            Some(standing) => standing,
-            None => self.standing(peer),
-        };
         let record = match standing.dialled(*peer) {
             Ok(record) => record,
             Err(failure) => return Err(failure),
@@ -1931,7 +1927,7 @@ impl Connections {
             peer: *peer,
             token,
         };
-        let outcome = Box::pin(self.try_peer(endpoint, peer, Some(standing))).await;
+        let outcome = Box::pin(self.try_peer(endpoint, peer, standing)).await;
         // A dial that lost the tie-break to a connection the pair already holds carried nothing.
         let Err(failure) = outcome else {
             self.fold(&dialing, |watched| watched.state.adopted());
@@ -2623,9 +2619,10 @@ impl Connections {
 
     /// The product's news that this machine's network changed — a new address, a new external
     /// mapping, or both: it re-registers this machine at the beacon, drops the observed address it
-    /// invalidated, and closes what is live so the keeper dials again. A stop is left stopped, and
-    /// a pair that is dialling is left alone. A connection closed this way is marked judged first,
-    /// so it is no strike.
+    /// invalidated, and closes what is live so the keeper dials again. A stop is left stopped; for
+    /// a pair with a dial in flight only the recovery state is left unchanged (`wake` still updates
+    /// `touched` and resets `stalls`). A connection closed this way is marked judged first, so it
+    /// is no strike.
     pub fn network_changed(&self) {
         if let Some(presence) = &self.presence {
             presence.renew();
@@ -2771,11 +2768,11 @@ struct Watched {
     state: Recovery,
     dialing: Option<u64>,
     dial: u32,
-    /// The token the next dial takes; never reused.
+    /// The token the next dial takes; it advances with every dial.
     token: u64,
     /// How many keepers are running for the pair; a wait nobody watches is not a retry.
     keepers: usize,
-    /// When a stop's cause was last asked about; see [`Connections::stop_due`].
+    /// When a stop's cause was last asked about; see [`Watched::stop_due`].
     checked: Option<Instant>,
     /// When a coordination payload last made the next dial due; see [`Connections::rearm`].
     rearmed: Option<Instant>,
@@ -2817,14 +2814,14 @@ impl Watched {
         self.last = Some(failure);
     }
 
-    /// A dial that produced no usable connection: the episode's own curve paces it, and the run of
-    /// stalls grows.
+    /// A judged connection failure — a dial that produced no usable connection, or a connection
+    /// that ended: the episode's own curve paces it and the run of stalls resets.
     fn failed(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
         self.judged(now, &failure);
         self.state.failed(now, failure, recheck);
     }
 
-    /// A version refusal left nothing to dial: the episode is spent at once.
+    /// A version refusal spends the episode at once.
     fn spent(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
         self.judged(now, &failure);
         self.state.spent(now, failure, recheck);
@@ -2888,7 +2885,11 @@ impl Watched {
         self.state.stalled(now, self.stalls, failure, recheck);
     }
 
-    /// The episode starts over: a keeper the caller ran again for a pair nothing was watching.
+    /// The episode starts over because a keeper took its place, whether or not the pair had one
+    /// before and whether or not a non-keeper dial is in flight. The recovery state restarts
+    /// (clearing its own `last`), and the stall run and stop check reset. `Watched.last` is kept
+    /// on purpose: it is the pair's last refusal, read by [`Watched::version_instead_of_nowhere`]
+    /// and [`Connections::last_failure`].
     fn restart(&mut self, now: Instant) {
         self.touched = now;
         self.stalls = 0;
@@ -2960,7 +2961,7 @@ struct Kept<'a> {
 }
 
 impl Kept<'_> {
-    /// Take a keeper's place for `peer`, starting a fresh episode if this is the pair's first.
+    /// Take a keeper's place for `peer`, starting a fresh episode when no other keeper holds one.
     fn new(connections: &Connections, peer: PeerId, now: Instant) -> Kept<'_> {
         let mut retry = connections.retry();
         let watched = retry.entry(peer).or_insert_with(|| Watched::unwatched(now));

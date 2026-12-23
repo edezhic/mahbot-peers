@@ -478,7 +478,8 @@ impl Recovery {
     }
 
     /// A connection that carried anything and then died is a link failure, so the dial that follows
-    /// is not made to wait out a gap it did not earn. Only `restarted` clears a stop.
+    /// is not made to wait out a gap it did not earn. `settled` does not clear a stop: `restarted`,
+    /// `located` and `trust_restored` are what reopen one.
     pub(crate) fn settled(&mut self, now: Instant) {
         if !matches!(self, Self::Stopped { .. }) {
             *self = Self::waiting(now, 0, None);
