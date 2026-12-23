@@ -951,25 +951,35 @@ fn map_end(reason: wire::EndReason) -> FolderError {
     }
 }
 
-/// The refusal and failure answers a listing shares; the folder-specific ones are matched first.
-/// `limit` is the listing's byte bound, or `None` for a names-only answer with no byte limit.
-fn listing_answer_error(answer: &wire::Answer, limit: Option<usize>) -> FolderError {
+/// The refusal and failure answers every folder operation shares, with `Malformed` for the rest.
+fn answer_error(answer: &wire::Answer) -> FolderError {
     match answer {
         wire::Answer::Refused { step } => FolderError::RefusedByPeer { step: *step },
         wire::Answer::RefusedByProduct => FolderError::RefusedByProduct,
-        wire::Answer::SlowDown { retry_after } => FolderError::Limit {
-            retry_after: Some(*retry_after),
-        },
+        wire::Answer::UnknownFolder => FolderError::UnknownFolder,
         wire::Answer::Limit { retry_after } => FolderError::Limit {
             retry_after: *retry_after,
         },
-        wire::Answer::TooLarge => FolderError::TooLarge {
-            bytes: None,
-            limit: limit.map_or(u64::MAX, |limit| u64::try_from(limit).unwrap_or(u64::MAX)),
+        wire::Answer::SlowDown { retry_after } => FolderError::Limit {
+            retry_after: Some(*retry_after),
         },
         wire::Answer::Unauthorised => FolderError::Unauthorised,
         wire::Answer::StoreFailed => FolderError::StoreFailed,
         _ => FolderError::Malformed,
+    }
+}
+
+/// The refusal and failure answers a listing shares; a names-only listing names no folder, so
+/// `UnknownFolder` is malformed there. `limit` is the listing's byte bound, or `None` for a
+/// names-only answer with no byte limit.
+fn listing_answer_error(answer: &wire::Answer, limit: Option<usize>) -> FolderError {
+    match answer {
+        wire::Answer::UnknownFolder => FolderError::Malformed,
+        wire::Answer::TooLarge => FolderError::TooLarge {
+            bytes: None,
+            limit: limit.map_or(u64::MAX, |limit| u64::try_from(limit).unwrap_or(u64::MAX)),
+        },
+        other => answer_error(other),
     }
 }
 
@@ -1313,6 +1323,20 @@ impl Folders {
         .await;
     }
 
+    /// Append an operation's audit row before its effect, answering Unauthorised if it fails.
+    async fn audit_row(
+        &self,
+        now: Timestamp,
+        act: Act,
+        send: SendStream,
+    ) -> Result<SendStream, FolderError> {
+        if let Err(error) = self.rights.audit().append(&Entry { at: now, act }) {
+            self.answer(send, &wire::Answer::Unauthorised).await;
+            return Err(FolderError::Audit(error));
+        }
+        Ok(send)
+    }
+
     fn admit(admission: Result<Admission, RightsError>) -> Gate {
         match admission {
             Ok(Admission::Allowed { pair, right, .. }) => Gate::Allowed(pair, right),
@@ -1531,21 +1555,12 @@ impl Folders {
                 traffic.took();
                 Ok(FileRead { bytes, eof })
             }
-            wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
-            wire::Answer::RefusedByProduct => Err(FolderError::RefusedByProduct),
-            wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
             wire::Answer::TooLarge => Err(FolderError::TooLarge {
                 bytes: None,
                 limit: u64::try_from(MAX_FILE_READ_BYTES).unwrap_or(u64::MAX),
             }),
             wire::Answer::Missing => Err(FolderError::NotFound),
-            wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
-            wire::Answer::SlowDown { retry_after } => Err(FolderError::Limit {
-                retry_after: Some(retry_after),
-            }),
-            wire::Answer::Unauthorised => Err(FolderError::Unauthorised),
-            wire::Answer::StoreFailed => Err(FolderError::StoreFailed),
-            _ => Err(FolderError::Malformed),
+            other => Err(answer_error(&other)),
         }
     }
 
@@ -1554,11 +1569,6 @@ impl Folders {
         clippy::too_many_arguments,
         reason = "the connection, the peer, the name, the source and the file's three facts are \
                   each the caller's own, and no two share a type"
-    )]
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one write is the request, the resume decision, the bounded byte loop and the \
-                  verdict, each with the bound that ends it"
     )]
     pub(crate) async fn write(
         &self,
@@ -1601,54 +1611,18 @@ impl Folders {
                 traffic.took();
                 have
             }
-            wire::Answer::Refused { step } => {
+            other => {
+                let error = match other {
+                    wire::Answer::Conflict => FolderError::Conflict,
+                    wire::Answer::Missing => FolderError::NotFound,
+                    wire::Answer::TooLarge => FolderError::TooLarge {
+                        bytes: None,
+                        limit: MAX_TRANSFER_BYTES,
+                    },
+                    other => answer_error(&other),
+                };
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::RefusedByPeer { step });
-            }
-            wire::Answer::RefusedByProduct => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::RefusedByProduct);
-            }
-            wire::Answer::UnknownFolder => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::UnknownFolder);
-            }
-            wire::Answer::Conflict => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Conflict);
-            }
-            wire::Answer::Missing => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::NotFound);
-            }
-            wire::Answer::TooLarge => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::TooLarge {
-                    bytes: None,
-                    limit: MAX_TRANSFER_BYTES,
-                });
-            }
-            wire::Answer::Limit { retry_after } => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Limit { retry_after });
-            }
-            wire::Answer::SlowDown { retry_after } => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Limit {
-                    retry_after: Some(retry_after),
-                });
-            }
-            wire::Answer::Unauthorised => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Unauthorised);
-            }
-            wire::Answer::StoreFailed => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::StoreFailed);
-            }
-            _ => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Malformed);
+                return Err(error);
             }
         };
         if have > length {
@@ -1754,16 +1728,7 @@ impl Folders {
             }
             wire::Answer::Missing => Err(FolderError::NotFound),
             wire::Answer::Conflict => Err(FolderError::Conflict),
-            wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
-            wire::Answer::RefusedByProduct => Err(FolderError::RefusedByProduct),
-            wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
-            wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
-            wire::Answer::SlowDown { retry_after } => Err(FolderError::Limit {
-                retry_after: Some(retry_after),
-            }),
-            wire::Answer::Unauthorised => Err(FolderError::Unauthorised),
-            wire::Answer::StoreFailed => Err(FolderError::StoreFailed),
-            _ => Err(FolderError::Malformed),
+            other => Err(answer_error(&other)),
         }
     }
 
@@ -1800,16 +1765,7 @@ impl Folders {
             }
             wire::Answer::Missing => Err(FolderError::NotFound),
             wire::Answer::Conflict => Err(FolderError::Conflict),
-            wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
-            wire::Answer::RefusedByProduct => Err(FolderError::RefusedByProduct),
-            wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
-            wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
-            wire::Answer::SlowDown { retry_after } => Err(FolderError::Limit {
-                retry_after: Some(retry_after),
-            }),
-            wire::Answer::Unauthorised => Err(FolderError::Unauthorised),
-            wire::Answer::StoreFailed => Err(FolderError::StoreFailed),
-            _ => Err(FolderError::Malformed),
+            other => Err(answer_error(&other)),
         }
     }
 
@@ -1860,56 +1816,20 @@ impl Folders {
                 traffic.took();
                 (length, digest)
             }
-            wire::Answer::Refused { step } => {
+            other => {
+                let error = match other {
+                    wire::Answer::Missing => FolderError::NotFound,
+                    wire::Answer::TooLarge => FolderError::TooLarge {
+                        bytes: None,
+                        limit: MAX_TRANSFER_BYTES,
+                    },
+                    wire::Answer::TooManyEntries => FolderError::TooManyEntries {
+                        limit: MAX_FOLDER_ENTRIES,
+                    },
+                    other => answer_error(&other),
+                };
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::RefusedByPeer { step });
-            }
-            wire::Answer::RefusedByProduct => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::RefusedByProduct);
-            }
-            wire::Answer::UnknownFolder => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::UnknownFolder);
-            }
-            wire::Answer::Missing => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::NotFound);
-            }
-            wire::Answer::TooLarge => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::TooLarge {
-                    bytes: None,
-                    limit: MAX_TRANSFER_BYTES,
-                });
-            }
-            wire::Answer::TooManyEntries => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::TooManyEntries {
-                    limit: MAX_FOLDER_ENTRIES,
-                });
-            }
-            wire::Answer::Limit { retry_after } => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Limit { retry_after });
-            }
-            wire::Answer::SlowDown { retry_after } => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Limit {
-                    retry_after: Some(retry_after),
-                });
-            }
-            wire::Answer::Unauthorised => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Unauthorised);
-            }
-            wire::Answer::StoreFailed => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::StoreFailed);
-            }
-            _ => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(FolderError::Malformed);
+                return Err(error);
             }
         };
         if length > MAX_TRANSFER_BYTES {
@@ -2124,35 +2044,13 @@ impl Folders {
                     inner: Arc::new(WatchInner::new(*peer, folder.clone(), send, recv)),
                 })
             }
-            wire::Answer::Limit { retry_after } => {
+            other => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
-                Err(FolderError::Limit { retry_after })
-            }
-            wire::Answer::SlowDown { retry_after } => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                Err(FolderError::Limit {
-                    retry_after: Some(retry_after),
+                // A watch's answer set has no StoreFailed; it is malformed for a watch.
+                Err(match other {
+                    wire::Answer::StoreFailed => FolderError::Malformed,
+                    other => answer_error(&other),
                 })
-            }
-            wire::Answer::Refused { step } => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                Err(FolderError::RefusedByPeer { step })
-            }
-            wire::Answer::RefusedByProduct => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                Err(FolderError::RefusedByProduct)
-            }
-            wire::Answer::UnknownFolder => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                Err(FolderError::UnknownFolder)
-            }
-            wire::Answer::Unauthorised => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                Err(FolderError::Unauthorised)
-            }
-            _ => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                Err(FolderError::Malformed)
             }
         }
     }
@@ -2270,20 +2168,15 @@ impl Folders {
             return Ok(());
         };
         let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::FolderListed {
-                pair,
-                capability: right.capability(),
-                folder: Some(folder.clone()),
-                count,
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        let act = Act::FolderListed {
+            pair,
+            capability: right.capability(),
+            folder: Some(folder.clone()),
+            count,
+            issuer: right.issuer().clone(),
+            expires_at: right.expires_at(),
+        };
+        let send = self.audit_row(now, act, send).await?;
         let answer = wire::encode_listing_answer(&listing);
         stream::write_reply(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await;
         Ok(())
@@ -2371,18 +2264,13 @@ impl Folders {
         now: Timestamp,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::Refused {
-                pair: pair.clone(),
-                capability: right.capability(),
-                refusal: Refusal::UnknownFolder,
-                folder: Some(folder.clone()),
-            },
-        }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        let act = Act::Refused {
+            pair: pair.clone(),
+            capability: right.capability(),
+            refusal: Refusal::UnknownFolder,
+            folder: Some(folder.clone()),
+        };
+        let send = self.audit_row(now, act, send).await?;
         self.answer(send, &wire::Answer::UnknownFolder).await;
         Ok(())
     }
@@ -2408,20 +2296,15 @@ impl Folders {
         }
         let names: Vec<FolderName> = self.folders.keys().cloned().collect();
         let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::FolderListed {
-                pair,
-                capability: right.capability(),
-                folder: None,
-                count,
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        let act = Act::FolderListed {
+            pair,
+            capability: right.capability(),
+            folder: None,
+            count,
+            issuer: right.issuer().clone(),
+            expires_at: right.expires_at(),
+        };
+        let send = self.audit_row(now, act, send).await?;
         let answer = wire::encode_folders_answer(&names);
         stream::write_reply(&*self.runtime, send, &answer, FOLDER_ANSWER_BUDGET).await;
         Ok(())
@@ -2516,22 +2399,17 @@ impl Folders {
             self.answer(send, &answer).await;
             return Ok(());
         }
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::FileRead {
-                pair,
-                capability: right.capability(),
-                folder: folder_name,
-                name: name.as_bytes().to_vec(),
-                offset,
-                length: u64::from(want),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        let act = Act::FileRead {
+            pair,
+            capability: right.capability(),
+            folder: folder_name,
+            name: name.as_bytes().to_vec(),
+            offset,
+            length: u64::from(want),
+            issuer: right.issuer().clone(),
+            expires_at: right.expires_at(),
+        };
+        let send = self.audit_row(now, act, send).await?;
         self.answer(send, &wire::Answer::Read { bytes, eof }).await;
         Ok(())
     }
@@ -2627,10 +2505,7 @@ impl Folders {
                 expires_at: right.expires_at(),
             }
         };
-        if let Err(error) = self.rights.audit().append(&Entry { at: now, act }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        send = self.audit_row(now, act, send).await?;
         let have = held.bytes;
         let resume = wire::encode_answer(&wire::Answer::Resume { have });
         if !stream::write_whole(&*self.runtime, &mut send, &resume, FOLDER_ANSWER_BUDGET).await {
@@ -2781,20 +2656,15 @@ impl Folders {
                 return Ok(());
             }
         }
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::FileDeleted {
-                pair: pair.clone(),
-                capability: right.capability(),
-                folder: folder_name.clone(),
-                name: name.as_bytes().to_vec(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        let act = Act::FileDeleted {
+            pair: pair.clone(),
+            capability: right.capability(),
+            folder: folder_name.clone(),
+            name: name.as_bytes().to_vec(),
+            issuer: right.issuer().clone(),
+            expires_at: right.expires_at(),
+        };
+        let send = self.audit_row(now, act, send).await?;
         let Some(done) = stream::caught(|| Some(folder.remove(&name)), None) else {
             self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
@@ -2873,21 +2743,16 @@ impl Folders {
                 }
             }
         }
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::FileRenamed {
-                pair: pair.clone(),
-                capability: right.capability(),
-                folder: folder_name.clone(),
-                name: from.as_bytes().to_vec(),
-                to: to.as_bytes().to_vec(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        let act = Act::FileRenamed {
+            pair: pair.clone(),
+            capability: right.capability(),
+            folder: folder_name.clone(),
+            name: from.as_bytes().to_vec(),
+            to: to.as_bytes().to_vec(),
+            issuer: right.issuer().clone(),
+            expires_at: right.expires_at(),
+        };
+        let send = self.audit_row(now, act, send).await?;
         let Some(done) = stream::caught(|| Some(folder.rename(&from, &to)), None) else {
             self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
@@ -2962,22 +2827,17 @@ impl Folders {
             self.answer(send, &wire::Answer::TooLarge).await;
             return Ok(());
         }
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::FileFetched {
-                pair: pair.clone(),
-                capability: right.capability(),
-                folder: folder_name.clone(),
-                name: name.as_bytes().to_vec(),
-                length: entry.size,
-                digest: *entry.digest.as_bytes(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        let act = Act::FileFetched {
+            pair: pair.clone(),
+            capability: right.capability(),
+            folder: folder_name.clone(),
+            name: name.as_bytes().to_vec(),
+            length: entry.size,
+            digest: *entry.digest.as_bytes(),
+            issuer: right.issuer().clone(),
+            expires_at: right.expires_at(),
+        };
+        send = self.audit_row(now, act, send).await?;
         let file = wire::encode_answer(&wire::Answer::File {
             length: entry.size,
             digest: entry.digest,
