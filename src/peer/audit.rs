@@ -2102,8 +2102,12 @@ fn decode_entry(body: &[u8]) -> Result<Entry, String> {
     })
 }
 
+fn act_named<T>(value: Option<T>, what: &str) -> Result<T, String> {
+    value.ok_or_else(|| format!("the act names no {what}"))
+}
+
 fn decode_act(body: &[u8]) -> Result<Act, String> {
-    let (&code, fields) = body.split_first().ok_or("the act names no code")?;
+    let (&code, fields) = act_named(body.split_first(), "code")?;
     // A code this build knows but whose fields it cannot read is refused, never guessed and
     // never dropped.
     decode_known_act(code, fields)
@@ -2111,7 +2115,7 @@ fn decode_act(body: &[u8]) -> Result<Act, String> {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "one arm per act, each three lines: the act table is read in one place"
+    reason = "one arm per act: the act table is read in one place"
 )]
 fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
     let fields = Fields::decode(fields)?;
@@ -2119,9 +2123,9 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
         code::GRANTED => Ok(Act::Granted {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            issuer: fields.issuer.clone().ok_or("the grant names no issuer")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
-            kind: fields.kind.ok_or("the grant names no kind")?,
+            kind: act_named(fields.kind, "kind")?,
         }),
         code::REFUSED => Ok(Act::Refused {
             pair: fields.pair()?,
@@ -2144,23 +2148,23 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             by: fields.person()?,
         }),
         code::TRUST_WITHDRAWN => Ok(Act::TrustWithdrawn {
-            peer: fields.peer.ok_or("the act names no machine")?,
+            peer: act_named(fields.peer, "machine")?,
             by: fields.person()?,
-            rights: fields.removed.ok_or("the act names no count")?,
+            rights: act_named(fields.removed, "count")?,
         }),
         code::TRUST_RESTORED => Ok(Act::TrustRestored {
-            peer: fields.peer.ok_or("the act names no machine")?,
+            peer: act_named(fields.peer, "machine")?,
             by: fields.person()?,
         }),
         code::ATTEMPT_LOCK_CLEARED => Ok(Act::AttemptLockCleared {
-            peer: fields.peer.ok_or("the act names no machine")?,
+            peer: act_named(fields.peer, "machine")?,
             by: fields.person()?,
         }),
         code::MESSAGE_REFUSED => Ok(Act::MessageRefused {
-            peer: fields.peer.ok_or("the act names no machine")?,
-            id: fields.message_id.ok_or("the act names no message")?,
-            count: fields.count.ok_or("the act names no count")?,
-            reason: match fields.reason.ok_or("the act names no reason")? {
+            peer: act_named(fields.peer, "machine")?,
+            id: act_named(fields.message_id, "message")?,
+            count: act_named(fields.count, "count")?,
+            reason: match act_named(fields.reason, "reason")? {
                 1 => RefusedReason::Rights,
                 2 => RefusedReason::Unreadable,
                 3 => RefusedReason::Product,
@@ -2168,61 +2172,40 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             },
         }),
         code::MESSAGES_DROPPED => Ok(Act::MessagesDropped {
-            peer: fields.peer.ok_or("the act names no machine")?,
-            dropped: fields.dropped.clone().ok_or("the act names no messages")?,
-            reason: fields.drop.ok_or("the act names no reason")?,
+            peer: act_named(fields.peer, "machine")?,
+            dropped: act_named(fields.dropped.clone(), "messages")?,
+            reason: act_named(fields.drop, "reason")?,
         }),
         code::ACTION_EXECUTED => Ok(Act::ActionExecuted {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            id: fields.action_id.ok_or("the act names no action")?,
-            issuer: fields
-                .issuer
-                .clone()
-                .ok_or("the execution names no issuer")?,
+            id: act_named(fields.action_id, "action")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::TOOL_EXECUTED => Ok(Act::ToolExecuted {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            name: fields
-                .tool_name
-                .clone()
-                .ok_or("the tool row names no tool")?,
-            id: fields.action_id.ok_or("the act names no action")?,
-            issuer: fields
-                .issuer
-                .clone()
-                .ok_or("the execution names no issuer")?,
+            name: act_named(fields.tool_name.clone(), "tool")?,
+            id: act_named(fields.action_id, "action")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::TRANSFER_ALLOWED => Ok(Act::TransferAllowed {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            name: fields
-                .transfer_name
-                .clone()
-                .ok_or("the transfer names no name")?,
-            length: fields
-                .transfer_length
-                .ok_or("the transfer names no length")?,
-            digest: fields
-                .transfer_digest
-                .ok_or("the transfer names no digest")?,
-            issuer: fields
-                .issuer
-                .clone()
-                .ok_or("the transfer names no issuer")?,
+            name: act_named(fields.transfer_name.clone(), "name")?,
+            length: act_named(fields.transfer_length, "length")?,
+            digest: act_named(fields.transfer_digest, "digest")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::SCREEN_ALLOWED => Ok(Act::ScreenAllowed {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            bytes: fields.screen_bytes.ok_or("the view names no size")?,
-            every: Duration::from_millis(u64::from(
-                fields.screen_every.ok_or("the view names no pace")?,
-            )),
-            issuer: fields.issuer.clone().ok_or("the view names no issuer")?,
+            bytes: act_named(fields.screen_bytes, "size")?,
+            every: Duration::from_millis(u64::from(act_named(fields.screen_every, "pace")?)),
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::SCREEN_STOPPED => Ok(Act::ScreenStopped {
@@ -2230,107 +2213,86 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             by: fields.person()?,
         }),
         code::VERSION_REFUSED => Ok(Act::VersionRefused {
-            peer: fields.peer.ok_or("the act names no machine")?,
-            spoken: fields.spoken.ok_or("the act names no spoken version")?,
-            theirs: fields.theirs.ok_or("the act names no peer version")?,
+            peer: act_named(fields.peer, "machine")?,
+            spoken: act_named(fields.spoken, "spoken version")?,
+            theirs: act_named(fields.theirs, "peer version")?,
         }),
         code::STREAM_OPENED => Ok(Act::StreamOpened {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::FOLDER_LISTED => Ok(Act::FolderListed {
             pair: fields.pair()?,
             capability: fields.capability()?,
             folder: fields.folder.clone(),
-            count: fields.count.ok_or("the act names no count")?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            count: act_named(fields.count, "count")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::FILE_READ => Ok(Act::FileRead {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            folder: fields.folder.clone().ok_or("the act names no folder")?,
-            name: fields
-                .folder_name
-                .clone()
-                .ok_or("the act names no folder name")?,
-            offset: fields.offset.ok_or("the act names no offset")?,
-            length: fields.transfer_length.ok_or("the act names no length")?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            folder: act_named(fields.folder.clone(), "folder")?,
+            name: act_named(fields.folder_name.clone(), "folder name")?,
+            offset: act_named(fields.offset, "offset")?,
+            length: act_named(fields.transfer_length, "length")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::FILE_FETCHED => Ok(Act::FileFetched {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            folder: fields.folder.clone().ok_or("the act names no folder")?,
-            name: fields
-                .folder_name
-                .clone()
-                .ok_or("the act names no folder name")?,
-            length: fields.transfer_length.ok_or("the act names no length")?,
-            digest: fields.transfer_digest.ok_or("the act names no digest")?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            folder: act_named(fields.folder.clone(), "folder")?,
+            name: act_named(fields.folder_name.clone(), "folder name")?,
+            length: act_named(fields.transfer_length, "length")?,
+            digest: act_named(fields.transfer_digest, "digest")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::FILE_WRITTEN => Ok(Act::FileWritten {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            folder: fields.folder.clone().ok_or("the act names no folder")?,
-            name: fields
-                .folder_name
-                .clone()
-                .ok_or("the act names no folder name")?,
-            length: fields.transfer_length.ok_or("the act names no length")?,
-            digest: fields.transfer_digest.ok_or("the act names no digest")?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            folder: act_named(fields.folder.clone(), "folder")?,
+            name: act_named(fields.folder_name.clone(), "folder name")?,
+            length: act_named(fields.transfer_length, "length")?,
+            digest: act_named(fields.transfer_digest, "digest")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::FILE_REPLACED => Ok(Act::FileReplaced {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            folder: fields.folder.clone().ok_or("the act names no folder")?,
-            name: fields
-                .folder_name
-                .clone()
-                .ok_or("the act names no folder name")?,
-            length: fields.transfer_length.ok_or("the act names no length")?,
-            digest: fields.transfer_digest.ok_or("the act names no digest")?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            folder: act_named(fields.folder.clone(), "folder")?,
+            name: act_named(fields.folder_name.clone(), "folder name")?,
+            length: act_named(fields.transfer_length, "length")?,
+            digest: act_named(fields.transfer_digest, "digest")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::FILE_DELETED => Ok(Act::FileDeleted {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            folder: fields.folder.clone().ok_or("the act names no folder")?,
-            name: fields
-                .folder_name
-                .clone()
-                .ok_or("the act names no folder name")?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            folder: act_named(fields.folder.clone(), "folder")?,
+            name: act_named(fields.folder_name.clone(), "folder name")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::FILE_RENAMED => Ok(Act::FileRenamed {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            folder: fields.folder.clone().ok_or("the act names no folder")?,
-            name: fields
-                .folder_name
-                .clone()
-                .ok_or("the act names no folder name")?,
-            to: fields
-                .folder_to
-                .clone()
-                .ok_or("the act names no folder target")?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            folder: act_named(fields.folder.clone(), "folder")?,
+            name: act_named(fields.folder_name.clone(), "folder name")?,
+            to: act_named(fields.folder_to.clone(), "folder target")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         code::FOLDER_WATCHED => Ok(Act::FolderWatched {
             pair: fields.pair()?,
             capability: fields.capability()?,
-            folder: fields.folder.clone().ok_or("the act names no folder")?,
-            issuer: fields.issuer.clone().ok_or("the act names no issuer")?,
+            folder: act_named(fields.folder.clone(), "folder")?,
+            issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
         _ => Err(format!(
