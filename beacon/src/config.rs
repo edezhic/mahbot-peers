@@ -53,7 +53,9 @@ pub enum Invocation {
 }
 
 impl Invocation {
-    /// Fails with a message naming the offending argument, ending with [`USAGE`].
+    /// Fails with a message naming the offending argument or value, except when `--listen` or
+    /// `--root` is absent, which fails with [`USAGE`] alone; an unknown argument ends with
+    /// [`USAGE`].
     pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
         let mut listen = None;
         let mut root = None;

@@ -11,7 +11,8 @@ pub const SHARE: u64 = 4;
 
 pub const TUNNEL_COPY_BYTES: u64 = 16 * 1024;
 
-/// Two connections and one copy buffer each way, so at most half as many carried tunnels as
+/// One connection's two windows plus one copy buffer: a carried tunnel allocates two copy buffers,
+/// one each way, and is charged to its two connections, so at most half as many carried tunnels as
 /// connections.
 pub const CONNECTION_CHARGE: u64 = 2 * CONNECTION_WINDOW + TUNNEL_COPY_BYTES;
 
