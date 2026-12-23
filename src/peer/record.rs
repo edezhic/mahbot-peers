@@ -1742,6 +1742,14 @@ fn faulted(fault: Fault) -> RecordError {
 }
 
 fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, RecordError> {
+    let unreadable = |source| RecordError::Unreadable {
+        path: path.to_owned(),
+        source,
+    };
+    let malformed_record = |reason| RecordError::Malformed {
+        path: path.to_owned(),
+        reason,
+    };
     let file = match private::open_private(path) {
         Ok(Some(file)) => file,
         Ok(None) => return Ok(None),
@@ -1751,47 +1759,25 @@ fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, Recor
                 reason,
             });
         }
-        Err(private::PrivateFileError::Io(source)) => {
-            return Err(RecordError::Unreadable {
-                path: path.to_owned(),
-                source,
-            });
-        }
+        Err(private::PrivateFileError::Io(source)) => return Err(unreadable(source)),
     };
-    let (bytes, length) = private::read_capped(file, MAX_RECORD_BYTES + 1).map_err(|source| {
-        RecordError::Unreadable {
-            path: path.to_owned(),
-            source,
-        }
-    })?;
+    let (bytes, length) = private::read_capped(file, MAX_RECORD_BYTES + 1).map_err(unreadable)?;
     if let Some(length) = length
         && length > MAX_RECORD_BYTES
     {
-        return Err(RecordError::Malformed {
-            path: path.to_owned(),
-            reason: RecordMalformed::TooLarge { bytes: length },
-        });
+        return Err(malformed_record(RecordMalformed::TooLarge {
+            bytes: length,
+        }));
     }
     if bytes.is_empty() {
-        return Err(RecordError::Malformed {
-            path: path.to_owned(),
-            reason: RecordMalformed::Empty,
-        });
+        return Err(malformed_record(RecordMalformed::Empty));
     }
     if bytes.len() as u64 > MAX_RECORD_BYTES {
-        return Err(RecordError::Malformed {
-            path: path.to_owned(),
-            reason: RecordMalformed::TooLarge {
-                bytes: bytes.len() as u64,
-            },
-        });
+        return Err(malformed_record(RecordMalformed::TooLarge {
+            bytes: bytes.len() as u64,
+        }));
     }
-    decode(&bytes, expected)
-        .map(Some)
-        .map_err(|reason| RecordError::Malformed {
-            path: path.to_owned(),
-            reason,
-        })
+    decode(&bytes, expected).map(Some).map_err(malformed_record)
 }
 
 /// A private temporary file beside the destination, flushed, published by one rename.
@@ -1828,10 +1814,7 @@ fn encode_addresses(
 ) -> Result<(), RecordError> {
     if !record.addresses.is_empty() {
         let mut body = Vec::with_capacity(1 + record.addresses.len() * 27);
-        body.push(
-            u8::try_from(record.addresses.len())
-                .expect("an address list is capped at MAX_REMEMBERED_ADDRESSES, which fits a byte"),
-        );
+        push_count(&mut body, record.addresses.len());
         for address in &record.addresses {
             address::encode(&mut body, Some(*address));
         }
@@ -1842,10 +1825,7 @@ fn encode_addresses(
             .map(|address| (*address, record.moment_of(*address)))
             .collect();
         let mut body = Vec::with_capacity(1 + known.len() * 35);
-        body.push(
-            u8::try_from(known.len())
-                .expect("a moment list is capped at MAX_REMEMBERED_ADDRESSES, which fits a byte"),
-        );
+        push_count(&mut body, known.len());
         for (address, at) in &known {
             address::encode(&mut body, Some(*address));
             body.extend_from_slice(&at.unix_seconds().to_be_bytes());
@@ -1854,17 +1834,20 @@ fn encode_addresses(
     }
     if !record.disproved.is_empty() {
         let mut body = Vec::with_capacity(1 + record.disproved.len() * 27);
-        body.push(
-            u8::try_from(record.disproved.len()).expect(
-                "a disproved list is capped at MAX_REMEMBERED_ADDRESSES, which fits a byte",
-            ),
-        );
+        push_count(&mut body, record.disproved.len());
         for address in &record.disproved {
             address::encode(&mut body, Some(*address));
         }
         field(bytes, tag::DISPROVED, &body, path)?;
     }
     Ok(())
+}
+
+fn push_count(body: &mut Vec<u8>, count: usize) {
+    body.push(
+        u8::try_from(count)
+            .expect("an address list is capped at MAX_REMEMBERED_ADDRESSES, which fits a byte"),
+    );
 }
 
 /// The record's bytes; a body too large for the field length is `RecordError::TooLarge`.
@@ -1876,14 +1859,7 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
     if let Some(public) = &record.public {
         field(&mut bytes, tag::PUBLIC_KEY, public.as_bytes(), path)?;
     }
-    if let Some(at) = record.paired_at {
-        field(
-            &mut bytes,
-            tag::PAIRED_AT,
-            &at.unix_seconds().to_be_bytes(),
-            path,
-        )?;
-    }
+    field_moment(&mut bytes, tag::PAIRED_AT, record.paired_at, path)?;
     encode_addresses(&mut bytes, record, path)?;
     field(&mut bytes, tag::FAILURES, &[record.failures], path)?;
     if let Some(attempt) = record.attempt {
@@ -1896,22 +1872,13 @@ fn encode(record: &PeerRecord, path: &Path) -> Result<Vec<u8>, RecordError> {
         );
         field(&mut bytes, tag::ATTEMPT, &body, path)?;
     }
-    if let Some(at) = record.withdrawn_at {
-        field(
-            &mut bytes,
-            tag::WITHDRAWN,
-            &at.unix_seconds().to_be_bytes(),
-            path,
-        )?;
-    }
-    if let Some(at) = record.last_withdrawn_at {
-        field(
-            &mut bytes,
-            tag::LAST_WITHDRAWN,
-            &at.unix_seconds().to_be_bytes(),
-            path,
-        )?;
-    }
+    field_moment(&mut bytes, tag::WITHDRAWN, record.withdrawn_at, path)?;
+    field_moment(
+        &mut bytes,
+        tag::LAST_WITHDRAWN,
+        record.last_withdrawn_at,
+        path,
+    )?;
     if let Some(binding) = &record.binding {
         let body = binding
             .encode_body()
@@ -1943,6 +1910,18 @@ fn field(bytes: &mut Vec<u8>, tag: u8, body: &[u8], path: &Path) -> Result<(), R
         path: path.to_owned(),
         bytes: bytes.len() as u64 + 3 + body.len() as u64,
     })
+}
+
+fn field_moment(
+    bytes: &mut Vec<u8>,
+    tag: u8,
+    at: Option<Timestamp>,
+    path: &Path,
+) -> Result<(), RecordError> {
+    match at {
+        Some(at) => field(bytes, tag, &at.unix_seconds().to_be_bytes(), path),
+        None => Ok(()),
+    }
 }
 
 /// The version must be exactly `VERSION`; any other is refused, as is an unknown field tag.
@@ -2103,16 +2082,7 @@ fn compose(
 /// read exactly — a zero count, a count past the bound, a repeated address, a byte after
 /// the last — is this field being malformed.
 fn read_addresses(tag: u8, body: &[u8]) -> Result<Vec<SocketAddr>, RecordMalformed> {
-    let (&count, mut rest) = body
-        .split_first()
-        .ok_or_else(|| malformed(tag, "has no count"))?;
-    let count = usize::from(count);
-    if count == 0 || count > MAX_REMEMBERED_ADDRESSES {
-        return Err(malformed(
-            tag,
-            format!("names {count} addresses, not one to {MAX_REMEMBERED_ADDRESSES}"),
-        ));
-    }
+    let (count, mut rest) = read_count(tag, body)?;
     let mut addresses = Vec::with_capacity(count);
     for _ in 0..count {
         let (candidate, after) = address::decode(rest)
@@ -2138,16 +2108,7 @@ fn read_address_moments(
     tag: u8,
     body: &[u8],
 ) -> Result<BTreeMap<SocketAddr, Timestamp>, RecordMalformed> {
-    let (&count, mut rest) = body
-        .split_first()
-        .ok_or_else(|| malformed(tag, "has no count"))?;
-    let count = usize::from(count);
-    if count == 0 || count > MAX_REMEMBERED_ADDRESSES {
-        return Err(malformed(
-            tag,
-            format!("names {count} addresses, not one to {MAX_REMEMBERED_ADDRESSES}"),
-        ));
-    }
+    let (count, mut rest) = read_count(tag, body)?;
     let mut moments = BTreeMap::new();
     for _ in 0..count {
         let (candidate, after) = address::decode(rest)
@@ -2166,6 +2127,20 @@ fn read_address_moments(
         return Err(malformed(tag, "has a byte after its last entry"));
     }
     Ok(moments)
+}
+
+fn read_count(tag: u8, body: &[u8]) -> Result<(usize, &[u8]), RecordMalformed> {
+    let (&count, rest) = body
+        .split_first()
+        .ok_or_else(|| malformed(tag, "has no count"))?;
+    let count = usize::from(count);
+    if count == 0 || count > MAX_REMEMBERED_ADDRESSES {
+        return Err(malformed(
+            tag,
+            format!("names {count} addresses, not one to {MAX_REMEMBERED_ADDRESSES}"),
+        ));
+    }
+    Ok((count, rest))
 }
 
 fn malformed(tag: u8, detail: impl Into<String>) -> RecordMalformed {
