@@ -3,7 +3,8 @@
 //! A catalogue lives in memory only and is not a durable format. A name is 1 to
 //! `MAX_TOOL_NAME_BYTES` bytes of ASCII letters, digits, `-` and `_`, matched exactly, and two
 //! names that are the same letters in any case are refused. Listing and invoking are both covered
-//! by `Capability::WORK`, and a listing spends no action and leaves no audit row of its own.
+//! by `Capability::WORK`, and a listing spends no action; an allowed listing writes no audit row,
+//! and a refusal is recorded as `Act::ListingRefused`.
 
 mod wire;
 

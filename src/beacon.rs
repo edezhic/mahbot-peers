@@ -221,10 +221,7 @@ impl fmt::Display for BeaconError {
                 write!(f, "the beacon did not hand the payload to {peer}")
             }
             Self::SealFailed => f.write_str("the payload could not be sealed on this machine"),
-            Self::PayloadTooLarge(len) => write!(
-                f,
-                "an introduction of {len} bytes exceeds {MAX_PAYLOAD_BYTES}"
-            ),
+            Self::PayloadTooLarge(len) => write!(f, "a blob of {len} bytes exceeds its bound"),
             Self::VersionMismatch { beacon, spoken } => {
                 f.write_str("the beacon speaks ")?;
                 version_disagreement(f, *spoken, *beacon)
@@ -419,7 +416,7 @@ fn take_fingerprint(rest: &mut &[u8]) -> Option<Fingerprint> {
     Some(Fingerprint::from_digest(digest))
 }
 
-/// Associated data binding an envelope to its addressee and to the introduction it carries.
+/// Associated data binding an envelope to its addressee.
 fn envelope_aad(to: &PeerId) -> Vec<u8> {
     let mut aad = Vec::with_capacity(INTRODUCTION_DOMAIN.len() + FINGERPRINT_LEN);
     aad.extend_from_slice(INTRODUCTION_DOMAIN);

@@ -1029,9 +1029,10 @@ impl Machine {
             .await
     }
 
-    /// A listing is a read: it spends no action, writes no journal entry and leaves no audit row of
-    /// its own, and it dials when the pair is down. A peer this machine has no pair with fails
-    /// locally with `Refusal::NotPaired` before any request leaves this machine.
+    /// A listing is a read: it spends no action and writes no journal entry; an allowed listing
+    /// writes no audit row, and a refusal is recorded as `Act::ListingRefused`. It dials when the
+    /// pair is down. A peer this machine has no pair with fails locally with `Refusal::NotPaired`
+    /// before any request leaves this machine.
     pub async fn list_tools(&self, peer: &Fingerprint) -> Result<Listing, Refusal> {
         self.inner
             .tools

@@ -43,8 +43,7 @@ pub const TUNNEL_PEER_GONE_CODE: u32 = 2;
 /// A tunnel's streams are reset with this when the beacon's place for the pair ran out.
 pub const TUNNEL_EXPIRED_CODE: u32 = 3;
 
-/// A connection is closed with this when the beacon has no room; a beacon stopping sends the same
-/// refusal.
+/// A connection is closed with this when the beacon has no room for another machine.
 pub const FULL_CODE: u32 = 4;
 
 pub const FULL_REASON: &[u8] = b"the beacon has no room for another machine";
@@ -123,7 +122,10 @@ impl Frame {
         bytes
     }
 
-    /// A second frame on the same stream is refused, which is what makes the set closed.
+    /// A second frame on the same stream is refused, which is what makes the set closed; the
+    /// exception is a tunnel request, whose stream goes on to carry opaque bytes both ways, so the
+    /// server reads that request with this method and the client reads its answer with
+    /// [`Frame::read_open`].
     pub async fn read(recv: &mut RecvStream) -> Result<Self, BeaconError> {
         let frame = Self::read_open(recv).await?;
         if frame.kind() != kind::TUNNEL {

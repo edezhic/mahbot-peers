@@ -1,6 +1,7 @@
-//! Type-check of the Windows key-file reader and writer on a host that is not Windows: `aws-lc-rs`
-//! compiles C for its target, so the library cannot be checked for a Windows target here, and this
-//! crate compiles the same `src/identity/access/` sources with only the dependencies they use.
+//! Type-check of the Windows access layer — the DACL reader and the private file and directory
+//! writer — on a host that is not Windows: `aws-lc-rs` compiles C for its target, so the library
+//! cannot be checked for a Windows target here, and this crate compiles the same
+//! `src/identity/access/` sources with only the dependencies they use.
 //!
 //! A fresh host needs this once: `rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu`.
 #![warn(clippy::pedantic)]

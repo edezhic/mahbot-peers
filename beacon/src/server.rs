@@ -73,12 +73,12 @@ pub const TUNNEL_HOLD: Duration = Duration::from_secs(300);
 
 const _: () = assert!(
     TUNNEL_HOLD.as_secs() > mahbot_peers::internals::peer::TRANSFER_STALL.as_secs(),
-    "a tunnel's hold is shorter than the peer layer's stall bound"
+    "a tunnel's hold is not longer than the peer layer's stall bound"
 );
 
 const _: () = assert!(
     TUNNEL_HOLD.as_secs() > mahbot_peers::internals::net::DEFAULT_KEEP_ALIVE.as_secs(),
-    "a tunnel's hold is shorter than the keep-alive interval that renews it"
+    "a tunnel's hold is not longer than the keep-alive interval that renews it"
 );
 
 pub struct BeaconServer {

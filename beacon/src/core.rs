@@ -78,8 +78,7 @@ struct Entry {
 /// A tunnel request waiting for the other machine to ask for the same pair.
 #[derive(Debug)]
 struct Waiting {
-    /// The handle the requester named as its own, so a second request from the same connection is
-    /// refused rather than paired with its own first one.
+    /// The handle the requester named as its own, shown in the registry's rendering.
     peer: Handle,
     connection: ConnectionId,
     /// Identifies this wait, so an older task waking after a newer request on the same connection

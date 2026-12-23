@@ -366,8 +366,8 @@ cargo clippy -p mahbot-peers --lib -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mahbot-peers
 ```
 
-`windows-check` type-checks and lints the Windows reader for both Windows targets on a host that is
-not Windows. The targets must be added once:
+`windows-check` type-checks and lints the Windows access layer for both Windows targets on a host
+that is not Windows. The targets must be added once:
 
 ```sh
 rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
