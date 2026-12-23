@@ -36,14 +36,13 @@ use crate::sim::{Sim, within};
 
 use super::peer::NOW;
 use super::support::{
-    BUDGET, holds_bytes, io_error, moment_now, open_session as session, register,
-    signed_introduction,
+    BUDGET, holds_bytes, io_error, moment_now, open_session as session, register, rendered,
+    signed_introduction, snapshot, world,
 };
 
 pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
         let first_session = session(&sim, &beacon, &first).await?;
@@ -69,8 +68,7 @@ pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
 
 pub(crate) fn an_orderly_stop_reports_the_drain() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let _session = session(&sim, &beacon, &machine).await?;
         let drained = within(
@@ -90,8 +88,7 @@ pub(crate) fn an_orderly_stop_reports_the_drain() -> Result<(), String> {
 
 pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let victim = sim.machine().map_err(io_error)?;
         let attacker = sim.machine().map_err(io_error)?;
         let victim_session = session(&sim, &beacon, &victim).await?;
@@ -137,19 +134,15 @@ pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
             return Err("an address claim changed the victim's registration".to_owned());
         }
 
-        let snapshot = beacon
-            .registry()
-            .lock()
-            .expect("beacon registry is not poisoned")
-            .snapshot();
+        let held = snapshot(&beacon);
         let mut expected = vec![
             (victim_handle, victim.addr()),
             (attacker_handle, attacker.addr()),
         ];
         expected.sort_by_key(|(handle, _)| *handle);
-        if snapshot != expected {
+        if held != expected {
             return Err(format!(
-                "the beacon remembers {snapshot:?}, not the two registrations"
+                "the beacon remembers {held:?}, not the two registrations"
             ));
         }
 
@@ -177,8 +170,7 @@ pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
 /// cap.
 pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
         let first_session = session(&sim, &beacon, &first).await?;
@@ -193,11 +185,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
             sim.clock().advance(Duration::from_secs(1)).await;
         }
         let held = |beacon: &TestBeacon| -> Vec<Handle> {
-            beacon
-                .registry()
-                .lock()
-                .expect("the beacon registry is not poisoned")
-                .snapshot()
+            snapshot(beacon)
                 .into_iter()
                 .map(|(handle, _)| handle)
                 .collect()
@@ -357,8 +345,7 @@ pub(crate) fn global_handle_cap_evicts_the_oldest() -> Result<(), String> {
 
 pub(crate) fn introduction_is_signed_by_its_sender() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let sender = sim.machine().map_err(io_error)?;
         let recipient = sim.machine().map_err(io_error)?;
         let sender_session = session(&sim, &beacon, &sender).await?;
@@ -428,8 +415,7 @@ pub(crate) fn introduction_is_signed_by_its_sender() -> Result<(), String> {
 
 pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let sender = sim.machine().map_err(io_error)?;
         let recipient = sim.machine().map_err(io_error)?;
         let sender_session = session(&sim, &beacon, &sender).await?;
@@ -460,11 +446,7 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
         ];
         expected.sort();
         let expected = expected.join("\n") + "\n";
-        let remembered = beacon
-            .registry()
-            .lock()
-            .expect("beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let remembered = rendered(&beacon, &sim);
         if remembered != expected {
             return Err(format!(
                 "the beacon remembers {remembered:?}, not just the registrations"
@@ -498,8 +480,7 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
 
 pub(crate) fn closed_message_set_refuses_unknown_kinds() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let raw = RawClient::connect(&machine, &beacon).await?;
 
@@ -534,8 +515,7 @@ pub(crate) fn closed_message_set_refuses_unknown_kinds() -> Result<(), String> {
 
 pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let raw = RawClient::connect(&machine, &beacon).await?;
 
@@ -632,8 +612,7 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
 
 pub(crate) fn impostor_beacon_gives_no_answers() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let impostor = TestBeacon::start(&sim).map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
 
@@ -674,8 +653,7 @@ pub(crate) fn impostor_beacon_gives_no_answers() -> Result<(), String> {
 
 pub(crate) fn the_beacon_asks_no_caller_for_a_key() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let handle = handle_of(&machine.fingerprint(), moment_now(&sim));
         let key = sealed_key(&machine.fingerprint(), machine.identity.public_key())
@@ -705,11 +683,7 @@ pub(crate) fn the_beacon_asks_no_caller_for_a_key() -> Result<(), String> {
             }
         }
 
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         let expected = format!("{handle} at {} on ConnectionId(0) live\n", machine.addr());
         if render != expected {
             return Err(format!(
@@ -788,8 +762,7 @@ pub(crate) fn addresses_round_trip() -> Result<(), String> {
 
 pub(crate) fn tunnel_pairing() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
         let first_session = session(&sim, &beacon, &first).await?;
@@ -812,24 +785,14 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
             .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut first_send, mut first_recv, _) = first_tunnel.into_parts();
         let (mut second_send, mut second_recv, _) = second_tunnel.into_parts();
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         let lines: Vec<&str> = render.lines().collect();
         if lines.len() != 1 || !lines[0].contains("carried") {
             return Err(format!(
                 "the registry does not show one carried tunnel: {render:?}"
             ));
         }
-        if !beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot()
-            .is_empty()
-        {
+        if !snapshot(&beacon).is_empty() {
             return Err("the beacon holds a registration for an unregistered client".to_owned());
         }
         let upward: Vec<u8> = (0..4096u32)
@@ -883,8 +846,7 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
 /// The beacon holds a request for `TUNNEL_CONSENT` and then refuses it as not asked.
 pub(crate) fn tunnel_consent() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
         let first_session = session(&sim, &beacon, &first).await?;
@@ -917,11 +879,7 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
                 "a lone request was held for {spent:?}, past the {TUNNEL_CONSENT:?} window"
             ));
         }
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         if render.contains("waiting") || render.contains("carried") {
             return Err(format!(
                 "the beacon still holds a refused request: {render:?}"
@@ -934,8 +892,7 @@ pub(crate) fn tunnel_consent() -> Result<(), String> {
 /// Dropping a tunnel ask releases its waiting place at once, without waiting for consent.
 pub(crate) fn abandoned_tunnel_wait_releases_at_once() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
         let session = session(&sim, &beacon, &first).await?;
@@ -1621,8 +1578,7 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
 
 pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
         let first_session = session(&sim, &beacon, &first).await?;
@@ -1643,13 +1599,7 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
         let second_tunnel = second_tunnel
             .map_err(|error| error.to_string())?
             .ok_or("the beacon was silent within the tunnel budget")?;
-        if !beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed())
-            .contains("carried")
-        {
+        if !rendered(&beacon, &sim).contains("carried") {
             return Err("the beacon did not record the tunnel it carries".to_owned());
         }
         drop(first_tunnel);
@@ -1896,8 +1846,7 @@ pub(crate) fn the_beacon_limits_one_sender_to_a_stated_rate() -> Result<(), Stri
 /// the stated floor.
 pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let requests = Arc::new(AtomicUsize::new(0));
         let reply = Response::Registered {
@@ -1948,8 +1897,7 @@ pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<
 /// reads, so a beacon pushing without pause cannot make it run faster.
 pub(crate) fn the_reader_cannot_be_pushed_faster_than_its_floor() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let recipient = sim.machine().map_err(io_error)?;
         let store = recipient.records();
         let senders = READ_BURST as usize + 1;
@@ -2031,8 +1979,7 @@ pub(crate) fn the_reader_cannot_be_pushed_faster_than_its_floor() -> Result<(), 
 /// source.
 pub(crate) fn the_beacon_endpoint_sheds_a_handshake_flood() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let source = sim.machine().map_err(io_error)?;
         let other = sim.machine().map_err(io_error)?;
         let mut kept = Vec::new();
@@ -2061,8 +2008,7 @@ pub(crate) fn the_beacon_endpoint_sheds_a_handshake_flood() -> Result<(), String
 /// The beacon endpoint refuses a handshake past its in-flight cap even after the rate has refilled.
 pub(crate) fn the_beacon_endpoint_holds_the_in_flight_cap() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let source = sim.machine().map_err(io_error)?;
         let beacon_addr = beacon.address();
         sim.link().record_trace(true);

@@ -22,15 +22,15 @@ use crate::sim::{Sim, within};
 
 use super::peer::{NOW, Pairing, Shown, pair_together, paired};
 use super::support::{
-    BUDGET, holds_bytes, io_error, keep_findable, moment_now, open_session, register,
+    BUDGET, holds_bytes, io_error, keep_findable, moment_now, open_session, register, rendered,
+    snapshot, world,
 };
 
 /// A handle is one-way over the fingerprint, changes with the epoch, and the beacon's stored
 /// fields name no identity.
 pub(crate) fn handles_are_one_way_and_rotate() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let session = open_session(&sim, &beacon, &machine).await?;
         let (handle, _) = register(&sim, &session, &machine).await?;
@@ -38,14 +38,10 @@ pub(crate) fn handles_are_one_way_and_rotate() -> Result<(), String> {
         if handle.as_bytes().as_slice() == fingerprint.as_bytes().as_slice() {
             return Err("a handle is the fingerprint itself".to_owned());
         }
-        let snapshot = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot();
-        if snapshot.len() != 1 || snapshot[0].0 != handle {
+        let held = snapshot(&beacon);
+        if held.len() != 1 || held[0].0 != handle {
             return Err(format!(
-                "the beacon remembers {snapshot:?}, not the one handle it was given"
+                "the beacon remembers {held:?}, not the one handle it was given"
             ));
         }
         let now = moment_now(&sim);
@@ -60,11 +56,7 @@ pub(crate) fn handles_are_one_way_and_rotate() -> Result<(), String> {
         if later == handle {
             return Err("a handle outlived its epoch".to_owned());
         }
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         if render.contains(&fingerprint.to_string())
             || holds_bytes(render.as_bytes(), machine.identity.public_key().as_bytes())
         {
@@ -80,8 +72,7 @@ pub(crate) fn handles_are_one_way_and_rotate() -> Result<(), String> {
 /// substituted key cannot match.
 pub(crate) fn beacon_serves_verified_key_material() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let sender = sim.machine().map_err(io_error)?;
         let recipient = sim.machine().map_err(io_error)?;
         let recipient_session = open_session(&sim, &beacon, &recipient).await?;
@@ -127,8 +118,7 @@ pub(crate) fn beacon_serves_verified_key_material() -> Result<(), String> {
 /// symbols still match on both machines and appear nowhere the beacon can read.
 pub(crate) fn beacon_cannot_compute_the_pairing_symbols() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
@@ -166,11 +156,7 @@ pub(crate) fn beacon_cannot_compute_the_pairing_symbols() -> Result<(), String> 
             ));
         }
         let symbols = &here[0];
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         if render.contains(symbols) {
             return Err("the beacon's state carries the six symbols".to_owned());
         }
@@ -340,8 +326,7 @@ pub(crate) fn fingerprint_covers_the_encryption_key() -> Result<(), String> {
 /// not link, both open to the machine's key, and the handle is held once.
 pub(crate) fn repeated_registrations_are_unlinkable() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let session = open_session(&sim, &beacon, &machine).await?;
         let handle = handle_of(&machine.fingerprint(), moment_now(&sim));
@@ -380,14 +365,10 @@ pub(crate) fn repeated_registrations_are_unlinkable() -> Result<(), String> {
                 return Err("the beacon served the public key in the clear".to_owned());
             }
         }
-        let snapshot = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot();
-        if snapshot.len() != 1 || snapshot[0].0 != handle {
+        let held = snapshot(&beacon);
+        if held.len() != 1 || held[0].0 != handle {
             return Err(format!(
-                "the beacon remembers {snapshot:?}, not the one re-registered handle"
+                "the beacon remembers {held:?}, not the one re-registered handle"
             ));
         }
         Ok(())
@@ -398,8 +379,7 @@ pub(crate) fn repeated_registrations_are_unlinkable() -> Result<(), String> {
 /// handle is served, the old one is gone, and a tunnel pairs over the new handles.
 pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
@@ -410,13 +390,8 @@ pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
             .await;
         let mut extra = Duration::ZERO;
         let registered_on_current = |beacon: &TestBeacon, machine: &Machine, now: u64| {
-            let snapshot = beacon
-                .registry()
-                .lock()
-                .expect("the beacon registry is not poisoned")
-                .snapshot();
-            snapshot
-                .iter()
+            let held = snapshot(beacon);
+            held.iter()
                 .any(|(handle, _)| *handle == handle_of(&machine.fingerprint(), now))
         };
         loop {
@@ -488,21 +463,17 @@ pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
                     .map_err(|error| error.to_string())?;
             }
         }
-        let snapshot = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot();
+        let held = snapshot(&beacon);
         for machine in [&left, &right] {
             let current = handle_of(&machine.fingerprint(), now);
             let stale = handle_of(&machine.fingerprint(), old);
-            if !snapshot.iter().any(|(handle, _)| *handle == current) {
+            if !held.iter().any(|(handle, _)| *handle == current) {
                 return Err(format!(
                     "the snapshot does not hold {}'s current-epoch handle",
                     machine.fingerprint()
                 ));
             }
-            if snapshot.iter().any(|(handle, _)| *handle == stale) {
+            if held.iter().any(|(handle, _)| *handle == stale) {
                 return Err(format!(
                     "the snapshot still holds {}'s handle from two epochs ago",
                     machine.fingerprint()
@@ -526,11 +497,7 @@ pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
             .map_err(|error| error.to_string())?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let _held = (left_tunnel, right_tunnel);
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         if render.matches("carried between").count() != 1 {
             return Err(format!(
                 "the registry does not show the carried tunnel: {render:?}"
@@ -563,8 +530,7 @@ pub(crate) fn tunnel_handles_are_a_separate_domain() -> Result<(), String> {
 /// slowly cannot make the lookup stage outlast it.
 pub(crate) fn lookup_is_bounded_to_one_request_timeout() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let session = open_session(&sim, &beacon, &machine).await?;
@@ -602,8 +568,7 @@ pub(crate) fn lookup_is_bounded_to_one_request_timeout() -> Result<(), String> {
 /// handle the beacon answered with.
 pub(crate) fn introduction_delivery_names_the_peer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let sender = sim.machine().map_err(io_error)?;
         let recipient = sim.machine().map_err(io_error)?;
         let session = open_session(&sim, &beacon, &sender).await?;
@@ -644,8 +609,7 @@ pub(crate) fn introduction_delivery_names_the_peer() -> Result<(), String> {
 /// blobs the beacon stores carry no protocol-level link across the rotation.
 pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let session = open_session(&sim, &beacon, &machine).await?;
         let first_now = moment_now(&sim);
@@ -653,14 +617,10 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
         within(&sim, BUDGET, session.register(first))
             .await?
             .map_err(|error| error.to_string())?;
-        let snapshot = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot();
-        if snapshot.len() != 1 || snapshot[0].0 != first {
+        let held = snapshot(&beacon);
+        if held.len() != 1 || held[0].0 != first {
             return Err(format!(
-                "one registration stored {snapshot:?}, not only the current epoch's handle"
+                "one registration stored {held:?}, not only the current epoch's handle"
             ));
         }
         let first_blob = within(&sim, BUDGET, session.lookup(first))
@@ -679,13 +639,9 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
         within(&sim, BUDGET, session.register(second))
             .await?
             .map_err(|error| error.to_string())?;
-        let snapshot = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .snapshot();
-        let handles: Vec<_> = snapshot.iter().map(|(handle, _)| *handle).collect();
-        if snapshot.len() != 1 || snapshot[0].0 != second {
+        let held = snapshot(&beacon);
+        let handles: Vec<_> = held.iter().map(|(handle, _)| *handle).collect();
+        if held.len() != 1 || held[0].0 != second {
             return Err(format!(
                 "the next epoch's registration stored {handles:?}, not only its own handle"
             ));
@@ -706,8 +662,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
 /// epochs while the registration names only its own handle.
 pub(crate) fn lookup_meets_a_clock_one_epoch_apart() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let session = open_session(&sim, &beacon, &machine).await?;
@@ -743,8 +698,7 @@ pub(crate) fn lookup_meets_a_clock_one_epoch_apart() -> Result<(), String> {
 /// recipient registered.
 pub(crate) fn introduction_meets_a_clock_one_epoch_apart() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let sender = sim.machine().map_err(io_error)?;
         let recipient = sim.machine().map_err(io_error)?;
         let sender_session = open_session(&sim, &beacon, &sender).await?;

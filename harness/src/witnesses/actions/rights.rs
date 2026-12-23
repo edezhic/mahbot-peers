@@ -4,19 +4,16 @@
 use mahbot_peers::internals::peer::{Act, ActionAnswer, ActionId, Capability, NoFloor, Step};
 use std::sync::Arc;
 
-use crate::beacon::TestBeacon;
 use crate::clock::block_on;
-use crate::sim::Sim;
 
 use super::super::rights::{empty_log, label, person};
-use super::super::support::{field, holds_bytes, io_error, pair, single_ending, wait_live};
+use super::super::support::{field, holds_bytes, io_error, pair, single_ending, wait_live, world};
 use super::{PROMPT, action_field, action_frame, id, offer_bytes, ran_with, ready, request};
 
 pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
 -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
         ready
@@ -81,8 +78,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
 
 pub(crate) fn a_declined_action_is_not_remembered_and_answered_as_not_run() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.decline();
         ready
@@ -119,8 +115,7 @@ pub(crate) fn a_declined_action_is_not_remembered_and_answered_as_not_run() -> R
 
 pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
         ready
@@ -219,8 +214,7 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
 /// that step.
 pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
         ready
@@ -302,8 +296,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
 /// An execution that cannot be recorded does not run and is not remembered.
 pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"ok");
         ready

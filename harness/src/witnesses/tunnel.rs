@@ -35,7 +35,7 @@ use crate::transfers::{Generated, Store};
 use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
-use super::support::{answer_version, io_error, spawn_keeper};
+use super::support::{answer_version, io_error, rendered, spawn_keeper, world};
 
 struct TunnelPair {
     left: Machine,
@@ -161,8 +161,7 @@ impl Drop for TunnelPair {
 
 pub(crate) fn never_when_direct() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         for (store, peer, key, address) in [
@@ -225,11 +224,7 @@ pub(crate) fn never_when_direct() -> Result<(), String> {
                 right.addr()
             ));
         }
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         if render.contains("tunnel") {
             return Err(format!(
                 "a direct pair used the tunnel: the beacon shows {render:?}"
@@ -243,8 +238,7 @@ pub(crate) fn never_when_direct() -> Result<(), String> {
 /// around its own clock, so an epoch the two windows share pairs them.
 pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         for (store, key) in [
@@ -297,11 +291,7 @@ pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
         let right_outcome = right_outcome
             .map_err(|error| format!("the right machine's tunnel failed: {error:?}"))?;
         let _held = (left_outcome, right_outcome);
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         let carried = render.matches("carried between").count();
         if carried != 1 {
             return Err(format!(
@@ -314,8 +304,7 @@ pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
 
 pub(crate) fn teaches_no_address() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         for (side, machine, peer) in [
@@ -388,8 +377,7 @@ pub(crate) fn teaches_no_address() -> Result<(), String> {
 
 pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
         let theirs = spoken + 1;
         let main = sim.machine().map_err(io_error)?;
@@ -517,8 +505,7 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
 
 pub(crate) fn tunnel_teardown() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         pair.left_keeper.abort();
@@ -529,11 +516,7 @@ pub(crate) fn tunnel_teardown() -> Result<(), String> {
             .close(0u32.into(), b"the case ends the connection");
         within(&sim, Duration::from_secs(120), async {
             loop {
-                let render = beacon
-                    .registry()
-                    .lock()
-                    .expect("the beacon registry is not poisoned")
-                    .render(sim.clock().elapsed());
+                let render = rendered(&beacon, &sim);
                 if !render.contains("carried") {
                     return Ok::<(), String>(());
                 }
@@ -581,11 +564,7 @@ pub(crate) fn tunnel_teardown() -> Result<(), String> {
                 ));
             }
         }
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         if render.matches(" carried ").count() != 1 {
             return Err(format!(
                 "the beacon carries {} tunnels after the second dial, not one: {render:?}",
@@ -600,8 +579,7 @@ pub(crate) fn tunnel_teardown() -> Result<(), String> {
 /// direct path works.
 pub(crate) fn direct_wins() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         pair.right_keeper.abort();
@@ -653,11 +631,7 @@ pub(crate) fn direct_wins() -> Result<(), String> {
         }
         within(&sim, Duration::from_secs(120), async {
             loop {
-                let render = beacon
-                    .registry()
-                    .lock()
-                    .expect("the beacon registry is not poisoned")
-                    .render(sim.clock().elapsed());
+                let render = rendered(&beacon, &sim);
                 if !render.contains("carried") {
                     return Ok::<(), String>(());
                 }
@@ -673,8 +647,7 @@ pub(crate) fn direct_wins() -> Result<(), String> {
 /// carried in the same attempt.
 pub(crate) fn asks_apart() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         for (store, key) in [
@@ -749,8 +722,7 @@ pub(crate) fn asks_apart() -> Result<(), String> {
 
 pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         for (store, key) in [
@@ -826,8 +798,7 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
 
 pub(crate) fn no_beacon() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let empty = sim.machine().map_err(io_error)?;
         let silent = sim.machine().map_err(io_error)?;
@@ -894,11 +865,7 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         if managed.connections.route(&silent.fingerprint()).is_some() {
             return Err("a pair with no beacon has a route".to_owned());
         }
-        let render = beacon
-            .registry()
-            .lock()
-            .expect("the beacon registry is not poisoned")
-            .render(sim.clock().elapsed());
+        let render = rendered(&beacon, &sim);
         if render.contains("tunnel") {
             return Err(format!(
                 "a pair with no beacon configured used one: {render:?}"
@@ -1011,8 +978,7 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
 /// side blames the beacon.
 pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         pair.left_live
@@ -1087,8 +1053,7 @@ pub(crate) fn a_close_is_not_blamed() -> Result<(), String> {
 
 pub(crate) fn beacon_gone() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         let other = sim.machine().map_err(io_error)?;
@@ -1294,8 +1259,7 @@ pub(crate) fn limit_is_named() -> Result<(), String> {
 /// `a_tunnel_kept_alive_by_keep_alives_keeps_its_place` proves.
 pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let idle = TUNNEL_HOLD + Duration::from_mins(10);
         let left = sim
             .machine()
@@ -1370,8 +1334,7 @@ pub(crate) fn a_tunnel_that_earns_nothing_loses_its_place() -> Result<(), String
 /// keep-alives keeps its place past `TUNNEL_HOLD`, and stays on the beacon route.
 pub(crate) fn a_tunnel_kept_alive_by_keep_alives_keeps_its_place() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         let mut waited = Duration::ZERO;

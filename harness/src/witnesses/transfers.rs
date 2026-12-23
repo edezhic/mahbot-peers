@@ -36,7 +36,7 @@ use super::connection::{self, Managed};
 use super::rights::{label, paired_machines, person};
 use super::support::{
     answer_exchange, binding, counted_dial, field, io_error, keep_findable, offer_frame, pair,
-    round_trip, spawn_keeper, wait_live,
+    round_trip, spawn_keeper, wait_live, world,
 };
 
 /// How long the connection, the layers and the transfer may take, in virtual time.
@@ -450,8 +450,7 @@ fn incoming_state(duo: &Duo, name: &TransferName) -> Result<Option<TransferState
 
 pub(crate) fn a_file_arrives_byte_exact() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -486,8 +485,7 @@ pub(crate) fn a_file_arrives_byte_exact() -> Result<(), String> {
 
 pub(crate) fn a_transfer_is_not_a_message() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -540,8 +538,7 @@ pub(crate) fn a_transfer_is_not_a_message() -> Result<(), String> {
 
 pub(crate) fn a_transfer_resumes_after_a_reconnect() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         file.stall_every(1);
@@ -618,8 +615,7 @@ pub(crate) fn a_transfer_resumes_after_a_reconnect() -> Result<(), String> {
 
 pub(crate) fn a_restart_forgets_the_transfer_and_the_product_offers_again() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let holding = Store::holding();
         let sink: Arc<dyn Sink> = holding.clone();
         let file = Generated::new(FILE_NAME, LONG_BYTES);
@@ -759,8 +755,7 @@ fn unfinished_bytes(received: &Received) -> Result<u64, String> {
 }
 
 async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
-    let sim = Sim::new().map_err(io_error)?;
-    let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+    let (sim, beacon) = world()?;
     let place = sim.place("received");
     let received = Received::open(place.clone(), policy)?;
     let file = Generated::new(FILE_NAME, LONG_BYTES);
@@ -905,8 +900,7 @@ pub(crate) fn a_restart_removes_what_it_left() -> Result<(), String> {
 
 pub(crate) fn a_stalled_transfer_is_abandoned() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -917,8 +911,7 @@ pub(crate) fn a_stalled_transfer_is_abandoned() -> Result<(), String> {
 
 pub(crate) fn a_stalled_transfer_over_the_tunnel_is_abandoned() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = wired_pair(&sim, &beacon, Files::sending(), Files::taking(sink))?;
@@ -998,8 +991,7 @@ async fn stalled(sim: &Sim, duo: &Duo, over: &str) -> Result<(), String> {
 
 pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1084,8 +1076,7 @@ pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), 
 
 pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1143,8 +1134,7 @@ pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
 /// The bound runs from the stop, not from the last activity.
 pub(crate) fn a_stop_is_visible_from_the_stop() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1184,8 +1174,7 @@ pub(crate) fn a_stop_is_visible_from_the_stop() -> Result<(), String> {
 /// It names the pair, not a refusal.
 pub(crate) fn a_transfer_without_a_pair_ends() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = wired_pair(&sim, &beacon, Files::sending(), Files::taking(sink))?;
@@ -1206,8 +1195,7 @@ pub(crate) fn a_transfer_without_a_pair_ends() -> Result<(), String> {
 
 pub(crate) fn an_already_complete_transfer_is_not_sent_again() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1245,8 +1233,7 @@ pub(crate) fn an_already_complete_transfer_is_not_sent_again() -> Result<(), Str
 /// A conflict, not a resume and not a failure to store.
 pub(crate) fn a_name_held_with_different_content_is_a_conflict() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let holding = Store::holding();
         let sink: Arc<dyn Sink> = holding.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1280,8 +1267,7 @@ pub(crate) fn a_name_held_with_different_content_is_a_conflict() -> Result<(), S
 /// Bytes held with no digest to assemble toward is a conflict, not a store failure.
 pub(crate) fn a_partial_name_with_no_digest_is_a_conflict() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let holding = Store::holding();
         let sink: Arc<dyn Sink> = holding.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1330,8 +1316,7 @@ pub(crate) fn a_partial_name_with_no_digest_is_a_conflict() -> Result<(), String
 /// One stream per name: answered `running`, not refused.
 pub(crate) fn a_second_offer_of_a_running_name_is_answered_running() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1406,8 +1391,7 @@ pub(crate) fn a_second_offer_of_a_running_name_is_answered_running() -> Result<(
 
 pub(crate) fn a_digest_mismatch_is_never_complete() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let holding = Store::holding();
         let sink: Arc<dyn Sink> = holding.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1440,8 +1424,7 @@ pub(crate) fn a_digest_mismatch_is_never_complete() -> Result<(), String> {
 /// The sink is told once, and a repeat tells it nothing.
 pub(crate) fn a_finished_transfer_tells_the_sink_matched() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1514,8 +1497,7 @@ pub(crate) fn a_finished_transfer_tells_the_sink_matched() -> Result<(), String>
 /// Told once, whichever side ended it.
 pub(crate) fn an_unfinished_transfer_tells_the_sink_unfinished() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         hashing.accept_burst(1);
@@ -1618,8 +1600,7 @@ pub(crate) fn an_unfinished_transfer_tells_the_sink_unfinished() -> Result<(), S
 /// A file the sink could not publish is `failed`, never `finished`.
 pub(crate) fn a_failed_publish_is_a_failed_transfer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         hashing.refuse_publish();
         let sink: Arc<dyn Sink> = hashing.clone();
@@ -1661,8 +1642,7 @@ pub(crate) fn a_failed_publish_is_a_failed_transfer() -> Result<(), String> {
 /// The replaced transfer tells the sink `unfinished` exactly once.
 pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1745,8 +1725,7 @@ pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> R
 /// The offset is stated only after the transfer is authorised.
 pub(crate) fn the_receiver_states_its_offset_only_after_the_right() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1773,8 +1752,7 @@ pub(crate) fn the_receiver_states_its_offset_only_after_the_right() -> Result<()
 /// The decision is made once, when the transfer is authorised.
 pub(crate) fn a_withdrawn_right_does_not_stop_a_running_transfer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1807,8 +1785,7 @@ pub(crate) fn a_withdrawn_right_does_not_stop_a_running_transfer() -> Result<(),
 
 pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1884,8 +1861,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
 /// The answer names the trust.
 pub(crate) fn a_withdrawn_trust_ends_the_transfer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -1914,8 +1890,7 @@ pub(crate) fn a_withdrawn_trust_ends_the_transfer() -> Result<(), String> {
 /// Each side learns an answer, not an error.
 pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2002,8 +1977,7 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
 /// A stop is final, even while the transport is not taking bytes.
 pub(crate) fn a_stop_during_a_stalled_write_is_stopped() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2041,8 +2015,7 @@ pub(crate) fn a_stop_during_a_stalled_write_is_stopped() -> Result<(), String> {
 pub(crate) fn a_receiver_learns_the_senders_stop_while_its_sink_says_not_now() -> Result<(), String>
 {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2095,8 +2068,7 @@ pub(crate) fn a_receiver_learns_the_senders_stop_while_its_sink_says_not_now() -
 /// Refused here, before anything reaches the wire.
 pub(crate) fn a_zero_length_file_and_an_empty_name_are_refused_locally() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2152,8 +2124,7 @@ pub(crate) fn a_zero_length_file_and_an_empty_name_are_refused_locally() -> Resu
 /// The offers are written by hand: the type cannot build one.
 pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let holding = Store::holding();
         let sink: Arc<dyn Sink> = holding.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2266,8 +2237,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
 
 pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let raw = raw_pair(
             &sim,
             &beacon,
@@ -2303,8 +2273,7 @@ pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String>
 
 pub(crate) fn a_peer_that_answers_resume_and_resets_is_abandoned() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let mut body = Vec::new();
         body.extend_from_slice(&field(0x01, &[10]));
         body.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
@@ -2340,8 +2309,7 @@ pub(crate) fn a_peer_that_answers_resume_and_resets_is_abandoned() -> Result<(),
 
 pub(crate) fn a_resume_past_the_end_is_not_understood() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let mut body = Vec::new();
         body.extend_from_slice(&field(0x01, &[10]));
         body.extend_from_slice(&field(0x02, &(FILE_BYTES + 1).to_be_bytes()));
@@ -2364,8 +2332,7 @@ pub(crate) fn a_resume_past_the_end_is_not_understood() -> Result<(), String> {
 /// Both ends of it are bounded.
 pub(crate) fn a_throttle_from_the_wire_is_bounded() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         for (name, asked, want) in [
             ("a-year.bin", Some(u32::MAX), TRANSFER_THROTTLE_CAP),
             ("no-wait.bin", Some(0), MIN_THROTTLE_WAIT),
@@ -2411,8 +2378,7 @@ pub(crate) fn a_throttle_from_the_wire_is_bounded() -> Result<(), String> {
 /// Ends with the limit, not as a pair that never came back.
 pub(crate) fn a_peer_that_keeps_throttling_ends_the_transfer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let asked = u32::try_from(TRANSFER_THROTTLE_CAP.as_secs())
             .expect("a throttle cap is far below four billion seconds");
         let throttle = answer_frame(
@@ -2467,8 +2433,7 @@ pub(crate) fn a_peer_that_keeps_throttling_ends_the_transfer() -> Result<(), Str
 /// Reported as the limit it met, never as a pair that was not there.
 pub(crate) fn a_bound_pair_with_no_room_is_the_limit_it_met() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let asked = u32::try_from(TRANSFER_THROTTLE_CAP.as_secs())
             .expect("a throttle cap is far below four billion seconds");
         let throttle = answer_frame(
@@ -2510,8 +2475,7 @@ pub(crate) fn a_bound_pair_with_no_room_is_the_limit_it_met() -> Result<(), Stri
 /// A connection that comes back gives the transfer no fresh budget.
 pub(crate) fn a_pair_that_comes_back_and_moves_nothing_spends_the_wait() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let raw = raw_pair(&sim, &beacon, Vec::new()).await?;
         let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
         let file = Generated::new(FILE_NAME, FILE_BYTES);
@@ -2561,8 +2525,7 @@ pub(crate) fn a_pair_that_comes_back_and_moves_nothing_spends_the_wait() -> Resu
 /// The store's failure, not the peer's source.
 pub(crate) fn a_clean_stream_end_at_a_slow_sink_is_a_store_failure() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2604,8 +2567,7 @@ pub(crate) fn a_clean_stream_end_at_a_slow_sink_is_a_store_failure() -> Result<(
 /// Refused at the floor, whatever the peer's own rows say.
 pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let duo = duo(&sim, &beacon, Files::sending(), Files::sending()).await?;
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
@@ -2667,8 +2629,7 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
 
 pub(crate) fn a_source_that_ends_early_is_its_own_answer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2689,8 +2650,7 @@ pub(crate) fn a_source_that_ends_early_is_its_own_answer() -> Result<(), String>
 /// Flow control stops the sender, not the pair.
 pub(crate) fn a_slow_sink_slows_the_sender() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2737,8 +2697,7 @@ pub(crate) fn a_slow_sink_slows_the_sender() -> Result<(), String> {
 
 pub(crate) fn a_transfer_that_makes_progress_is_never_abandoned() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2781,8 +2740,7 @@ pub(crate) fn a_transfer_that_makes_progress_is_never_abandoned() -> Result<(), 
 
 pub(crate) fn a_slow_sink_never_makes_the_sender_abandon_the_file() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2842,8 +2800,7 @@ pub(crate) fn a_slow_sink_never_makes_the_sender_abandon_the_file() -> Result<()
 
 pub(crate) fn the_transfer_state_is_visible() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2894,8 +2851,7 @@ pub(crate) fn the_transfer_state_is_visible() -> Result<(), String> {
 /// An offer frame is never handed to the machine's own code.
 pub(crate) fn a_transfer_frame_is_not_an_action() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -2929,8 +2885,7 @@ pub(crate) fn a_transfer_frame_is_not_an_action() -> Result<(), String> {
 /// The plan is set before the first datagram.
 pub(crate) fn a_hundred_mebibytes_arrive_within_thirty_round_trips() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         sim.link()
             .set_plan(FaultPlan::Latency(Duration::from_millis(5)));
         let hashing = Store::hashing();
@@ -2982,8 +2937,7 @@ pub(crate) fn a_hundred_mebibytes_arrive_within_thirty_round_trips() -> Result<(
 
 pub(crate) fn a_file_beyond_every_window_arrives_in_one_transfer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         sim.link().record_trace(false);
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
@@ -3115,8 +3069,7 @@ pub(crate) fn the_peer_connection_advertises_only_what_it_serves() -> Result<(),
 /// Both sides count the same ceiling.
 pub(crate) fn a_transfer_beyond_the_running_limit_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -3144,8 +3097,7 @@ pub(crate) fn a_transfer_beyond_the_running_limit_is_refused() -> Result<(), Str
             return Err("a held transfer ended while the others were authorised".to_owned());
         }
 
-        let sender_sim = Sim::new().map_err(io_error)?;
-        let sender_beacon = TestBeacon::start(&sender_sim).map_err(io_error)?;
+        let (sender_sim, sender_beacon) = world()?;
         let waiting = wired_pair(
             &sender_sim,
             &sender_beacon,
@@ -3306,8 +3258,7 @@ impl Sink for TakenSink {
 /// So a peer cannot fill the log with refusals.
 pub(crate) fn the_start_limit_is_checked_before_the_decision() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let sink: Arc<dyn Sink> = Arc::new(TakenSink);
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
@@ -3362,8 +3313,7 @@ fn audit_len(machine: &Machine) -> Result<usize, String> {
 
 pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let holding = Store::holding();
         let file = Generated::new("a-resumed-sixth.bin", LONG_BYTES);
         let name = file.name().clone();
@@ -3491,8 +3441,7 @@ impl Sink for PartialSink {
 /// A resume spends no start but has a rate of its own.
 pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let file = Generated::new("a-resumed-loop.bin", LONG_BYTES);
         let digest = file.digest();
         let sink: Arc<dyn Sink> = Arc::new(PartialSink { digest });
@@ -3618,8 +3567,7 @@ pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
 /// An offer past [`MAX_UNFINISHED_BYTES`] is refused with the unfinished limit.
 pub(crate) fn the_unfinished_place_is_bounded() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Keep)?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         file.stall_every(1);
@@ -3722,8 +3670,7 @@ pub(crate) fn the_unfinished_place_is_bounded() -> Result<(), String> {
 
 pub(crate) fn a_panicking_source_or_sink_ends_the_transfer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -3748,8 +3695,7 @@ pub(crate) fn a_panicking_source_or_sink_ends_the_transfer() -> Result<(), Strin
 /// One entry: the pair, the permission, the name's bytes, the length, the digest.
 pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -3856,8 +3802,7 @@ pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), S
 
 pub(crate) fn a_transfer_that_cannot_be_recorded_is_not_run() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -3888,8 +3833,7 @@ pub(crate) fn a_transfer_that_cannot_be_recorded_is_not_run() -> Result<(), Stri
 
 pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let refusing = wired_pair(&sim, &beacon, Files::sending(), Files::taking(sink))?;
@@ -4062,8 +4006,7 @@ async fn redialled_without_a_strike(
 
 pub(crate) fn a_transfer_causes_a_dial() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (sender, receiver) = paired_without_addresses(&sim)?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
@@ -4177,8 +4120,7 @@ pub(crate) fn a_transfer_causes_a_dial() -> Result<(), String> {
 /// Both sides answer a larger offer with `too large` before a byte moves.
 pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -4904,8 +4846,7 @@ async fn fill(sim: &Sim, send: &mut quinn::SendStream, chunk: &[u8]) -> u64 {
 /// The floor is asked which permission is at stake.
 pub(crate) fn the_hosts_floor_can_allow_messages_and_refuse_files() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let floor: Arc<dyn Floor> = Arc::new(|_: &Pair, capability: Capability| {
@@ -4969,8 +4910,7 @@ pub(crate) fn the_hosts_floor_can_allow_messages_and_refuse_files() -> Result<()
 
 pub(crate) fn a_sink_that_refuses_is_its_own_answer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -4999,8 +4939,7 @@ pub(crate) fn a_sink_that_refuses_is_its_own_answer() -> Result<(), String> {
 
 pub(crate) fn a_directory_sink_receives_the_file() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let duo = duo(
             &sim,
@@ -5046,8 +4985,7 @@ pub(crate) fn a_directory_sink_receives_the_file() -> Result<(), String> {
 /// The names are the shapes a sender could use to escape the directory.
 pub(crate) fn a_name_that_is_not_a_bare_name_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let duo = duo(
             &sim,
@@ -5135,8 +5073,7 @@ pub(crate) fn a_name_that_is_not_a_bare_name_is_refused() -> Result<(), String> 
 
 pub(crate) fn a_full_unfinished_file_is_published_by_the_next_offer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Keep)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let want = file.bytes(0, usize::try_from(FILE_BYTES).expect("four chunks"));
@@ -5205,8 +5142,7 @@ pub(crate) fn a_full_unfinished_file_is_published_by_the_next_offer() -> Result<
 
 pub(crate) fn an_existing_name_is_never_replaced() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let before = b"a file the product put there".to_vec();
         fs::write(received.dir().join(FILE_NAME), &before).map_err(io_error)?;
@@ -5247,8 +5183,7 @@ pub(crate) fn an_existing_name_is_never_replaced() -> Result<(), String> {
 
 pub(crate) fn a_repeat_of_a_published_file_is_already_complete() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let duo = duo(
             &sim,
@@ -5296,8 +5231,7 @@ pub(crate) fn a_repeat_of_a_published_file_is_already_complete() -> Result<(), S
 /// at the offer.
 pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let sink = received.sink();
         let duo = duo(
@@ -5371,8 +5305,7 @@ pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result
 
 pub(crate) fn a_mismatched_digest_discards_the_file() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let duo = duo(
             &sim,
@@ -5428,8 +5361,7 @@ pub(crate) fn a_mismatched_digest_discards_the_file() -> Result<(), String> {
 
 pub(crate) fn two_peers_offering_one_name_do_not_overwrite() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let first = Generated::new(FILE_NAME, FILE_BYTES);
         let first_duo = duo(
@@ -5477,8 +5409,7 @@ pub(crate) fn two_peers_offering_one_name_do_not_overwrite() -> Result<(), Strin
 pub(crate) fn a_name_that_appears_during_a_transfer_is_not_replaced() -> Result<(), String> {
     block_on(async {
         for policy in [Unfinished::Remove, Unfinished::Keep] {
-            let sim = Sim::new().map_err(io_error)?;
-            let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+            let (sim, beacon) = world()?;
             let place = sim.place("received");
             let received = Received::open(place.clone(), policy)?;
             let file = Generated::new(FILE_NAME, FILE_BYTES);
@@ -5544,8 +5475,7 @@ pub(crate) fn a_name_that_appears_during_a_transfer_is_not_replaced() -> Result<
 /// A transfer still moving is not merely unfinished: the wait bound does not count against it.
 pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -5615,8 +5545,7 @@ pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<
 
 pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -5682,8 +5611,7 @@ pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String>
 /// A record this machine cannot read is waited for, but bounded.
 pub(crate) fn a_record_that_cannot_be_read_ends_the_transfer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -5730,8 +5658,7 @@ pub(crate) fn a_record_that_cannot_be_read_ends_the_transfer() -> Result<(), Str
 
 pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -5814,8 +5741,7 @@ pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), 
 /// A store failure, not a digest mismatch.
 pub(crate) fn a_sink_that_cannot_answer_the_digest_is_a_store_failure() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
@@ -5852,8 +5778,7 @@ pub(crate) fn a_sink_that_cannot_answer_the_digest_is_a_store_failure() -> Resul
 /// Answered nothing, not refused: the sender keeps asking.
 pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = wired_pair(&sim, &beacon, Files::sending(), Files::taking(sink))?;
@@ -5928,8 +5853,7 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
 /// Ends as the pair, not as a limit.
 pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let duo = wired_pair(&sim, &beacon, Files::sending(), Files::taking(sink))?;
@@ -5966,8 +5890,7 @@ pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
 
 pub(crate) fn a_stop_during_the_tail_is_stopped() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         hashing.slow(30);
         let sink: Arc<dyn Sink> = hashing.clone();
@@ -6017,8 +5940,7 @@ pub(crate) fn a_stop_during_the_tail_is_stopped() -> Result<(), String> {
 
 pub(crate) fn a_verdict_past_the_receivers_stall_bound_is_heard() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let clock = sim.clock().clone();
         let raw = raw_pair_with(&sim, &beacon, move |receiver| {
             // Two and a half seconds past the bound, and well inside the margin it allows past it.
@@ -6046,8 +5968,7 @@ pub(crate) fn a_verdict_past_the_receivers_stall_bound_is_heard() -> Result<(), 
 
 pub(crate) fn a_stop_during_a_dial_is_stopped() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (sender, receiver) = paired_machines(&sim)?;
         let sink: Arc<dyn Sink> = Store::hashing();
         let duo = wire_pair(
@@ -6111,8 +6032,7 @@ pub(crate) fn a_stop_during_a_dial_is_stopped() -> Result<(), String> {
 /// Cut off inside its frame is a lost attempt, never a refusal.
 pub(crate) fn a_truncated_answer_is_a_lost_attempt() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let mut resume = Vec::new();
         resume.extend_from_slice(&field(0x01, &[10]));
         resume.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
@@ -6140,8 +6060,7 @@ pub(crate) fn a_truncated_answer_is_a_lost_attempt() -> Result<(), String> {
 
 pub(crate) fn a_peer_that_repeats_one_offset_is_abandoned() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let mut resume = Vec::new();
         resume.extend_from_slice(&field(0x01, &[10]));
         resume.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
@@ -6188,8 +6107,7 @@ pub(crate) fn a_peer_that_repeats_one_offset_is_abandoned() -> Result<(), String
 
 pub(crate) fn an_offer_answered_with_nothing_new_is_abandoned() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let answered = Arc::new(AtomicUsize::new(0));
         let counted = Arc::clone(&answered);
         let raw = raw_pair_with(&sim, &beacon, |receiver| {
@@ -6237,8 +6155,7 @@ pub(crate) fn an_offer_answered_with_nothing_new_is_abandoned() -> Result<(), St
 /// The bound is spent on the attempt itself, not only on the pause after it.
 pub(crate) fn a_hanging_offer_spends_the_wait_bound() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let offers = Arc::new(Mutex::new(Vec::new()));
         let counted = Arc::clone(&offers);
         let clock = sim.clock().clone();
@@ -6291,8 +6208,7 @@ pub(crate) fn a_hanging_offer_spends_the_wait_bound() -> Result<(), String> {
 /// A second, then double, capped at eight.
 pub(crate) fn a_silent_pair_is_asked_again_at_a_doubling_gap() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let offers = Arc::new(Mutex::new(Vec::new()));
         let counted = Arc::clone(&offers);
         let clock = sim.clock().clone();
@@ -6343,8 +6259,7 @@ pub(crate) fn a_silent_pair_is_asked_again_at_a_doubling_gap() -> Result<(), Str
 /// A half-read frame is kept and continued, not read as a new one.
 pub(crate) fn an_answer_cut_by_a_poll_is_continued() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let clock = sim.clock().clone();
         let raw = raw_pair_with(&sim, &beacon, move |receiver| {
             raw_split_answer_receiver(receiver, &clock, Duration::from_secs(2))
@@ -6368,8 +6283,7 @@ pub(crate) fn an_answer_cut_by_a_poll_is_continued() -> Result<(), String> {
 /// A throttle after an answer is the start limit, not the pair.
 pub(crate) fn a_pair_that_answered_is_not_a_pair_that_was_not_there() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let asked = u32::try_from(TRANSFER_THROTTLE_CAP.as_secs())
             .expect("a throttle cap is far below four billion seconds");
         let throttle = answer_frame(
@@ -6422,8 +6336,7 @@ pub(crate) fn a_pair_that_answered_is_not_a_pair_that_was_not_there() -> Result<
 
 pub(crate) fn a_pair_that_answered_and_then_went_silent_ends_as_the_pair() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let offers = Arc::new(Mutex::new(Vec::new()));
         let counted = Arc::clone(&offers);
         let clock = sim.clock().clone();
@@ -6493,8 +6406,7 @@ pub(crate) fn a_pair_that_answered_and_then_went_silent_ends_as_the_pair() -> Re
 /// The sending side's bound outlasts the receiving side's worst bound.
 pub(crate) fn a_store_that_spends_its_whole_bound_is_heard() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let clock = sim.clock().clone();
         let raw = raw_pair_with(&sim, &beacon, move |receiver| {
             raw_late_store_failure(
@@ -6536,8 +6448,7 @@ pub(crate) fn a_store_that_spends_its_whole_bound_is_heard() -> Result<(), Strin
 /// An accepted write does not refresh the attempt's own stall clock.
 pub(crate) fn a_write_the_stream_accepts_is_not_progress() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let clock = sim.clock().clone();
         let raw = raw_pair_with(&sim, &beacon, move |receiver| {
             raw_slow_drain(receiver, &clock, 6 * 1024 * 1024, Duration::from_secs(10))
@@ -6580,8 +6491,7 @@ pub(crate) fn a_write_the_stream_accepts_is_not_progress() -> Result<(), String>
 #[cfg(unix)]
 pub(crate) fn a_decision_outlives_its_round() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let sink: Arc<dyn Sink> = Store::hashing();
         let mut duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
@@ -6661,8 +6571,7 @@ pub(crate) fn the_sink_directory_is_private() -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
 
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let dir = sim.place("received");
         let received = Received::open(dir.clone(), Unfinished::Remove)?;
         let mode_of = |path: &std::path::Path| {
@@ -6739,8 +6648,7 @@ pub(crate) fn the_sink_directory_is_private() -> Result<(), String> {
 
 pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let hashing = Store::hashing();
         let sink: Arc<dyn Sink> = hashing.clone();
         let mut duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;

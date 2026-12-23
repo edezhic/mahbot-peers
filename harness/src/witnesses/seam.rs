@@ -34,7 +34,7 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{TRANSFER_WAIT, moment_now, registered_at, right_standing};
+use super::support::{TRANSFER_WAIT, moment_now, registered_at, right_standing, world};
 
 struct SeamPair {
     sim: Sim,
@@ -1943,8 +1943,7 @@ pub(crate) fn a_record_that_went_away_ends_the_runner() -> Result<(), String> {
 
 pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let runner = Runner::start(
             &sim,
@@ -1973,8 +1972,7 @@ pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
 /// accepts for is not findable.
 pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let runner = Runner::start(
             &sim,
@@ -2003,8 +2001,7 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
 /// A stop that lands while the beacon is being dialled still wins.
 pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let runner = Runner::start(
             &sim,

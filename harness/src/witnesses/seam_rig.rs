@@ -8,21 +8,19 @@ use std::time::Duration;
 use mahbot_peers::peer::{Capability, Label, NoFloor, Opening, Outcome, Pair, Recovery, Refusal};
 
 use crate::actions::Executions;
-use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::messages::NOW;
 use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET};
-use crate::sim::{Sim, within};
+use crate::sim::within;
 
 use super::peer::Shown;
 use super::seam::person_name;
-use super::support::io_error;
+use super::support::{io_error, world};
 
 pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
@@ -62,8 +60,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
 
 pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let one = sim.machine().map_err(io_error)?;
         let two = sim.machine().map_err(io_error)?;
@@ -126,8 +123,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
 
 pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let before = sim.machine().map_err(io_error)?;
         let corrupt = sim.machine().map_err(io_error)?;
@@ -179,8 +175,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
 
 pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let runtime = sim.clock().runtime();
@@ -266,8 +261,7 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
 
 pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let limits = mahbot_peers::peer::Limits::default()

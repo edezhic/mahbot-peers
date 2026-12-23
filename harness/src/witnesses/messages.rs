@@ -29,7 +29,7 @@ use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
     Ready, binding, exchange_frame, field, holds_bytes, io_error, main_binding, offer_frame, pair,
-    ready, single_ending, spawn_keeper, wait_live,
+    ready, single_ending, spawn_keeper, wait_live, world,
 };
 
 async fn offer_raw(connection: &Connection, message: &Message) -> Result<Answer, String> {
@@ -287,8 +287,7 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
         if after != before {
             return Err("a refused body changed the queue file".to_owned());
         }
-        let sim2 = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim2).map_err(io_error)?;
+        let (sim2, beacon) = world()?;
         let connected = ready(&sim2, &beacon, false, Arc::new(NoFloor)).await?;
         connected
             .laptop_messages
@@ -652,8 +651,7 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
 
 pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         let envelope = messages::send(
             &connected.laptop_messages.messages,
@@ -768,8 +766,7 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
 
 pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
@@ -875,8 +872,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
 
 pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (mut main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
@@ -1003,8 +999,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
 
 pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         messages::send(
             &connected.laptop_messages.messages,
@@ -1077,8 +1072,7 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
 
 pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         connected
             .laptop_messages
@@ -1167,8 +1161,7 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
 pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arrives()
 -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
@@ -1224,8 +1217,7 @@ pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arr
 
 pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let receiver = sim.machine().map_err(io_error)?;
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
@@ -1295,8 +1287,7 @@ pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Res
 
 pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
@@ -1371,8 +1362,7 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
 
 pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         messages::send(
             &connected.laptop_messages.messages,
@@ -1660,8 +1650,7 @@ async fn hand_driven_sender(
 
 pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         connected
             .laptop_messages
@@ -1809,8 +1798,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
 pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends()
 -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         messages::send(
             &connected.laptop_messages.messages,
@@ -1910,8 +1898,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
 
 pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let words = "the host does not take messages";
         let floor: Arc<dyn Floor> = Arc::new(|_pair: &Pair, capability: Capability| {
             (capability == Capability::WRITE).then(|| words.to_owned())
@@ -1977,8 +1964,7 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
 
 pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         let admin = label("admin")?;
         let pair = pair(&connected.laptop, &admin);
@@ -2106,8 +2092,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
 
 pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         let admin = label("admin")?;
         let bound = pair(&connected.laptop, &admin);
@@ -2203,8 +2188,7 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
 
 pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         let keeper = &connected.keeper;
         connected
@@ -2591,8 +2575,7 @@ async fn send_and_settle(
 
 pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (connected, peer) = serving(&sim, &beacon).await?;
         let log = connected.laptop.audit()?;
         let before = log.entries().map_err(|error| error.to_string())?.len();
@@ -2658,8 +2641,7 @@ pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
 
 pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         let peer = connected.main.fingerprint();
         connected
@@ -2728,8 +2710,7 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
 
 pub(crate) fn a_take_for_a_message_already_gone_leaves_no_receipt() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (mut sending, _endpoint) =
             hand_driven_sender(&sim, &beacon, b"gone before the answer").await?;
         sending
@@ -2769,8 +2750,7 @@ pub(crate) fn a_take_for_a_message_already_gone_leaves_no_receipt() -> Result<()
 
 pub(crate) fn a_receipt_survives_a_restart() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (connected, peer) = serving(&sim, &beacon).await?;
         send_and_settle(&sim, &connected, &peer, b"taken once", 1).await?;
         let before = connected
@@ -2802,8 +2782,7 @@ pub(crate) fn a_receipt_survives_a_restart() -> Result<(), String> {
 /// A receipt is kept for the taken identifiers' seven days and no longer.
 pub(crate) fn a_receipt_ages_out_after_the_taken_week_even_when_withdrawn() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (connected, peer) = serving(&sim, &beacon).await?;
         send_and_settle(&sim, &connected, &peer, b"taken", 1).await?;
         connected
@@ -2942,8 +2921,7 @@ pub(crate) fn a_taken_list_keeps_the_newest_65536() -> Result<(), String> {
 /// records the reason in its own log, so its product can learn of it.
 pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
         let peer = connected.main.fingerprint();
         let connection = wait_live(&sim, &connected.laptop_managed.connections, &peer).await?;
@@ -3235,8 +3213,7 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
             ));
         }
 
-        let sim2 = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim2).map_err(io_error)?;
+        let (sim2, beacon) = world()?;
         let connected = ready(&sim2, &beacon, false, Arc::new(NoFloor)).await?;
         let taken_peer = connected.main.fingerprint();
         let taken_path =

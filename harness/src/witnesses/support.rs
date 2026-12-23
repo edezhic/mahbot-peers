@@ -36,6 +36,32 @@ pub(crate) fn io_error(error: io::Error) -> String {
     error.to_string()
 }
 
+/// A fresh simulation and a beacon over its link and clock. The beacon holds clones, not the
+/// simulation, so the two may be dropped in either order.
+pub(super) fn world() -> Result<(Sim, TestBeacon), String> {
+    let sim = Sim::new().map_err(io_error)?;
+    let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+    Ok((sim, beacon))
+}
+
+/// The beacon's registrations, ordered by handle.
+pub(super) fn snapshot(beacon: &TestBeacon) -> Vec<(Handle, SocketAddr)> {
+    beacon
+        .registry()
+        .lock()
+        .expect("the beacon registry is not poisoned")
+        .snapshot()
+}
+
+/// The beacon's registry rendered at the simulation's current moment.
+pub(super) fn rendered(beacon: &TestBeacon, sim: &Sim) -> String {
+    beacon
+        .registry()
+        .lock()
+        .expect("the beacon registry is not poisoned")
+        .render(sim.clock().elapsed())
+}
+
 pub(super) fn field(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     out.extend_from_slice(
@@ -92,14 +118,10 @@ pub(crate) fn moment_now(sim: &Sim) -> u64 {
 
 /// Whether the beacon holds any of the handles a fingerprint has around `now`.
 pub(crate) fn registered_at(beacon: &TestBeacon, peer: &PeerId, now: u64) -> bool {
-    let snapshot = beacon
-        .registry()
-        .lock()
-        .expect("the beacon registry is not poisoned")
-        .snapshot();
+    let held = snapshot(beacon);
     handles_for(peer, now)
         .iter()
-        .any(|handle| snapshot.iter().any(|(id, _)| id == handle))
+        .any(|handle| held.iter().any(|(id, _)| id == handle))
 }
 
 /// A raw beacon session for a machine's endpoint, bounded by the case budget.

@@ -16,7 +16,6 @@ use mahbot_peers::internals::peer::{
 use mahbot_peers::internals::peer::{ActionId, REQUEST_RECORD_READ, TRUST_POLL};
 use mahbot_peers::peer::Moment;
 
-use crate::beacon::TestBeacon;
 use crate::clock::{block_on, block_on_slow};
 use crate::link::{FaultPlan, Rates};
 use crate::messages::{Messaging, wait_for};
@@ -30,7 +29,7 @@ use super::super::support::Ready;
 use super::super::support::carries;
 use super::super::support::{
     io_error, keep_findable, main_binding, pair, ready_without_tunnel, single_ending, socket,
-    spawn_keeper, wait_live,
+    spawn_keeper, wait_live, world,
 };
 use super::{
     ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id, invoke,
@@ -39,8 +38,7 @@ use super::{
 
 pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready
             .laptop
@@ -141,8 +139,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
 
 pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -209,8 +206,7 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
 
 pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let catalogue =
             Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]);
         let ready = ready_with_tools(&sim, &beacon, Arc::new(NoFloor), catalogue).await?;
@@ -336,8 +332,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
 
 pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready_without_tunnel(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.keeper.abort();
         ready
@@ -411,8 +406,7 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
 
 pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         let third = sim.machine().map_err(io_error)?;
         ready
@@ -549,8 +543,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
 
 pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -605,8 +598,7 @@ pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<
 
 pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready
             .main_messages
@@ -674,8 +666,7 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
 /// together, and the offer that follows keeps only what is left of `ACTION_BUDGET`.
 pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         let _main_presence = keep_findable(&sim, &beacon, &ready.main).await?;
         ready
@@ -716,8 +707,7 @@ pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn a_transient_record_fault_defers_an_action() -> Result<(), String> {
     block_on_slow(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready
             .main_messages
@@ -920,8 +910,7 @@ pub(crate) fn a_run_of_nearly_the_execution_budget_completes_on_either_route() -
 }
 
 async fn near_budget(tunnel: bool) -> Result<(), String> {
-    let sim = Sim::new().map_err(io_error)?;
-    let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+    let (sim, beacon) = world()?;
     let ready = if tunnel {
         ready_tunnelled(&sim, &beacon, Arc::new(NoFloor)).await?
     } else {
@@ -1024,8 +1013,7 @@ async fn large_action(sim: &Sim, ready: &Ready, route: &str, slow: bool) -> Resu
 /// outlast the shared ten-second request budget.
 pub(crate) fn a_large_action_crosses_a_slow_path() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         large_action(&sim, &ready, "a slow path", true).await
     })
@@ -1035,8 +1023,7 @@ pub(crate) fn a_large_action_crosses_a_slow_path() -> Result<(), String> {
 /// whole action frame each way.
 pub(crate) fn a_large_action_crosses_the_tunnel() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready_tunnelled(&sim, &beacon, Arc::new(NoFloor)).await?;
         large_action(&sim, &ready, "the tunnel", false).await
     })
@@ -1046,8 +1033,7 @@ pub(crate) fn a_large_action_crosses_the_tunnel() -> Result<(), String> {
 /// four-mebibyte body it declared is still unsent.
 pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready
             .main_messages

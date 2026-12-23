@@ -14,7 +14,6 @@ use mahbot_peers::internals::peer::{
 use mahbot_peers::internals::peer::{MAX_ACTIONS_BYTES, MAX_EXECUTED, MAX_UNKNOWN, Remembered};
 use mahbot_peers::peer::Moment;
 
-use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::messages::Messaging;
 use crate::sim::{Sim, within, within_by};
@@ -22,7 +21,7 @@ use crate::sim::{Sim, within, within_by};
 #[cfg(unix)]
 use super::super::rights::paired_machines;
 use super::super::rights::{label, person};
-use super::super::support::{field, holds_bytes, io_error, pair};
+use super::super::support::{field, holds_bytes, io_error, pair, world};
 use super::{
     LONG, NOW, PROMPT, RUN_STEP, Ready, id, ran_with, ready, request, wait_for_executions,
 };
@@ -104,8 +103,7 @@ fn has_cut(bytes: &[u8], at: Timestamp) -> bool {
 pub(crate) fn an_action_runs_once_when_the_operation_is_offered_three_times() -> Result<(), String>
 {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -154,8 +152,7 @@ pub(crate) fn an_action_runs_once_when_the_operation_is_offered_three_times() ->
 
 pub(crate) fn a_reused_identifier_is_a_repeat_whatever_the_body() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -190,8 +187,7 @@ pub(crate) fn a_reused_identifier_is_a_repeat_whatever_the_body() -> Result<(), 
 
 pub(crate) fn an_action_remembers_across_the_receivers_restart() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -248,8 +244,7 @@ pub(crate) fn an_action_remembers_across_the_receivers_restart() -> Result<(), S
 /// A week of the layer's own time, after which a repeat runs again.
 pub(crate) fn a_repeat_after_the_week_runs_again() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -283,8 +278,7 @@ pub(crate) fn a_repeat_after_the_week_runs_again() -> Result<(), String> {
 
 pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready
             .main_messages
@@ -373,8 +367,7 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
 
 pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.hold(PROMPT * 2, b"late");
         ready
@@ -442,8 +435,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
 /// Expired entries are cleared before the journal is called full.
 pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -505,8 +497,7 @@ pub(crate) fn a_full_memory_refuses_rather_than_forgetting() -> Result<(), Strin
 
 pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready
             .main_messages
@@ -578,8 +569,7 @@ pub(crate) fn a_result_too_large_to_carry_is_answered_and_remembered() -> Result
 
 pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         let body = "line\ncaf\u{e9}\tand a tab\n".as_bytes();
         ready.main_messages.executions.run(b"ok");
@@ -664,8 +654,7 @@ pub(crate) fn a_body_is_handed_over_as_written() -> Result<(), String> {
 
 pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -749,8 +738,7 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
 #[cfg(unix)]
 pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready
             .main_messages
@@ -890,8 +878,7 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
 /// The file is never rewritten, and no action runs over a memory this build cannot read.
 pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -1077,8 +1064,7 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
 pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() -> Result<(), String>
 {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         ready.main_messages.executions.run(b"done");
         ready
@@ -1228,8 +1214,7 @@ pub(crate) fn an_identifier_round_trips_through_its_hex() -> Result<(), String> 
 pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() -> Result<(), String>
 {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         let peer = ready.laptop.fingerprint();
         let actions = &ready.main_messages.actions;

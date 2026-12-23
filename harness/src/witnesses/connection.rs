@@ -29,7 +29,7 @@ use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
     BUDGET, carries, counted_dial, exchange_frame, io_error, keep_findable, moment_now, pair,
-    round_trip, send_via_beacon, spawn_keeper,
+    round_trip, send_via_beacon, snapshot, spawn_keeper, world,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -164,8 +164,7 @@ fn paired_machines(sim: &Sim) -> Result<(Machine, Machine, RecordStore, RecordSt
 
 pub(crate) fn pairing_then_direct_connection() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, _left_presence, _right_presence) = super::peer::pair_with_delay(
             &sim,
             &beacon,
@@ -225,8 +224,7 @@ pub(crate) fn pairing_then_direct_connection() -> Result<(), String> {
 
 pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let wrong = sim.link().alloc_addr();
         right_store
@@ -274,8 +272,7 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
 
 pub(crate) fn reconnect_falls_back_to_the_beacon() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, mut right, left_store, _right_store) = paired_machines(&sim)?;
         let stale = right.addr();
         right.restart().await?;
@@ -347,8 +344,7 @@ pub(crate) fn reconnect_falls_back_to_the_beacon() -> Result<(), String> {
 
 pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let left_store = left.records();
         let peer = sim.machine().map_err(io_error)?;
@@ -397,8 +393,7 @@ pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
 
 pub(crate) fn one_connection_per_pair() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -546,8 +541,7 @@ pub(crate) fn same_starter_tie_break_keeps_one() -> Result<(), String> {
 
 pub(crate) fn tie_break_closes_the_dropped_connection() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (first, second, first_store, second_store) = paired_machines(&sim)?;
         let (small, large, small_store, large_store) = if first.fingerprint() < second.fingerprint()
         {
@@ -608,8 +602,7 @@ pub(crate) fn tie_break_closes_the_dropped_connection() -> Result<(), String> {
 
 pub(crate) fn tie_break_drop_records_no_address() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -737,8 +730,7 @@ async fn paired_by_ceremony(
 
 pub(crate) fn pairing_then_reconnect_after_restart() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, mut right, left_store, managed_left, (_left_presence, right_presence)) =
             paired_by_ceremony(&sim, &beacon).await?;
         drop(right_presence);
@@ -784,8 +776,7 @@ pub(crate) fn pairing_then_reconnect_after_restart() -> Result<(), String> {
 
 pub(crate) fn pairing_restart_then_keeper_reconnects() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, mut right, left_store, managed_left, (_left_presence, right_presence)) =
             paired_by_ceremony(&sim, &beacon).await?;
         drop(right_presence);
@@ -958,8 +949,7 @@ pub(crate) fn quiet_pair_stays_connected() -> Result<(), String> {
         return Err("the default transport has no keep-alive".to_owned());
     }
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -996,8 +986,7 @@ pub(crate) fn quiet_pair_stays_connected() -> Result<(), String> {
 
 pub(crate) fn a_quiet_pair_outlives_the_vanish_bound() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -1062,8 +1051,7 @@ pub(crate) fn a_quiet_pair_outlives_the_vanish_bound() -> Result<(), String> {
 
 pub(crate) fn keeper_reconnects_without_a_caller() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -1099,8 +1087,7 @@ pub(crate) fn keeper_reconnects_without_a_caller() -> Result<(), String> {
 
 pub(crate) fn keeper_bounds_a_peer_that_keeps_closing() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let (closer, _accepted) = closing_peer(&sim, &right, |_, _| Duration::from_secs(1))?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -1198,8 +1185,7 @@ async fn recheck_wait(
 /// wait twice, and two machines spread it.
 pub(crate) fn a_recheck_is_spread_by_the_machine() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let first = sim.machine().map_err(io_error)?;
         let one = recheck_wait(&sim, &beacon, &first).await?;
         if one > RECOVERY_RECHECK {
@@ -1430,8 +1416,7 @@ pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
 
 pub(crate) fn keeper_survives_a_failed_dial_while_the_pair_connects() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         right.rebind_next();
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
@@ -1529,8 +1514,7 @@ pub(super) fn closing_peer(
 
 pub(crate) fn keeper_redials_a_link_failure() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let idle = KEEPER_SETTLE + Duration::from_secs(2);
         let left = sim
             .machine()
@@ -1578,8 +1562,7 @@ pub(crate) fn keeper_redials_a_link_failure() -> Result<(), String> {
 
 pub(crate) fn keeper_redials_a_used_connection() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, _) = paired_machines(&sim)?;
         let (closer, accepted) = closing_peer(&sim, &right, |_, _| Duration::from_secs(1))?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -1618,8 +1601,7 @@ pub(crate) fn keeper_redials_a_used_connection() -> Result<(), String> {
 
 pub(crate) fn a_vanished_peer_is_noticed_within_the_bound() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -1703,8 +1685,7 @@ pub(crate) fn a_vanished_peer_is_noticed_within_the_bound() -> Result<(), String
 #[cfg(unix)]
 pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, _right_store) = paired_machines(&sim)?;
         let record = left
             .storage()
@@ -1862,8 +1843,7 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn a_transient_record_fault_keeps_the_connection() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -1983,8 +1963,7 @@ async fn drive_until(
 /// The gap between dials doubles from `RECOVERY_FIRST_GAP`: 1, 2, 4, 8 and 16 seconds.
 pub(crate) fn the_recovery_state_is_readable() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_left = Managed::start_without_beacon(&sim, &left, &left_store)?;
         let untouched = managed_left.connections.recovery(&right.fingerprint());
@@ -2583,8 +2562,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
 
 pub(crate) fn a_withdrawn_pair_is_never_retried() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -2675,8 +2653,7 @@ pub(crate) fn a_withdrawn_pair_is_never_retried() -> Result<(), String> {
 
 pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -2902,11 +2879,7 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
         .await?;
         beacon.restart().await?;
         drive_until(&sim, 3 * RECOVERY_RECHECK, || {
-            let held = beacon
-                .registry()
-                .lock()
-                .expect("the beacon registry is not poisoned")
-                .snapshot();
+            let held = snapshot(&beacon);
             let registered = |peer: &PeerId| {
                 let now = moment_now(&sim);
                 handles_for(peer, now)
@@ -2973,8 +2946,7 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
 
 pub(crate) fn pair_recovers_after_the_peer_moves() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let stale = right.addr();
         let fresh = right.rebind_next();
@@ -3084,11 +3056,7 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
         .await?;
         beacon.restart().await?;
         drive_until(&sim, RECOVERY_FIRST_GAP + Duration::from_secs(1), || {
-            let held = beacon
-                .registry()
-                .lock()
-                .expect("the beacon registry is not poisoned")
-                .snapshot();
+            let held = snapshot(&beacon);
             let now = moment_now(&sim);
             let registered = held.iter().any(|(id, address)| {
                 handles_for(&machine.fingerprint(), now).contains(id) && *address == machine.addr()
@@ -3110,8 +3078,7 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
 /// held at the slow re-check from the sixth loss on.
 pub(crate) fn an_empty_connection_is_paced() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let kept = KEEPER_SETTLE + Duration::from_secs(1);
         let (closer, _accepted) = closing_peer(&sim, &right, move |_, _| kept)?;
@@ -3216,8 +3183,7 @@ pub(crate) fn an_empty_connection_is_paced() -> Result<(), String> {
 /// Replaying a genuine coordination payload does not hurry a used-up episode's slow re-check.
 pub(crate) fn a_replayed_coordination_does_not_hurry_an_exhausted_episode() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, _) = paired_machines(&sim)?;
         let presence = Arc::new(keep_findable(&sim, &beacon, &left).await?);
         let managed =
@@ -3265,8 +3231,7 @@ pub(crate) fn a_replayed_coordination_does_not_hurry_an_exhausted_episode() -> R
 pub(crate) fn a_network_change_does_not_refund_a_used_up_episode() -> Result<(), String> {
     block_on(async {
         {
-            let sim = Sim::new().map_err(io_error)?;
-            let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+            let (sim, beacon) = world()?;
             let (left, right, left_store, _) = paired_machines(&sim)?;
             let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
             let keeper = spawn_keeper(&managed, &right);
@@ -3336,8 +3301,7 @@ pub(crate) fn a_network_change_does_not_refund_a_used_up_episode() -> Result<(),
             }
         }
         {
-            let sim = Sim::new().map_err(io_error)?;
-            let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+            let (sim, beacon) = world()?;
             let (left, right, left_store, _) = paired_machines(&sim)?;
             let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
             let keeper = spawn_keeper(&managed, &right);
@@ -3369,8 +3333,7 @@ pub(crate) fn a_network_change_does_not_refund_a_used_up_episode() -> Result<(),
             }
         }
         {
-            let sim = Sim::new().map_err(io_error)?;
-            let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+            let (sim, beacon) = world()?;
             let (left, right, left_store, _) = paired_machines(&sim)?;
             let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
             let keeper = spawn_keeper(&managed, &right);
@@ -3462,8 +3425,7 @@ async fn stall_wait(
 
 pub(crate) fn a_pair_nothing_asks_about_is_released() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (left, right, left_store, _) = paired_machines(&sim)?;
         let (closer, _accepted) = closing_peer(&sim, &right, |_, _| Duration::from_secs(1))?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
@@ -3580,8 +3542,7 @@ pub(crate) fn a_pair_nothing_asks_about_is_released() -> Result<(), String> {
 /// nor kept.
 pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = left.records();

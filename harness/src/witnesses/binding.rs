@@ -12,7 +12,6 @@ use mahbot_peers::internals::peer::{
 };
 use mahbot_peers::internals::tls::PeerPolicy;
 
-use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
 use crate::sim::{Sim, within};
@@ -21,7 +20,7 @@ use super::connection::Managed;
 use super::messages::raw_peer;
 use super::peer::NOW;
 use super::rights::{label, paired_machines, person, refused, wait_claim};
-use super::support::{answer_exchange, answer_version, io_error, spawn_keeper};
+use super::support::{answer_exchange, answer_version, io_error, spawn_keeper, world};
 use super::transfers::raw_side;
 
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
@@ -324,8 +323,7 @@ pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
 
 pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         main.rights()?
@@ -408,8 +406,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
 /// adopted.
 pub(crate) fn a_peer_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let spoken = mahbot_peers::internals::peer::PROTOCOL_VERSION;
         let theirs = spoken + 1;
         let (main, laptop) = paired_machines(&sim)?;
@@ -731,8 +728,7 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
 
 pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         main.rights()?
@@ -825,8 +821,7 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
 
 pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (main, laptop) = paired_machines(&sim)?;
         let admin = label("admin")?;
         main.rights()?
@@ -918,8 +913,7 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
 
 pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let (main, laptop) = paired_machines(&sim)?;
         let first = label("first")?;
         let second = label("second")?;
@@ -1020,8 +1014,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
 
 pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let (sim, beacon) = world()?;
         let admin = label("admin")?;
         let (main, laptop) = super::rights::paired_to(&sim, &admin)?;
         let rights = main.rights()?;
