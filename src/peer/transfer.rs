@@ -1922,15 +1922,10 @@ impl Transfers {
             .clone()
             .expect("the decision refuses file ingress when the product has no sink");
         if stream::caught(|| sink.refuses(peer, &offer.name, offer.length), true) {
-            if let Err(error) = self.rights.audit_refusal(
-                now,
-                Act::Refused {
-                    pair: pair.clone(),
-                    capability: right.capability(),
-                    refusal: Refusal::Product,
-                    folder: None,
-                },
-            ) {
+            if let Err(error) =
+                self.rights
+                    .audit_product_refusal(now, &pair, right.capability(), None)
+            {
                 return Ok(Decided::AnsweredThen {
                     under: None,
                     answer: TransferAnswer::NotRecorded,
@@ -2220,15 +2215,7 @@ impl Transfers {
                     Stored::Refused => {
                         if self
                             .rights
-                            .audit_refusal(
-                                now,
-                                Act::Refused {
-                                    pair: run.pair.clone(),
-                                    capability: run.right.capability(),
-                                    refusal: Refusal::Product,
-                                    folder: None,
-                                },
-                            )
+                            .audit_product_refusal(now, &run.pair, run.right.capability(), None)
                             .is_err()
                         {
                             self.settle(

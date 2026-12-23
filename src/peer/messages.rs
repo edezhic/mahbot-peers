@@ -720,15 +720,8 @@ impl Messages {
                     Ok(Outcome::Accepted) => Ok(Some(Answer::Taken)),
                     Ok(Outcome::AlreadyTaken) => Ok(Some(Answer::AlreadyTaken)),
                     Ok(Outcome::Refused) => {
-                        self.rights.audit_refusal(
-                            now,
-                            Act::Refused {
-                                pair: pair.clone(),
-                                capability: right.capability(),
-                                refusal: Refusal::Product,
-                                folder: None,
-                            },
-                        )?;
+                        self.rights
+                            .audit_product_refusal(now, &pair, right.capability(), None)?;
                         self.store.note_refused(peer, message.envelope().count())?;
                         Ok(Some(Answer::RefusedByProduct))
                     }

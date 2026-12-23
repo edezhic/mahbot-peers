@@ -31,7 +31,7 @@ use crate::peer::audit::{Act, AuditLog, Entry};
 use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordStore, Timestamp};
-use crate::peer::refusal::{Refusal, Step};
+use crate::peer::refusal::Step;
 use crate::peer::rights::{
     Admission, Floor, Recheck, RecheckOutcome, Rights, RightsError, StandingCache, Supplies,
 };
@@ -1180,15 +1180,10 @@ impl Views {
         if stream::caught(|| capture.refuses(&peer, id), true) {
             self.table().release_id(id);
             self.release_pending(key);
-            if let Err(error) = self.rights.audit_refusal(
-                now,
-                Act::Refused {
-                    pair: pair.clone(),
-                    capability: right.capability(),
-                    refusal: Refusal::Product,
-                    folder: None,
-                },
-            ) {
+            if let Err(error) =
+                self.rights
+                    .audit_product_refusal(now, &pair, right.capability(), None)
+            {
                 if error.deferrable() {
                     return Err(error);
                 }

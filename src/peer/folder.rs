@@ -2351,15 +2351,10 @@ impl Folders {
         now: Timestamp,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        if let Err(error) = self.rights.audit_refusal(
-            now,
-            Act::Refused {
-                pair: pair.clone(),
-                capability: right.capability(),
-                refusal: Refusal::Product,
-                folder: folder.cloned(),
-            },
-        ) {
+        if let Err(error) =
+            self.rights
+                .audit_product_refusal(now, pair, right.capability(), folder.cloned())
+        {
             self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Rights(error));
         }
@@ -3038,14 +3033,11 @@ impl Folders {
                     sleep(&*self.runtime, FOLDER_POLL).await;
                 }
                 Read::Refused => {
-                    if let Err(error) = self.rights.audit_refusal(
+                    if let Err(error) = self.rights.audit_product_refusal(
                         now,
-                        Act::Refused {
-                            pair,
-                            capability: right.capability(),
-                            refusal: Refusal::Product,
-                            folder: Some(folder_name.clone()),
-                        },
+                        &pair,
+                        right.capability(),
+                        Some(folder_name.clone()),
                     ) {
                         let _ = send.reset(VarInt::from_u32(FOLDER_FAILED_CODE));
                         return Err(FolderError::Rights(error));

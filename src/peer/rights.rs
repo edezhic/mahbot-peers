@@ -1074,6 +1074,25 @@ impl Rights {
             .map_err(RightsError::Audit)
     }
 
+    /// Append one refusal row this machine's product decided, under the pair's capability.
+    pub(crate) fn audit_product_refusal(
+        &self,
+        at: Timestamp,
+        pair: &Pair,
+        capability: Capability,
+        folder: Option<FolderName>,
+    ) -> Result<(), RightsError> {
+        self.audit_refusal(
+            at,
+            Act::Refused {
+                pair: pair.clone(),
+                capability,
+                refusal: Refusal::Product,
+                folder,
+            },
+        )
+    }
+
     /// Record this machine's own product refusing an outgoing put (a transfer source or a folder
     /// write source) under the pair's putting capability.
     pub(crate) fn audit_local_put_refusal(
@@ -1106,15 +1125,7 @@ impl Rights {
         let Some(pair) = record.pair() else {
             return Ok(());
         };
-        self.audit_refusal(
-            self.moment.now(),
-            Act::Refused {
-                pair,
-                capability,
-                refusal: Refusal::Product,
-                folder,
-            },
-        )
+        self.audit_product_refusal(self.moment.now(), &pair, capability, folder)
     }
 
     pub fn bound_pair(&self, peer: &Fingerprint) -> Result<Option<Pair>, RightsError> {

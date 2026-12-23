@@ -566,15 +566,10 @@ impl Streams {
             Err(error) => return Opened::Failed(StreamError::Rights(error)),
         };
         if self.refuses(peer, capability) {
-            if let Err(error) = self.rights.audit_refusal(
-                now,
-                Act::Refused {
-                    pair: pair.clone(),
-                    capability: right.capability(),
-                    refusal: Refusal::Product,
-                    folder: None,
-                },
-            ) {
+            if let Err(error) =
+                self.rights
+                    .audit_product_refusal(now, &pair, right.capability(), None)
+            {
                 return Opened::Failed(StreamError::Rights(error));
             }
             return Opened::Answer(Answer::RefusedByProduct);
