@@ -20,25 +20,8 @@ use mahbot_peers::peer::{
 };
 
 use crate::clock::DRIVE_STEP;
+use crate::folders::{digest_generated, digest_of, digest_of_context, generated_at};
 use crate::sim::Sim;
-
-const STEP: u64 = 64 * 1024;
-
-/// A function of the absolute offset alone, so a resumed transfer reads the same bytes.
-const fn byte_at(offset: u64) -> u8 {
-    (offset.wrapping_mul(31).wrapping_add(7) & 0xff) as u8
-}
-
-/// 31 is odd, so the sequence repeats every 256 offsets and the phase is `offset & 0xff`.
-const CYCLE: [u8; 256] = {
-    let mut cycle = [0u8; 256];
-    let mut offset = 0usize;
-    while offset < 256 {
-        cycle[offset] = byte_at(offset as u64);
-        offset += 1;
-    }
-    cycle
-};
 
 pub struct Generated {
     name: TransferName,
@@ -56,18 +39,10 @@ pub struct Generated {
 impl Generated {
     #[must_use]
     pub fn new(name: &str, length: u64) -> Arc<Self> {
-        let mut context = Context::new(&SHA256);
-        let mut offset = 0;
-        while offset < length {
-            let step = STEP.min(length - offset);
-            context.update(&Self::at(offset, step));
-            offset += step;
-        }
         Arc::new(Self {
             name: TransferName::new(name).expect("the rig's transfer name is a name"),
             length,
-            digest: Digest::from_slice(context.finish().as_ref())
-                .expect("a SHA-256 digest is 32 bytes"),
+            digest: digest_generated(length),
             stalls: AtomicUsize::new(0),
             every: AtomicUsize::new(0),
             waited: AtomicUsize::new(0),
@@ -76,18 +51,6 @@ impl Generated {
             refuse_at: AtomicU64::new(u64::MAX),
             panic_at: AtomicU64::new(u64::MAX),
         })
-    }
-
-    fn at(offset: u64, len: u64) -> Vec<u8> {
-        let len = usize::try_from(len).unwrap_or(usize::MAX);
-        let mut out = Vec::with_capacity(len);
-        let mut phase = usize::try_from(offset & 0xff).expect("a phase below 256");
-        while out.len() < len {
-            let take = (CYCLE.len() - phase).min(len - out.len());
-            out.extend_from_slice(&CYCLE[phase..phase + take]);
-            phase = (phase + take) & 0xff;
-        }
-        out
     }
 
     #[must_use]
@@ -113,7 +76,7 @@ impl Generated {
 
     #[must_use]
     pub fn bytes(&self, offset: u64, len: usize) -> Vec<u8> {
-        Self::at(offset, u64::try_from(len).unwrap_or(u64::MAX))
+        generated_at(offset, u64::try_from(len).unwrap_or(u64::MAX))
     }
 
     pub fn stall_reads(&self, reads: usize) {
@@ -175,19 +138,12 @@ impl Source for Generated {
         let room = usize::try_from(self.length - offset)
             .unwrap_or(into.len())
             .min(into.len());
-        into[..room].copy_from_slice(&Self::at(offset, u64::try_from(room).unwrap_or(u64::MAX)));
+        into[..room].copy_from_slice(&generated_at(
+            offset,
+            u64::try_from(room).unwrap_or(u64::MAX),
+        ));
         Read::Bytes(room)
     }
-}
-
-fn digest_of(bytes: &[u8]) -> Digest {
-    let mut context = Context::new(&SHA256);
-    context.update(bytes);
-    digest_of_context(context)
-}
-
-fn digest_of_context(context: Context) -> Digest {
-    Digest::from_slice(context.finish().as_ref()).expect("a SHA-256 digest is 32 bytes")
 }
 
 struct Assembled {

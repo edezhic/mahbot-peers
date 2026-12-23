@@ -14,10 +14,12 @@ use mahbot_peers::peer::{
 
 const STEP: u64 = 64 * 1024;
 
+/// A function of the absolute offset alone, so a resumed transfer reads the same bytes.
 const fn byte_at(offset: u64) -> u8 {
     (offset.wrapping_mul(31).wrapping_add(7) & 0xff) as u8
 }
 
+/// 31 is odd, so the sequence repeats every 256 offsets and the phase is `offset & 0xff`.
 const CYCLE: [u8; 256] = {
     let mut cycle = [0u8; 256];
     let mut offset = 0usize;
@@ -31,6 +33,10 @@ const CYCLE: [u8; 256] = {
 pub fn digest_of(bytes: &[u8]) -> Digest {
     let mut context = Context::new(&SHA256);
     context.update(bytes);
+    digest_of_context(context)
+}
+
+pub(crate) fn digest_of_context(context: Context) -> Digest {
     Digest::from_slice(context.finish().as_ref()).expect("a SHA-256 digest is 32 bytes")
 }
 
@@ -45,7 +51,18 @@ pub fn generated(length: u64) -> Vec<u8> {
     out
 }
 
-fn generated_at(offset: u64, len: u64) -> Vec<u8> {
+pub(crate) fn digest_generated(length: u64) -> Digest {
+    let mut context = Context::new(&SHA256);
+    let mut offset = 0u64;
+    while offset < length {
+        let step = STEP.min(length - offset);
+        context.update(&generated_at(offset, step));
+        offset += step;
+    }
+    digest_of_context(context)
+}
+
+pub(crate) fn generated_at(offset: u64, len: u64) -> Vec<u8> {
     let len = usize::try_from(len).unwrap_or(usize::MAX);
     let mut out = Vec::with_capacity(len);
     let mut phase = usize::try_from(offset & 0xff).expect("a phase below 256");
@@ -413,15 +430,9 @@ impl FolderSource for BytesSource {
     }
 }
 
-#[derive(Clone, Debug)]
-struct FetchPartial {
-    toward: Digest,
-    bytes: Vec<u8>,
-}
-
 pub struct MemorySink {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
-    partials: Mutex<BTreeMap<String, FetchPartial>>,
+    partials: Mutex<BTreeMap<String, Partial>>,
     pub writes: AtomicUsize,
     pub assembled_calls: AtomicUsize,
     pub ended: Mutex<Vec<(String, TransferOutcome)>>,
@@ -457,7 +468,7 @@ impl MemorySink {
             .expect("the fixture sink is not poisoned")
             .insert(
                 name.as_str().to_owned(),
-                FetchPartial {
+                Partial {
                     toward,
                     bytes: bytes.to_vec(),
                 },
@@ -487,7 +498,7 @@ impl MemorySink {
         self.files.lock().expect("the fixture sink is not poisoned")
     }
 
-    fn partials(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, FetchPartial>> {
+    fn partials(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Partial>> {
         self.partials
             .lock()
             .expect("the fixture sink is not poisoned")
@@ -530,7 +541,7 @@ impl FolderSink for MemorySink {
         };
         let partial = partials
             .entry(name.as_str().to_owned())
-            .or_insert_with(|| FetchPartial {
+            .or_insert_with(|| Partial {
                 toward: *toward,
                 bytes: Vec::new(),
             });
