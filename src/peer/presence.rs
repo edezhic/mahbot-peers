@@ -982,18 +982,19 @@ impl Inner {
     fn route(&self, introduction: Introduction) {
         let now = self.runtime().now();
         let from = introduction.from();
-        let payload = traverse::classify(introduction.payload());
-        if matches!(payload, traverse::Payload::Unknown) {
-            return;
-        }
-        let Some(known) = self.admit_push(from, now) else {
-            return;
-        };
-        match payload {
+        match traverse::classify(introduction.payload()) {
+            // An unknown payload is dropped before it can spend the sender's push budget.
+            traverse::Payload::Unknown => {}
             traverse::Payload::Coordination(candidates) => {
+                let Some(known) = self.admit_push(from, now) else {
+                    return;
+                };
                 self.store_coordination(from, candidates, known, now);
             }
             traverse::Payload::Ceremony { opens } => {
+                let Some(known) = self.admit_push(from, now) else {
+                    return;
+                };
                 let held = Held {
                     introduction,
                     at: now,
@@ -1001,7 +1002,6 @@ impl Inner {
                 };
                 self.deliver(from, held, opens);
             }
-            traverse::Payload::Unknown => {}
         }
     }
 

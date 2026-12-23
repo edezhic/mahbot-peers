@@ -89,7 +89,8 @@ pub const ADDRESS_FRESH: Duration = Duration::from_secs(300);
 
 /// How long a connection may go without a sign of life from the peer before this machine treats it
 /// as gone. It is the floor, not the rule: a keep-alive slower than half of it raises the bound to
-/// twice the keep-alive, and without a keep-alive the bound is the transport's idle timeout.
+/// twice the keep-alive, and without a keep-alive the bound is the transport's idle timeout plus
+/// one keeper round to notice it.
 pub const VANISH_BOUND: Duration = Duration::from_secs(20);
 
 /// How many incoming connections may be in a handshake at once: a public address flooded with
@@ -582,8 +583,8 @@ async fn pause(connections: &Connections, for_at_most: Duration) {
 pub enum Vanish {
     /// The bound holds: this machine pings, and its own reader samples the peer's answers.
     Measured { bound: Duration },
-    /// Nothing here measures the peer's silence, so the bound is the transport's negotiated idle
-    /// timeout.
+    /// Nothing here measures the peer's silence, so the bound is the transport's idle timeout plus
+    /// one keeper round to notice it.
     Unmeasured { bound: Duration },
 }
 
@@ -607,8 +608,8 @@ impl fmt::Display for Vanish {
             Self::Measured { bound } => write!(f, "a vanished peer is noticed within {bound:?}"),
             Self::Unmeasured { bound } => write!(
                 f,
-                "a vanished peer is noticed within {bound:?}, by the transport's own timeout: \
-                 this machine does not measure the silence itself"
+                "a vanished peer is noticed within {bound:?}, after the transport's idle timeout \
+                 plus a keeper round: this machine does not measure the silence itself"
             ),
         }
     }
@@ -785,7 +786,7 @@ impl Connections {
     /// How long this machine takes to notice that a peer has gone silent, and whether it can
     /// measure it. With a keep-alive: [`VANISH_BOUND`] or twice the keep-alive, whichever is
     /// longer, plus the two keeper rounds that cover the reader's poll; without one, the
-    /// transport's idle timeout.
+    /// transport's idle timeout plus one keeper round to notice it.
     #[must_use]
     pub fn vanish_bound(&self) -> Vanish {
         match self.vanished_after() {
@@ -902,8 +903,8 @@ impl Connections {
         watched.wake(now);
     }
 
-    /// Something wants `peer` up now — a message waiting, a transfer starting — so a keeper is
-    /// woken and a dial made due.
+    /// Something wants `peer` up now — a message waiting, a transfer starting — so a waiting or
+    /// exhausted episode's next dial is made due at once; it dials nothing itself.
     pub(crate) fn hurry(&self, peer: &PeerId) {
         self.settle_stale(peer);
         let now = self.runtime.now();
@@ -1492,7 +1493,7 @@ impl Connections {
     /// Adopt this machine's own dial and answer the pair's connection.
     fn here(&self, peer: &Fingerprint, connection: Connection, exchanged: binding::Exchanged) {
         let binding::Exchanged { fact, theirs, ours } = exchanged;
-        if let Some((kept, kept_this, _)) = self.adopt(
+        if let Some((kept, kept_this)) = self.adopt(
             *peer,
             connection,
             Started::Here,
@@ -1558,8 +1559,6 @@ impl Connections {
             connection,
             link,
         } = tunnelled;
-        // The record is read again here, as an accepted connection reads it: the handshake proved
-        // the key, not the trust.
         if let Err(refused) = self.standing(peer).dialled(*peer) {
             connection.close(0u32.into(), refused.to_string().as_bytes());
             link.close(TUNNEL_CLOSED_CAUSE);
@@ -1621,14 +1620,14 @@ impl Connections {
             theirs,
             &ours,
         ) {
-            Some((connection, kept_this, _)) => {
+            Some((connection, kept_this)) => {
                 if kept_this {
                     self.claim(peer, &fact);
                 }
                 Ok(connection)
             }
             // A direct connection reached the peer while the tunnel was being made, and the tunnel
-            // is dropped for it.
+            // is dropped for it; a tunnel that closed before adoption is not adopted either.
             None => self.live(peer).ok_or_else(|| ConnectFailure::TunnelEnded {
                 peer: *peer,
                 cause: ended
@@ -1692,7 +1691,7 @@ impl Connections {
             };
         // The tie-break runs before the address write: the write is a hint that would outlive a
         // connection that loses.
-        if let Some((kept, kept_this, _)) = self.adopt(
+        if let Some((kept, kept_this)) = self.adopt(
             peer,
             connection,
             Started::There,
@@ -2665,6 +2664,8 @@ impl Connections {
 
     /// Keep one connection for the pair: the one the machine with the smaller fingerprint started
     /// is kept and the other is dropped, and a live direct connection always beats a tunnelled one.
+    /// A connection that closed before reaching here cannot take the pair: with no existing entry
+    /// it answers `None` and inserts nothing, and with one the closed newcomer is dropped.
     fn adopt(
         &self,
         peer: PeerId,
@@ -2673,7 +2674,7 @@ impl Connections {
         carriage: Carriage,
         theirs: Projection,
         ours: &Projection,
-    ) -> Option<(Connection, bool, Arc<Watch>)> {
+    ) -> Option<(Connection, bool)> {
         self.start_liveness();
         let now = self.runtime.now();
         let preferred = if self.me < peer {
@@ -2683,8 +2684,13 @@ impl Connections {
         };
         let mut pairs = self.pairs();
         let Some(existing) = pairs.remove(&peer) else {
+            // The first connection is held to the same rule: one that died before adoption cannot
+            // take the pair.
+            if connection.close_reason().is_some() {
+                return None;
+            }
             let live = Live::new(connection, started_by, now, carriage, theirs, ours);
-            let answer = (live.connection.clone(), true, live.watch.clone());
+            let answer = (live.connection.clone(), true);
             pairs.insert(peer, live);
             self.reached(&peer);
             return Some(answer);
@@ -2738,7 +2744,7 @@ impl Connections {
         if kept.connection.close_reason().is_some() {
             return None;
         }
-        let answer = (kept.connection.clone(), keep_new, kept.watch.clone());
+        let answer = (kept.connection.clone(), keep_new);
         pairs.insert(peer, kept);
         self.reached(&peer);
         Some(answer)
