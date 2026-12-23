@@ -822,8 +822,10 @@ impl Machine {
         self.inner.identity.fingerprint()
     }
 
-    /// The same peer answers the same runner until it is dropped: re-binding the peer to the other
-    /// assistant does not create a second one.
+    /// A trusted peer answers the same runner until it is dropped: re-binding it to the other
+    /// assistant does not create a second one. A withdrawn, closed, unpaired or unreadable peer
+    /// answers `Err` even while its runner is alive, so an `Err` does not mean a live runner stopped;
+    /// the same peer answers that runner again once it is trusted.
     pub fn peer(&self, peer: &Fingerprint) -> Result<Arc<Peer>, Refusal> {
         let id = *peer;
         // One lock for the check and the insert: two callers cannot build two runners for one peer,
@@ -833,11 +835,11 @@ impl Machine {
             .peers
             .lock()
             .expect("the peer map is not poisoned");
-        if let Some(existing) = peers.get(&id).and_then(Weak::upgrade) {
-            return Ok(existing);
-        }
         if let Some(untrusted) = self.inner.store.untrusted(&id).map_err(Refusal::from)? {
             return Err(untrusted.into());
+        }
+        if let Some(existing) = peers.get(&id).and_then(Weak::upgrade) {
+            return Ok(existing);
         }
         let runner = Arc::new(Peer {
             machine: Arc::downgrade(&self.inner),

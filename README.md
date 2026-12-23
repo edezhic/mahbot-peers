@@ -36,7 +36,9 @@ method means the default, and `BeaconConfig`, `Limits` and `Transport` are built
 `Peer::run(self: Arc<Self>) -> impl Future<Output = Option<Refusal>> + Send` is that peer's keeper
 and reading service. Run each once, for every peer where `machine.peer(&peer)` answers `Ok` — not once
 per entry of `machine.state().peers`, which also lists withdrawn and closed peers whose `machine.peer`
-answers `Err`; show those `Refusal`s instead. Spawn both on the runtime you supplied. The crate
+answers `Err`; show those `Refusal`s instead. A live runner whose peer became untrusted or unreadable
+also answers `Err`, so an `Err` does not mean the runner stopped; the same peer answers that runner
+again once it is trusted. Spawn both on the runtime you supplied. The crate
 restarts nothing: both runners are single-shot, and a future you stop stays stopped.
 
 `PeerId` is the fingerprint under its internal spelling, left in durable file names and inside the

@@ -845,11 +845,13 @@ pub(crate) fn a_pair_named_before_its_default_is_issued_refuses_a_message() -> R
 }
 
 /// A person's withdrawal ends the peer runner naming the withdrawal, and the far side sees the
-/// connection go.
+/// connection go. A runner handle still alive answers `Err` while the peer is withdrawn and the
+/// same handle again after a restore.
 pub(crate) fn withdrawal_stops_the_peer_runner() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
+        let held = pair.left_runner.peer(&pair.right)?;
         pair.left_runner
             .machine
             .rights()
@@ -862,6 +864,36 @@ pub(crate) fn withdrawal_stops_the_peer_runner() -> Result<(), String> {
             return Err(format!(
                 "the peer runner ended as {reason}, not the withdrawal"
             ));
+        }
+        match pair.left_runner.machine.peer(&pair.right.fingerprint()) {
+            Err(Refusal::TrustWithdrawn) => {}
+            Ok(_) => {
+                return Err(
+                    "a withdrawn peer with a live runner answered a runner, not the withdrawal"
+                        .to_owned(),
+                );
+            }
+            Err(other) => {
+                return Err(format!(
+                    "a withdrawn peer with a live runner answered {other}, not the withdrawal"
+                ));
+            }
+        }
+        pair.left_runner
+            .machine
+            .rights()
+            .restore_trust(&pair.sending_pair()?, person_name("egor")?)
+            .map_err(|error| error.to_string())?;
+        match pair.left_runner.machine.peer(&pair.right.fingerprint()) {
+            Ok(again) if Arc::ptr_eq(&again, &held) => {}
+            Ok(_) => {
+                return Err("a restored peer answered a new runner, not the live one".to_owned());
+            }
+            Err(other) => {
+                return Err(format!(
+                    "a restored peer answered {other}, not its live runner"
+                ));
+            }
         }
         within(&pair.sim, SEAM_BUDGET, async {
             loop {
