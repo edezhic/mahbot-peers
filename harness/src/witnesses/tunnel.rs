@@ -1714,16 +1714,15 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
         let sim = Sim::new().map_err(io_error)?;
         let identity = crate::root::detached_identity().map_err(io_error)?;
         let rogue = RogueBeacon::start(&sim, &identity, Rogue::MisPair)?;
-        let left = sim.machine().map_err(io_error)?;
-        let mut smaller = Vec::new();
-        while smaller.len() < 2 {
-            let candidate = sim.machine().map_err(io_error)?;
-            if candidate.fingerprint() < left.fingerprint() {
-                smaller.push(candidate);
-            }
-        }
-        let other = smaller.pop().ok_or("no second machine")?;
-        let asked_for = smaller.pop().ok_or("no first machine")?;
+        let mut machines = vec![
+            sim.machine().map_err(io_error)?,
+            sim.machine().map_err(io_error)?,
+            sim.machine().map_err(io_error)?,
+        ];
+        machines.sort_by_key(|machine| machine.fingerprint());
+        let left = machines.pop().ok_or("no largest machine")?;
+        let other = machines.pop().ok_or("no second machine")?;
+        let asked_for = machines.pop().ok_or("no first machine")?;
         for peer in [&asked_for, &other] {
             left.records()
                 .record_pairing(peer.identity.public_key(), NOW)
