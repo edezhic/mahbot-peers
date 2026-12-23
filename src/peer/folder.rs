@@ -1873,67 +1873,42 @@ impl Folders {
         let mut buffer = vec![0u8; TRANSFER_CHUNK];
         let mut last = runtime.now();
         let mut wrote = false;
-        if length == 0 {
-            loop {
-                match stream::stored_of(|| sink.write(peer, name, &digest, 0, &[])) {
-                    Stored::Accepted => {
-                        wrote = true;
-                        break;
-                    }
-                    Stored::Refused => {
-                        let audit = self
-                            .rights
-                            .audit_local_take_refusal(peer, Some(folder.clone()))
-                            .map_err(FolderError::Rights);
-                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                        audit?;
-                        return Err(FolderError::RefusedByProduct);
-                    }
-                    Stored::Failed => {
+        // An empty file enters the loop once to store its zero-byte body.
+        while (length == 0 && !wrote) || pos < length {
+            let count = if length == 0 {
+                0
+            } else {
+                let room = usize::try_from(length - pos)
+                    .unwrap_or(TRANSFER_CHUNK)
+                    .min(TRANSFER_CHUNK);
+                let read = timeout(runtime, FOLDER_STALL, recv.read(&mut buffer[..room])).await;
+                match read {
+                    Some(Ok(Some(count))) if count > 0 => count,
+                    Some(Err(ReadError::Reset(code)))
+                        if code == VarInt::from_u32(FOLDER_FAILED_CODE) =>
+                    {
+                        if wrote {
+                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
+                        }
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         return Err(FolderError::StoreFailed);
                     }
-                    Stored::NotNow => {
-                        if runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
-                            let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                            return Err(FolderError::StoreFailed);
+                    Some(Err(ReadError::Reset(code)))
+                        if code == VarInt::from_u32(FOLDER_REFUSED_CODE) =>
+                    {
+                        if wrote {
+                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                         }
-                        sleep(runtime, FOLDER_POLL).await;
+                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                        return Err(FolderError::RefusedByProduct);
                     }
-                }
-            }
-        }
-        while pos < length {
-            let room = usize::try_from(length - pos)
-                .unwrap_or(TRANSFER_CHUNK)
-                .min(TRANSFER_CHUNK);
-            let read = timeout(runtime, FOLDER_STALL, recv.read(&mut buffer[..room])).await;
-            let count = match read {
-                Some(Ok(Some(count))) if count > 0 => count,
-                Some(Err(ReadError::Reset(code)))
-                    if code == VarInt::from_u32(FOLDER_FAILED_CODE) =>
-                {
-                    if wrote {
-                        let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
+                    Some(Ok(None | Some(_)) | Err(_)) | None => {
+                        if wrote {
+                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
+                        }
+                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                        return Err(FolderError::Lost);
                     }
-                    let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                    return Err(FolderError::StoreFailed);
-                }
-                Some(Err(ReadError::Reset(code)))
-                    if code == VarInt::from_u32(FOLDER_REFUSED_CODE) =>
-                {
-                    if wrote {
-                        let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
-                    }
-                    let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                    return Err(FolderError::RefusedByProduct);
-                }
-                Some(Ok(None | Some(_)) | Err(_)) | None => {
-                    if wrote {
-                        let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
-                    }
-                    let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                    return Err(FolderError::Lost);
                 }
             };
             loop {
@@ -2494,9 +2469,35 @@ impl Folders {
             return Ok(());
         }
         let mut last = self.runtime.now();
-        if length == 0 {
+        let mut offset = have;
+        let mut buffer = if length > 0 {
+            vec![0u8; TRANSFER_CHUNK]
+        } else {
+            Vec::new()
+        };
+        let mut written = false;
+        // An empty file enters the loop once to store its zero-byte body.
+        while (length == 0 && !written) || offset < length {
+            let count = if length == 0 {
+                0
+            } else {
+                let room = usize::try_from(length - offset)
+                    .unwrap_or(TRANSFER_CHUNK)
+                    .min(TRANSFER_CHUNK);
+                let read =
+                    timeout(&*self.runtime, FOLDER_STALL, recv.read(&mut buffer[..room])).await;
+                match read {
+                    Some(Ok(Some(count))) if count > 0 => count,
+                    Some(Ok(None | Some(_)) | Err(_)) | None => {
+                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
+                        return Ok(());
+                    }
+                }
+            };
             loop {
-                match stream::stored_of(|| folder.write(&name, &digest, replace, 0, &[])) {
+                match stream::stored_of(|| {
+                    folder.write(&name, &digest, replace, offset, &buffer[..count])
+                }) {
                     Stored::Accepted => break,
                     Stored::NotNow => {
                         if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
@@ -2519,51 +2520,9 @@ impl Folders {
                     }
                 }
             }
-        }
-        let mut offset = have;
-        let mut buffer = vec![0u8; TRANSFER_CHUNK];
-        while offset < length {
-            let room = usize::try_from(length - offset)
-                .unwrap_or(TRANSFER_CHUNK)
-                .min(TRANSFER_CHUNK);
-            let read = timeout(&*self.runtime, FOLDER_STALL, recv.read(&mut buffer[..room])).await;
-            let count = match read {
-                Some(Ok(Some(count))) if count > 0 => count,
-                Some(Ok(None | Some(_)) | Err(_)) | None => {
-                    let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
-                    return Ok(());
-                }
-            };
-            loop {
-                match stream::stored_of(|| {
-                    folder.write(&name, &digest, replace, offset, &buffer[..count])
-                }) {
-                    Stored::Accepted => {
-                        last = self.runtime.now();
-                        break;
-                    }
-                    Stored::NotNow => {
-                        if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
-                            let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
-                            self.answer(send, &wire::Answer::StoreFailed).await;
-                            return Ok(());
-                        }
-                        sleep(&*self.runtime, FOLDER_POLL).await;
-                    }
-                    Stored::Refused => {
-                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
-                        return self
-                            .refuse_product(&pair, &right, Some(&folder_name), now, send)
-                            .await;
-                    }
-                    Stored::Failed => {
-                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
-                        self.answer(send, &wire::Answer::StoreFailed).await;
-                        return Ok(());
-                    }
-                }
-            }
             offset += u64::try_from(count).expect("a chunk is far below a u64");
+            last = self.runtime.now();
+            written = true;
         }
         let verdict = match stream::assembled_of(|| folder.assembled(&name, replace)) {
             Some(found) if found == digest => wire::Answer::Complete,
