@@ -246,6 +246,16 @@ pub struct Held {
     pub full: bool,
 }
 
+impl Held {
+    /// Bytes held toward another digest, or bytes held toward no digest at all; the protocol adds
+    /// its own verdict for a name [`Self::taken`] or holding more than it offered.
+    #[must_use]
+    pub(crate) fn conflicts_with(&self, digest: &Digest) -> bool {
+        self.toward.is_some_and(|toward| toward != *digest)
+            || (self.toward.is_none() && self.bytes > 0)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Stored {
@@ -633,11 +643,7 @@ impl From<RightsError> for TransferError {
 
 impl From<Untrusted> for TransferError {
     fn from(why: Untrusted) -> Self {
-        match why {
-            Untrusted::Withdrawn(_) => Self::Refused(Refusal::TrustWithdrawn),
-            Untrusted::Closed(_) => Self::Refused(Refusal::Closed),
-            Untrusted::NotPaired(_) => Self::Refused(Refusal::NotPaired),
-        }
+        Self::Refused(why.into())
     }
 }
 
@@ -1945,10 +1951,7 @@ impl Transfers {
         };
         // A sink is a product's code and can panic; its panic is this machine's store
         // failing, never a guess about what the sink holds, and the task survives it.
-        let reply = if held.taken
-            || held.toward.is_some_and(|toward| toward != offer.digest)
-            || (held.toward.is_none() && held.bytes > 0)
-        {
+        let reply = if held.taken || held.conflicts_with(&offer.digest) {
             TransferAnswer::Conflict
         } else if held.full {
             TransferAnswer::Limit {

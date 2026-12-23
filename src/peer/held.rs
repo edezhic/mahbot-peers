@@ -133,10 +133,7 @@ impl Projection {
         let Ok(Some(record)) = store.reread(peer) else {
             return None;
         };
-        if !record.is_paired()
-            || record.is_withdrawn()
-            || record.untrusted(&store.limits()).is_some()
-        {
+        if record.untrusted(&store.limits()).is_some() {
             return None;
         }
         Some(Self::of_record(&record, now))

@@ -707,11 +707,7 @@ impl From<RightsError> for FolderError {
 
 impl From<Untrusted> for FolderError {
     fn from(why: Untrusted) -> Self {
-        match why {
-            Untrusted::Withdrawn(_) => Self::Refused(Refusal::TrustWithdrawn),
-            Untrusted::Closed(_) => Self::Refused(Refusal::Closed),
-            Untrusted::NotPaired(_) => Self::Refused(Refusal::NotPaired),
-        }
+        Self::Refused(why.into())
     }
 }
 
@@ -1851,9 +1847,7 @@ impl Folders {
             stream::abandon(send, recv, FOLDER_STOP_CODE);
             return Err(FolderError::SinkFull);
         }
-        let stale = held.bytes > length
-            || (held.bytes > 0 && held.toward != Some(digest))
-            || (held.bytes == 0 && held.toward.is_some() && held.toward != Some(digest));
+        let stale = held.bytes > length || held.conflicts_with(&digest);
         let offset = if stale {
             match on_stale {
                 OnStale::Refuse => {
@@ -2466,10 +2460,7 @@ impl Folders {
             self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
         };
-        if held.taken
-            || held.toward.is_some_and(|toward| toward != digest)
-            || (held.toward.is_none() && held.bytes > 0)
-        {
+        if held.taken || held.conflicts_with(&digest) {
             self.answer(send, &wire::Answer::Conflict).await;
             return Ok(());
         }

@@ -834,11 +834,7 @@ fn refused_act(peer: &Fingerprint, id: EnvelopeId, count: u64, reason: RefusedRe
 /// Which refusal names a record `trusted` rejects: `trusted` decides, this only names the reason.
 impl From<Untrusted> for MessageError {
     fn from(why: Untrusted) -> Self {
-        match why {
-            Untrusted::Withdrawn(_) => Self::Refused(Refusal::TrustWithdrawn),
-            Untrusted::Closed(_) => Self::Refused(Refusal::Closed),
-            Untrusted::NotPaired(_) => Self::Refused(Refusal::NotPaired),
-        }
+        Self::Refused(why.into())
     }
 }
 

@@ -263,11 +263,7 @@ impl From<RightsError> for StreamError {
 
 impl From<Untrusted> for StreamError {
     fn from(why: Untrusted) -> Self {
-        match why {
-            Untrusted::Withdrawn(_) => Self::Refused(Refusal::TrustWithdrawn),
-            Untrusted::Closed(_) => Self::Refused(Refusal::Closed),
-            Untrusted::NotPaired(_) => Self::Refused(Refusal::NotPaired),
-        }
+        Self::Refused(why.into())
     }
 }
 
