@@ -4,13 +4,13 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::peer::{
-    Act, Capability, Direction, Label, MAX_VIEWS, MIN_INTERVAL, Pair, PersonName, Refusal,
+    Act, Capability, Direction, Label, MAX_VIEWS, MIN_INTERVAL, Pair, PersonName, Refusal, View,
     ViewOutcome, ViewRefusal, ViewState, Want,
 };
 
 use crate::clock::block_on;
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
-use crate::runner::Supplies;
+use crate::runner::{Runner, Supplies};
 use crate::screen::{Reel, Viewer, WatchLog};
 use crate::sim::within;
 
@@ -19,6 +19,22 @@ const FRAME_BYTES: usize = 128 * 1024;
 
 fn person(name: &str) -> Result<PersonName, String> {
     PersonName::new(name).map_err(|error| error.to_string())
+}
+
+/// Starts a view from the left machine watching the right machine.
+async fn start_view(
+    scaffold: &pairing::Scaffold,
+    runner: &Runner,
+) -> Result<Result<View, ViewRefusal>, String> {
+    within(
+        &scaffold.sim,
+        Duration::from_secs(20),
+        runner.machine.view(
+            &scaffold.right.fingerprint(),
+            Want::new(FRAME_BYTES, MIN_INTERVAL),
+        ),
+    )
+    .await
 }
 
 pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), String> {
@@ -54,26 +70,12 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
             .rights()
             .grant(&bound, Capability::SEE_SCREEN, person("operator")?, None)
             .map_err(|error| error.to_string())?;
-        let one = within(
-            &scaffold.sim,
-            Duration::from_secs(20),
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
-            ),
-        )
-        .await?
-        .map_err(|refusal| format!("the first view was refused: {refusal}"))?;
-        let two = within(
-            &scaffold.sim,
-            Duration::from_secs(20),
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
-            ),
-        )
-        .await?
-        .map_err(|refusal| format!("the second view was refused: {refusal}"))?;
+        let one = start_view(&scaffold, &left_runner)
+            .await?
+            .map_err(|refusal| format!("the first view was refused: {refusal}"))?;
+        let two = start_view(&scaffold, &left_runner)
+            .await?
+            .map_err(|refusal| format!("the second view was refused: {refusal}"))?;
         if one.id() == two.id() {
             return Err("two views share one view id".to_owned());
         }
@@ -201,16 +203,9 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
                 "stopping a live view did not wake its task without the clock moving".to_owned(),
             );
         }
-        let three = within(
-            &scaffold.sim,
-            Duration::from_secs(20),
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
-            ),
-        )
-        .await?
-        .map_err(|refusal| format!("the third view was refused: {refusal}"))?;
+        let three = start_view(&scaffold, &left_runner)
+            .await?
+            .map_err(|refusal| format!("the third view was refused: {refusal}"))?;
         let mut waited = Duration::ZERO;
         while !right_runner
             .machine
@@ -287,15 +282,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
                 ));
             }
         }
-        let refused = within(
-            &scaffold.sim,
-            Duration::from_secs(20),
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
-            ),
-        )
-        .await?;
+        let refused = start_view(&scaffold, &left_runner).await?;
         if !matches!(refused, Err(ViewRefusal::TooManyViews { limit }) if limit == MAX_VIEWS) {
             return Err(format!(
                 "a view past the viewer ceiling answered {refused:?}"
@@ -323,15 +310,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
                 ));
             }
         }
-        let refused = within(
-            &scaffold.sim,
-            Duration::from_secs(20),
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
-            ),
-        )
-        .await?;
+        let refused = start_view(&scaffold, &left_runner).await?;
         if !matches!(refused, Err(ViewRefusal::TooManyViews { limit }) if limit == MAX_VIEWS) {
             return Err(format!(
                 "a view past the watched ceiling answered {refused:?}"
@@ -387,15 +366,7 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
             .rights()
             .grant(&bound, Capability::SEE_SCREEN, person("operator")?, None)
             .map_err(|error| error.to_string())?;
-        let refused = within(
-            &scaffold.sim,
-            Duration::from_secs(20),
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
-            ),
-        )
-        .await?;
+        let refused = start_view(&scaffold, &left_runner).await?;
         if !matches!(refused, Err(ViewRefusal::RefusedByProduct)) {
             return Err(format!(
                 "a capture supply that refuses answered {refused:?}, not the product refusal"
@@ -435,34 +406,18 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
         }
         reel.allow();
         reel.panic_refuses(true);
-        let panicked = within(
-            &scaffold.sim,
-            Duration::from_secs(20),
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
-            ),
-        )
-        .await?;
+        let panicked = start_view(&scaffold, &left_runner).await?;
         if !matches!(panicked, Err(ViewRefusal::RefusedByProduct)) {
             return Err(format!(
                 "a panicking capture refusal answered {panicked:?}, not the product refusal"
             ));
         }
         reel.panic_refuses(false);
-        let view = within(
-            &scaffold.sim,
-            Duration::from_secs(20),
-            left_runner.machine.view(
-                &scaffold.right.fingerprint(),
-                Want::new(FRAME_BYTES, MIN_INTERVAL),
-            ),
-        )
-        .await?
-        .map_err(|refusal| {
-            format!("the same peer was refused after the product allowed: {refusal}")
-        })?;
-        let _ = view;
+        let _ = start_view(&scaffold, &left_runner)
+            .await?
+            .map_err(|refusal| {
+                format!("the same peer was refused after the product allowed: {refusal}")
+            })?;
         Ok(())
     })
 }
