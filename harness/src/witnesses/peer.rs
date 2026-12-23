@@ -29,7 +29,7 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::person;
 use super::support::{
-    BUDGET, field, io_error, keep_findable, moment_now, pair_both, send_via_beacon,
+    BUDGET, StrErr, field, io_error, keep_findable, moment_now, pair_both, send_via_beacon,
     signed_introduction, snapshot, world,
 };
 
@@ -161,10 +161,7 @@ pub(super) async fn pair_together(
         )
     })
     .await?;
-    Ok((
-        left_outcome.map_err(|error| error.to_string()),
-        right_outcome.map_err(|error| error.to_string()),
-    ))
+    Ok((left_outcome.str_err(), right_outcome.str_err()))
 }
 
 pub(super) async fn run_both(
@@ -228,7 +225,7 @@ pub(super) fn initiate_opening(
         false,
         at,
     )
-    .map_err(|error| error.to_string())
+    .str_err()
     .map(|(_, opening)| opening)
 }
 
@@ -307,10 +304,10 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_address(&peer.fingerprint(), address, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let store = machine.reopen_records()?;
         let record = store
             .get(&peer.fingerprint())
@@ -350,7 +347,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         ));
         store
             .record_address(&peer.fingerprint(), v6, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let store = machine.reopen_records()?;
         if store
             .get(&peer.fingerprint())
@@ -369,7 +366,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         ));
         store
             .record_address(&peer.fingerprint(), link_local, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let store = machine.reopen_records()?;
         if store
             .get(&peer.fingerprint())
@@ -420,7 +417,7 @@ pub(crate) fn peer_record_refuses_other_readers() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         machine
             .storage()
             .set_record_mode(&peer.fingerprint(), 0o644)
@@ -451,7 +448,7 @@ pub(crate) fn peer_record_refuses_other_writers() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         machine
             .storage()
             .set_records_dir_mode(0o777)
@@ -580,12 +577,12 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
         let second = machine.reopen_records()?;
         first
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let address = SocketAddr::from(([10, 0, 0, 31], 4331));
         let wrong = SocketAddr::from(([10, 0, 0, 32], 4332));
         first
             .record_address(&peer.fingerprint(), wrong, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let held = machine.storage().lock_record().map_err(io_error)?;
         match second.record_address(&peer.fingerprint(), address, NOW) {
             Err(error @ RecordError::Busy { peer: busy }) => {
@@ -608,7 +605,7 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
         }
         let read = second
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone while the lock is held")?;
         if read.addresses().contains(&wrong) {
             return Err(format!(
@@ -621,10 +618,10 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
         drop(held);
         second
             .record_address(&peer.fingerprint(), address, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = second
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the lock was released")?;
         if !record.is_paired() || record.last_address() != Some(address) {
             return Err("the write after the lock did not land intact".to_owned());
@@ -651,10 +648,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let worked = SocketAddr::from(([10, 0, 0, 51], 4_511));
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_address(&peer.fingerprint(), worked, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let disproved_at = NOW.plus(Duration::from_secs(10));
         let proved_at = NOW.plus(Duration::from_secs(20));
         let held = machine.storage().lock_record().map_err(io_error)?;
@@ -673,10 +670,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         drop(held);
         store
             .record_address(&peer.fingerprint(), worked, proved_at)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the lock was released")?;
         if record.disproved().contains(&worked) {
             return Err(format!(
@@ -689,7 +686,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         store
             .forget_address(&peer.fingerprint(), worked, disproved_at)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let cached = store
             .get(&peer.fingerprint())
             .ok_or("the record left the cache after the older disproof")?;
@@ -700,7 +697,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the older disproof")?;
         if record.disproved().contains(&worked) || !record.addresses().contains(&worked) {
             return Err(format!(
@@ -711,7 +708,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let carried_at = proved_at.plus(Duration::from_secs(5));
         store
             .record_address(&peer.fingerprint(), carried, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let held = machine.storage().lock_record().map_err(io_error)?;
         match store.record_address(&peer.fingerprint(), carried, carried_at) {
             Err(RecordError::Busy { .. }) => {}
@@ -720,7 +717,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         drop(held);
         store
             .forget_address(&peer.fingerprint(), worked, disproved_at)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let cached = store
             .get(&peer.fingerprint())
             .ok_or("the record left the cache after the write that carried a held fact")?;
@@ -732,7 +729,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the write that carried a held fact")?;
         if record.disproved().contains(&worked) || !record.addresses().contains(&worked) {
             return Err(format!(
@@ -749,10 +746,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let newer = proved_at.plus(Duration::from_secs(10));
         store
             .forget_address(&peer.fingerprint(), worked, newer)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the newer disproof")?;
         if !record.disproved().contains(&worked) || record.addresses().contains(&worked) {
             return Err(format!(
@@ -761,10 +758,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         store
             .record_address(&peer.fingerprint(), worked, disproved_at)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the older proof")?;
         if record.disproved().contains(&worked) || !record.addresses().contains(&worked) {
             return Err(format!(
@@ -778,10 +775,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 worked,
                 newer.plus(Duration::from_secs(10)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the newer proof")?;
         if record.disproved().contains(&worked) || !record.addresses().contains(&worked) {
             return Err(format!(
@@ -791,7 +788,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let held_proof = SocketAddr::from(([10, 0, 0, 53], 4_513));
         store
             .record_address(&peer.fingerprint(), held_proof, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let held = machine.storage().lock_record().map_err(io_error)?;
         let proof_at = NOW.plus(Duration::from_secs(20));
         let disproof_at = NOW.plus(Duration::from_secs(10));
@@ -804,12 +801,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             other => return Err(format!("a held record lock answers {other:?}")),
         }
         drop(held);
-        store
-            .record_failure(&peer.fingerprint())
-            .map_err(|error| error.to_string())?;
+        store.record_failure(&peer.fingerprint()).str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the held proof")?;
         if record.disproved().contains(&held_proof) {
             return Err(format!(
@@ -842,7 +837,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let landed = SocketAddr::from(([10, 0, 0, 54], 4_514));
         store
             .record_address(&peer.fingerprint(), landed, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let held = machine.storage().lock_record().map_err(io_error)?;
         match store.record_address(
             &peer.fingerprint(),
@@ -859,10 +854,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
                 landed,
                 NOW.plus(Duration::from_secs(20)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the landed disproof")?;
         if !record.disproved().contains(&landed) || record.addresses().contains(&landed) {
             return Err(format!(
@@ -872,13 +867,13 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let tied = SocketAddr::from(([10, 0, 0, 52], 4_512));
         store
             .record_address(&peer.fingerprint(), tied, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .forget_address(&peer.fingerprint(), tied, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the tied disproof")?;
         if !record.disproved().contains(&tied) || record.addresses().contains(&tied) {
             return Err(format!(
@@ -887,10 +882,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         store
             .record_address(&peer.fingerprint(), tied, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the tied proof")?;
         if record.disproved().contains(&tied) || !record.addresses().contains(&tied) {
             return Err(format!(
@@ -908,10 +903,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         drop(held);
         store
             .forget_address(&peer.fingerprint(), guarded, older)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after a disproof older than a held proof")?;
         if record.disproved().contains(&guarded) || !record.addresses().contains(&guarded) {
             return Err(format!(
@@ -939,7 +934,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         }
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone while two tied facts are held")?;
         if record.last_address() != Some(later) {
             return Err(format!(
@@ -949,12 +944,10 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
             ));
         }
         drop(held);
-        store
-            .record_failure(&peer.fingerprint())
-            .map_err(|error| error.to_string())?;
+        store.record_failure(&peer.fingerprint()).str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record is gone after the tied facts were published")?;
         if record.last_address() != Some(later) {
             return Err(format!(
@@ -985,17 +978,17 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_address(&peer.fingerprint(), address, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .forget_address(
                 &peer.fingerprint(),
                 address,
                 NOW.plus(Duration::from_secs(1)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .get(&peer.fingerprint())
             .ok_or("the record vanished")?;
@@ -1014,7 +1007,7 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         }
         store
             .record_address(&peer.fingerprint(), address, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .get(&peer.fingerprint())
             .ok_or("the record vanished")?;
@@ -1027,13 +1020,13 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         let stranger = sim.machine().map_err(io_error)?;
         store
             .begin_attempt(&stranger.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .forget_address(&stranger.fingerprint(), address, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .prune_expired(NOW.plus(Duration::from_mins(15)))
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if machine
             .storage()
             .record_exists(&stranger.fingerprint())
@@ -1064,10 +1057,10 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_address(&peer.fingerprint(), address, learned)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let store = machine.reopen_records()?;
         let record = store
             .get(&peer.fingerprint())
@@ -1091,10 +1084,10 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
                 newer,
                 learned.plus(Duration::from_secs(10)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_address(&peer.fingerprint(), address, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .get(&peer.fingerprint())
             .ok_or("the record vanished after an older proof")?;
@@ -1117,8 +1110,7 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
 pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
     block_on(async {
         let root = super::support::temp_root()?;
-        let store =
-            RecordStore::open(root.path(), Limits::default()).map_err(|error| error.to_string())?;
+        let store = RecordStore::open(root.path(), Limits::default()).str_err()?;
         let machine = Sim::new().map_err(io_error)?.machine().map_err(io_error)?;
         let peer = machine.fingerprint();
         let path = mahbot_peers::peer::paths::record(root.path(), &peer);
@@ -1358,7 +1350,7 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let storage = machine.storage();
         let written = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
@@ -1454,17 +1446,15 @@ pub(crate) fn peer_record_never_unpairs() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_address(
                 &peer.fingerprint(),
                 std::net::SocketAddr::from(([10, 0, 0, 2], 2)),
                 NOW,
             )
-            .map_err(|error| error.to_string())?;
-        store
-            .record_failure(&peer.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        store.record_failure(&peer.fingerprint()).str_err()?;
         let record = store
             .get(&peer.fingerprint())
             .ok_or("the record a failure was counted in is gone")?;
@@ -1490,13 +1480,11 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_address(&peer.fingerprint(), peer.addr(), NOW)
-            .map_err(|error| error.to_string())?;
-        let attempt = store
-            .begin_attempt(&peer.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        let attempt = store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         drop(store);
         machine.restart().await?;
         if machine.fingerprint() != fingerprint {
@@ -1522,9 +1510,7 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
             other => return Err(format!("the restart lost the attempt's guard: {other:?}")),
         }
         let later = attempt.expires_at.plus(Duration::from_secs(1));
-        store
-            .prune_expired(later)
-            .map_err(|error| error.to_string())?;
+        store.prune_expired(later).str_err()?;
         if store
             .get(&peer.fingerprint())
             .and_then(|record| record.attempt())
@@ -1689,7 +1675,7 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
             .storage()
             .remove_record(&left.fingerprint())
             .map_err(io_error)?;
-        right_store.reload().map_err(|error| error.to_string())?;
+        right_store.reload().str_err()?;
         if right_store.is_paired(&left.fingerprint()) {
             return Err("the removed record was still trusted".to_owned());
         }
@@ -1761,7 +1747,7 @@ pub(crate) fn pairing_refuses_own_identity() -> Result<(), String> {
             Opening::Initiate(machine.fingerprint()),
         )
         .await?
-        .map_err(|error| error.to_string());
+        .str_err();
         if !matches!(outcome, Err(ref error) if error.contains("own identity")) {
             return Err(format!(
                 "a peer with this machine's own key ended {outcome:?}"
@@ -1867,7 +1853,7 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
             crate::messages::layer_moment(left.clock.clone()),
         )
         .clear_attempt_lock(&right.fingerprint(), person("egor")?)
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if left_store.is_closed(&right.fingerprint()) {
             return Err("a person's clear did not reopen the pair".to_owned());
         }
@@ -1886,9 +1872,7 @@ pub(crate) fn pairing_attempt_expires() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
         let limits = store.limits();
-        let first = store
-            .begin_attempt(&peer.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+        let first = store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         if first.expires_at <= NOW || first.lifetime != limits.attempt_lifetime() {
             return Err(format!("the attempt reads {first:?}"));
         }
@@ -1919,7 +1903,7 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
             false,
             NOW,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         sent.push(first.clone());
         let opening = signed_introduction(&left, &right, first)?;
         let (mut right_ceremony, step) = Ceremony::respond(
@@ -1929,19 +1913,15 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
             false,
             NOW,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let second = step.send.ok_or("the responder sent nothing")?;
         sent.push(second.clone());
         let to_left = signed_introduction(&right, &left, second)?;
-        let left_step = left_ceremony
-            .receive(&to_left)
-            .map_err(|error| error.to_string())?;
+        let left_step = left_ceremony.receive(&to_left).str_err()?;
         let third = left_step.send.ok_or("the initiator sent no fresh value")?;
         sent.push(third.clone());
         let to_right = signed_introduction(&left, &right, third)?;
-        let right_step = right_ceremony
-            .receive(&to_right)
-            .map_err(|error| error.to_string())?;
+        let right_step = right_ceremony.receive(&to_right).str_err()?;
         let left_comparison = left_step.show.ok_or("the initiator showed no comparison")?;
         let right_comparison = right_step
             .show
@@ -1951,22 +1931,22 @@ pub(crate) fn pairing_payload_never_carries_the_string() -> Result<(), String> {
         }
         let fourth = left_ceremony
             .confirm(true)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .send
             .ok_or("the initiator sent no confirmation")?;
         sent.push(fourth.clone());
         right_ceremony
             .receive(&signed_introduction(&left, &right, fourth)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let fifth = right_ceremony
             .confirm(true)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .send
             .ok_or("the responder sent no confirmation")?;
         sent.push(fifth.clone());
         left_ceremony
             .receive(&signed_introduction(&right, &left, fifth)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !left_ceremony.finished() || !right_ceremony.finished() {
             return Err("a side did not finish after both confirmations".to_owned());
         }
@@ -2011,7 +1991,7 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
             false,
             NOW,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let (mut right_ceremony, step) = Ceremony::respond(
             right.identity.public_key(),
             &signed_introduction(&left, &right, first)?,
@@ -2019,18 +1999,18 @@ pub(crate) fn a_flight_byte_this_build_does_not_write_is_refused() -> Result<(),
             false,
             NOW,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let second = step.send.ok_or("the responder sent nothing")?;
         let left_step = left_ceremony
             .receive(&signed_introduction(&right, &left, second)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let third = left_step.send.ok_or("the initiator sent no fresh value")?;
         right_ceremony
             .receive(&signed_introduction(&left, &right, third)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let mut confirmation = left_ceremony
             .confirm(true)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .send
             .ok_or("the initiator sent no confirmation")?;
         let accepted = confirmation.len() - 33;
@@ -2133,7 +2113,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             Opening::Initiate(right.fingerprint()),
         )
         .await?
-        .map_err(|error| error.to_string());
+        .str_err();
         if !matches!(failed, Err(ref error) if error.contains("beacon")) {
             return Err(format!("a dead beacon ended {failed:?}"));
         }
@@ -2185,7 +2165,7 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
             Opening::Initiate(right.fingerprint()),
         )
         .await?
-        .map_err(|error| error.to_string());
+        .str_err();
         match &failed {
             Err(error) if error.contains("no ceremony flight") && !error.contains("beacon") => {}
             other => return Err(format!("a silent peer ended {other:?}")),
@@ -2208,7 +2188,7 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let mut bytes = machine
             .storage()
             .read_record(&peer.fingerprint())
@@ -2295,7 +2275,7 @@ pub(crate) fn peer_record_refuses_a_symlinked_directory() -> Result<(), String> 
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         machine
             .storage()
             .replace_records_dir_with_a_link()
@@ -2354,7 +2334,7 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         // A stranger's attempt lives in memory and writes no file.
         short
             .begin_attempt(&stranger.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if machine
             .storage()
             .record_exists(&stranger.fingerprint())
@@ -2368,10 +2348,10 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         }
         short
             .prune_expired(NOW.plus(Duration::from_secs(2)))
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         short
             .begin_attempt(&stranger.fingerprint(), NOW.plus(Duration::from_secs(2)))
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if machine
             .storage()
             .record_exists(&stranger.fingerprint())
@@ -2383,19 +2363,15 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         // A recorded peer's attempt is durable and survives an unexpired prune.
         store
             .record_pairing(paired.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_failure(&paired.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        store.record_failure(&paired.fingerprint()).str_err()?;
         store
             .record_pairing(durable.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        store
-            .begin_attempt(&durable.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        store.begin_attempt(&durable.fingerprint(), NOW).str_err()?;
         store
             .record_pairing(restarted.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !machine
             .storage()
             .record_exists(&durable.fingerprint())
@@ -2405,7 +2381,7 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         }
         store
             .prune_expired(NOW.plus(Duration::from_secs(2)))
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let kept = store
             .get(&paired.fingerprint())
             .ok_or("the prune dropped a paired record")?;
@@ -2422,15 +2398,13 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
 
         short
             .begin_attempt(&restarted.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let other = machine.reopen_records()?;
         let later = NOW.plus(Duration::from_secs(5));
         other
             .restart_attempt(&restarted.fingerprint(), later)
-            .map_err(|error| error.to_string())?;
-        short
-            .prune_expired(later)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        short.prune_expired(later).str_err()?;
         let fresh = machine
             .reopen_records()?
             .get(&restarted.fingerprint())
@@ -2449,16 +2423,14 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         };
         short
             .record_pairing(unreadable.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         short
             .begin_attempt(&unreadable.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         short
             .record_pairing(doomed.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        short
-            .begin_attempt(&doomed.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        short.begin_attempt(&doomed.fingerprint(), NOW).str_err()?;
         let storage = machine.storage();
         storage
             .write_record(&unreadable.fingerprint(), b"not a record")
@@ -2492,7 +2464,7 @@ pub(crate) fn a_stranger_cannot_evict_a_known_peer_at_the_beacon() -> Result<(),
         let store = left.records();
         store
             .record_pairing(known.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let presence = keep_findable(&sim, &beacon, &left).await?;
 
         let opening = initiate_opening(&known, &left, None, NOW)?;
@@ -2576,7 +2548,7 @@ pub(crate) fn a_sender_cannot_exceed_its_push_burst() -> Result<(), String> {
         let store = recipient.records();
         store
             .record_pairing(known.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let known_payload =
             coordination_payload(&[known.addr()]).ok_or("a known candidate did not encode")?;
         let strangers = usize::try_from(STRANGER_PUSH_BURST.div_ceil(SENDER_PUSH_BURST))
@@ -2848,25 +2820,18 @@ pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), Str
             .left
             .records()
             .record_pairing(scaffold.right.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         left_runner
             .machine
             .rights()
             .bind(&right_id, left_binding)
-            .map_err(|error| error.to_string())?;
-        let pair = Pair::new(
-            right_id,
-            &Label::new("left").map_err(|error| error.to_string())?,
-        );
+            .str_err()?;
+        let pair = Pair::new(right_id, &Label::new("left").str_err()?);
         left_runner
             .machine
             .rights()
-            .withdraw(
-                &pair,
-                Capability::WRITE,
-                PersonName::new("egor").map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
+            .withdraw(&pair, Capability::WRITE, PersonName::new("egor").str_err()?)
+            .str_err()?;
         let left_shown = Shown::accepting();
         let left_capture = left_shown.clone();
         pairing::ceremony(
@@ -3007,7 +2972,7 @@ pub(crate) fn a_replayed_commit_does_not_end_the_initiators_wait() -> Result<(),
     })
 }
 
-/// A stale answer or nonce from an earlier exchange is retired while the initiator waits; the real
+/// A stale answer from an earlier exchange is retired while the initiator waits; the real
 /// answer still pairs both machines.
 pub(crate) fn a_replayed_answer_does_not_end_the_initiators_wait() -> Result<(), String> {
     block_on(async {
@@ -3018,8 +2983,8 @@ pub(crate) fn a_replayed_answer_does_not_end_the_initiators_wait() -> Result<(),
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         let earlier = initiate_opening(&left, &right, None, NOW)?;
         let earlier = signed_introduction(&left, &right, earlier)?;
-        let (_, turn) = Ceremony::respond(right.identity.public_key(), &earlier, None, false, NOW)
-            .map_err(|error| error.to_string())?;
+        let (_, turn) =
+            Ceremony::respond(right.identity.public_key(), &earlier, None, false, NOW).str_err()?;
         let answer = turn.send.ok_or("the responder sent no answer")?;
         route_push(&left_presence, signed_introduction(&right, &left, answer)?);
         let (left_outcome, right_outcome) =
@@ -3052,7 +3017,7 @@ pub(crate) fn a_freshly_paired_sender_is_held_as_known() -> Result<(), String> {
         let store = recipient.records();
         store
             .record_pairing(sender.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let opening = initiate_opening(&sender, &recipient, None, NOW)?;
         route_push(
             &presence,

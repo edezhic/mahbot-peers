@@ -1,5 +1,6 @@
 //! Helpers shared by the cases in this module tree.
 
+use std::fmt::Display;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -37,6 +38,17 @@ pub(crate) fn io_error(error: io::Error) -> String {
     error.to_string()
 }
 
+/// The harness's one conversion from a layer error to the `String` a case reports.
+pub(crate) trait StrErr<T> {
+    fn str_err(self) -> Result<T, String>;
+}
+
+impl<T, E: Display> StrErr<T> for Result<T, E> {
+    fn str_err(self) -> Result<T, String> {
+        self.map_err(|error| error.to_string())
+    }
+}
+
 /// A fresh simulation and a beacon over its link and clock. The beacon holds clones, not the
 /// simulation, so the two may be dropped in either order.
 pub(super) fn world() -> Result<(Sim, TestBeacon), String> {
@@ -51,9 +63,7 @@ pub(super) fn pair_without_address(left: &Machine, right: &Machine) -> Result<()
         (left.records(), right.identity.public_key()),
         (right.records(), left.identity.public_key()),
     ] {
-        store
-            .record_pairing(key, NOW)
-            .map_err(|error| error.to_string())?;
+        store.record_pairing(key, NOW).str_err()?;
     }
     Ok(())
 }
@@ -74,12 +84,8 @@ pub(super) fn pair_both(left: &Machine, right: &Machine) -> Result<(), String> {
             left.addr(),
         ),
     ] {
-        store
-            .record_pairing(key, NOW)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_address(&peer, address, NOW)
-            .map_err(|error| error.to_string())?;
+        store.record_pairing(key, NOW).str_err()?;
+        store.record_address(&peer, address, NOW).str_err()?;
     }
     Ok(())
 }
@@ -172,7 +178,7 @@ pub(super) async fn open_session(
 ) -> Result<Session, String> {
     within(sim, BUDGET, beacon.client(machine)?.connect())
         .await?
-        .map_err(|error| error.to_string())
+        .str_err()
 }
 
 /// Register the machine's current-epoch handle and answer it with the granted lifetime.
@@ -184,7 +190,7 @@ pub(super) async fn register(
     let handle = handle_of(&machine.fingerprint(), moment_now(sim));
     let lifetime = within(sim, BUDGET, session.register(handle))
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     Ok((handle, lifetime))
 }
 
@@ -244,8 +250,8 @@ pub(super) async fn single_ending(
 /// The two sides of a case never share one, so a claim that arrived is always the peer's.
 pub(super) fn binding(account: &str, instance: &str, assistant: &Label) -> Result<Binding, String> {
     Ok(Binding::new(
-        Account::new(account).map_err(|error| error.to_string())?,
-        Instance::new(instance).map_err(|error| error.to_string())?,
+        Account::new(account).str_err()?,
+        Instance::new(instance).str_err()?,
         assistant.clone(),
     ))
 }
@@ -400,7 +406,7 @@ async fn ready_bound(
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
         .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     if bind_laptop {
         laptop
             .rights()?
@@ -412,7 +418,7 @@ async fn ready_bound(
                     &label("laptop-assistant")?,
                 )?,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
     }
     let ready = connect(sim, beacon, main, laptop, floor, catalogue, path).await?;
     if !bind_laptop {
@@ -578,17 +584,10 @@ pub(super) async fn offer_frame(
     bytes: &[u8],
     limit: usize,
 ) -> Result<Vec<u8>, String> {
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(|error| error.to_string())?;
-    send.write_all(bytes)
-        .await
-        .map_err(|error| error.to_string())?;
-    send.finish().map_err(|error| error.to_string())?;
-    recv.read_to_end(limit)
-        .await
-        .map_err(|error| error.to_string())
+    let (mut send, mut recv) = connection.open_bi().await.str_err()?;
+    send.write_all(bytes).await.str_err()?;
+    send.finish().str_err()?;
+    recv.read_to_end(limit).await.str_err()
 }
 
 pub(crate) const BUDGET: Duration = Duration::from_secs(10);
@@ -617,7 +616,7 @@ pub(super) async fn floor_refused(
 ) -> Result<(), String> {
     let reason = crate::sim::within(sim, Duration::from_secs(120), async {
         loop {
-            let entries = sender.entries().map_err(|error| error.to_string())?;
+            let entries = sender.entries().str_err()?;
             if let Some(reason) = entries.iter().find_map(|entry| match &entry.act {
                 Act::MessageRefused {
                     peer: refused,
@@ -637,7 +636,7 @@ pub(super) async fn floor_refused(
             "the sender's log holds `{reason}` for a message the host's floor refused"
         ));
     }
-    let there = receiver.entries().map_err(|error| error.to_string())?;
+    let there = receiver.entries().str_err()?;
     let refusal = there
         .iter()
         .find_map(|entry| match &entry.act {
@@ -668,8 +667,7 @@ pub(crate) fn signed_introduction(
     to: &Machine,
     payload: Vec<u8>,
 ) -> Result<Introduction, String> {
-    Introduction::signed(&from.identity, to.fingerprint(), payload)
-        .map_err(|error| error.to_string())
+    Introduction::signed(&from.identity, to.fingerprint(), payload).str_err()
 }
 
 pub(crate) async fn send_via_beacon(
@@ -680,21 +678,19 @@ pub(crate) async fn send_via_beacon(
     payload: &[u8],
 ) -> Result<(), String> {
     let client = beacon.client(from)?;
-    let session = within(sim, BUDGET, client.connect())
-        .await?
-        .map_err(|error| error.to_string())?;
+    let session = within(sim, BUDGET, client.connect()).await?.str_err()?;
     let blob = Introduction::sealed(
         &from.identity,
         to.fingerprint(),
         to.identity.public_key(),
         payload.to_vec(),
     )
-    .map_err(|error| error.to_string())?;
+    .str_err()?;
     within(
         sim,
         BUDGET,
         session.introduce(handle_of(&to.fingerprint(), moment_now(sim)), &blob),
     )
     .await?
-    .map_err(|error| error.to_string())
+    .str_err()
 }

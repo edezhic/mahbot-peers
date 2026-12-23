@@ -21,7 +21,7 @@ use crate::sim::{Sim, within, within_by};
 #[cfg(unix)]
 use super::super::rights::paired_machines;
 use super::super::rights::{label, person};
-use super::super::support::{field, holds_bytes, io_error, pair, world};
+use super::super::support::{StrErr, field, holds_bytes, io_error, pair, world};
 use super::{
     LONG, NOW, PROMPT, RUN_STEP, Ready, id, ran_with, ready, request, wait_for_executions,
 };
@@ -284,13 +284,11 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
         let asked = tokio::spawn(async move {
             actions::request(&actions, &connections, &endpoint, &peer, id(1), b"echo")
                 .await
-                .map_err(|error| error.to_string())
+                .str_err()
         });
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
         sim.link().silence(ready.laptop.addr());
-        let outcome = within(&sim, LONG, asked)
-            .await?
-            .map_err(|error| error.to_string())??;
+        let outcome = within(&sim, LONG, asked).await?.str_err()??;
         if outcome != ActionAnswer::Unknown {
             return Err(format!(
                 "an action whose answer was dropped was answered `{outcome:?}`, not unknown"
@@ -301,7 +299,7 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
             .laptop_messages
             .actions
             .unknown(&ready.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !marks.iter().any(|mark| mark.id == id(1)) {
             return Err(format!(
                 "the unanswered action left {} marks, none of them its identifier",
@@ -332,7 +330,7 @@ pub(crate) fn an_unanswered_action_is_unknown_and_never_offered_again() -> Resul
             .laptop_messages
             .actions
             .unknown(&ready.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !marks.iter().any(|mark| mark.id == id(1)) {
             return Err(format!(
                 "the mark was lost with the sender's restart: {} marks survive it",
@@ -368,7 +366,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
         let first = tokio::spawn(async move {
             actions::request(&actions, &connections, &endpoint, &peer, id(1), b"echo")
                 .await
-                .map_err(|error| error.to_string())
+                .str_err()
         });
         // The identifier is remembered before the run it describes, so the repeat is answered while
         // the first execution is still holding.
@@ -391,9 +389,7 @@ pub(crate) fn a_repeat_while_the_first_runs_is_already_executed() -> Result<(), 
                 traffic.taken()
             ));
         }
-        let first = within(&sim, LONG, first)
-            .await?
-            .map_err(|error| error.to_string())??;
+        let first = within(&sim, LONG, first).await?.str_err()??;
         if !ran_with(&first, b"late") {
             return Err(format!(
                 "the first execution was answered `{first:?}`, not its own result"
@@ -655,18 +651,18 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
             .main
             .rights()?
             .withdraw_trust(&ready.laptop.fingerprint(), egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let pair = pair(&ready.laptop, &label("admin")?);
         ready
             .main
             .rights()?
             .restore_trust(&pair, egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         ready
             .main
             .rights()?
             .grant(&pair, Capability::WORK, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         // A read trims the view without writing; the sweep still records the cut on disk.
         let before = ready
             .main
@@ -677,12 +673,12 @@ pub(crate) fn a_withdrawn_trust_clears_the_action_memory() -> Result<(), String>
             .main_messages
             .actions
             .unknown(&ready.laptop.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         ready
             .main_messages
             .actions
             .sweep(&ready.laptop.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let after = ready
             .main
             .root
@@ -823,10 +819,7 @@ pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
             .root
             .set_action_file_mode(&main.fingerprint(), 0o600)
             .map_err(io_error)?;
-        let marks = reopened
-            .actions
-            .unknown(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+        let marks = reopened.actions.unknown(&main.fingerprint()).str_err()?;
         let [mark] = &marks[..] else {
             return Err(format!(
                 "the repaired memory holds {} marks, not one",
@@ -1060,8 +1053,7 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
             .write_action(&peer, &memory_with_generation(1, &week, &[], &[]))
             .map_err(io_error)?;
         let mut next = 10_000 + 7000;
-        let repeat = actions::remember(actions, &peer, id(10_000), last, None)
-            .map_err(|error| error.to_string())?;
+        let repeat = actions::remember(actions, &peer, id(10_000), last, None).str_err()?;
         if repeat != Remembered::Already {
             return Err(format!(
                 "a repeat of a remembered identifier was `{repeat:?}`, not already executed"
@@ -1073,8 +1065,7 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
             .moment
             .shift(Duration::from_secs(6 * DAY));
         let before = ready.main.root.read_action(&peer).map_err(io_error)?;
-        let appended = actions::remember(actions, &peer, id(next), last, None)
-            .map_err(|error| error.to_string())?;
+        let appended = actions::remember(actions, &peer, id(next), last, None).str_err()?;
         if appended != Remembered::Inserted {
             return Err(format!(
                 "the identifier after a week was `{appended:?}`, not remembered"
@@ -1105,9 +1096,8 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
             .map_err(io_error)?;
         let now = ready.main_messages.moment.now();
         let newest = id(900_000);
-        actions::mark_unknown(actions, &peer, newest, now, None)
-            .map_err(|error| error.to_string())?;
-        let kept = actions.unknown(&peer).map_err(|error| error.to_string())?;
+        actions::mark_unknown(actions, &peer, newest, now, None).str_err()?;
+        let kept = actions.unknown(&peer).str_err()?;
         if kept.len() != MAX_UNKNOWN {
             return Err(format!(
                 "the capped memory holds {} unknown marks, not {MAX_UNKNOWN}",
@@ -1133,14 +1123,13 @@ pub(crate) fn a_week_of_active_agents_calls_fits_and_unknown_marks_are_capped() 
             .root
             .write_action(&peer, &stale)
             .map_err(io_error)?;
-        let touched = actions::remember(actions, &peer, id(900_001), now, None)
-            .map_err(|error| error.to_string())?;
+        let touched = actions::remember(actions, &peer, id(900_001), now, None).str_err()?;
         if touched != Remembered::Inserted {
             return Err(format!(
                 "a touch over stale unknown marks was `{touched:?}`, not a remembered action"
             ));
         }
-        let kept = actions.unknown(&peer).map_err(|error| error.to_string())?;
+        let kept = actions.unknown(&peer).str_err()?;
         if !kept.is_empty() {
             return Err(format!(
                 "{} stale unknown marks survived a touch",
@@ -1201,8 +1190,7 @@ pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() 
             .root
             .write_action(&peer, &first)
             .map_err(io_error)?;
-        let seen = actions::remember(actions, &peer, id(1), now, None)
-            .map_err(|error| error.to_string())?;
+        let seen = actions::remember(actions, &peer, id(1), now, None).str_err()?;
         if seen != Remembered::Already {
             return Err(format!(
                 "the planted record was `{seen:?}`, not already remembered"
@@ -1215,8 +1203,7 @@ pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() 
             .root
             .write_action(&peer, &replaced)
             .map_err(io_error)?;
-        let seen = actions::remember(actions, &peer, id(2), now, None)
-            .map_err(|error| error.to_string())?;
+        let seen = actions::remember(actions, &peer, id(2), now, None).str_err()?;
         if seen != Remembered::Already {
             return Err(format!(
                 "a same-generation replacement was read as a continuation: `{seen:?}`"
@@ -1233,15 +1220,13 @@ pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() 
             .root
             .write_action(&peer, &torn)
             .map_err(io_error)?;
-        let repeat = actions::remember(actions, &peer, id(1), now, None)
-            .map_err(|error| error.to_string())?;
+        let repeat = actions::remember(actions, &peer, id(1), now, None).str_err()?;
         if repeat != Remembered::Already {
             return Err(format!(
                 "a record before a torn append was `{repeat:?}`, not already remembered"
             ));
         }
-        let appended = actions::remember(actions, &peer, id(2), now, None)
-            .map_err(|error| error.to_string())?;
+        let appended = actions::remember(actions, &peer, id(2), now, None).str_err()?;
         if appended != Remembered::Inserted {
             return Err(format!(
                 "remembering past a torn append was `{appended:?}`, not inserted"
@@ -1283,8 +1268,7 @@ pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() 
             .write_action(&peer, &full)
             .map_err(io_error)?;
         let fresh = id(2_000_000);
-        let rewritten = actions::remember(actions, &peer, fresh, now, None)
-            .map_err(|error| error.to_string())?;
+        let rewritten = actions::remember(actions, &peer, fresh, now, None).str_err()?;
         if rewritten != Remembered::Inserted {
             return Err(format!(
                 "remembering at the byte ceiling was `{rewritten:?}`, not inserted"
@@ -1310,18 +1294,15 @@ pub(crate) fn the_action_journal_cuts_a_torn_tail_and_rewrites_at_its_ceiling() 
         // A fresh reader sees the rewritten snapshot: the live identifiers and marks are all there.
         let reopened = Messaging::open(&sim, &ready.main, Arc::new(NoFloor))?;
         for remembered in [id(1), fresh] {
-            let seen = actions::remember(&reopened.actions, &peer, remembered, now, None)
-                .map_err(|error| error.to_string())?;
+            let seen =
+                actions::remember(&reopened.actions, &peer, remembered, now, None).str_err()?;
             if seen != Remembered::Already {
                 return Err(format!(
                     "the rewritten snapshot forgot {remembered}: `{seen:?}`"
                 ));
             }
         }
-        let marks = reopened
-            .actions
-            .unknown(&peer)
-            .map_err(|error| error.to_string())?;
+        let marks = reopened.actions.unknown(&peer).str_err()?;
         if marks.len() != MAX_UNKNOWN {
             return Err(format!(
                 "the rewritten snapshot holds {} unknown marks, not {MAX_UNKNOWN}",

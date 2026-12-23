@@ -28,8 +28,9 @@ use super::messages::raw_peer;
 use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
-    BUDGET, carries, counted_dial, exchange_frame, io_error, keep_findable, moment_now, pair,
-    pair_both, pair_without_address, round_trip, send_via_beacon, snapshot, spawn_keeper, world,
+    BUDGET, StrErr, carries, counted_dial, exchange_frame, io_error, keep_findable, moment_now,
+    pair, pair_both, pair_without_address, round_trip, send_via_beacon, snapshot, spawn_keeper,
+    world,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -54,7 +55,7 @@ impl Managed {
             crate::connect::dial(sim.clock(), &self.connections, &self.endpoint, peer),
         )
         .await?
-        .map_err(|error| error.to_string())
+        .str_err()
     }
 
     /// Close the pair's live connection, or report that there was none to close.
@@ -140,7 +141,7 @@ impl Managed {
         machine: &Machine,
         store: &RecordStore,
     ) -> Result<Self, String> {
-        let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
+        let endpoint = machine.endpoint().str_err()?;
         let connections = Connections::new(
             &machine.identity,
             store.clone(),
@@ -149,7 +150,7 @@ impl Managed {
             runtime,
             &machine.transport,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let connections = match presence {
             Some(presence) => connections.with_presence(presence),
             None => connections,
@@ -159,7 +160,7 @@ impl Managed {
             &connections,
             Arc::new(mahbot_peers::internals::peer::rights::new(
                 store.clone(),
-                machine.audit().map_err(|error| error.to_string())?,
+                machine.audit()?,
                 crate::messages::layer_moment(machine.clock.clone()),
             )),
         );
@@ -245,7 +246,7 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
         let wrong = sim.link().alloc_addr();
         right_store
             .record_address(&left.fingerprint(), wrong, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let mark = sim.link().trace().len();
@@ -341,10 +342,10 @@ pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
         let silent_addr = silent.addr();
         left_store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         left_store
             .record_address(&peer.fingerprint(), silent_addr, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let managed = Managed::start(&sim, &beacon, &left, &left_store)?;
         let failure = within(
             &sim,
@@ -405,8 +406,8 @@ pub(crate) fn one_connection_per_pair() -> Result<(), String> {
             )
         })
         .await?;
-        left_out.map_err(|error| error.to_string())?;
-        right_out.map_err(|error| error.to_string())?;
+        left_out.str_err()?;
+        right_out.str_err()?;
         let expected_left = if left.fingerprint() < right.fingerprint() {
             Started::Here
         } else {
@@ -546,17 +547,17 @@ pub(crate) fn tie_break_closes_the_dropped_connection() -> Result<(), String> {
         let connecting = managed_large
             .endpoint
             .connect(small.addr(), mahbot_peers::internals::net::SERVER_NAME)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let dropped = within(&sim, Duration::from_secs(60), connecting)
             .await?
-            .map_err(|error| error.to_string())?;
-        let (mut send, mut recv) = dropped.open_bi().await.map_err(|error| error.to_string())?;
+            .str_err()?;
+        let (mut send, mut recv) = dropped.open_bi().await.str_err()?;
         send.write_all(&exchange_frame(
             mahbot_peers::internals::peer::PROTOCOL_VERSION,
         ))
         .await
-        .map_err(|error| error.to_string())?;
-        send.finish().map_err(|error| error.to_string())?;
+        .str_err()?;
+        send.finish().str_err()?;
         let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
         let end = within(&sim, Duration::from_secs(10), dropped.closed())
             .await
@@ -598,7 +599,7 @@ pub(crate) fn tie_break_drop_records_no_address() -> Result<(), String> {
         let sentinel = SocketAddr::from(([10, 9, 9, 9], 1));
         large_store
             .record_address(&small.fingerprint(), sentinel, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         large_managed
             .dial(&sim, &small.fingerprint(), Duration::from_secs(60))
             .await?;
@@ -633,10 +634,10 @@ pub(crate) fn machine_restarts_over_the_same_root() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_address(&peer.fingerprint(), peer.addr(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let second = machine.restart().await?;
         if machine.root_id() != root {
             return Err("the restart changed the root".to_owned());
@@ -766,7 +767,7 @@ pub(crate) fn pairing_restart_then_keeper_reconnects() -> Result<(), String> {
             ));
         }
         if keeper.is_finished() {
-            let end = keeper.await.map_err(|error| error.to_string())?;
+            let end = keeper.await.str_err()?;
             return Err(format!("the keeper stopped after the restart: {end}"));
         }
         let there =
@@ -800,7 +801,7 @@ pub(crate) fn an_unreadable_record_is_not_an_unpaired_machine() -> Result<(), St
         left.storage()
             .set_record_mode(&right.fingerprint(), 0o644)
             .map_err(io_error)?;
-        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        let endpoint = left.endpoint().str_err()?;
         let manager = Connections::new(
             &left.identity,
             left_store.clone(),
@@ -809,7 +810,7 @@ pub(crate) fn an_unreadable_record_is_not_an_unpaired_machine() -> Result<(), St
             sim.clock().runtime(),
             &left.transport,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         match within(
             &sim,
             Duration::from_secs(60),
@@ -1374,7 +1375,7 @@ pub(crate) fn keeper_survives_a_failed_dial_while_the_pair_connects() -> Result<
         sim.clock().advance(Duration::from_secs(20)).await;
         tokio::task::yield_now().await;
         if left_keeper.is_finished() {
-            let end = left_keeper.await.map_err(|error| error.to_string())?;
+            let end = left_keeper.await.str_err()?;
             right_keeper.abort();
             return Err(format!(
                 "the keeper stopped on a failed dial while the pair was connected: {end}"
@@ -1405,7 +1406,7 @@ pub(super) fn closing_peer(
     right: &Machine,
     script: impl Fn(&quinn::Connection, usize) -> Duration + Send + 'static,
 ) -> Result<(tokio::task::JoinHandle<()>, Arc<AtomicUsize>), String> {
-    let endpoint = right.endpoint().map_err(|error| error.to_string())?;
+    let endpoint = right.endpoint().str_err()?;
     let clock = sim.clock().clone();
     let accepted = Arc::new(AtomicUsize::new(0));
     let counter = Arc::clone(&accepted);
@@ -1457,7 +1458,7 @@ pub(crate) fn keeper_redials_a_link_failure() -> Result<(), String> {
             .await
             .map_err(|error| format!("round {round}: the keeper did not re-dial: {error}"))?;
             if keeper.is_finished() {
-                let end = keeper.await.map_err(|error| error.to_string())?;
+                let end = keeper.await.str_err()?;
                 return Err(format!(
                     "the keeper stopped after link failure {round}: {end}"
                 ));
@@ -1502,7 +1503,7 @@ pub(crate) fn keeper_redials_a_used_connection() -> Result<(), String> {
         .await?;
         closer.abort();
         if keeper.is_finished() {
-            let end = keeper.await.map_err(|error| error.to_string())?;
+            let end = keeper.await.str_err()?;
             return Err(format!(
                 "the keeper stopped on a connection that carried traffic: {end}"
             ));
@@ -1662,7 +1663,7 @@ pub(crate) fn a_transient_record_fault_defers_the_dial() -> Result<(), String> {
             dials.push(dial);
         }
         if keeper.is_finished() {
-            let end = keeper.await.map_err(|error| error.to_string())?;
+            let end = keeper.await.str_err()?;
             return Err(format!(
                 "the keeper stopped on a record the OS refused: {end}"
             ));
@@ -1822,7 +1823,7 @@ pub(crate) fn a_transient_record_fault_keeps_the_connection() -> Result<(), Stri
             .ok_or("the far side lost its connection on a local record fault")?;
         within(&sim, Duration::from_secs(10), round_trip(&live, &there)).await??;
         if keeper.is_finished() {
-            let end = keeper.await.map_err(|error| error.to_string())?;
+            let end = keeper.await.str_err()?;
             return Err(format!(
                 "the keeper stopped on a record the OS refused while the pair was connected: {end}"
             ));
@@ -2040,8 +2041,8 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
             sim.clock().runtime(),
             &left.transport,
         )
-        .map_err(|error| error.to_string())?;
-        let endpoint = left.endpoint().map_err(|error| error.to_string())?;
+        .str_err()?;
+        let endpoint = left.endpoint().str_err()?;
         let mark = sim.link().trace().len();
         let end = within(
             &sim,
@@ -2119,8 +2120,7 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
                 ));
             }
         }
-        let messaging = crate::messages::Messaging::open(&sim, &left, Arc::new(NoFloor))
-            .map_err(|error| error.to_string())?;
+        let messaging = crate::messages::Messaging::open(&sim, &left, Arc::new(NoFloor))?;
         let asked = actions::request(
             &messaging.actions,
             &connections,
@@ -2158,7 +2158,7 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
                 sim.clock().runtime(),
                 &left.transport,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         );
         let mark = sim.link().trace().len();
         let (state, failure) = fresh.ensure(&endpoint, &right.fingerprint()).await;
@@ -2340,7 +2340,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
                 sim.clock().runtime(),
                 &left.transport,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         );
         let right_manager = Arc::new(
             Connections::new(
@@ -2351,10 +2351,10 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
                 sim.clock().runtime(),
                 &right.transport,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         );
-        let left_endpoint = left.endpoint().map_err(|error| error.to_string())?;
-        let right_endpoint = right.endpoint().map_err(|error| error.to_string())?;
+        let left_endpoint = left.endpoint().str_err()?;
+        let right_endpoint = right.endpoint().str_err()?;
         let left_accept = tokio::spawn(Arc::clone(&left_manager).serve(left_endpoint.clone()));
         let right_accept = tokio::spawn(Arc::clone(&right_manager).serve(right_endpoint.clone()));
         let end = within(
@@ -2373,7 +2373,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
         // is not a stop: the pair is open to dial again.
         right_store
             .record_address(&left.fingerprint(), left.addr(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         crate::connect::dial(
             sim.clock(),
             &right_manager,
@@ -2405,10 +2405,9 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
         left.storage()
             .remove_record(&right.fingerprint())
             .map_err(io_error)?;
-        left.reopen_records()
-            .map_err(|error| error.to_string())?
+        left.reopen_records()?
             .record_pairing(right.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         left_manager.disconnect(&right.fingerprint());
         sim.clock().advance(KEEPER_SETTLE + TRUST_POLL).await;
         let (state, _) = left_manager
@@ -2425,10 +2424,9 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
                  with nowhere to dial"
             ));
         }
-        left.reopen_records()
-            .map_err(|error| error.to_string())?
+        left.reopen_records()?
             .record_address(&right.fingerprint(), right.addr(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         sim.clock().advance(TRUST_POLL).await;
         let (state, failure) = left_manager
             .ensure(&left_endpoint, &right.fingerprint())
@@ -2468,7 +2466,7 @@ pub(crate) fn a_withdrawn_pair_is_never_retried() -> Result<(), String> {
         wait_connected(&sim, &managed_left.connections, &right.fingerprint(), None).await?;
         left.rights()?
             .withdraw_trust(&right.fingerprint(), person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let end = within(&sim, Duration::from_secs(120), keeper)
             .await?
             .map_err(|error| format!("the keeper's task did not finish: {error}"))?;
@@ -2558,7 +2556,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         let egor = person("egor")?;
         left.rights()?
             .withdraw_trust(&right.fingerprint(), egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let (state, failed) = within(
             &sim,
             Duration::from_secs(30),
@@ -2590,7 +2588,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         }
         left.rights()?
             .restore_trust(&pair(&right, &label("admin")?), egor)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let (state, failed) = within(
             &sim,
             Duration::from_secs(60),
@@ -2621,10 +2619,10 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         let keeper = spawn_keeper(&managed_left, &right);
         left.rights()?
             .withdraw_trust(&right.fingerprint(), person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let stopped = within(&sim, Duration::from_secs(30), keeper)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !matches!(stopped, StopCause::NotTrusted(NotTrustedCause::Withdrawn)) {
             return Err(format!(
                 "the keeper ended `{stopped}`, not a stop naming the withdrawal"
@@ -2643,7 +2641,7 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         }
         left.rights()?
             .restore_trust(&pair(&right, &label("admin")?), person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let (state, failed) = within(
             &sim,
             Duration::from_secs(60),
@@ -2665,17 +2663,17 @@ pub(crate) fn a_restored_trust_is_dialled_again() -> Result<(), String> {
         managed_left.connections.disconnect(&right.fingerprint());
         left.rights()?
             .withdraw_trust(&right.fingerprint(), person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let keeper = spawn_keeper(&managed_left, &right);
         let stopped = within(&sim, Duration::from_secs(30), keeper)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !matches!(stopped, StopCause::NotTrusted(NotTrustedCause::Withdrawn)) {
             return Err(format!("the second keeper ended `{stopped}`, not a stop"));
         }
         left.rights()?
             .restore_trust(&pair(&right, &label("admin")?), person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         crate::connect::dial(
             sim.clock(),
             &managed_left.connections,
@@ -2738,15 +2736,9 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
             ),
         ] {
             machine.storage().remove_record(&peer).map_err(io_error)?;
-            let store = machine
-                .reopen_records()
-                .map_err(|error| error.to_string())?;
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-            store
-                .record_address(&peer, stale, NOW)
-                .map_err(|error| error.to_string())?;
+            let store = machine.reopen_records()?;
+            store.record_pairing(key, NOW).str_err()?;
+            store.record_address(&peer, stale, NOW).str_err()?;
         }
         beacon.close();
         managed_left.connections.disconnect(&right.fingerprint());
@@ -2923,7 +2915,7 @@ pub(crate) fn a_stop_is_learned_at_once_and_rearms_after_the_return() -> Result<
         let presence = keep_findable(&sim, &beacon, &machine).await?;
         let session = within(&sim, BUDGET, beacon.client(&machine)?.connect())
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         beacon.close();
         let answered = within(
             &sim,
@@ -3055,7 +3047,7 @@ pub(crate) fn an_empty_connection_is_paced() -> Result<(), String> {
             return Err("the pair does not read as waiting after a quiet connection".to_owned());
         }
         if keeper.is_finished() {
-            let end = keeper.await.map_err(|error| error.to_string())?;
+            let end = keeper.await.str_err()?;
             return Err(format!("the keeper stopped on a quiet peer: {end}"));
         }
         closer.abort();
@@ -3446,7 +3438,7 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
         let store = left.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let filtered = SocketAddr::from(([127, 0, 0, 1], 4433));
         {
             let registry = beacon.registry();
@@ -3492,7 +3484,7 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
         }
         if store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .and_then(|record| record.addresses().first().copied())
             .is_some()
         {
@@ -3503,11 +3495,11 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
         let second_store = second.records();
         second_store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let stored = SocketAddr::from(([127, 0, 0, 1], 4444));
         second_store
             .record_address(&peer.fingerprint(), stored, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let managed = Managed::start_without_beacon(&sim, &second, &second_store)?;
         let answer = within(
             &sim,
@@ -3547,16 +3539,16 @@ pub(crate) fn the_handshake_rate_sheds_a_flood_and_spares_another_source() -> Re
         for machine in [&source, &other] {
             target_store
                 .record_pairing(machine.identity.public_key(), NOW)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             machine.trust(&target);
         }
         let _managed = Managed::start_without_beacon(&sim, &target, &target_store)?;
-        let endpoint = source.endpoint().map_err(|error| error.to_string())?;
+        let endpoint = source.endpoint().str_err()?;
         let mut kept = Vec::new();
         for attempt in 0..=HANDSHAKE_SOURCE_BURST {
             let connecting = endpoint
                 .connect(target.addr(), crate::connect::SERVER_NAME)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             let answer = within(&sim, BUDGET, connecting).await?;
             if attempt < HANDSHAKE_SOURCE_BURST {
                 let connection = answer.map_err(|error| {
@@ -3567,10 +3559,10 @@ pub(crate) fn the_handshake_rate_sheds_a_flood_and_spares_another_source() -> Re
                 return Err("a handshake past the per-source burst was admitted".to_owned());
             }
         }
-        let endpoint = other.endpoint().map_err(|error| error.to_string())?;
+        let endpoint = other.endpoint().str_err()?;
         let connecting = endpoint
             .connect(target.addr(), crate::connect::SERVER_NAME)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         within(&sim, BUDGET, connecting)
             .await?
             .map_err(|error| format!("another source was starved by the flood: {error}"))?;

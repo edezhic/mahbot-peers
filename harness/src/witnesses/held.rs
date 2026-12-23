@@ -20,6 +20,7 @@ use mahbot_peers::peer::{
 
 use super::peer::Shown;
 use super::seam::person_name;
+use super::support::StrErr;
 
 const RIGHT_TOOL: &str = "read-file";
 
@@ -147,10 +148,7 @@ impl HeldPair {
             Side::Left => (self.right.fingerprint(), LEFT_ASSISTANT),
             Side::Right => (self.left.fingerprint(), RIGHT_ASSISTANT),
         };
-        Ok(Pair::new(
-            peer,
-            &Label::new(assistant).map_err(|error| error.to_string())?,
-        ))
+        Ok(Pair::new(peer, &Label::new(assistant).str_err()?))
     }
 
     fn rows(&self, side: Side) -> Result<Vec<HeldRight>, String> {
@@ -444,7 +442,7 @@ async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), Strin
                 machine
                     .rights()
                     .grant(&pair, Capability::WORK, egor, None)
-                    .map_err(|error| error.to_string())?;
+                    .str_err()?;
                 Ok(())
             },
         ),
@@ -476,7 +474,7 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
         &dial.right.identity,
         policy,
     )
-    .map_err(|error| error.to_string())?;
+    .str_err()?;
     let socket = dial.sim.link().attach_next();
     let raw_addr = socket.addr();
     let endpoint = quinn::Endpoint::new_with_abstract_socket(
@@ -485,21 +483,21 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
         socket,
         dial.sim.clock().runtime(),
     )
-    .map_err(|error| error.to_string())?;
+    .str_err()?;
     let now = NOW.plus(dial.sim.clock().elapsed());
     let records = dial.left.records();
     if records
         .reread(&dial.right.fingerprint())
-        .map_err(|error| error.to_string())?
+        .str_err()?
         .is_some_and(|record| !record.addresses().is_empty())
     {
         records
             .forget_address(&dial.right.fingerprint(), dial.right.addr(), now)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
     }
     records
         .record_address(&dial.right.fingerprint(), raw_addr, now)
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     dial.left_runner.run_peer(&dial.right)?;
     let left_runner = Arc::clone(&dial.left_runner);
     let pair = dial.granting_pair(Side::Left)?;
@@ -509,15 +507,9 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
             .accept()
             .await
             .ok_or("the raw server accepted no dial")?;
-        let connection = incoming.await.map_err(|error| error.to_string())?;
-        let (mut send, mut recv) = connection
-            .accept_bi()
-            .await
-            .map_err(|error| error.to_string())?;
-        let frame = recv
-            .read_to_end(MAX_EXCHANGE_BYTES)
-            .await
-            .map_err(|error| error.to_string())?;
+        let connection = incoming.await.str_err()?;
+        let (mut send, mut recv) = connection.accept_bi().await.str_err()?;
+        let frame = recv.read_to_end(MAX_EXCHANGE_BYTES).await.str_err()?;
         let carried = answered_projection(&frame)?;
         let (_, before) = decode_projection(carried)?;
         if decoded_entry(&before, LEFT_ASSISTANT, Capability::WORK).is_some() {
@@ -529,21 +521,16 @@ async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
             .machine
             .rights()
             .grant(&pair, Capability::WORK, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let mut answer = vec![PROTOCOL_VERSION, 0, 0];
         answer.extend_from_slice(&[0u8; 9]);
-        send.write_all(&answer)
-            .await
-            .map_err(|error| error.to_string())?;
-        send.finish().map_err(|error| error.to_string())?;
+        send.write_all(&answer).await.str_err()?;
+        send.finish().str_err()?;
         let (mut push_send, mut push_recv) = connection
             .accept_bi()
             .await
             .map_err(|error| format!("the dialling machine pushed nothing: {error}"))?;
-        let pushed = push_recv
-            .read_to_end(MAX_EXCHANGE_BYTES)
-            .await
-            .map_err(|error| error.to_string())?;
+        let pushed = push_recv.read_to_end(MAX_EXCHANGE_BYTES).await.str_err()?;
         let _ = push_send.finish();
         let body = pushed_projection(&pushed)?;
         let (_, entries) = decode_projection(body)?;
@@ -569,7 +556,7 @@ async fn default_after_exchange_is_pushed() -> Result<(), String> {
         .left
         .records()
         .reread(&pair.right.fingerprint())
-        .map_err(|error| error.to_string())?
+        .str_err()?
         .ok_or("the unbound left machine holds no record for the right")?;
     if record.binding().is_some() || !record.rights().is_empty() {
         return Err(
@@ -611,7 +598,7 @@ pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
             .machine
             .rights()
             .grant(&receiving, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let granted = pair
             .wait_held(Side::Left, "the grant is pushed", |rows| {
                 live(rows, RIGHT_ASSISTANT, Capability::WORK)
@@ -624,7 +611,7 @@ pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
             .machine
             .rights()
             .withdraw(&receiving, Capability::WORK, egor)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let withdrawn = pair
             .wait_held(Side::Left, "the withdrawal is pushed", |rows| {
                 entry(rows, RIGHT_ASSISTANT, Capability::WORK)
@@ -658,7 +645,7 @@ pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
                 egor,
                 Some(Duration::from_secs(60)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let granted = pair
             .wait_held(Side::Left, "the term arrives", |rows| {
                 entry(rows, RIGHT_ASSISTANT, Capability::WORK)
@@ -714,7 +701,7 @@ async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
             egor,
             Some(Duration::from_secs(120)),
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     // Only the left peer runner is active: the right machine's accept loop adopts the connection
     // and exchanges its projection, but nothing on the right pushes yet. The left clock is driven
     // because the left machine is the one dialling.
@@ -771,7 +758,7 @@ pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
             .machine
             .rights()
             .grant(&receiving, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         pair.wait_held(Side::Left, "the grant is pushed", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WORK)
         })
@@ -796,7 +783,7 @@ pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
             .machine
             .rights()
             .withdraw(&receiving, Capability::WORK, egor)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         pair.left_runner.run_peer(&pair.right)?;
         pair.right_runner.run_peer(&pair.left)?;
         pair.connected().await?;
@@ -890,7 +877,7 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
             .machine
             .rights()
             .grant(&receiving, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         pair.wait_held(Side::Left, "the grant is pushed", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WORK)
         })
@@ -901,7 +888,7 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
             .machine
             .rights()
             .withdraw(&receiving, Capability::WORK, egor)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         for _ in 0..32 {
             tokio::task::yield_now().await;
         }
@@ -927,7 +914,7 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
             .machine
             .audit()
             .entries()
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .any(|entry| {
                 matches!(
@@ -948,8 +935,8 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
             .unblocks(pair.right.addr(), pair.left.addr());
         let answer = within(&pair.sim, SEAM_BUDGET, asking)
             .await?
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+            .str_err()?
+            .str_err()?;
         if !matches!(answer, ActionAnswer::Refused { .. }) {
             return Err(format!(
                 "the granting machine answered the stale request {answer:?}, not refused"
@@ -978,7 +965,7 @@ pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
                 egor.clone(),
                 Some(Duration::from_secs(60)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         pair.wait_held(Side::Left, "the term arrives", |rows| {
             entry(rows, RIGHT_ASSISTANT, Capability::WORK)
                 .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_some())
@@ -993,7 +980,7 @@ pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
                 egor.clone(),
                 Some(Duration::from_secs(120)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         pair.wait_held(Side::Left, "the renewed term is pushed", |rows| {
             entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_some_and(|row| {
                 row.status == HeldStatus::Live && row.remaining == Some(Duration::from_secs(120))
@@ -1009,7 +996,7 @@ pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
                 egor,
                 Some(Duration::from_secs(30)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         pair.wait_held(Side::Left, "the shortened term is pushed", |rows| {
             entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_some_and(|row| {
                 row.status == HeldStatus::Live && row.remaining == Some(Duration::from_secs(30))
@@ -1038,7 +1025,7 @@ pub(crate) fn a_rebind_is_pushed() -> Result<(), String> {
             .machine
             .rights()
             .bind(&pair.left.fingerprint(), binding("new-right-assistant")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let rows = pair
             .wait_held(Side::Left, "the rebind is pushed", |rows| {
                 live(rows, "new-right-assistant", Capability::WRITE)

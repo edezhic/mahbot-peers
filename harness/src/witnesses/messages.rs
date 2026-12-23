@@ -28,18 +28,17 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    Ready, binding, exchange_frame, field, holds_bytes, io_error, main_binding, offer_frame, pair,
-    pair_both, ready, single_ending, spawn_keeper, wait_live, world,
+    Ready, StrErr, binding, exchange_frame, field, holds_bytes, io_error, main_binding,
+    offer_frame, pair, pair_both, ready, single_ending, spawn_keeper, wait_live, world,
 };
 
 async fn offer_raw(connection: &Connection, message: &Message) -> Result<Answer, String> {
-    let bytes = message.encode().map_err(|error| error.to_string())?;
+    let bytes = message.encode().str_err()?;
     offer_bytes(connection, &bytes).await
 }
 
 async fn offer_bytes(connection: &Connection, bytes: &[u8]) -> Result<Answer, String> {
-    messages::decode_answer(&offer_frame(connection, bytes, ANSWER_BYTES).await?)
-        .map_err(|error| error.to_string())
+    messages::decode_answer(&offer_frame(connection, bytes, ANSWER_BYTES).await?).str_err()
 }
 
 /// Comfortably more than the longest answer this build writes, so a longer answer does not turn
@@ -175,10 +174,8 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let body = "first line\ncaf\u{e9}\tand a tab\n".as_bytes().to_vec();
-        let first = messages::send(&messaging.messages, &main.fingerprint(), &body)
-            .map_err(|error| error.to_string())?;
-        let second = messages::send(&messaging.messages, &main.fingerprint(), &body)
-            .map_err(|error| error.to_string())?;
+        let first = messages::send(&messaging.messages, &main.fingerprint(), &body).str_err()?;
+        let second = messages::send(&messaging.messages, &main.fingerprint(), &body).str_err()?;
         if first.count() != 1 || second.count() != 2 {
             return Err(format!(
                 "the two messages were counted {} and {}, not one and two",
@@ -192,10 +189,7 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
         if first.composed_at() != NOW || second.composed_at() != NOW {
             return Err("a message was not recorded at the moment it was composed".to_owned());
         }
-        let pending = messaging
-            .messages
-            .pending(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+        let pending = messaging.messages.pending(&main.fingerprint()).str_err()?;
         if pending != vec![first, second] {
             return Err(format!(
                 "the queue holds {pending:?}, not the two envelopes in order"
@@ -214,10 +208,7 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
         if holds_bytes(&stored, b"\\n") {
             return Err("the queue file stores the newline escaped".to_owned());
         }
-        let state = messaging
-            .messages
-            .state(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+        let state = messaging.messages.state(&main.fingerprint()).str_err()?;
         if state == QueueState::Empty {
             return Err("a machine with two queued messages reports an empty queue".to_owned());
         }
@@ -258,10 +249,7 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
                 ));
             }
         }
-        let pending = messaging
-            .messages
-            .pending(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+        let pending = messaging.messages.pending(&main.fingerprint()).str_err()?;
         if pending != vec![envelope] {
             return Err(format!(
                 "the queue holds {pending:?} after a refusal, not the one message at the cap"
@@ -284,7 +272,7 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
             &connected.main.fingerprint(),
             &full,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let delivered = wait_for(
             &sim2,
             &connected.main_messages.collected,
@@ -347,10 +335,7 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
                 ));
             }
         }
-        let pending = messaging
-            .messages
-            .pending(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+        let pending = messaging.messages.pending(&main.fingerprint()).str_err()?;
         if pending.len() != MAX_QUEUE {
             return Err(format!(
                 "the queue holds {} messages after a refusal, not {MAX_QUEUE}",
@@ -374,17 +359,13 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
         {
             let before = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
             for body in bodies {
-                messages::send(&before.messages, &main.fingerprint(), body)
-                    .map_err(|error| error.to_string())?;
+                messages::send(&before.messages, &main.fingerprint(), body).str_err()?;
             }
         }
         let _moved = laptop.restart().await?;
         laptop.reopen_records()?;
         let after = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        let pending = after
-            .messages
-            .pending(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+        let pending = after.messages.pending(&main.fingerprint()).str_err()?;
         if pending.len() != 2 {
             return Err(format!(
                 "the reopened queue holds {} messages, not two",
@@ -469,31 +450,19 @@ pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Re
             &main.fingerprint(),
             b"nobody was there to take this",
         )
-        .map_err(|error| error.to_string())?;
-        let state = messaging
-            .messages
-            .state(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+        .str_err()?;
+        let state = messaging.messages.state(&main.fingerprint()).str_err()?;
         if state != QueueState::WaitingForPair {
             return Err(format!(
                 "a pair with no binding and no claim reports `{state:?}`, not `WaitingForPair`"
             ));
         }
         let at = NOW.plus(MESSAGE_RETENTION);
-        if messaging
-            .messages
-            .sweep()
-            .map_err(|error| error.to_string())?
-            .expired
-            != 0
-        {
+        if messaging.messages.sweep().str_err()?.expired != 0 {
             return Err("a message was expired before its retention".to_owned());
         }
         messaging.moment.shift(MESSAGE_RETENTION);
-        let sweep = messaging
-            .messages
-            .sweep()
-            .map_err(|error| error.to_string())?;
+        let sweep = messaging.messages.sweep().str_err()?;
         if sweep.expired != 1 || sweep.withdrawn != 0 {
             return Err(format!(
                 "the sweep dropped {} expired and {} withdrawn messages, not one and none",
@@ -503,7 +472,7 @@ pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Re
         if !messaging
             .messages
             .pending(&main.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err("a message past its retention is still queued".to_owned());
@@ -522,10 +491,7 @@ pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Re
                 })
                 .count()
         };
-        let entries = laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = laptop.audit()?.entries().str_err()?;
         if dropped(&entries) != 1 {
             return Err(format!(
                 "the log holds {} recorded expiries, not one",
@@ -550,17 +516,11 @@ pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Re
                 envelope.count()
             ));
         }
-        let again = messaging
-            .messages
-            .sweep()
-            .map_err(|error| error.to_string())?;
+        let again = messaging.messages.sweep().str_err()?;
         if again.expired != 0 {
             return Err("a second sweep expired a message the first one dropped".to_owned());
         }
-        let entries = laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = laptop.audit()?.entries().str_err()?;
         if dropped(&entries) != 1 {
             return Err("a second sweep recorded the same expiry again".to_owned());
         }
@@ -578,15 +538,12 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
             &main.fingerprint(),
             b"said to a machine no longer trusted",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         laptop
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("owner")?)
-            .map_err(|error| error.to_string())?;
-        let sweep = messaging
-            .messages
-            .sweep()
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        let sweep = messaging.messages.sweep().str_err()?;
         if sweep.withdrawn != 1 || sweep.expired != 0 {
             return Err(format!(
                 "the sweep dropped {} withdrawn and {} expired messages, not one and none",
@@ -596,17 +553,14 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
         if !messaging
             .messages
             .pending(&main.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err(
                 "a queue for a machine this one no longer trusts is still there".to_owned(),
             );
         }
-        let entries = laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = laptop.audit()?.entries().str_err()?;
         let named = entries.iter().any(|entry| {
             matches!(
                 &entry.act,
@@ -641,30 +595,26 @@ pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
             &connected.main.fingerprint(),
             b"for a machine this one stops trusting",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         connected.serve_laptop();
         connected
             .laptop
             .rights()?
             .withdraw_trust(&connected.main.fingerprint(), person("owner")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         sim.clock().advance(Duration::from_secs(31)).await;
         let pending = connected
             .laptop_messages
             .messages
             .pending(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !pending.is_empty() {
             return Err(format!(
                 "a running service kept {} messages for a machine this one no longer trusts",
                 pending.len()
             ));
         }
-        let recorded = connected
-            .laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let recorded = connected.laptop.audit()?.entries().str_err()?;
         let named = recorded.iter().any(|entry| {
             matches!(
                 &entry.act,
@@ -694,9 +644,7 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let store = laptop.records();
         for _ in 0..3 {
-            store
-                .record_failure(&main.fingerprint())
-                .map_err(|error| error.to_string())?;
+            store.record_failure(&main.fingerprint()).str_err()?;
         }
         if !store.is_closed(&main.fingerprint()) {
             return Err("three failed comparisons did not close the pair".to_owned());
@@ -722,7 +670,7 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
         if !messaging
             .messages
             .pending(&main.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err("a message refused for a closed pair was written to the queue".to_owned());
@@ -730,7 +678,7 @@ pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
         laptop
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("owner")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         match messages::send(
             &messaging.messages,
             &main.fingerprint(),
@@ -751,7 +699,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
@@ -763,14 +711,13 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
             &main.fingerprint(),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         wait_live(&sim, &main_managed.connections, &laptop.fingerprint()).await?;
         wait_live(&sim, &laptop_managed.connections, &main.fingerprint()).await?;
         main_messages.serve(&main_managed.connections, &laptop);
-        let envelope = messages::send(&laptop_messages.messages, &main.fingerprint(), b"hello")
-            .map_err(|error| error.to_string())?;
-        let message =
-            Message::new(envelope, b"hello".to_vec()).map_err(|error| error.to_string())?;
+        let envelope =
+            messages::send(&laptop_messages.messages, &main.fingerprint(), b"hello").str_err()?;
+        let message = Message::new(envelope, b"hello".to_vec()).str_err()?;
         let answers = within(&sim, Duration::from_secs(60), async {
             let mut answers = Vec::with_capacity(3);
             for _ in 0..3 {
@@ -786,7 +733,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
             ));
         }
         let bumped = rewrite(
-            &message.encode().map_err(|error| error.to_string())?,
+            &message.encode().str_err()?,
             MESSAGE_MAGIC.len() + 5,
             0x02,
             |_| 2u64.to_be_bytes().to_vec(),
@@ -804,7 +751,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
             ));
         }
         let rewound = rewrite(
-            &message.encode().map_err(|error| error.to_string())?,
+            &message.encode().str_err()?,
             MESSAGE_MAGIC.len() + 5,
             0x01,
             |_| vec![0xab; 16],
@@ -857,7 +804,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
         let (mut main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let mut main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
@@ -868,7 +815,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
             &main.fingerprint(),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         wait_live(&sim, &main_managed.connections, &laptop.fingerprint()).await?;
         wait_live(&sim, &laptop_managed.connections, &main.fingerprint()).await?;
         let envelope = messages::send(
@@ -876,9 +823,8 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
             &main.fingerprint(),
             b"taken once",
         )
-        .map_err(|error| error.to_string())?;
-        let message =
-            Message::new(envelope, b"taken once".to_vec()).map_err(|error| error.to_string())?;
+        .str_err()?;
+        let message = Message::new(envelope, b"taken once".to_vec()).str_err()?;
         {
             let before = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
             before.serve(&main_managed.connections, &laptop);
@@ -915,7 +861,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
             &main.fingerprint(),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         wait_live(&sim, &main_managed.connections, &laptop.fingerprint()).await?;
         let answer = within(
             &sim,
@@ -929,7 +875,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
             ));
         }
         let bumped = rewrite(
-            &message.encode().map_err(|error| error.to_string())?,
+            &message.encode().str_err()?,
             MESSAGE_MAGIC.len() + 5,
             0x02,
             |_| 2u64.to_be_bytes().to_vec(),
@@ -947,7 +893,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
             ));
         }
         let rewound = rewrite(
-            &message.encode().map_err(|error| error.to_string())?,
+            &message.encode().str_err()?,
             MESSAGE_MAGIC.len() + 5,
             0x01,
             |_| vec![0xcd; 16],
@@ -987,7 +933,7 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
             &connected.main.fingerprint(),
             b"taken once",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let queue = connected
             .laptop
             .storage()
@@ -1027,11 +973,7 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
                 connected.main_messages.collected.len()
             ));
         }
-        let entries = connected
-            .laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = connected.laptop.audit()?.entries().str_err()?;
         if let Some(entry) = entries
             .iter()
             .find(|entry| matches!(entry.act, Act::MessagesDropped { .. }))
@@ -1056,7 +998,7 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
             &connected.main.fingerprint(),
             b"the first",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         wait_for(
             &sim,
             &connected.main_messages.collected,
@@ -1074,7 +1016,7 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
             &connected.main.fingerprint(),
             b"the second",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if second.count() != 1 || second.id() == first.id() {
             return Err(format!(
                 "a queue that was lost did not count again from one: count {}, identifier {}",
@@ -1106,11 +1048,7 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
                 delivered[1].gap
             ));
         }
-        let entries = connected
-            .laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = connected.laptop.audit()?.entries().str_err()?;
         if entries
             .iter()
             .any(|entry| matches!(entry.act, Act::MessagesDropped { .. }))
@@ -1135,20 +1073,19 @@ pub(crate) fn the_queue_waits_for_the_pair_and_a_message_composed_while_away_arr
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let bodies: [&[u8]; 2] = [b"composed while away", b"and a second one"];
         for body in bodies {
-            messages::send(&laptop_messages.messages, &main.fingerprint(), body)
-                .map_err(|error| error.to_string())?;
+            messages::send(&laptop_messages.messages, &main.fingerprint(), body).str_err()?;
         }
         let state = laptop_messages
             .messages
             .state(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if state != QueueState::WaitingForPair {
             return Err(format!(
                 "a queue with no binding and no claim reports `{state:?}`, not `WaitingForPair`"
@@ -1197,7 +1134,7 @@ pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Res
             receiver
                 .rights()?
                 .bind(&sender.fingerprint(), main_binding(&label("admin")?)?)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
         }
         let receiver_managed = Managed::start(&sim, &beacon, &receiver, &receiver.records())?;
         let first_managed = Managed::start(&sim, &beacon, &first, &first.records())?;
@@ -1211,13 +1148,13 @@ pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Res
                 &receiver.fingerprint(),
                 format!("first {round}").as_bytes(),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
             messages::send(
                 &second_messages.messages,
                 &receiver.fingerprint(),
                 format!("second {round}").as_bytes(),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         }
         receiver_messages.serve(&receiver_managed.connections, &first);
         receiver_messages.serve(&receiver_managed.connections, &second);
@@ -1261,21 +1198,21 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
         let (main, laptop) = paired_machines(&sim)?;
         main.rights()?
             .bind(&laptop.fingerprint(), main_binding(&label("admin")?)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        let first = messages::send(&laptop_messages.messages, &main.fingerprint(), b"first")
-            .map_err(|error| error.to_string())?;
+        let first =
+            messages::send(&laptop_messages.messages, &main.fingerprint(), b"first").str_err()?;
         let lost = messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
             b"lost on the way",
         )
-        .map_err(|error| error.to_string())?;
-        let third = messages::send(&laptop_messages.messages, &main.fingerprint(), b"third")
-            .map_err(|error| error.to_string())?;
+        .str_err()?;
+        let third =
+            messages::send(&laptop_messages.messages, &main.fingerprint(), b"third").str_err()?;
         if lost.count() != 2 || third.count() != 3 {
             return Err("the sender did not count the three messages one, two, three".to_owned());
         }
@@ -1286,11 +1223,11 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
             &main.fingerprint(),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         wait_live(&sim, &main_managed.connections, &laptop.fingerprint()).await?;
         main_messages.serve(&main_managed.connections, &laptop);
-        let one = Message::new(first, b"first".to_vec()).map_err(|error| error.to_string())?;
-        let three = Message::new(third, b"third".to_vec()).map_err(|error| error.to_string())?;
+        let one = Message::new(first, b"first".to_vec()).str_err()?;
+        let three = Message::new(third, b"third".to_vec()).str_err()?;
         for (message, expected) in [(&one, "taken"), (&three, "taken")] {
             let answer = within(
                 &sim,
@@ -1339,7 +1276,7 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
             &connected.main.fingerprint(),
             b"a message the queue can no longer hold",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let connection = wait_live(
             &sim,
             &connected.laptop_managed.connections,
@@ -1362,12 +1299,12 @@ pub(crate) fn a_queue_that_cannot_be_read_ends_the_service() -> Result<(), Strin
             .laptop_messages
             .messages
             .pending(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .next()
             .ok_or("the sender's queue lost the message the case composed")?;
-        let message = Message::new(envelope, b"a message the queue can no longer hold".to_vec())
-            .map_err(|error| error.to_string())?;
+        let message =
+            Message::new(envelope, b"a message the queue can no longer hold".to_vec()).str_err()?;
         let offered = within(
             &sim,
             Duration::from_secs(30),
@@ -1429,14 +1366,9 @@ pub(super) async fn raw_peer(
 ) -> Result<(quinn::Endpoint, Connection), String> {
     let (endpoint, connection) = raw_connection(sim, peer, trusts, at, window).await?;
     if let Some(version) = version {
-        let (mut send, mut recv) = connection
-            .open_bi()
-            .await
-            .map_err(|error| error.to_string())?;
-        send.write_all(&exchange_frame(version))
-            .await
-            .map_err(|error| error.to_string())?;
-        send.finish().map_err(|error| error.to_string())?;
+        let (mut send, mut recv) = connection.open_bi().await.str_err()?;
+        send.write_all(&exchange_frame(version)).await.str_err()?;
+        send.finish().str_err()?;
         let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
     }
     Ok((endpoint, connection))
@@ -1480,18 +1412,11 @@ async fn raw_exchange(
     frame: &[u8],
     before_frame: impl std::future::Future<Output = Result<(), String>>,
 ) -> Result<Vec<u8>, String> {
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(|error| error.to_string())?;
+    let (mut send, mut recv) = connection.open_bi().await.str_err()?;
     before_frame.await?;
-    send.write_all(frame)
-        .await
-        .map_err(|error| error.to_string())?;
-    send.finish().map_err(|error| error.to_string())?;
-    recv.read_to_end(MAX_EXCHANGE_BYTES)
-        .await
-        .map_err(|error| error.to_string())
+    send.write_all(frame).await.str_err()?;
+    send.finish().str_err()?;
+    recv.read_to_end(MAX_EXCHANGE_BYTES).await.str_err()
 }
 
 async fn raw_connection(
@@ -1508,7 +1433,7 @@ async fn raw_connection(
         Arc::new(policy),
         mahbot_peers::internals::tls::ALPN,
     )
-    .map_err(|error| error.to_string())?;
+    .str_err()?;
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(Arc::new(tls))
         .map_err(|error| format!("{error:?}"))?;
     let mut config = quinn::ClientConfig::new(Arc::new(crypto));
@@ -1524,23 +1449,18 @@ async fn raw_connection(
         Arc::clone(&socket) as Arc<dyn quinn::AsyncUdpSocket>,
         sim.clock().runtime(),
     )
-    .map_err(|error| error.to_string())?;
+    .str_err()?;
     let connection = endpoint
         .connect_with(config, at, mahbot_peers::internals::net::SERVER_NAME)
-        .map_err(|error| error.to_string())?
+        .str_err()?
         .await
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     Ok((endpoint, connection))
 }
 
 async fn next_offer(connection: &Connection) -> Result<quinn::SendStream, String> {
-    let (send, mut recv) = connection
-        .accept_bi()
-        .await
-        .map_err(|error| error.to_string())?;
-    recv.read_to_end(OFFER_BYTES)
-        .await
-        .map_err(|error| error.to_string())?;
+    let (send, mut recv) = connection.accept_bi().await.str_err()?;
+    recv.read_to_end(OFFER_BYTES).await.str_err()?;
     Ok(send)
 }
 
@@ -1567,8 +1487,8 @@ impl HandDriven {
         self.offer
             .write_all(&answer_bytes(status))
             .await
-            .map_err(|error| error.to_string())?;
-        self.offer.finish().map_err(|error| error.to_string())
+            .str_err()?;
+        self.offer.finish().str_err()
     }
 }
 
@@ -1584,13 +1504,12 @@ async fn hand_driven_sender(
             &main.fingerprint(),
             binding("laptop-account", "laptop-instance", &label("admin")?)?,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     let managed = Managed::start(sim, beacon, &laptop, &laptop.records())?;
     let messages = Messaging::open(sim, &laptop, Arc::new(NoFloor))?;
     messages.serve(&managed.connections, &main);
     let peer = main.fingerprint();
-    let envelope =
-        messages::send(&messages.messages, &peer, body).map_err(|error| error.to_string())?;
+    let envelope = messages::send(&messages.messages, &peer, body).str_err()?;
     let (endpoint, connection) = raw_peer(
         sim,
         &main,
@@ -1625,7 +1544,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             &connected.main.fingerprint(),
             b"held by another writer",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let held = connected
             .laptop
             .storage()
@@ -1639,7 +1558,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             .laptop_messages
             .messages
             .pending(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if pending.len() != 1 {
             return Err(format!(
                 "a queue another writer held kept {} messages, not the one it could not remove",
@@ -1659,7 +1578,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             .laptop_messages
             .messages
             .pending(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !pending.is_empty() {
             return Err(format!(
                 "the queue still holds {} messages after the other writer let go",
@@ -1676,7 +1595,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             .laptop_messages
             .messages
             .receipts(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if receipts.len() != 1 {
             return Err(format!(
                 "a take that waited for another writer left {} receipts, not one",
@@ -1697,13 +1616,13 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             .main
             .rights()?
             .withdraw(&bound, Capability::WRITE, owner.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
             b"refused while the queue is held",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let held = connected
             .laptop
             .storage()
@@ -1717,7 +1636,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             .laptop
             .audit()?
             .entries()
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .iter()
             .filter(|entry| matches!(entry.act, Act::MessageRefused { .. }))
             .count();
@@ -1739,7 +1658,7 @@ pub(crate) fn a_held_queue_does_not_stop_the_service() -> Result<(), String> {
             .laptop_messages
             .messages
             .pending(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !pending.is_empty() {
             return Err(format!(
                 "the queue still holds {} refused messages after the other writer let go",
@@ -1767,7 +1686,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             &connected.main.fingerprint(),
             b"taken into a queue that cannot shrink",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         // An append needs a writable queue file, so a read-only queue cannot lose a message it
         // has taken.
         connected
@@ -1796,7 +1715,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             .laptop_messages
             .messages
             .pending(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if pending.len() != 1 {
             return Err(format!(
                 "a queue that could not remove a taken message holds {} of them, not the one",
@@ -1864,7 +1783,7 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
             &connected.main.fingerprint(),
             b"will you take this?",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         connected.serve_laptop();
         connected.serve_main();
         connected
@@ -1901,7 +1820,7 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
             &NoFloor,
             NOW,
         )
-        .map_err(|error| error.to_string())?
+        .str_err()?
         {
             Decision::Allowed { .. } => Ok(()),
             Decision::Refused { refusal } => Err(format!(
@@ -1923,7 +1842,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
             .main
             .rights()?
             .withdraw(&pair, Capability::WRITE, owner.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let bodies: [&[u8]; 2] = [b"refused one", b"refused two"];
         let mut envelopes = Vec::new();
         for body in bodies {
@@ -1933,7 +1852,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
                     &connected.main.fingerprint(),
                     body,
                 )
-                .map_err(|error| error.to_string())?,
+                .str_err()?,
             );
         }
         connected.serve_laptop();
@@ -1945,11 +1864,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
                 Duration::from_secs(120),
             )
             .await?;
-        let refused_here = connected
-            .laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let refused_here = connected.laptop.audit()?.entries().str_err()?;
         for envelope in &envelopes {
             let named = refused_here.iter().any(|entry| {
                 matches!(
@@ -1967,11 +1882,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
                 ));
             }
         }
-        let refused_there = connected
-            .main
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let refused_there = connected.main.audit()?.entries().str_err()?;
         let refusals = refused_there
             .iter()
             .filter(|entry| {
@@ -1993,7 +1904,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
             .laptop_messages
             .messages
             .pending(&connected.main.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err("a refused message was queued again".to_owned());
@@ -2005,13 +1916,13 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
             .main
             .rights()?
             .grant(&pair, Capability::WRITE, owner, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         messages::send(
             &connected.laptop_messages.messages,
             &connected.main.fingerprint(),
             b"and this one",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let delivered = wait_for(
             &sim,
             &connected.main_messages.collected,
@@ -2042,7 +1953,7 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
         let admin = label("admin")?;
         let bound = pair(&connected.laptop, &admin);
         let rights = connected.main.rights()?;
-        let before = rights.rights(&bound).map_err(|error| error.to_string())?;
+        let before = rights.rights(&bound).str_err()?;
         let connection = crate::connect::dial(
             sim.clock(),
             &connected.laptop_managed.connections,
@@ -2050,7 +1961,7 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
             &connected.main.fingerprint(),
         )
         .await
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         wait_live(
             &sim,
             &connected.main_managed.connections,
@@ -2069,9 +1980,8 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
             &connected.main.fingerprint(),
             b"flood",
         )
-        .map_err(|error| error.to_string())?;
-        let message =
-            Message::new(envelope, b"flood".to_vec()).map_err(|error| error.to_string())?;
+        .str_err()?;
+        let message = Message::new(envelope, b"flood".to_vec()).str_err()?;
         let answers = within(&sim, LONG, async {
             let mut answers = Vec::with_capacity(MAX_OFFERS_PER_WINDOW as usize + 1);
             for _ in 0..=MAX_OFFERS_PER_WINDOW {
@@ -2108,18 +2018,14 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
                 ));
             }
         }
-        let entries = connected
-            .laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = connected.laptop.audit()?.entries().str_err()?;
         if entries
             .iter()
             .any(|entry| matches!(entry.act, Act::MessageRefused { .. }))
         {
             return Err("a throttle was recorded as a refusal".to_owned());
         }
-        let after = rights.rights(&bound).map_err(|error| error.to_string())?;
+        let after = rights.rights(&bound).str_err()?;
         if after != before {
             return Err(format!(
                 "a throttle changed the pair's rights: {before:?} became {after:?}"
@@ -2143,7 +2049,7 @@ pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
                 &connected.main.fingerprint(),
                 format!("round {round}").as_bytes(),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
             delivered += 1;
 
             wait_for(
@@ -2195,8 +2101,7 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
                 "the messages directory the layer creates is {mode:o}, not 0700"
             ));
         }
-        messages::send(&opened.messages, &main.fingerprint(), b"private")
-            .map_err(|error| error.to_string())?;
+        messages::send(&opened.messages, &main.fingerprint(), b"private").str_err()?;
         drop(opened);
         laptop
             .storage()
@@ -2249,10 +2154,7 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
             .storage()
             .set_message_mode(&main.fingerprint(), 0o600)
             .map_err(io_error)?;
-        let pending = reopened
-            .messages
-            .pending(&main.fingerprint())
-            .map_err(|error| error.to_string())?;
+        let pending = reopened.messages.pending(&main.fingerprint()).str_err()?;
         if pending.len() != 1 {
             return Err(format!(
                 "the repaired queue holds {} messages, not one",
@@ -2279,8 +2181,7 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let peer = main.fingerprint();
-        messages::send(&messaging.messages, &peer, b"the first")
-            .map_err(|error| error.to_string())?;
+        messages::send(&messaging.messages, &peer, b"the first").str_err()?;
         let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         let mut newer = bytes.clone();
@@ -2411,12 +2312,8 @@ pub(crate) fn an_alternating_journal_keeps_only_live_messages() -> Result<(), St
             .storage()
             .write_message(&peer, &alternating)
             .map_err(io_error)?;
-        let after = messages::send(&messaging.messages, &peer, b"after alternating")
-            .map_err(|error| error.to_string())?;
-        let pending = messaging
-            .messages
-            .pending(&peer)
-            .map_err(|error| error.to_string())?;
+        let after = messages::send(&messaging.messages, &peer, b"after alternating").str_err()?;
+        let pending = messaging.messages.pending(&peer).str_err()?;
         if pending.len() != 1 || pending[0].id() != after.id() {
             return Err(format!(
                 "an alternating enqueued/removed journal left {} live messages, not the one enqueued after it",
@@ -2487,8 +2384,7 @@ async fn send_and_settle(
     body: &[u8],
     delivered: usize,
 ) -> Result<Envelope, String> {
-    let envelope = messages::send(&connected.laptop_messages.messages, peer, body)
-        .map_err(|error| error.to_string())?;
+    let envelope = messages::send(&connected.laptop_messages.messages, peer, body).str_err()?;
     wait_for(
         sim,
         &connected.main_messages.collected,
@@ -2507,14 +2403,14 @@ pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let (connected, peer) = serving(&sim, &beacon).await?;
         let log = connected.laptop.audit()?;
-        let before = log.entries().map_err(|error| error.to_string())?.len();
-        let envelope = messages::send(&connected.laptop_messages.messages, &peer, b"taken")
-            .map_err(|error| error.to_string())?;
+        let before = log.entries().str_err()?.len();
+        let envelope =
+            messages::send(&connected.laptop_messages.messages, &peer, b"taken").str_err()?;
         if !connected
             .laptop_messages
             .messages
             .receipts(&peer)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err("a message that was never answered left a receipt".to_owned());
@@ -2533,7 +2429,7 @@ pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
             .laptop_messages
             .messages
             .receipts(&peer)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let [receipt] = <[_; 1]>::try_from(receipts).map_err(|receipts: Vec<_>| {
             format!("the take left {} receipts, not one", receipts.len())
         })?;
@@ -2548,7 +2444,7 @@ pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
                 receipt.recorded_at()
             ));
         }
-        let after = log.entries().map_err(|error| error.to_string())?.len();
+        let after = log.entries().str_err()?.len();
         if after != before {
             return Err(format!(
                 "the take added {} entries to the log, which is the queue's record and not the \
@@ -2576,13 +2472,13 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
                 Capability::WRITE,
                 person("owner")?,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         messages::send(
             &connected.laptop_messages.messages,
             &peer,
             b"refused, not taken",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         connected.serve_laptop();
         connected.serve_main();
         connected
@@ -2592,18 +2488,17 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
             .laptop_messages
             .messages
             .receipts(&peer)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err("a message the far side refused left a receipt".to_owned());
         }
         let (main, laptop) = paired_machines(&sim)?;
         let idle = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        messages::send(&idle.messages, &main.fingerprint(), b"never answered")
-            .map_err(|error| error.to_string())?;
+        messages::send(&idle.messages, &main.fingerprint(), b"never answered").str_err()?;
         idle.moment
             .shift(MESSAGE_RETENTION + Duration::from_secs(1));
-        let sweep = idle.messages.sweep().map_err(|error| error.to_string())?;
+        let sweep = idle.messages.sweep().str_err()?;
         if sweep.expired != 1 {
             return Err(format!(
                 "the sweep dropped {} expired messages, not the one that waited out its \
@@ -2614,7 +2509,7 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
         if !idle
             .messages
             .receipts(&main.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err("a message dropped at the end of its life left a receipt".to_owned());
@@ -2654,7 +2549,7 @@ pub(crate) fn a_take_for_a_message_already_gone_leaves_no_receipt() -> Result<()
             .messages
             .messages
             .receipts(&sending.peer)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err("a take for a message the queue no longer held left a receipt".to_owned());
@@ -2672,7 +2567,7 @@ pub(crate) fn a_receipt_survives_a_restart() -> Result<(), String> {
             .laptop_messages
             .messages
             .receipts(&peer)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if before.len() != 1 {
             return Err(format!(
                 "the take left {} receipts, not the one the restart is about",
@@ -2681,10 +2576,7 @@ pub(crate) fn a_receipt_survives_a_restart() -> Result<(), String> {
         }
         connected.laptop_messages.stop();
         let restarted = Messaging::open(&sim, &connected.laptop, Arc::new(NoFloor))?;
-        let after = restarted
-            .messages
-            .receipts(&peer)
-            .map_err(|error| error.to_string())?;
+        let after = restarted.messages.receipts(&peer).str_err()?;
         if after != before {
             return Err(format!(
                 "a restarted layer read {after:?}, not the receipts the take left: {before:?}"
@@ -2704,22 +2596,18 @@ pub(crate) fn a_receipt_ages_out_after_the_taken_week_even_when_withdrawn() -> R
             .laptop
             .rights()?
             .withdraw_trust(&peer, person("owner")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         connected.laptop_messages.moment.shift(
             TAKEN_RETENTION
                 .checked_sub(Duration::from_hours(1))
                 .ok_or("the taken retention is shorter than an hour")?,
         );
-        connected
-            .laptop_messages
-            .messages
-            .sweep()
-            .map_err(|error| error.to_string())?;
+        connected.laptop_messages.messages.sweep().str_err()?;
         let receipts = connected
             .laptop_messages
             .messages
             .receipts(&peer)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if receipts.len() != 1 {
             return Err(format!(
                 "a withdrawn peer's receipt an hour short of the week was {} entries, not one",
@@ -2730,16 +2618,12 @@ pub(crate) fn a_receipt_ages_out_after_the_taken_week_even_when_withdrawn() -> R
             .laptop_messages
             .moment
             .shift(Duration::from_hours(2));
-        connected
-            .laptop_messages
-            .messages
-            .sweep()
-            .map_err(|error| error.to_string())?;
+        connected.laptop_messages.messages.sweep().str_err()?;
         if !connected
             .laptop_messages
             .messages
             .receipts(&peer)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err(
@@ -2771,10 +2655,7 @@ fn keeps_newest(
             .storage()
             .write_message(&peer, &bytes)
             .map_err(io_error)?;
-        messaging
-            .messages
-            .sweep()
-            .map_err(|error| error.to_string())?;
+        messaging.messages.sweep().str_err()?;
         let kept = read(&messaging, &peer)?;
         if kept.len() != max {
             return Err(format!(
@@ -2814,7 +2695,7 @@ pub(crate) fn a_receipt_list_keeps_the_newest_65536() -> Result<(), String> {
                         .map(|receipt| *receipt.id().as_bytes())
                         .collect()
                 })
-                .map_err(|error| error.to_string())
+                .str_err()
         },
     )
 }
@@ -2827,7 +2708,7 @@ pub(crate) fn a_taken_list_keeps_the_newest_65536() -> Result<(), String> {
         |messaging, peer| {
             messages::taken(&messaging.messages, peer)
                 .map(|ids| ids.into_iter().map(|id| *id.as_bytes()).collect())
-                .map_err(|error| error.to_string())
+                .str_err()
         },
     )
 }
@@ -2847,9 +2728,9 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             &peer,
             b"the product will not take this",
         )
-        .map_err(|error| error.to_string())?;
-        let message = Message::new(envelope, b"the product will not take this".to_vec())
-            .map_err(|error| error.to_string())?;
+        .str_err()?;
+        let message =
+            Message::new(envelope, b"the product will not take this".to_vec()).str_err()?;
         let answer = within(
             &sim,
             Duration::from_secs(60),
@@ -2868,7 +2749,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             .main
             .audit()?
             .entries()
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .map(|entry| entry.act)
             .collect::<Vec<_>>();
@@ -2892,7 +2773,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             .laptop_messages
             .messages
             .receipts(&peer)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_empty()
         {
             return Err("a product-refused message left a receipt".to_owned());
@@ -2901,7 +2782,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             .laptop
             .audit()?
             .entries()
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .map(|entry| entry.act)
             .collect::<Vec<_>>();
@@ -2931,7 +2812,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             &peer,
             b"the product will take this one",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let delivered = wait_for(
             &sim,
             &connected.main_messages.collected,
@@ -2957,7 +2838,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             &peer,
             b"the sender cannot record the refusal",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let endings = within(
             &sim,
             Duration::from_secs(60),
@@ -2976,7 +2857,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             .laptop_messages
             .messages
             .pending(&peer)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if kept.len() != 1 {
             return Err(format!(
                 "a message whose refusal could not be audited left {} queued messages, not one",
@@ -3003,7 +2884,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             &peer,
             b"the receiver cannot record the refusal",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let receiver_endings = within(
             &sim,
             Duration::from_secs(60),
@@ -3053,14 +2934,14 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let peer = main.fingerprint();
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
-        messages::send(&messaging.messages, &peer, b"first").map_err(|error| error.to_string())?;
+        messages::send(&messaging.messages, &peer, b"first").str_err()?;
         let before = std::fs::read(&path).map_err(io_error)?;
         #[cfg(unix)]
         let before_ino = {
             use std::os::unix::fs::MetadataExt;
             std::fs::metadata(&path).map_err(io_error)?.ino()
         };
-        messages::send(&messaging.messages, &peer, b"second").map_err(|error| error.to_string())?;
+        messages::send(&messaging.messages, &peer, b"second").str_err()?;
         let after = std::fs::read(&path).map_err(io_error)?;
         let header = queue_head(1, 0, 0).len();
         if !after[header..].starts_with(&before[header..]) || after.len() <= before.len() {
@@ -3082,12 +2963,8 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
                 .map_err(io_error)?;
             file.write_all(&torn).map_err(io_error)?;
         }
-        let third = messages::send(&messaging.messages, &peer, b"third")
-            .map_err(|error| error.to_string())?;
-        let pending = messaging
-            .messages
-            .pending(&peer)
-            .map_err(|error| error.to_string())?;
+        let third = messages::send(&messaging.messages, &peer, b"third").str_err()?;
+        let pending = messaging.messages.pending(&peer).str_err()?;
         if pending.len() != 3 || pending.last().map(Envelope::id) != Some(third.id()) {
             return Err(format!(
                 "a queue with a torn tail recovered {} messages, not the three enqueued",
@@ -3115,8 +2992,7 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
         let taken_peer = connected.main.fingerprint();
         let taken_path =
             mahbot_peers::peer::paths::message_queue(connected.laptop.root.path(), &taken_peer);
-        messages::send(&connected.laptop_messages.messages, &taken_peer, b"taken")
-            .map_err(|error| error.to_string())?;
+        messages::send(&connected.laptop_messages.messages, &taken_peer, b"taken").str_err()?;
         let before_take = std::fs::read(&taken_path).map_err(io_error)?;
         #[cfg(unix)]
         let take_ino = {
@@ -3166,7 +3042,7 @@ pub(crate) fn the_queue_compacts_under_the_next_generation() -> Result<(), Strin
             b"second".as_slice(),
             b"third".as_slice(),
         ] {
-            messages::send(&messaging.messages, &peer, body).map_err(|error| error.to_string())?;
+            messages::send(&messaging.messages, &peer, body).str_err()?;
         }
         let before = std::fs::read(&path).map_err(io_error)?;
         let at = QUEUE_MAGIC.len() + 1;
@@ -3177,7 +3053,7 @@ pub(crate) fn the_queue_compacts_under_the_next_generation() -> Result<(), Strin
                 .try_into()
                 .expect("a generation is eight bytes"),
         );
-        messages::compact(&messaging.messages, &peer).map_err(|error| error.to_string())?;
+        messages::compact(&messaging.messages, &peer).str_err()?;
         let after = std::fs::read(&path).map_err(io_error)?;
         let found = u64::from_be_bytes(
             after
@@ -3199,10 +3075,7 @@ pub(crate) fn the_queue_compacts_under_the_next_generation() -> Result<(), Strin
                 before.len()
             ));
         }
-        let pending = messaging
-            .messages
-            .pending(&peer)
-            .map_err(|error| error.to_string())?;
+        let pending = messaging.messages.pending(&peer).str_err()?;
         if pending.len() != 3 {
             return Err(format!(
                 "compaction left {} queued messages, not three",
@@ -3222,7 +3095,7 @@ pub(crate) fn the_queue_compacts_under_the_next_generation() -> Result<(), Strin
             }
         }
         let head = messages::head(&messaging.messages, &peer)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("compaction left the queue without its head")?;
         if head.body() != b"first" {
             return Err(format!(
@@ -3230,7 +3103,7 @@ pub(crate) fn the_queue_compacts_under_the_next_generation() -> Result<(), Strin
                 String::from_utf8_lossy(head.body())
             ));
         }
-        messages::send(&messaging.messages, &peer, b"fourth").map_err(|error| error.to_string())?;
+        messages::send(&messaging.messages, &peer, b"fourth").str_err()?;
         let appended = std::fs::read(&path).map_err(io_error)?;
         let header = queue_head(1, 0, 0).len();
         if !appended[header..].starts_with(&after[header..]) || appended.len() <= after.len() {
@@ -3253,12 +3126,9 @@ pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
         let peer = main.fingerprint();
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         messages::set_limits(&messaging.messages, ceiling, ceiling, u64::MAX);
-        let first = messages::send(&messaging.messages, &peer, b"one")
-            .map_err(|error| error.to_string())?;
-        messages::remove(&messaging.messages, &peer, &first.id())
-            .map_err(|error| error.to_string())?;
-        let second = messages::send(&messaging.messages, &peer, b"two")
-            .map_err(|error| error.to_string())?;
+        let first = messages::send(&messaging.messages, &peer, b"one").str_err()?;
+        messages::remove(&messaging.messages, &peer, &first.id()).str_err()?;
+        let second = messages::send(&messaging.messages, &peer, b"two").str_err()?;
         let after = std::fs::read(&path).map_err(io_error)?;
         let at = QUEUE_MAGIC.len() + 1;
         let generation = u64::from_be_bytes(
@@ -3283,7 +3153,7 @@ pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
             ));
         }
         let head = messages::head(&messaging.messages, &peer)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the ceiling enqueue left no head")?;
         if head.body() != b"two" {
             return Err("the ceiling enqueue did not keep the new body".to_owned());
@@ -3295,12 +3165,9 @@ pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
         let peer2 = main2.fingerprint();
         let path2 = mahbot_peers::peer::paths::message_queue(laptop2.root.path(), &peer2);
         messages::set_limits(&messaging2.messages, ceiling, ceiling, u64::MAX);
-        let first2 = messages::send(&messaging2.messages, &peer2, b"one")
-            .map_err(|error| error.to_string())?;
-        let second2 = messages::send(&messaging2.messages, &peer2, b"two")
-            .map_err(|error| error.to_string())?;
-        messages::remove(&messaging2.messages, &peer2, &first2.id())
-            .map_err(|error| error.to_string())?;
+        let first2 = messages::send(&messaging2.messages, &peer2, b"one").str_err()?;
+        let second2 = messages::send(&messaging2.messages, &peer2, b"two").str_err()?;
+        messages::remove(&messaging2.messages, &peer2, &first2.id()).str_err()?;
         let after2 = std::fs::read(&path2).map_err(io_error)?;
         let generation2 = u64::from_be_bytes(
             after2
@@ -3323,10 +3190,7 @@ pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
                 after2.len()
             ));
         }
-        let pending = messaging2
-            .messages
-            .pending(&peer2)
-            .map_err(|error| error.to_string())?;
+        let pending = messaging2.messages.pending(&peer2).str_err()?;
         if pending.len() != 1 || pending[0].id() != second2.id() {
             return Err(format!(
                 "the ceiling commit left {} messages, not the one that survived",
@@ -3364,16 +3228,13 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
             .write_message(&peer, &planted)
             .map_err(io_error)?;
         for _ in 0..cycles {
-            let pending = messaging
-                .messages
-                .pending(&peer)
-                .map_err(|error| error.to_string())?;
+            let pending = messaging.messages.pending(&peer).str_err()?;
             let id = pending
                 .first()
                 .ok_or("the planted full queue holds no message")?
                 .id();
-            messages::remove(&messaging.messages, &peer, &id).map_err(|error| error.to_string())?;
-            messages::send(&messaging.messages, &peer, b"x").map_err(|error| error.to_string())?;
+            messages::remove(&messaging.messages, &peer, &id).str_err()?;
+            messages::send(&messaging.messages, &peer, b"x").str_err()?;
         }
         let at = QUEUE_MAGIC.len() + 1;
         let after = std::fs::read(&path).map_err(io_error)?;
@@ -3391,15 +3252,12 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
                 after.len()
             ));
         }
-        let pending = messaging
-            .messages
-            .pending(&peer)
-            .map_err(|error| error.to_string())?;
+        let pending = messaging.messages.pending(&peer).str_err()?;
         let id = pending
             .first()
             .ok_or("the churned full queue holds no message")?
             .id();
-        messages::remove(&messaging.messages, &peer, &id).map_err(|error| error.to_string())?;
+        messages::remove(&messaging.messages, &peer, &id).str_err()?;
         let after = std::fs::read(&path).map_err(io_error)?;
         let generation = u64::from_be_bytes(
             after
@@ -3436,11 +3294,9 @@ pub(crate) fn the_queue_compacts_its_tombstones() -> Result<(), String> {
             MAX_MESSAGES_BYTES,
             1,
         );
-        let first = messages::send(&messaging.messages, &peer, b"one")
-            .map_err(|error| error.to_string())?;
-        messages::remove(&messaging.messages, &peer, &first.id())
-            .map_err(|error| error.to_string())?;
-        messages::send(&messaging.messages, &peer, b"two").map_err(|error| error.to_string())?;
+        let first = messages::send(&messaging.messages, &peer, b"one").str_err()?;
+        messages::remove(&messaging.messages, &peer, &first.id()).str_err()?;
+        messages::send(&messaging.messages, &peer, b"two").str_err()?;
         let after = std::fs::read(&path).map_err(io_error)?;
         let at = QUEUE_MAGIC.len() + 1;
         let generation = u64::from_be_bytes(
@@ -3469,10 +3325,8 @@ pub(crate) fn the_queue_compacts_its_tombstones() -> Result<(), String> {
             MAX_MESSAGES_BYTES,
             0,
         );
-        let first2 = messages::send(&messaging2.messages, &peer2, b"one")
-            .map_err(|error| error.to_string())?;
-        messages::remove(&messaging2.messages, &peer2, &first2.id())
-            .map_err(|error| error.to_string())?;
+        let first2 = messages::send(&messaging2.messages, &peer2, b"one").str_err()?;
+        messages::remove(&messaging2.messages, &peer2, &first2.id()).str_err()?;
         let after2 = std::fs::read(&path2).map_err(io_error)?;
         let generation2 = u64::from_be_bytes(
             after2

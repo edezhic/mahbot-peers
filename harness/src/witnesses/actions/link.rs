@@ -28,8 +28,8 @@ use super::super::support::Ready;
 #[cfg(unix)]
 use super::super::support::carries;
 use super::super::support::{
-    io_error, keep_findable, main_binding, pair, pair_both, ready_without_tunnel, single_ending,
-    socket, spawn_keeper, wait_live, world,
+    StrErr, io_error, keep_findable, main_binding, pair, pair_both, ready_without_tunnel,
+    single_ending, socket, spawn_keeper, wait_live, world,
 };
 use super::{
     ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id, invoke,
@@ -49,7 +49,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
                 person("egor")?,
                 None,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         sim.link().set_plan(FaultPlan::Seeded {
             seed: 7,
             rates: Rates {
@@ -64,13 +64,13 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             &ready.main.fingerprint(),
             b"a message",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         messages::send(
             &ready.main_messages.messages,
             &ready.laptop.fingerprint(),
             b"a message",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         ready.main_messages.executions.run(b"done");
         ready.laptop_messages.executions.run(b"other");
         ready.serve_laptop();
@@ -94,7 +94,7 @@ pub(crate) fn a_message_and_an_action_share_one_connection() -> Result<(), Strin
             ),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if !ran_with(&back, b"other") {
             return Err(format!("the action the main sent was answered `{back:?}`"));
         }
@@ -183,11 +183,7 @@ pub(crate) fn a_malformed_action_is_answered_unreadable() -> Result<(), String> 
                 ready.main_messages.executions.count()
             ));
         }
-        let entries = ready
-            .main
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = ready.main.audit()?.entries().str_err()?;
         if entries
             .iter()
             .any(|entry| matches!(entry.act, Act::ActionExecuted { .. }))
@@ -276,7 +272,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
             &ready.main.fingerprint(),
             b"a message beside the flood",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let delivered = wait_for(&sim, &ready.main_messages.collected, 1, LONG).await?;
         if delivered[0].body != b"a message beside the flood" {
             return Err(format!(
@@ -284,11 +280,7 @@ pub(crate) fn a_flood_of_actions_is_throttled_and_messages_are_unaffected() -> R
                 String::from_utf8_lossy(&delivered[0].body)
             ));
         }
-        let entries = ready
-            .laptop
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = ready.laptop.audit()?.entries().str_err()?;
         if entries
             .iter()
             .any(|entry| matches!(entry.act, Act::MessageRefused { .. }))
@@ -379,7 +371,7 @@ pub(crate) fn an_action_to_a_peer_that_is_not_there_names_the_failure() -> Resul
             .laptop_messages
             .actions
             .unknown(&ready.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !marks.is_empty() {
             return Err(format!(
                 "an ask that never left left {} marks on the sender's memory",
@@ -405,7 +397,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
             .main
             .rights()?
             .bind(&third.fingerprint(), main_binding(&admin)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         ready
             .main
             .rights()?
@@ -415,7 +407,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
                 person("egor")?,
                 None,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let third_managed = Managed::start(&sim, &beacon, &third, &third.records())?;
         let third_messages = Messaging::open(&sim, &third, Arc::new(NoFloor))?;
         let _third_keeper = spawn_keeper(&third_managed, &ready.main);
@@ -448,7 +440,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
                 b"a slow command",
             )
             .await
-            .map_err(|error| error.to_string())
+            .str_err()
         });
         wait_for_executions(&sim, &ready.main_messages.executions, 1, LONG).await?;
         let fast = within(
@@ -464,7 +456,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
             ),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if !ran_with(&fast, b"fast") {
             return Err(format!(
                 "the other pair's action was answered `{fast:?}`, not the run it asked for"
@@ -482,7 +474,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
             .laptop_messages
             .actions
             .unknown(&ready.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let Some(mark) = marks.iter().find(|mark| mark.id == id(1)) else {
             return Err(format!(
                 "a receiver-composed unknown left no durable mark: {marks:?}"
@@ -542,7 +534,7 @@ pub(crate) fn an_action_memory_that_cannot_be_read_ends_the_service() -> Result<
         let asked = tokio::spawn(async move {
             actions::request(&actions, &connections, &endpoint, &peer, id(2), b"echo")
                 .await
-                .map_err(|error| error.to_string())
+                .str_err()
         });
         let ending = single_ending(&sim, &ready.main_messages, LONG).await?;
         let Err(text) = ending else {
@@ -607,7 +599,7 @@ pub(crate) fn a_request_that_never_left_is_not_spent() -> Result<(), String> {
             .laptop_messages
             .actions
             .unknown(&ready.main.fingerprint())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if marks.iter().any(|mark| mark.id == id(1)) {
             return Err("a request that never left was marked unknown".to_owned());
         }
@@ -640,7 +632,7 @@ pub(crate) fn one_request_has_one_total_budget() -> Result<(), String> {
             .laptop
             .records()
             .record_address(&ready.main.fingerprint(), socket(9999), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         ready
             .laptop_managed
             .connections
@@ -1002,7 +994,7 @@ pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result
             .main
             .rights()?
             .withdraw(&pair, Capability::WORK, person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let connection = wait_live(
             &sim,
             &ready.laptop_managed.connections,
@@ -1043,7 +1035,7 @@ pub(crate) fn an_unpermitted_peer_is_refused_before_its_body_is_read() -> Result
         )
         .await?
         .map_err(|error| format!("the refusal did not come back: {error}"))?;
-        let answer = actions::decode_answer(&bytes).map_err(|error| error.to_string())?;
+        let answer = actions::decode_answer(&bytes).str_err()?;
         match answer {
             ActionAnswer::Refused { step: Step::Right } => {}
             other => {

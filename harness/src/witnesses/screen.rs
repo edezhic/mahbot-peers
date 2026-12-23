@@ -14,11 +14,13 @@ use crate::runner::{Runner, Supplies};
 use crate::screen::{Reel, Viewer, WatchLog};
 use crate::sim::within;
 
+use super::support::StrErr;
+
 /// Crosses the fill loop's 16 KiB chunk boundary without carrying a 4 MiB frame in the standard run.
 const FRAME_BYTES: usize = 128 * 1024;
 
 fn person(name: &str) -> Result<PersonName, String> {
-    PersonName::new(name).map_err(|error| error.to_string())
+    PersonName::new(name).str_err()
 }
 
 /// Starts a view from the left machine watching the right machine.
@@ -63,13 +65,13 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
         pairing::joined(&scaffold, &left_runner, &right_runner).await?;
         let bound = Pair::new(
             scaffold.left.fingerprint(),
-            &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
+            &Label::new(RIGHT_ASSISTANT).str_err()?,
         );
         right_runner
             .machine
             .rights()
             .grant(&bound, Capability::SEE_SCREEN, person("operator")?, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let one = start_view(&scaffold, &left_runner)
             .await?
             .map_err(|refusal| format!("the first view was refused: {refusal}"))?;
@@ -228,7 +230,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
             .machine
             .rights()
             .withdraw(&bound, Capability::SEE_SCREEN, person("operator")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let mut waited = Duration::ZERO;
         while !left_runner.machine.views().running().is_empty()
             || !right_runner.machine.views().running().is_empty()
@@ -265,7 +267,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
             .machine
             .rights()
             .grant(&bound, Capability::SEE_SCREEN, person("operator")?, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         for index in 0..MAX_VIEWS {
             if seed_live_view(
                 left_runner.machine.views(),
@@ -359,13 +361,13 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
         pairing::joined(&scaffold, &left_runner, &right_runner).await?;
         let bound = Pair::new(
             scaffold.left.fingerprint(),
-            &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
+            &Label::new(RIGHT_ASSISTANT).str_err()?,
         );
         right_runner
             .machine
             .rights()
             .grant(&bound, Capability::SEE_SCREEN, person("operator")?, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let refused = start_view(&scaffold, &left_runner).await?;
         if !matches!(refused, Err(ViewRefusal::RefusedByProduct)) {
             return Err(format!(
@@ -388,7 +390,7 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
             .machine
             .audit()
             .entries()
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .map(|entry| entry.act)
             .collect::<Vec<_>>();

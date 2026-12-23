@@ -16,7 +16,7 @@ use crate::sim::within;
 
 use super::peer::Shown;
 use super::seam::person_name;
-use super::support::{io_error, world};
+use super::support::{StrErr, io_error, world};
 
 pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
     block_on(async {
@@ -26,16 +26,12 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
         let store = machine.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let limits = mahbot_peers::peer::Limits::default()
             .with_max_failures(3)
             .with_attempt_lifetime(Duration::from_secs(1));
-        let store = machine
-            .records_with(limits)
-            .map_err(|error| error.to_string())?;
-        store
-            .begin_attempt(&peer.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+        let store = machine.records_with(limits)?;
+        store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
         let _runner = Runner::start(
             &sim,
@@ -46,10 +42,10 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         let store = mahbot_peers::internals::peer::RecordStore::open(machine.root.path(), limits)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let record = store
             .reread(&peer.fingerprint())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the record went away")?;
         if record.attempt().is_some() {
             return Err("the expired attempt survived start-up".to_owned());
@@ -73,11 +69,11 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
         let store = machine.records();
         store
             .record_pairing(expiring.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         store
             .record_pairing(corrupt.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        let assistant = Label::new(LEFT_ASSISTANT).map_err(|error| error.to_string())?;
+            .str_err()?;
+        let assistant = Label::new(LEFT_ASSISTANT).str_err()?;
         let pair = Pair::new(expiring.fingerprint(), &assistant);
         machine
             .rights()?
@@ -87,7 +83,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
                 person_name("egor")?,
                 Some(Duration::from_secs(1)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let runner = Runner::start(
             &sim,
             Some(&beacon),
@@ -111,7 +107,7 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
         let ended = machine
             .rights()?
             .rights(&pair)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .any(|right| right.capability() == Capability::WORK && right.ended_at().is_some());
         if !ended {
@@ -132,7 +128,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
         for peer in [&before, &corrupt, &after] {
             store
                 .record_pairing(peer.identity.public_key(), NOW)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
         }
         let runner = Runner::start(
             &sim,
@@ -233,7 +229,7 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
             .machine
             .rights()
             .withdraw_trust(&right.fingerprint(), person_name("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         within(&sim, SEAM_BUDGET, left_runner.wait_end())
             .await?
             .ok_or("the peer runner did not end")?;
@@ -267,15 +263,11 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
         let limits = mahbot_peers::peer::Limits::default()
             .with_max_failures(3)
             .with_attempt_lifetime(Duration::from_secs(1));
-        let store = machine
-            .records_with(limits)
-            .map_err(|error| error.to_string())?;
+        let store = machine.records_with(limits)?;
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        store
-            .begin_attempt(&peer.fingerprint(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
         let lock = machine.storage().lock_record().map_err(io_error)?;
         lock.lock().map_err(io_error)?;

@@ -14,7 +14,7 @@ use mahbot_peers::internals::peer::ACCEPT_IN_FLIGHT;
 use mahbot_peers::internals::tls::{ALPN, PeerPolicy};
 use quinn::AsyncUdpSocket;
 
-use super::support::{io_error, round_trip};
+use super::support::{StrErr, io_error, round_trip};
 
 pub(crate) fn idle_timeout_bounds() -> Result<(), String> {
     block_on(async {
@@ -49,7 +49,7 @@ pub(crate) fn pinned_handshake() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        let pair = connect(&client, &server).await.map_err(|e| e.to_string())?;
+        let pair = connect(&client, &server).await.str_err()?;
         if pair.server.remote_address() != client.addr() {
             return Err(format!(
                 "the server sees {} but the client is at {}",
@@ -129,7 +129,7 @@ pub(crate) fn default_idle_timeout_applies() -> Result<(), String> {
         let (client, server) = sim.trusting_pair().map_err(io_error)?;
         let client = client.with_keep_alive(None);
         let server = server.with_keep_alive(None);
-        let pair = connect(&client, &server).await.map_err(|e| e.to_string())?;
+        let pair = connect(&client, &server).await.str_err()?;
         assert_idle_timeout(&sim, &pair, DEFAULT_IDLE_TIMEOUT).await
     })
 }
@@ -198,7 +198,7 @@ pub(crate) fn handshake_value_is_the_pinned_bytes() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        let pair = connect(&client, &server).await.map_err(|e| e.to_string())?;
+        let pair = connect(&client, &server).await.str_err()?;
         for (side, connection, expected) in [
             ("server", &pair.server, client.fingerprint()),
             ("client", &pair.client, server.fingerprint()),
@@ -247,7 +247,7 @@ pub(crate) fn keep_alive_holds_a_quiet_connection() -> Result<(), String> {
         let (client, server) = sim.trusting_pair().map_err(io_error)?;
         let client = client.with_idle_timeout(idle).with_keep_alive(Some(ping));
         let server = server.with_idle_timeout(idle).with_keep_alive(Some(ping));
-        let pair = connect(&client, &server).await.map_err(|e| e.to_string())?;
+        let pair = connect(&client, &server).await.str_err()?;
         sim.clock().advance(Duration::from_secs(20)).await;
         tokio::task::yield_now().await;
         if pair.client.close_reason().is_some() || pair.server.close_reason().is_some() {
@@ -268,10 +268,9 @@ pub(crate) fn the_pending_queue_is_bounded() -> Result<(), String> {
             &machine.identity,
             Arc::new(store) as Arc<dyn PeerPolicy>,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let beacon = crate::beacon::TestBeacon::start(&sim).map_err(io_error)?;
-        let beacon_config =
-            mahbot_beacon::config::server_config(beacon.identity()).map_err(|e| e.to_string())?;
+        let beacon_config = mahbot_beacon::config::server_config(beacon.identity()).str_err()?;
         let expected = [
             (
                 "max_incoming",
@@ -302,7 +301,7 @@ pub(crate) fn the_pending_queue_is_bounded() -> Result<(), String> {
         // A real server endpoint without an accept loop queues at most the stated number of
         // unauthenticated attempts; the next Initial is dropped rather than queued.
         let (client, server) = sim.trusting_pair().map_err(io_error)?;
-        let server_endpoint = server.endpoint().map_err(|error| error.to_string())?;
+        let server_endpoint = server.endpoint().str_err()?;
         sim.link().record_trace(true);
         let server_addr = server.addr();
         let mut endpoints = Vec::new();
@@ -317,7 +316,7 @@ pub(crate) fn the_pending_queue_is_bounded() -> Result<(), String> {
                 &client.identity,
                 Arc::new(TrustSet::default()),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
             endpoints.push(endpoint);
         }
         let mut attempts = Vec::new();
@@ -326,9 +325,9 @@ pub(crate) fn the_pending_queue_is_bounded() -> Result<(), String> {
             attempts.push(tokio::spawn(async move {
                 endpoint
                     .connect(address, crate::connect::SERVER_NAME)
-                    .map_err(|error| error.to_string())?
+                    .str_err()?
                     .await
-                    .map_err(|error| error.to_string())
+                    .str_err()
             }));
         }
         // Wait for one Initial from every source to reach the server's socket before draining the
@@ -387,7 +386,7 @@ pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String>
             Arc::clone(&policy),
             ALPN,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let disabled = format!("{:?}", rustls::client::Resumption::disabled());
         // If a future rustls rendered the setting opaquely, both sides would read alike and the
         // check would pass without proving anything.
@@ -404,7 +403,7 @@ pub(crate) fn the_tls_configurations_offer_no_resumption() -> Result<(), String>
             ));
         }
         let server = mahbot_peers::internals::tls::server_config(&server.identity, policy, ALPN)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if server.send_tls13_tickets != 0 {
             return Err(format!(
                 "the server configuration sends {} tickets, so a client could resume past the pin",

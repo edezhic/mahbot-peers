@@ -25,6 +25,8 @@ use crate::runner::{Runner, Supplies};
 use crate::sim::{Sim, within};
 use crate::streams::Accepted;
 
+use super::support::StrErr;
+
 const BUDGET: Duration = Duration::from_secs(120);
 
 struct RefusingSource;
@@ -182,7 +184,7 @@ impl Duo {
     fn pair_right(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.left.fingerprint(),
-            &mahbot_peers::peer::Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
+            &mahbot_peers::peer::Label::new(RIGHT_ASSISTANT).str_err()?,
         ))
     }
 
@@ -192,7 +194,7 @@ impl Duo {
             .rights()
             .grant(&self.pair_right()?, capability, person_name("egor")?, None)
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .str_err()
     }
 
     fn withdraw(&self, capability: Capability) -> Result<(), String> {
@@ -201,7 +203,7 @@ impl Duo {
             .rights()
             .withdraw(&self.pair_right()?, capability, person_name("egor")?)
             .map(|_| ())
-            .map_err(|error| error.to_string())
+            .str_err()
     }
 
     fn acts(&self) -> Result<Vec<Act>, String> {
@@ -210,7 +212,7 @@ impl Duo {
             .audit()
             .entries()
             .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
-            .map_err(|error| error.to_string())
+            .str_err()
     }
 
     async fn list_folders(&self) -> Result<Result<Vec<FolderName>, FolderError>, String> {
@@ -366,11 +368,11 @@ impl Duo {
 }
 
 fn person_name(name: &str) -> Result<PersonName, String> {
-    PersonName::new(name).map_err(|error| error.to_string())
+    PersonName::new(name).str_err()
 }
 
 fn path(name: &str) -> Result<FolderPath, String> {
-    FolderPath::new(name).map_err(|error| error.to_string())
+    FolderPath::new(name).str_err()
 }
 
 fn named(text: &str) -> FolderName {
@@ -392,10 +394,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
         duo.grant(Capability::PUT_FILES)?;
         duo.right_folder.put("a.txt", b"hello")?;
         duo.right_folder.put("sub/b.bin", &[1, 2, 3, 4])?;
-        let entries = duo
-            .list_folder(&folder_name())
-            .await?
-            .map_err(|error| error.to_string())?;
+        let entries = duo.list_folder(&folder_name()).await?.str_err()?;
         if entries.len() != 2 {
             return Err(format!("the listing carried {} entries", entries.len()));
         }
@@ -412,7 +411,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
         let part = duo
             .read_file(&folder_name(), &name, 1, 2)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if part.bytes != b"el" || part.eof {
             return Err(format!(
                 "a partial read answered {:?} eof {}",
@@ -422,7 +421,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
         let whole = duo
             .read_file(&folder_name(), &name, 0, 64)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if whole.bytes != b"hello" || !whole.eof {
             return Err("a whole read did not answer the file and eof".to_owned());
         }
@@ -455,7 +454,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
             digest_of(pushed),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if duo.right_folder.get("new.txt").as_deref() != Some(pushed) {
             return Err("the pushed file did not land byte-exact".to_owned());
         }
@@ -468,7 +467,7 @@ pub(crate) fn folder_lists_reads_and_writes() -> Result<(), String> {
             digest_of(b""),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if duo.right_folder.get("empty.txt").as_deref() != Some(b"".as_slice()) {
             return Err("an empty file did not land".to_owned());
         }
@@ -542,7 +541,7 @@ pub(crate) fn folder_write_never_overwrites_and_replace_does() -> Result<(), Str
             digest_of(fresh),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if duo.right_folder.get("a.txt").as_deref() != Some(fresh.as_slice()) {
             return Err("a replacement did not overwrite the file".to_owned());
         }
@@ -570,9 +569,7 @@ pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
         duo.right_folder.put("from.txt", b"moved")?;
         duo.right_folder.put("taken.txt", b"taken")?;
         let gone = path("gone.txt")?;
-        duo.delete_file(&folder_name(), &gone)
-            .await?
-            .map_err(|error| error.to_string())?;
+        duo.delete_file(&folder_name(), &gone).await?.str_err()?;
         if duo.right_folder.has("gone.txt") {
             return Err("the deleted file is still there".to_owned());
         }
@@ -584,7 +581,7 @@ pub(crate) fn folder_deletes_and_renames() -> Result<(), String> {
         let to = path("sub/to.txt")?;
         duo.rename_file(&folder_name(), &from, &to)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if duo.right_folder.has("from.txt")
             || duo.right_folder.get("sub/to.txt").as_deref() != Some(b"moved".as_slice())
         {
@@ -674,10 +671,7 @@ pub(crate) fn folder_ops_are_gated_and_audited() -> Result<(), String> {
             return Err(format!("only {refusals} refusals were audited"));
         }
         duo.grant(Capability::TAKE_FILES)?;
-        let listed = duo
-            .list_folder(&folder_name())
-            .await?
-            .map_err(|error| error.to_string())?;
+        let listed = duo.list_folder(&folder_name()).await?.str_err()?;
         if listed.len() != 1 {
             return Err("a granted listing did not answer".to_owned());
         }
@@ -781,7 +775,7 @@ pub(crate) fn fetch_resumes_from_partial() -> Result<(), String> {
         let fetched = duo
             .fetch(&folder_name(), &name, &landing(), OnStale::Refuse)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if fetched.bytes != bytes.len() as u64 || fetched.digest != digest {
             return Err("the fetch did not answer the file's length and digest".to_owned());
         }
@@ -808,7 +802,7 @@ pub(crate) fn fetch_resumes_from_partial() -> Result<(), String> {
         let empty = duo
             .fetch(&folder_name(), &empty_name, &landing(), OnStale::Refuse)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if empty.bytes != 0 || empty.digest != digest_of(b"") {
             return Err("an empty fetch answered the wrong length or digest".to_owned());
         }
@@ -842,7 +836,7 @@ pub(crate) fn fetch_stale_partial_refuses_or_restarts() -> Result<(), String> {
         let restarted = duo
             .fetch(&folder_name(), &name, &landing(), OnStale::Restart)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if restarted.digest != digest
             || duo.left_sink.get("big.bin").as_deref() != Some(bytes.as_slice())
         {
@@ -888,10 +882,7 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
         let duo = Duo::start(true, true).await?;
         duo.grant(Capability::TAKE_FILES)?;
         duo.grant(Capability::PUT_FILES)?;
-        let watch = duo
-            .watch_folder(&folder_name())
-            .await?
-            .map_err(|error| error.to_string())?;
+        let watch = duo.watch_folder(&folder_name()).await?.str_err()?;
         let name = path("a.txt")?;
         duo.right_runner
             .machine
@@ -902,10 +893,10 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
                     kind: ChangeKind::Changed,
                 },
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let first = within(&duo.sim, BUDGET, async { watch.next().await })
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if first.name != name || first.kind != ChangeKind::Changed {
             return Err(format!("the watch answered {first:?}"));
         }
@@ -919,10 +910,10 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
             digest_of(pushed),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let second = within(&duo.sim, BUDGET, async { watch.next().await })
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if second.name.as_str() != "b.txt" || second.kind != ChangeKind::Changed {
             return Err(format!("the watch missed the push: {second:?}"));
         }
@@ -931,10 +922,7 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
         if !matches!(ended, Err(FolderError::Ended | FolderError::Lost)) {
             return Err(format!("a stopped watch answered {ended:?}"));
         }
-        let watch = duo
-            .watch_folder(&folder_name())
-            .await?
-            .map_err(|error| error.to_string())?;
+        let watch = duo.watch_folder(&folder_name()).await?.str_err()?;
         duo.withdraw(Capability::TAKE_FILES)?;
         let ended = within(&duo.sim, BUDGET, async { watch.next().await }).await?;
         if !matches!(ended, Err(FolderError::RightWithdrawn { .. })) {
@@ -960,10 +948,7 @@ pub(crate) fn stream_moves_bytes_both_ways() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
         duo.grant(Capability::TAKE_FILES)?;
-        let opened = duo
-            .stream(Capability::TAKE_FILES)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
         let accepted = within(&duo.sim, BUDGET, async {
             loop {
                 if let Some(stream) = duo.right_streams.take() {
@@ -973,19 +958,19 @@ pub(crate) fn stream_moves_bytes_both_ways() -> Result<(), String> {
             }
         })
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         within(&duo.sim, BUDGET, async {
             let mut buf = [0u8; 5];
             let (written, got) = tokio::join!(opened.write_all(b"hello"), async {
                 let mut got = Vec::new();
                 while got.len() < 5 {
-                    let n = accepted.read(&mut buf).await.map_err(|e| e.to_string())?;
+                    let n = accepted.read(&mut buf).await.str_err()?;
                     let Some(n) = n else { break };
                     got.extend_from_slice(&buf[..n]);
                 }
                 Ok::<_, String>(got)
             });
-            written.map_err(|error| error.to_string())?;
+            written.str_err()?;
             let got = got?;
             if got != b"hello" {
                 return Err(format!("the stream read {got:?}"));
@@ -994,16 +979,13 @@ pub(crate) fn stream_moves_bytes_both_ways() -> Result<(), String> {
             let (written, got) = tokio::join!(accepted.write_all(b"world"), async {
                 let mut got = Vec::new();
                 while got.len() < 5 {
-                    let n = opened
-                        .read(&mut back_buf)
-                        .await
-                        .map_err(|e| e.to_string())?;
+                    let n = opened.read(&mut back_buf).await.str_err()?;
                     let Some(n) = n else { break };
                     got.extend_from_slice(&back_buf[..n]);
                 }
                 Ok::<_, String>(got)
             });
-            written.map_err(|error| error.to_string())?;
+            written.str_err()?;
             let got = got?;
             if got != b"world" {
                 return Err(format!("the stream's answer read {got:?}"));
@@ -1011,12 +993,12 @@ pub(crate) fn stream_moves_bytes_both_ways() -> Result<(), String> {
             Ok::<_, String>(())
         })
         .await?
-        .map_err(|error| error.to_string())?;
-        opened.finish().map_err(|error| error.to_string())?;
+        .str_err()?;
+        opened.finish().str_err()?;
         let mut buf = [0u8; 1];
         let end = within(&duo.sim, BUDGET, async { accepted.read(&mut buf).await })
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if end.is_some() {
             return Err("a finished stream delivered another byte".to_owned());
         }
@@ -1047,10 +1029,7 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
             return Err(format!("an ungranted stream answered {refused:?}"));
         }
         duo.grant(Capability::TAKE_FILES)?;
-        let opened = duo
-            .stream(Capability::TAKE_FILES)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
         let accepted = within(&duo.sim, BUDGET, async {
             loop {
                 if let Some(stream) = duo.right_streams.take() {
@@ -1060,7 +1039,7 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
             }
         })
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         duo.withdraw(Capability::TAKE_FILES)?;
         let mut buf = [0u8; 1];
         let ended = within(&duo.sim, Duration::from_secs(20), async {
@@ -1114,7 +1093,7 @@ pub(crate) fn folder_write_without_streams_or_sink_is_served() -> Result<(), Str
             digest_of(bytes),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if !duo.right_folder.has("only.txt") {
             return Err("a folder-only machine did not store the pushed file".to_owned());
         }
@@ -1181,10 +1160,7 @@ pub(crate) fn stream_backpressures_without_loss() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
         duo.grant(Capability::TAKE_FILES)?;
-        let opened = duo
-            .stream(Capability::TAKE_FILES)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
         let accepted = within(&duo.sim, BUDGET, async {
             loop {
                 if let Some(stream) = duo.right_streams.take() {
@@ -1194,7 +1170,7 @@ pub(crate) fn stream_backpressures_without_loss() -> Result<(), String> {
             }
         })
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let bytes = generated(MAX_STREAM_BYTES as u64 + 64 * 1024);
         let writer = opened.clone();
         let payload = bytes.clone();
@@ -1215,11 +1191,7 @@ pub(crate) fn stream_backpressures_without_loss() -> Result<(), String> {
             let mut got = vec![0u8; bytes.len()];
             let mut filled = 0;
             while filled < got.len() {
-                match accepted
-                    .read(&mut got[filled..])
-                    .await
-                    .map_err(|error| error.to_string())?
-                {
+                match accepted.read(&mut got[filled..]).await.str_err()? {
                     Some(n) if n > 0 => filled += n,
                     Some(_) => {}
                     None => break,
@@ -1228,10 +1200,8 @@ pub(crate) fn stream_backpressures_without_loss() -> Result<(), String> {
             Ok::<_, String>(got[..filled].to_vec())
         })
         .await?
-        .map_err(|error| error.to_string())?;
-        task.await
-            .map_err(|error| error.to_string())?
-            .map_err(|error| error.to_string())?;
+        .str_err()?;
+        task.await.str_err()?.str_err()?;
         if received != bytes {
             return Err(format!(
                 "the backpressured stream delivered {} of {} bytes",
@@ -1247,10 +1217,7 @@ pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
         duo.grant(Capability::TAKE_FILES)?;
-        let opened = duo
-            .stream(Capability::TAKE_FILES)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
         let accepted = within(&duo.sim, BUDGET, async {
             loop {
                 if let Some(stream) = duo.right_streams.take() {
@@ -1260,28 +1227,19 @@ pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
             }
         })
         .await?
-        .map_err(|error| error.to_string())?;
-        let watch = duo
-            .watch_folder(&folder_name())
-            .await?
-            .map_err(|error| error.to_string())?;
+        .str_err()?;
+        let watch = duo.watch_folder(&folder_name()).await?.str_err()?;
         within(&duo.sim, BUDGET, async {
-            opened
-                .write_all(b"x")
-                .await
-                .map_err(|error| error.to_string())?;
+            opened.write_all(b"x").await.str_err()?;
             let mut byte = [0u8; 1];
-            let n = accepted
-                .read(&mut byte)
-                .await
-                .map_err(|error| error.to_string())?;
+            let n = accepted.read(&mut byte).await.str_err()?;
             if n != Some(1) {
                 return Err("the stream did not carry the byte".to_owned());
             }
             Ok::<_, String>(())
         })
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         duo.sim.link().blocks(duo.left.addr(), duo.right.addr());
         duo.sim.link().blocks(duo.right.addr(), duo.left.addr());
         let mut byte = [0u8; 1];
@@ -1327,27 +1285,18 @@ pub(crate) fn multiple_named_folders_are_listed_and_independent() -> Result<(), 
         duo.grant(Capability::PUT_FILES)?;
         first.put("one.txt", b"first")?;
         second.put("two.txt", b"second")?;
-        let names = duo
-            .list_folders()
-            .await?
-            .map_err(|error| error.to_string())?;
+        let names = duo.list_folders().await?.str_err()?;
         if names.len() != 2 || !names.contains(&shared) || !names.contains(&other) {
             return Err(format!("list_folders answered {names:?}"));
         }
-        let first_entries = duo
-            .list_folder(&shared)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let first_entries = duo.list_folder(&shared).await?.str_err()?;
         if first_entries.len() != 1
             || first_entries[0].name.as_str() != "one.txt"
             || first_entries[0].size != 5
         {
             return Err(format!("the shared listing answered {first_entries:?}"));
         }
-        let second_entries = duo
-            .list_folder(&other)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let second_entries = duo.list_folder(&other).await?.str_err()?;
         if second_entries.len() != 1
             || second_entries[0].name.as_str() != "two.txt"
             || second_entries[0].size != 6
@@ -1358,7 +1307,7 @@ pub(crate) fn multiple_named_folders_are_listed_and_independent() -> Result<(), 
         let two = path("two.txt")?;
         duo.fetch(&shared, &one, &landing(), OnStale::Refuse)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if first_sink.get("one.txt").as_deref() != Some(b"first".as_slice())
             || second_sink.get("one.txt").is_some()
         {
@@ -1366,7 +1315,7 @@ pub(crate) fn multiple_named_folders_are_listed_and_independent() -> Result<(), 
         }
         duo.fetch(&other, &two, &second_landing, OnStale::Refuse)
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if second_sink.get("two.txt").as_deref() != Some(b"second".as_slice())
             || first_sink.get("two.txt").is_some()
         {
@@ -1382,14 +1331,12 @@ pub(crate) fn multiple_named_folders_are_listed_and_independent() -> Result<(), 
             digest_of(pushed),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if first.get("pushed.txt").as_deref() != Some(pushed.as_slice()) || second.has("pushed.txt")
         {
             return Err("a write to one folder reached the other".to_owned());
         }
-        duo.delete_file(&shared, &one)
-            .await?
-            .map_err(|error| error.to_string())?;
+        duo.delete_file(&shared, &one).await?.str_err()?;
         if first.has("one.txt") || !second.has("two.txt") {
             return Err("deleting from one folder changed the other".to_owned());
         }
@@ -1426,10 +1373,7 @@ pub(crate) fn folder_name_listing_is_gated_and_audited() -> Result<(), String> {
             );
         }
         duo.grant(Capability::TAKE_FILES)?;
-        let listed = duo
-            .list_folders()
-            .await?
-            .map_err(|error| error.to_string())?;
+        let listed = duo.list_folders().await?.str_err()?;
         if listed != vec![folder_name()] {
             return Err(format!("list_folders answered {listed:?}"));
         }
@@ -1657,17 +1601,11 @@ pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
         {
             return Err("an unknown folder announce said a person can help".to_owned());
         }
-        let watch_a = duo
-            .watch_folder(&shared)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let watch_a = duo.watch_folder(&shared).await?.str_err()?;
         if watch_a.folder() != &shared {
             return Err(format!("the shared watch names {}", watch_a.folder()));
         }
-        let watch_b = duo
-            .watch_folder(&other)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let watch_b = duo.watch_folder(&other).await?.str_err()?;
         if watch_b.folder() != &other {
             return Err(format!("the other watch names {}", watch_b.folder()));
         }
@@ -1682,27 +1620,24 @@ pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
         duo.right_runner
             .machine
             .folder_changed(&shared, &a_change)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let got_a = within(&duo.sim, BUDGET, async { watch_a.next().await })
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if got_a != a_change {
             return Err(format!("the shared watch answered {got_a:?}"));
         }
         duo.right_runner
             .machine
             .folder_changed(&other, &b_change)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if got_b != b_change {
             return Err(format!("the other watch answered {got_b:?}"));
         }
-        let replacement = duo
-            .watch_folder(&shared)
-            .await?
-            .map_err(|error| error.to_string())?;
+        let replacement = duo.watch_folder(&shared).await?.str_err()?;
         let ended = within(&duo.sim, BUDGET, async { watch_a.next().await }).await?;
         if !matches!(ended, Err(FolderError::Ended | FolderError::Lost)) {
             return Err(format!("a replaced watch answered {ended:?}"));
@@ -1714,10 +1649,10 @@ pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
         duo.right_runner
             .machine
             .folder_changed(&shared, &after)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let got = within(&duo.sim, BUDGET, async { replacement.next().await })
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if got != after {
             return Err(format!("the replacement watch answered {got:?}"));
         }
@@ -1728,10 +1663,10 @@ pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
         duo.right_runner
             .machine
             .folder_changed(&other, &b_after)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if got_b != b_after {
             return Err(format!("the independent watch answered {got_b:?}"));
         }
@@ -1743,7 +1678,7 @@ pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
             duo.right_runner
                 .machine
                 .folder_changed(&shared, &overflow)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
         }
         let lagged = within(&duo.sim, BUDGET, async { replacement.next().await }).await?;
         if !matches!(lagged, Err(FolderError::Lagged)) {
@@ -1756,10 +1691,10 @@ pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
         duo.right_runner
             .machine
             .folder_changed(&other, &b_after_overflow)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let got_b = within(&duo.sim, BUDGET, async { watch_b.next().await })
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if got_b != b_after_overflow {
             return Err(format!(
                 "the other watch after an overflow answered {got_b:?}"
@@ -1771,8 +1706,8 @@ pub(crate) fn folder_watches_are_scoped_and_replace() -> Result<(), String> {
 
 pub(crate) fn folder_config_refuses_duplicate_names_and_excess() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(|error| error.to_string())?;
-        let machine = sim.machine().map_err(|error| error.to_string())?;
+        let sim = Sim::new().str_err()?;
+        let machine = sim.machine().str_err()?;
         let shared = folder_name();
         let landing_name = landing();
         let folder = MemoryFolder::new();
@@ -2167,7 +2102,7 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
             .audit()
             .entries()
             .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !left_acts.iter().any(|act| {
             matches!(
                 act,
@@ -2201,7 +2136,7 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
             .audit()
             .entries()
             .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !left_acts[before_source..].iter().any(|act| {
             matches!(
                 act,

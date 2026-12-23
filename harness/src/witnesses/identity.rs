@@ -13,7 +13,7 @@ use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
 use mahbot_peers::peer::paths;
 
 use crate::root;
-use crate::witnesses::support::temp_root;
+use crate::witnesses::support::{StrErr, temp_root};
 
 /// The key file's permanent length: the magic, one version byte, the signing seed, the encryption
 /// secret and the composite public key.
@@ -34,7 +34,7 @@ fn key_file_name(bytes: &[u8]) -> Option<Fingerprint> {
 }
 
 pub(crate) fn identity_fingerprint_is_the_digest() -> Result<(), String> {
-    let identity = root::detached_identity().map_err(|error| error.to_string())?;
+    let identity = root::detached_identity().str_err()?;
     let fingerprint = identity.fingerprint();
     let key = identity.public_key();
     if key.as_bytes().len() != PUBLIC_KEY_LEN {
@@ -81,20 +81,19 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     if load(second_root.path())?.fingerprint() == first.fingerprint() {
         return Err("two roots gave one identity".to_owned());
     }
-    crate::root::copy_key(first_root.path(), second_root.path())
-        .map_err(|error| error.to_string())?;
+    crate::root::copy_key(first_root.path(), second_root.path()).str_err()?;
     if load(second_root.path())?.fingerprint() != first.fingerprint() {
         return Err("a copy of a root did not give back the same identity".to_owned());
     }
     // Deleting the root is the one deliberate way to become a new machine, and it is the
     // operator's act.
-    fs::remove_dir_all(first_root.path()).map_err(|error| error.to_string())?;
-    fs::create_dir(first_root.path()).map_err(|error| error.to_string())?;
+    fs::remove_dir_all(first_root.path()).str_err()?;
+    fs::create_dir(first_root.path()).str_err()?;
     let replaced = load(first_root.path())?;
     if replaced.fingerprint() == first.fingerprint() {
         return Err("a re-created root kept its identity".to_owned());
     }
-    let bytes = fs::read(paths::identity(first_root.path())).map_err(|error| error.to_string())?;
+    let bytes = fs::read(paths::identity(first_root.path())).str_err()?;
     // The format is the permanent contract: the 20-byte magic, one version byte, the signing seed,
     // the encryption secret and the composite public key.
     if bytes.len() != KEY_FILE_BYTES {
@@ -187,11 +186,11 @@ pub(crate) fn key_file_is_created_once_under_race() -> Result<(), String> {
             ));
         }
         let left: Vec<String> = fs::read_dir(root.path())
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .map(|entry| {
                 entry
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
-                    .map_err(|error| error.to_string())
+                    .str_err()
             })
             .collect::<Result<_, _>>()?;
         let key_name = path
@@ -214,7 +213,7 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
     let root = temp_root()?;
     let path = paths::identity(root.path());
     let identity = load(root.path())?;
-    let key = fs::read(&path).map_err(|error| error.to_string())?;
+    let key = fs::read(&path).str_err()?;
     if let Some(mode) = insecure_mode(&path) {
         return Err(format!(
             "a fresh key file is readable by others (mode {mode:03o})"
@@ -225,7 +224,7 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
         let expected_refusal = mode & 0o077 != 0;
         match (expected_refusal, keyfile::load_or_create(root.path())) {
             (true, Err(KeyFileError::Insecure { .. })) => {
-                if fs::read(&path).map_err(|error| error.to_string())? != key {
+                if fs::read(&path).str_err()? != key {
                     return Err(format!(
                         "refusing mode {mode:03o} rewrote the key file; a refusal must never re-key"
                     ));
@@ -247,15 +246,15 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
 
     let elsewhere = temp_root()?;
     let target = paths::identity(elsewhere.path());
-    fs::copy(&path, &target).map_err(|error| error.to_string())?;
-    fs::remove_file(&path).map_err(|error| error.to_string())?;
+    fs::copy(&path, &target).str_err()?;
+    fs::remove_file(&path).str_err()?;
     symlink(&target, &path)?;
     match keyfile::load_or_create(root.path()) {
         Err(KeyFileError::Insecure { reason, .. })
             if reason.fact() == "it is a symbolic link, which is never followed" => {}
         other => return Err(format!("a symbolic link was not refused as one: {other:?}")),
     }
-    fs::remove_file(&path).map_err(|error| error.to_string())?;
+    fs::remove_file(&path).str_err()?;
 
     let target = elsewhere.path().join("never-written");
     symlink(&target, &path)?;
@@ -269,9 +268,9 @@ pub(crate) fn key_file_refuses_other_readers() -> Result<(), String> {
             ));
         }
     }
-    fs::remove_file(&path).map_err(|error| error.to_string())?;
+    fs::remove_file(&path).str_err()?;
 
-    fs::create_dir(&path).map_err(|error| error.to_string())?;
+    fs::create_dir(&path).str_err()?;
     match keyfile::load_or_create(root.path()) {
         Err(KeyFileError::Insecure { reason, .. })
             if reason.fact() == "it is not a regular file" =>
@@ -288,7 +287,7 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
     let holder = temp_root()?;
     set_mode(holder.path(), 0o700)?;
     let root = holder.path().join("root");
-    fs::create_dir(&root).map_err(|error| error.to_string())?;
+    fs::create_dir(&root).str_err()?;
     set_mode(&root, 0o775)?;
     let refusal = match keyfile::load_or_create(&root) {
         Err(error @ KeyFileError::Root(_)) => error,
@@ -324,9 +323,7 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
              `{message}`"
         ));
     }
-    let left = fs::read_dir(&root)
-        .map_err(|error| error.to_string())?
-        .count();
+    let left = fs::read_dir(&root).str_err()?.count();
     if left != 0 {
         return Err(format!(
             "a refused root holds {left} entries; nothing may be created in it"
@@ -334,16 +331,12 @@ pub(crate) fn a_root_others_can_write_is_refused() -> Result<(), String> {
     }
     set_mode(&root, 0o755)?;
     let identity = load(&root)?;
-    if fs::read_dir(&root)
-        .map_err(|error| error.to_string())?
-        .count()
-        != 1
-    {
+    if fs::read_dir(&root).str_err()?.count() != 1 {
         return Err("an accepted root did not gain exactly the key file".to_owned());
     }
 
     set_mode(&root, 0o700)?;
-    let holder_path = fs::canonicalize(holder.path()).map_err(|error| error.to_string())?;
+    let holder_path = fs::canonicalize(holder.path()).str_err()?;
     set_mode(holder.path(), 0o777)?;
     let refusal = match keyfile::load_or_create(&root) {
         Err(error @ KeyFileError::Root(_)) => error,
@@ -391,13 +384,13 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
     let root = temp_root()?;
     let path = paths::identity(root.path());
     let identity = load(root.path())?;
-    let intact = fs::read(&path).map_err(|error| error.to_string())?;
+    let intact = fs::read(&path).str_err()?;
     for (bytes, expected) in [
         (Vec::new(), Malformed::Empty),
         (vec![0u8; 48], Malformed::NotAKey { bytes: 48 }),
         (b"not a key".to_vec(), Malformed::NotAKey { bytes: 9 }),
     ] {
-        fs::write(&path, &bytes).map_err(|error| error.to_string())?;
+        fs::write(&path, &bytes).str_err()?;
         match keyfile::load_or_create(root.path()) {
             Err(KeyFileError::Malformed { reason, .. }) if reason == expected => {}
             other => {
@@ -407,7 +400,7 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
                 ));
             }
         }
-        if fs::read(&path).map_err(|error| error.to_string())? != bytes {
+        if fs::read(&path).str_err()? != bytes {
             return Err("refusing a broken key file rewrote it".to_owned());
         }
     }
@@ -419,7 +412,7 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
     }
     let mut trailing = intact.clone();
     trailing.extend_from_slice(b"and then some");
-    fs::write(&path, &trailing).map_err(|error| error.to_string())?;
+    fs::write(&path, &trailing).str_err()?;
     match keyfile::load_or_create(root.path()) {
         Err(KeyFileError::Malformed {
             reason: Malformed::NotAKey { bytes },
@@ -434,7 +427,7 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
     }
     let mut newer = intact.clone();
     newer[KEY_FILE_MAGIC.len()] = 3;
-    fs::write(&path, &newer).map_err(|error| error.to_string())?;
+    fs::write(&path, &newer).str_err()?;
     match keyfile::load_or_create(root.path()) {
         Err(KeyFileError::Malformed {
             reason: Malformed::Unsupported { version: 3 },
@@ -447,11 +440,11 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
             ));
         }
     }
-    if fs::read(&path).map_err(|error| error.to_string())? != newer {
+    if fs::read(&path).str_err()? != newer {
         return Err("refusing a key file of another version rewrote it".to_owned());
     }
     let short = intact[..intact.len() - 1].to_vec();
-    fs::write(&path, &short).map_err(|error| error.to_string())?;
+    fs::write(&path, &short).str_err()?;
     match keyfile::load_or_create(root.path()) {
         Err(KeyFileError::Malformed {
             reason: Malformed::Truncated { bytes },
@@ -464,14 +457,14 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
             ));
         }
     }
-    if fs::read(&path).map_err(|error| error.to_string())? != short {
+    if fs::read(&path).str_err()? != short {
         return Err("refusing a truncated key file rewrote it".to_owned());
     }
     let seed_at = KEY_FILE_MAGIC.len() + 1;
     for at in [seed_at, seed_at + SEED_LEN + 1, intact.len() - 1] {
         let mut damaged = intact.clone();
         damaged[at] ^= 0x01;
-        fs::write(&path, &damaged).map_err(|error| error.to_string())?;
+        fs::write(&path, &damaged).str_err()?;
         match keyfile::load_or_create(root.path()) {
             Err(KeyFileError::Malformed {
                 reason: Malformed::Mismatched,
@@ -484,14 +477,14 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
                 ));
             }
         }
-        if fs::read(&path).map_err(|error| error.to_string())? != damaged {
+        if fs::read(&path).str_err()? != damaged {
             return Err("refusing a damaged key file rewrote it".to_owned());
         }
     }
     let key_at = seed_at + SEED_LEN + ENCRYPTION_SECRET_LEN;
     let mut damaged = intact.clone();
     damaged[key_at] ^= 0x01;
-    fs::write(&path, &damaged).map_err(|error| error.to_string())?;
+    fs::write(&path, &damaged).str_err()?;
     match keyfile::load_or_create(root.path()) {
         Err(KeyFileError::Malformed {
             reason: Malformed::DamagedKey,
@@ -504,7 +497,7 @@ pub(crate) fn key_file_refuses_a_broken_key() -> Result<(), String> {
             ));
         }
     }
-    fs::write(&path, &intact).map_err(|error| error.to_string())?;
+    fs::write(&path, &intact).str_err()?;
     if load(root.path())?.fingerprint() != identity.fingerprint() {
         return Err("a restored key file is not the machine it was".to_owned());
     }
@@ -517,7 +510,7 @@ pub(crate) fn key_file_refuses_an_extended_entry() -> Result<(), String> {
     let root = temp_root()?;
     let path = paths::identity(root.path());
     let identity = load(root.path())?;
-    let key = fs::read(&path).map_err(|error| error.to_string())?;
+    let key = fs::read(&path).str_err()?;
 
     acl::set(
         &path,
@@ -557,7 +550,7 @@ pub(crate) fn key_file_refuses_an_extended_entry() -> Result<(), String> {
             ));
         }
     }
-    if fs::read(&path).map_err(|error| error.to_string())? != key {
+    if fs::read(&path).str_err()? != key {
         return Err("refusing an extended access entry rewrote the key file".to_owned());
     }
     Ok(())
@@ -569,7 +562,7 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
     let parent = temp_root()?;
     acl::inherit_read_for_everyone(parent.path())?;
     let root = parent.path().join("sharing");
-    fs::create_dir(&root).map_err(|error| error.to_string())?;
+    fs::create_dir(&root).str_err()?;
     let refusal = match keyfile::load_or_create(&root) {
         Err(error @ KeyFileError::RootNotPrivate { .. }) => error,
         other => {
@@ -605,9 +598,7 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
              `{message}`"
         ));
     }
-    let left = fs::read_dir(&root)
-        .map_err(|error| error.to_string())?
-        .count();
+    let left = fs::read_dir(&root).str_err()?.count();
     if left != 0 {
         return Err(format!(
             "a refused create left {left} entries under the root"
@@ -628,7 +619,7 @@ pub(crate) fn key_file_refuses_a_sharing_root() -> Result<(), String> {
 pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), String> {
     let holder = temp_root()?;
     let root = holder.path().join("root");
-    fs::create_dir(&root).map_err(|error| error.to_string())?;
+    fs::create_dir(&root).str_err()?;
     set_mode(&root, 0o700)?;
     acl::set(
         &root,
@@ -678,7 +669,7 @@ pub(crate) fn a_root_another_account_may_write_in_is_refused() -> Result<(), Str
 }
 
 fn load(root: &Path) -> Result<Identity, String> {
-    keyfile::load_or_create(root).map_err(|error| error.to_string())
+    keyfile::load_or_create(root).str_err()
 }
 
 #[cfg(unix)]
@@ -691,12 +682,12 @@ fn insecure_mode(path: &Path) -> Option<u32> {
 #[cfg(unix)]
 fn set_mode(path: &Path, mode: u32) -> Result<(), String> {
     use std::os::unix::fs::PermissionsExt;
-    fs::set_permissions(path, fs::Permissions::from_mode(mode)).map_err(|error| error.to_string())
+    fs::set_permissions(path, fs::Permissions::from_mode(mode)).str_err()
 }
 
 #[cfg(unix)]
 fn symlink(target: &Path, link: &Path) -> Result<(), String> {
-    std::os::unix::fs::symlink(target, link).map_err(|error| error.to_string())
+    std::os::unix::fs::symlink(target, link).str_err()
 }
 
 /// It is the one place the harness writes an extended access list.
@@ -704,6 +695,8 @@ fn symlink(target: &Path, link: &Path) -> Result<(), String> {
 mod acl {
     use std::ffi::{CString, c_char, c_int, c_void};
     use std::path::Path;
+
+    use crate::witnesses::support::StrErr;
 
     /// `ACL_TYPE_EXTENDED`, `ACL_EXTENDED_ALLOW`, `ACL_EXTENDED_DENY`, `ACL_READ_DATA`,
     /// `ACL_WRITE_DATA`, `ACL_ENTRY_FILE_INHERIT` and `ACL_ENTRY_DIRECTORY_INHERIT` from
@@ -841,8 +834,7 @@ mod acl {
         what: &str,
         build: impl FnOnce(*mut *mut Acl) -> bool,
     ) -> Result<(), String> {
-        let path =
-            CString::new(path.as_os_str().as_encoded_bytes()).map_err(|error| error.to_string())?;
+        let path = CString::new(path.as_os_str().as_encoded_bytes()).str_err()?;
         unsafe {
             let mut acl = acl_init(entries);
             if acl.is_null() {

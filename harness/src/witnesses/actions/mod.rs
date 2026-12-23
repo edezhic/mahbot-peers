@@ -19,7 +19,7 @@ use crate::beacon::TestBeacon;
 use crate::sim::{Sim, within};
 
 use super::rights::{label, person};
-use super::support::{Ready, offer_frame, pair};
+use super::support::{Ready, StrErr, offer_frame, pair};
 
 pub(super) const PROMPT: Duration = Duration::from_secs(10);
 
@@ -72,7 +72,7 @@ fn grant_work(ready: &Ready) -> Result<(), String> {
         machine
             .rights()?
             .grant(&pair(peer, &admin), Capability::WORK, person("egor")?, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
     }
     Ok(())
 }
@@ -130,7 +130,7 @@ pub(super) async fn request(
         body,
     )
     .await
-    .map_err(|error| error.to_string())
+    .str_err()
 }
 
 pub(super) async fn invoke(
@@ -149,15 +149,14 @@ pub(super) async fn invoke(
         body,
     )
     .await
-    .map_err(|error| error.to_string())
+    .str_err()
 }
 
 pub(super) async fn offer_bytes(
     connection: &Connection,
     bytes: &[u8],
 ) -> Result<ActionAnswer, String> {
-    actions::decode_answer(&offer_frame(connection, bytes, ANSWER_BYTES).await?)
-        .map_err(|error| error.to_string())
+    actions::decode_answer(&offer_frame(connection, bytes, ANSWER_BYTES).await?).str_err()
 }
 
 pub(super) async fn wait_for_executions(

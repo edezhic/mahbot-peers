@@ -22,16 +22,16 @@ use crate::machine::Machine;
 use crate::sim::{Sim, within};
 
 use super::peer::NOW;
-use super::support::{binding, field, io_error, main_binding, pair, pair_both};
+use super::support::{StrErr, binding, field, io_error, main_binding, pair, pair_both};
 
 /// The product's guest declaration changes no decision the crate makes, so the crate keeps the
 /// name alone.
 pub(super) fn label(text: &str) -> Result<Label, String> {
-    Label::new(text).map_err(|error| error.to_string())
+    Label::new(text).str_err()
 }
 
 pub(super) fn person(name: &str) -> Result<PersonName, String> {
-    PersonName::new(name).map_err(|error| error.to_string())
+    PersonName::new(name).str_err()
 }
 
 fn question(peer: &Machine, assistant: &Label, capability: Capability) -> Question {
@@ -56,7 +56,7 @@ fn rights_on_file(
     rights: &Rights,
     pair: &Pair,
 ) -> Result<Vec<mahbot_peers::internals::peer::Right>, String> {
-    rights.rights(pair).map_err(|error| error.to_string())
+    rights.rights(pair).str_err()
 }
 
 fn default_right(returned: &Restored) -> Result<mahbot_peers::internals::peer::Right, String> {
@@ -83,7 +83,7 @@ pub(super) fn paired_to(sim: &Sim, assistant: &Label) -> Result<(Machine, Machin
     let (main, laptop) = paired_machines(sim)?;
     main.rights()?
         .bind(&laptop.fingerprint(), main_binding(assistant)?)
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     Ok((main, laptop))
 }
 
@@ -115,9 +115,7 @@ pub(super) async fn wait_claim(
 }
 
 fn acts(rights: &Rights) -> Result<Vec<Entry>, String> {
-    rights::audit(rights)
-        .entries()
-        .map_err(|error| error.to_string())
+    rights::audit(rights).entries().str_err()
 }
 
 fn holds(
@@ -144,7 +142,7 @@ pub(crate) fn default_issues_write_to_me_and_nothing_else() -> Result<(), String
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let issued = mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the default issued nothing for a new pair")?;
         if issued.capability() != Capability::WRITE {
             return Err(format!(
@@ -250,14 +248,14 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
         let pair = pair(&laptop, &guest);
         rights
             .bind(&laptop.fingerprint(), main_binding(&guest)?)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the default did not act for a new pair")?;
         if mahbot_peers::internals::peer::rights::on_acquaintance(
             &rights,
             &pair,
             NOW.plus(Duration::from_secs(1)),
         )
-        .map_err(|error| error.to_string())?
+        .str_err()?
         .is_some()
         {
             return Err("the default acted a second time for the same pair".to_owned());
@@ -271,7 +269,7 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
         let egor = person("egor")?;
         let withdrawn = later
             .withdraw(&pair, Capability::WRITE, egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if withdrawn.withdrawn_at() != Some(at) {
             return Err(format!(
                 "the withdrawal is dated {:?}, not {at}",
@@ -283,7 +281,7 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
             &pair,
             NOW.plus(Duration::from_secs(3)),
         )
-        .map_err(|error| error.to_string())?
+        .str_err()?
         .is_some()
         {
             return Err("the default re-created a right a person withdrew".to_owned());
@@ -296,7 +294,7 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
         let other_pair = Pair::new(laptop.fingerprint(), &other);
         rights
             .bind(&laptop.fingerprint(), main_binding(&other)?)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the default did not act for a second new pair")?;
         rights
             .grant(
@@ -305,10 +303,10 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
                 egor.clone(),
                 Some(Duration::from_secs(10)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let after = NOW.plus(Duration::from_secs(11));
         if mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &other_pair, after)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .is_some()
         {
             return Err("the default re-created a right whose term passed".to_owned());
@@ -338,14 +336,14 @@ pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String
         let egor = person("egor")?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let first = mahbot_peers::internals::peer::rights::decide(
             &rights,
             &question(&laptop, &guest, Capability::WORK),
             &NoFloor,
             NOW,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         match first.allowed() {
             Some(right)
                 if right.capability() == Capability::WORK
@@ -362,7 +360,7 @@ pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String
         moment.shift(Duration::from_secs(5));
         rights
             .withdraw(&pair, Capability::WORK, egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
@@ -370,7 +368,7 @@ pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String
                 &NoFloor,
                 at,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal != (Refusal::RightWithdrawn { at }) {
             return Err(format!(
@@ -414,14 +412,14 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
                 egor.clone(),
                 Some(Duration::from_secs(60)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let live = mahbot_peers::internals::peer::rights::decide(
             &rights,
             &question(&laptop, &guest, Capability::WORK),
             &NoFloor,
             NOW,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if live.allowed().is_none() {
             return Err(format!(
                 "the term had not passed but the answer was {live:?}"
@@ -435,7 +433,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
                 &NoFloor,
                 after,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         let ended_at = NOW.plus(Duration::from_secs(60));
         if refusal != (Refusal::RightEnded { at: ended_at }) {
@@ -456,7 +454,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
                 &NoFloor,
                 after,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if again != (Refusal::RightEnded { at: ended_at }) {
             return Err(format!(
@@ -467,7 +465,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
             &rights,
             NOW.plus(Duration::from_secs(120)),
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if swept != 0 {
             return Err(format!(
                 "the sweep recorded {swept} endings the question already recorded"
@@ -499,7 +497,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
         let later = NOW.plus(Duration::from_secs(120));
         let restored = rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if mahbot_peers::internals::peer::rights::right_standing(&restored, later) != Standing::Live
         {
             return Err(format!(
@@ -527,12 +525,12 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
                 egor,
                 Some(Duration::from_secs(60)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let swept = mahbot_peers::internals::peer::rights::end_expired(
             &rights,
             later.plus(Duration::from_secs(120)),
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if swept != 1 {
             return Err(format!(
                 "the sweep recorded {swept} endings for the one term that passed"
@@ -546,7 +544,7 @@ pub(crate) fn a_right_that_ends_refuses_and_is_recorded_once() -> Result<(), Str
             &rights,
             later.plus(Duration::from_secs(120)),
         )
-        .map_err(|error| error.to_string())?
+        .str_err()?
             != 0
         {
             return Err("a second sweep recorded the same ending again".to_owned());
@@ -563,11 +561,10 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
-            .map_err(|error| error.to_string())?;
+        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         rights
             .grant(&pair, Capability::WORK, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let floor = |_: &Pair, capability: Capability| {
             (capability == Capability::WORK).then(|| "not on this host".to_owned())
         };
@@ -578,7 +575,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
                 &floor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal
             != (Refusal::Floor {
@@ -619,7 +616,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
             &floor,
             NOW,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if write.allowed().is_none() {
             return Err(format!(
                 "the floor refused a right it does not name: {write:?}"
@@ -632,7 +629,7 @@ pub(crate) fn the_hosts_floor_refuses_a_granted_right_and_the_grant_stays() -> R
                 &floor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if no_right
             != (Refusal::NoRight {
@@ -661,7 +658,7 @@ pub(crate) fn an_untrusted_machine_is_refused_before_any_right() -> Result<(), S
                 &NoFloor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal != Refusal::NotPaired {
             return Err(format!("a machine with no record refused as {refusal}"));
@@ -674,7 +671,7 @@ pub(crate) fn an_untrusted_machine_is_refused_before_any_right() -> Result<(), S
         }
         rights
             .withdraw_trust(&laptop.fingerprint(), person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
@@ -682,7 +679,7 @@ pub(crate) fn an_untrusted_machine_is_refused_before_any_right() -> Result<(), S
                 &NoFloor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal != Refusal::TrustWithdrawn {
             return Err(format!(
@@ -721,7 +718,7 @@ pub(crate) fn an_unauthenticated_question_is_refused() -> Result<(), String> {
         };
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(&rights, &nobody, &NoFloor, NOW)
-                .map_err(|error| error.to_string())?,
+                .str_err()?,
         )?;
         if refusal != Refusal::NotAuthenticated {
             return Err(format!("a question with no speaker refused as {refusal}"));
@@ -739,7 +736,7 @@ pub(crate) fn an_unauthenticated_question_is_refused() -> Result<(), String> {
         };
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(&rights, &impostor, &NoFloor, NOW)
-                .map_err(|error| error.to_string())?,
+                .str_err()?,
         )?;
         if refusal != Refusal::NotAuthenticated {
             return Err(format!(
@@ -767,25 +764,25 @@ pub(crate) fn rights_survive_a_restart_of_both_machines() -> Result<(), String> 
                 &main.fingerprint(),
                 binding("laptop-account", "laptop-instance", &guest)?,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let egor = person("egor")?;
         let pair_main = pair(&laptop, &guest);
         let pair_laptop = pair(&main, &guest);
         {
             let rights = main.rights()?;
             mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair_main, NOW)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             rights
                 .grant(&pair_main, Capability::WORK, egor.clone(), None)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
         }
         {
             let rights = laptop.rights()?;
             mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair_laptop, NOW)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             rights
                 .grant(&pair_laptop, Capability::WORK, egor, None)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
         }
         let reopened_main = mahbot_peers::internals::peer::rights::new(
             main.reopen_records()?,
@@ -804,7 +801,7 @@ pub(crate) fn rights_survive_a_restart_of_both_machines() -> Result<(), String> 
             &NoFloor,
             after,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if main_answer.allowed().is_none() {
             return Err(format!(
                 "the reopened machine refused its own right: {main_answer:?}"
@@ -816,7 +813,7 @@ pub(crate) fn rights_survive_a_restart_of_both_machines() -> Result<(), String> 
             &NoFloor,
             after,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if laptop_answer.allowed().is_none() {
             return Err(format!(
                 "the other reopened machine refused its own right: {laptop_answer:?}"
@@ -834,14 +831,13 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
         let rights = main.rights()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
-            .map_err(|error| error.to_string())?;
+        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let removed = rights
             .withdraw_trust(&laptop.fingerprint(), egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if removed != 2 {
             return Err(format!(
                 "the withdrawal removed {removed} rights, not the two on file"
@@ -854,7 +850,7 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
                 &NoFloor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal != Refusal::TrustWithdrawn {
             return Err(format!("the withdrawn machine refused as {refusal}"));
@@ -896,7 +892,7 @@ pub(crate) fn withdrawing_trust_removes_the_rights() -> Result<(), String> {
         sim.clock().advance(Duration::from_secs(1)).await;
         let again = rights
             .withdraw_trust(&laptop.fingerprint(), egor)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if again != 0 {
             return Err(format!(
                 "the repeated withdrawal removed {again} rights, not none"
@@ -938,19 +934,16 @@ pub(crate) fn restoring_trust_reissues_only_the_default() -> Result<(), String> 
         let (rights, moment) = main.rights_with_moment()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
-            .map_err(|error| error.to_string())?;
+        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         rights
             .withdraw_trust(&laptop.fingerprint(), egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let at = NOW.plus(Duration::from_secs(1));
         moment.shift(Duration::from_secs(1));
-        let returned = rights
-            .restore_trust(&pair, egor.clone())
-            .map_err(|error| error.to_string())?;
+        let returned = rights.restore_trust(&pair, egor.clone()).str_err()?;
         let issued = default_right(&returned)?;
         if issued.capability() != Capability::WRITE || issued.issuer() != &Issuer::Default {
             return Err(format!(
@@ -973,7 +966,7 @@ pub(crate) fn restoring_trust_reissues_only_the_default() -> Result<(), String> 
                 &NoFloor,
                 at,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal
             != (Refusal::NoRight {
@@ -1013,11 +1006,10 @@ pub(crate) fn a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_
         let (rights, moment) = main.rights_with_moment()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
-            .map_err(|error| error.to_string())?;
+        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         rights
             .grant(&pair, Capability::PUT_FILES, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let granted = rights_on_file(&rights, &pair)?;
         if granted.len() != 2
             || !granted
@@ -1032,7 +1024,7 @@ pub(crate) fn a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_
         }
         let removed = rights
             .withdraw_trust(&laptop.fingerprint(), egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if removed != 2 {
             return Err(format!(
                 "the withdrawal removed {removed} rights, not the two on file"
@@ -1040,9 +1032,7 @@ pub(crate) fn a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_
         }
         let at = NOW.plus(Duration::from_secs(1));
         moment.shift(Duration::from_secs(1));
-        let returned = rights
-            .restore_trust(&pair, egor.clone())
-            .map_err(|error| error.to_string())?;
+        let returned = rights.restore_trust(&pair, egor.clone()).str_err()?;
         let issued = default_right(&returned)?;
         if issued.capability() != Capability::WRITE || issued.issuer() != &Issuer::Default {
             return Err(format!(
@@ -1118,16 +1108,16 @@ pub(crate) fn the_audit_discards_a_torn_tail() -> Result<(), String> {
         machine
             .records()
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         mahbot_peers::internals::peer::rights::on_acquaintance(
             &machine.rights()?,
             &pair(&peer, &guest),
             NOW,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let storage = machine.storage();
         let log = machine.audit()?;
-        if log.entries().map_err(|error| error.to_string())?.len() != 1 {
+        if log.entries().str_err()?.len() != 1 {
             return Err("the one act did not leave one entry".to_owned());
         }
         let whole = storage.read_audit().map_err(io_error)?;
@@ -1136,7 +1126,7 @@ pub(crate) fn the_audit_discards_a_torn_tail() -> Result<(), String> {
         torn.extend_from_slice(&[0x01, 0x02, 0x03]);
         storage.write_audit(&torn).map_err(io_error)?;
         let reopened = machine.audit()?;
-        let entries = reopened.entries().map_err(|error| error.to_string())?;
+        let entries = reopened.entries().str_err()?;
         if entries.len() != 1 {
             return Err(format!(
                 "the reopened log holds {} entries, not the one real entry",
@@ -1207,7 +1197,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
                 &NoFloor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?);
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
@@ -1216,7 +1206,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
                 &NoFloor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?);
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
@@ -1225,14 +1215,14 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
                 &NoFloor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?);
         rights
             .grant(&pair, Capability::TAKE_FILES, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         rights
             .withdraw(&pair, Capability::TAKE_FILES, egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
@@ -1240,7 +1230,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
                 &NoFloor,
                 NOW.plus(Duration::from_secs(2)),
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?);
         rights
             .grant(
@@ -1249,7 +1239,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
                 egor.clone(),
                 Some(Duration::from_secs(10)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         refusals.push(refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
@@ -1257,11 +1247,11 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
                 &NoFloor,
                 NOW.plus(Duration::from_secs(14)),
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?);
         rights
             .grant(&pair, Capability::WRITE, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let floor = |_: &Pair, capability: Capability| {
             (capability == Capability::WRITE).then(|| "no writing today".to_owned())
         };
@@ -1272,7 +1262,7 @@ pub(crate) fn every_refusal_names_its_own_step() -> Result<(), String> {
                 &floor,
                 NOW.plus(Duration::from_secs(16)),
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?);
         let expected = [
             Step::Authenticate,
@@ -1325,14 +1315,14 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
         let cleared_at = NOW.plus(Duration::from_secs(18));
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         mahbot_peers::internals::peer::rights::decide(
             &rights,
             &question(&laptop, &guest, Capability::SEE_SCREEN),
             &NoFloor,
             refused_at,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         moment.shift(Duration::from_secs(2));
         rights
             .grant(
@@ -1341,40 +1331,36 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
                 egor.clone(),
                 Some(Duration::from_secs(10)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         mahbot_peers::internals::peer::rights::decide(
             &rights,
             &question(&laptop, &guest, Capability::TAKE_FILES),
             &NoFloor,
             ended_at,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         moment.shift(Duration::from_secs(12));
         rights
             .grant(&pair, Capability::SEE_SCREEN, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         moment.shift(Duration::from_secs(1));
         rights
             .withdraw(&pair, Capability::SEE_SCREEN, egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         moment.shift(Duration::from_secs(1));
         rights
             .withdraw_trust(&laptop.fingerprint(), egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         moment.shift(Duration::from_secs(1));
-        rights
-            .restore_trust(&pair, egor.clone())
-            .map_err(|error| error.to_string())?;
+        rights.restore_trust(&pair, egor.clone()).str_err()?;
         let store = main.records();
         for _ in 0..3 {
-            store
-                .record_failure(&laptop.fingerprint())
-                .map_err(|error| error.to_string())?;
+            store.record_failure(&laptop.fingerprint()).str_err()?;
         }
         moment.shift(Duration::from_secs(1));
         rights
             .clear_attempt_lock(&laptop.fingerprint(), egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let entries = acts(&rights)?;
         holds(&entries, granted, "a grant by egor", |act| {
             matches!(act, Act::Granted { issuer: Issuer::Person(name), kind: GrantKind::Created, capability, .. }
@@ -1456,11 +1442,10 @@ pub(crate) fn a_right_for_an_unknown_capability_is_refused() -> Result<(), Strin
         let store = main.records();
         store
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let pair = pair(&peer, &guest);
         let rights = main.rights()?;
-        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
-            .map_err(|error| error.to_string())?;
+        mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
         let crafted = craft_unknown_capability(&main, &peer.fingerprint(), &guest)?;
         drop(rights);
         drop(store);
@@ -1521,7 +1506,7 @@ pub(crate) fn the_audit_is_written_before_the_record_changes() -> Result<(), Str
         let egor = person("egor")?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         main.storage()
             .set_records_dir_mode(0o555)
             .map_err(io_error)?;
@@ -1597,7 +1582,7 @@ pub(crate) fn a_person_write_that_cannot_have_the_lock_writes_nothing() -> Resul
         }
         rights
             .grant(&pair, Capability::WORK, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !rights_on_file(&rights, &pair)?
             .iter()
             .any(|right| right.capability() == Capability::WORK)
@@ -1619,15 +1604,15 @@ pub(crate) fn a_question_for_a_pair_the_machine_left_is_refused() -> Result<(), 
         let pair_alpha = pair(&laptop, &alpha);
         rights
             .bind(&laptop.fingerprint(), main_binding(&alpha)?)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the first binding did not issue the default")?;
         rights
             .grant(&pair_alpha, Capability::WORK, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let at = NOW.plus(Duration::from_secs(1));
         rights
             .bind(&laptop.fingerprint(), main_binding(&beta)?)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the new binding did not issue the default")?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
@@ -1636,7 +1621,7 @@ pub(crate) fn a_question_for_a_pair_the_machine_left_is_refused() -> Result<(), 
                 &NoFloor,
                 at,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal
             != (Refusal::NoRight {
@@ -1671,7 +1656,7 @@ pub(crate) fn a_question_for_a_pair_the_machine_left_is_refused() -> Result<(), 
             &NoFloor,
             at,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if allowed.allowed().is_none() {
             return Err(format!(
                 "the new pair's default did not allow `write to me`: {allowed:?}"
@@ -1700,7 +1685,7 @@ pub(crate) fn the_audit_rechecks_privacy_on_every_append() -> Result<(), String>
         machine
             .records()
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let log = machine.audit()?;
         let audit_path = mahbot_peers::peer::paths::audit(machine.root.path());
         let moment = crate::messages::layer_moment(machine.clock.clone());
@@ -1712,7 +1697,7 @@ pub(crate) fn the_audit_rechecks_privacy_on_every_append() -> Result<(), String>
         let admin = label("admin")?;
         let pair = pair(&peer, &admin);
         let grant = |capability| rights.grant(&pair, capability, egor.clone(), None);
-        grant(Capability::WORK).map_err(|error| error.to_string())?;
+        grant(Capability::WORK).str_err()?;
         std::fs::set_permissions(&audit_path, std::fs::Permissions::from_mode(0o644))
             .map_err(io_error)?;
         moment.shift(Duration::from_secs(1));
@@ -1742,8 +1727,8 @@ pub(crate) fn the_audit_rechecks_privacy_on_every_append() -> Result<(), String>
             .map_err(io_error)?;
         let at = NOW.plus(Duration::from_secs(2));
         moment.shift(Duration::from_secs(1));
-        grant(Capability::TAKE_FILES).map_err(|error| error.to_string())?;
-        let entries = log.entries().map_err(|error| error.to_string())?;
+        grant(Capability::TAKE_FILES).str_err()?;
+        let entries = log.entries().str_err()?;
         if !entries.iter().any(|entry| entry.at == at) {
             return Err("the append after the mode was restored is not in the log".to_owned());
         }
@@ -1780,7 +1765,7 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
         machine
             .records()
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let at = NOW;
         mahbot_peers::internals::peer::rights::new(
             machine.records(),
@@ -1788,8 +1773,8 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
             crate::messages::layer_moment(machine.clock.clone()),
         )
         .grant(&pair(&peer, &label("admin")?), Capability::WORK, egor, None)
-        .map_err(|error| error.to_string())?;
-        let entries = reopened.entries().map_err(|error| error.to_string())?;
+        .str_err()?;
+        let entries = reopened.entries().str_err()?;
         if !entries.iter().any(|entry| entry.at == at) {
             return Err("the entry appended after the repair is not in the log".to_owned());
         }
@@ -1982,7 +1967,7 @@ pub(super) fn small_log(machine: &Machine) -> Result<(), String> {
     }
     mahbot_peers::internals::peer::audit::open_with(machine.root.path(), LEAST_PART, LEAST_PART)
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .str_err()
 }
 
 pub(super) fn refuse_one(
@@ -1997,7 +1982,7 @@ pub(super) fn refuse_one(
         &NoFloor,
         NOW,
     )
-    .map_err(|error| error.to_string())?
+    .str_err()?
     {
         Decision::Refused { .. } => Ok(()),
         Decision::Allowed { right } => Err(format!(
@@ -2014,7 +1999,7 @@ pub(crate) fn a_full_log_makes_room_and_a_peer_keeps_to_its_own() -> Result<(), 
         let other = sim.machine().map_err(io_error)?;
         main.records()
             .record_pairing(other.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let guest = label("guest")?;
         let pair = pair(&laptop, &guest);
         let others = super::support::pair(&other, &guest);
@@ -2024,17 +2009,17 @@ pub(crate) fn a_full_log_makes_room_and_a_peer_keeps_to_its_own() -> Result<(), 
         let (rights, moment) = main.rights_with_moment()?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         refuse_one(&main, &other, &guest, Capability::WORK)?;
         refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
         let log = main.audit()?;
-        let held = log.removed().map_err(|error| error.to_string())?;
+        let held = log.removed().str_err()?;
         if held != (mahbot_peers::internals::peer::audit::Removed::default()) {
             return Err(format!("a log that has given nothing away reads {held:?}"));
         }
         fill_log(&main, SMALL_LOG_BYTES)?;
         refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
-        let removed = log.removed().map_err(|error| error.to_string())?;
+        let removed = log.removed().str_err()?;
         if removed.peer == 0 {
             return Err(
                 "a refusal that made room in the peer-driven part counted nothing".to_owned(),
@@ -2046,7 +2031,7 @@ pub(crate) fn a_full_log_makes_room_and_a_peer_keeps_to_its_own() -> Result<(), 
                 removed.person
             ));
         }
-        let entries = log.entries().map_err(|error| error.to_string())?;
+        let entries = log.entries().str_err()?;
         let Some(last) = entries.last() else {
             return Err("the log holds no entry after the refusal that made room".to_owned());
         };
@@ -2081,15 +2066,15 @@ pub(crate) fn a_full_log_makes_room_and_a_peer_keeps_to_its_own() -> Result<(), 
         moment.shift(Duration::from_secs(1));
         rights
             .grant(&pair, Capability::TAKE_FILES, egor, None)
-            .map_err(|error| error.to_string())?;
-        let after = log.removed().map_err(|error| error.to_string())?;
+            .str_err()?;
+        let after = log.removed().str_err()?;
         if after.person != 0 {
             return Err(format!(
                 "a person's own act pushed {} of their acts out of the log",
                 after.person
             ));
         }
-        let entries = log.entries().map_err(|error| error.to_string())?;
+        let entries = log.entries().str_err()?;
         if !entries
             .iter()
             .any(|entry| entry.at == granted_at && matches!(&entry.act, Act::Granted { .. }))
@@ -2111,7 +2096,7 @@ pub(crate) fn a_log_over_its_cap_is_brought_back_under_it() -> Result<(), String
         let (rights, moment) = main.rights_with_moment()?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         refuse_one(&main, &laptop, &guest, Capability::SEE_SCREEN)?;
         let log = main.audit()?;
         fill_log(&main, SMALL_LOG_BYTES + LEAST_PART)?;
@@ -2126,7 +2111,7 @@ pub(crate) fn a_log_over_its_cap_is_brought_back_under_it() -> Result<(), String
         moment.shift(Duration::from_secs(1));
         rights
             .grant(&pair, Capability::TAKE_FILES, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let after = main.storage().read_audit().map_err(io_error)?.len() as u64;
         if after > SMALL_LOG_BYTES {
             return Err(format!(
@@ -2134,7 +2119,7 @@ pub(crate) fn a_log_over_its_cap_is_brought_back_under_it() -> Result<(), String
                  states"
             ));
         }
-        let removed = log.removed().map_err(|error| error.to_string())?;
+        let removed = log.removed().str_err()?;
         if removed.peer == 0 {
             return Err("bringing the log back under its cap counted nothing given way".to_owned());
         }
@@ -2144,7 +2129,7 @@ pub(crate) fn a_log_over_its_cap_is_brought_back_under_it() -> Result<(), String
                 removed.person
             ));
         }
-        let entries = log.entries().map_err(|error| error.to_string())?;
+        let entries = log.entries().str_err()?;
         if !entries
             .iter()
             .any(|entry| entry.at == granted_at && matches!(&entry.act, Act::Granted { .. }))
@@ -2165,16 +2150,16 @@ pub(crate) fn a_missing_log_reads_as_empty_and_is_recreated() -> Result<(), Stri
         let (rights, moment) = main.rights_with_moment()?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let log = main.audit()?;
-        if log.entries().map_err(|error| error.to_string())?.is_empty() {
+        if log.entries().str_err()?.is_empty() {
             return Err("the log the grant was written to holds nothing".to_owned());
         }
         main.storage().remove_audit().map_err(io_error)?;
-        if !log.entries().map_err(|error| error.to_string())?.is_empty() {
+        if !log.entries().str_err()?.is_empty() {
             return Err("a log that is not there was read as holding entries".to_owned());
         }
-        let removed = log.removed().map_err(|error| error.to_string())?;
+        let removed = log.removed().str_err()?;
         if removed != mahbot_peers::internals::peer::audit::Removed::default() {
             return Err(format!(
                 "a log that is not there reads {removed:?} given away"
@@ -2184,8 +2169,8 @@ pub(crate) fn a_missing_log_reads_as_empty_and_is_recreated() -> Result<(), Stri
         moment.shift(Duration::from_secs(1));
         rights
             .grant(&pair, Capability::TAKE_FILES, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
-        let entries = log.entries().map_err(|error| error.to_string())?;
+            .str_err()?;
+        let entries = log.entries().str_err()?;
         let [entry] = &entries[..] else {
             return Err(format!(
                 "the log the second grant created holds {} entries, not one",
@@ -2207,7 +2192,7 @@ pub(crate) fn a_missing_log_reads_as_empty_and_is_recreated() -> Result<(), Stri
                 &floor,
                 long,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         main.storage().remove_audit().map_err(io_error)?;
         let (other, other_moment) = main.rights_with_moment()?;
@@ -2215,15 +2200,15 @@ pub(crate) fn a_missing_log_reads_as_empty_and_is_recreated() -> Result<(), Stri
         for _ in 0..8u64 {
             other
                 .grant(&pair, Capability::WORK, egor.clone(), None)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             other_moment.shift(Duration::from_secs(1));
         }
         let last = NOW.plus(Duration::from_secs(20));
         moment.shift(Duration::from_secs(19));
         rights
             .grant(&pair, Capability::TAKE_FILES, egor, None)
-            .map_err(|error| error.to_string())?;
-        let entries = log.entries().map_err(|error| error.to_string())?;
+            .str_err()?;
+        let entries = log.entries().str_err()?;
         if entries.len() != 9 {
             return Err(format!(
                 "the log another handle created holds {} entries, not the eight it wrote and the \
@@ -2246,7 +2231,7 @@ pub(crate) fn a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged() -> Resu
         machine
             .records()
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let rights = machine.rights()?;
         rights
             .grant(
@@ -2255,7 +2240,7 @@ pub(crate) fn a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged() -> Resu
                 person("egor")?,
                 None,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         fill_log(&machine, MAX_FILE_BYTES)?;
         let storage = machine.storage();
         let before = storage.read_audit().map_err(io_error)?.len() as u64;
@@ -2274,7 +2259,7 @@ pub(crate) fn a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged() -> Resu
             return Err("the torn write did not take the log past its cap".to_owned());
         }
         let log = machine.audit()?;
-        let entries = log.entries().map_err(|error| error.to_string())?;
+        let entries = log.entries().str_err()?;
         if entries.is_empty() {
             return Err("the repaired log holds no entry".to_owned());
         }
@@ -2295,7 +2280,7 @@ pub(crate) fn an_append_cuts_a_torn_tail_left_by_another_process() -> Result<(),
         machine
             .records()
             .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let pair = pair(&peer, &label("admin")?);
         let log = machine.audit()?;
         let second = machine.audit()?;
@@ -2305,7 +2290,7 @@ pub(crate) fn an_append_cuts_a_torn_tail_left_by_another_process() -> Result<(),
             crate::messages::layer_moment(machine.clock.clone()),
         )
         .grant(&pair, Capability::WORK, egor.clone(), None)
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let storage = machine.storage();
         let whole = storage.read_audit().map_err(io_error)?;
         let mut torn = whole.clone();
@@ -2321,8 +2306,8 @@ pub(crate) fn an_append_cuts_a_torn_tail_left_by_another_process() -> Result<(),
             second_moment,
         )
         .grant(&pair, Capability::TAKE_FILES, egor, None)
-        .map_err(|error| error.to_string())?;
-        let entries = second.entries().map_err(|error| error.to_string())?;
+        .str_err()?;
+        let entries = second.entries().str_err()?;
         if entries.len() != 2 {
             return Err(format!(
                 "the log holds {} entries after the tear was cut, not the two real ones",

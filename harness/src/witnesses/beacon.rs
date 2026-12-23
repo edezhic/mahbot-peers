@@ -36,7 +36,7 @@ use crate::sim::{Sim, within};
 
 use super::peer::NOW;
 use super::support::{
-    BUDGET, holds_bytes, io_error, moment_now, open_session as session, register, rendered,
+    BUDGET, StrErr, holds_bytes, io_error, moment_now, open_session as session, register, rendered,
     signed_introduction, snapshot, world,
 };
 
@@ -103,9 +103,7 @@ pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
             handle: attacker_handle,
             key: attacker_key.clone(),
         };
-        match Response::decode(&raw.send(&registration.encode()).await?)
-            .map_err(|error| error.to_string())?
-        {
+        match Response::decode(&raw.send(&registration.encode()).await?).str_err()? {
             Response::Registered { .. } => {}
             other => {
                 return Err(format!(
@@ -122,7 +120,7 @@ pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
 
         let mut claiming = registration.encode();
         claiming.extend_from_slice(&[4, 127, 0, 0, 1, 0x1f, 0x90]);
-        match Response::decode(&raw.send(&claiming).await?).map_err(|error| error.to_string())? {
+        match Response::decode(&raw.send(&claiming).await?).str_err()? {
             Response::Refused(Refusal::Malformed) => {}
             other => {
                 return Err(format!(
@@ -148,7 +146,7 @@ pub(crate) fn registration_is_bound_to_its_handle() -> Result<(), String> {
 
         let found = within(&sim, BUDGET, victim_session.lookup(victim_handle))
             .await?
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the victim's handle was not found")?;
         if found.address != victim.addr() {
             return Err("the victim's lookup did not return its address".to_owned());
@@ -181,7 +179,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         for handle in &handles[..MAX_HANDLES_PER_CONNECTION] {
             within(&sim, BUDGET, first_session.register(*handle))
                 .await?
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             sim.clock().advance(Duration::from_secs(1)).await;
         }
         let held = |beacon: &TestBeacon| -> Vec<Handle> {
@@ -200,7 +198,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         }
         within(&sim, BUDGET, first_session.register(handles[1]))
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if held(&beacon) != expected {
             return Err(format!(
                 "re-registering a held handle changed the snapshot to {:?}",
@@ -213,7 +211,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
             first_session.register(handles[MAX_HANDLES_PER_CONNECTION]),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let mut expected = handles[1..=MAX_HANDLES_PER_CONNECTION].to_vec();
         expected.sort_by_key(|handle| *handle);
         if held(&beacon) != expected {
@@ -230,7 +228,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         for handle in &second_handles {
             within(&sim, BUDGET, second_session.register(*handle))
                 .await?
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             sim.clock().advance(Duration::from_secs(1)).await;
         }
         let mut expected = handles[1..=MAX_HANDLES_PER_CONNECTION].to_vec();
@@ -246,7 +244,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         // connection evicts its oldest and the first refills, and the map does not grow.
         within(&sim, BUDGET, second_session.register(handles[1]))
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let mut expected = handles[2..=MAX_HANDLES_PER_CONNECTION].to_vec();
         expected.extend(&second_handles[1..]);
         expected.push(handles[1]);
@@ -263,7 +261,7 @@ pub(crate) fn handle_cap_evicts_oldest() -> Result<(), String> {
         );
         within(&sim, BUDGET, first_session.register(refill))
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if held(&beacon).len() != 2 * MAX_HANDLES_PER_CONNECTION {
             return Err(format!(
                 "the refill grew the map to {} handles, past the {} two connections own",
@@ -356,7 +354,7 @@ pub(crate) fn introduction_is_signed_by_its_sender() -> Result<(), String> {
         let payload = b"an opaque key exchange".to_vec();
         introduce(&sim, &sender_session, &sender, &recipient, &payload)
             .await
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let introduction = next_introduction(&sim, &recipient_session).await?;
         if introduction.from() != sender.fingerprint()
             || introduction.to() != recipient.fingerprint()
@@ -378,11 +376,10 @@ pub(crate) fn introduction_is_signed_by_its_sender() -> Result<(), String> {
             authentic.signature(),
             altered_payload,
         )
-        .map_err(|error| error.to_string())?
+        .str_err()?
         .seal(recipient.identity.public_key())
-        .map_err(|error| error.to_string())?;
-        let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Push(push(altered)))
-            .map_err(|error| error.to_string())?;
+        .str_err()?;
+        let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Push(push(altered)))?;
         match pushed(&sim, &rogue, &recipient, beacon.key()).await? {
             Err(BeaconError::UnauthenticatedIntroduction { from })
                 if from == sender.fingerprint() => {}
@@ -395,11 +392,10 @@ pub(crate) fn introduction_is_signed_by_its_sender() -> Result<(), String> {
 
         let other = detached_identity().map_err(io_error)?;
         let misplaced = Introduction::signed(&sender.identity, other.fingerprint(), payload)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .seal(recipient.identity.public_key())
-            .map_err(|error| error.to_string())?;
-        let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Push(push(misplaced)))
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Push(push(misplaced)))?;
         match pushed(&sim, &rogue, &recipient, beacon.key()).await? {
             Err(BeaconError::NotForThisMachine { intended, me })
                 if intended == other.fingerprint() && me == recipient.fingerprint() => {}
@@ -428,7 +424,7 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
         let payload: Vec<u8> = (0..=255u8).cycle().take(1024).collect();
         introduce(&sim, &sender_session, &sender, &recipient, &payload)
             .await
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let introduction = next_introduction(&sim, &recipient_session).await?;
         if introduction.payload() != payload.as_slice() {
             return Err("the payload did not arrive byte for byte".to_owned());
@@ -459,9 +455,8 @@ pub(crate) fn introduction_payload_is_opaque_to_the_beacon() -> Result<(), Strin
             recipient.identity.public_key(),
             payload.clone(),
         )
-        .map_err(|error| error.to_string())?;
-        let frame = Frame::parse(&Push::Introduction { blob: sealed }.encode())
-            .map_err(|error| error.to_string())?;
+        .str_err()?;
+        let frame = Frame::parse(&Push::Introduction { blob: sealed }.encode()).str_err()?;
         for needle in [
             payload.as_slice(),
             sender.fingerprint().as_bytes(),
@@ -524,7 +519,7 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         let key = sealed_key(&machine.fingerprint(), machine.identity.public_key())
             .ok_or("the key did not seal")?;
         let register = Request::Register { handle, key };
-        let parsed = Frame::parse(&register.encode()).map_err(|error| error.to_string())?;
+        let parsed = Frame::parse(&register.encode()).str_err()?;
         let wrong = Frame::new(other, parsed.kind(), parsed.body().to_vec());
         let frame = raw.send(&wrong.encode()).await?;
         if frame.version() != PROTOCOL_VERSION {
@@ -533,7 +528,7 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
                 frame.version()
             ));
         }
-        match Response::decode(&frame).map_err(|error| error.to_string())? {
+        match Response::decode(&frame).str_err()? {
             Response::Refused(Refusal::VersionMismatch) => {}
             answered => {
                 return Err(format!(
@@ -543,18 +538,15 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         }
 
         let reply = Frame::new(other, 0x81, Vec::new()).encode();
-        let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Reply(reply))
-            .map_err(|error| error.to_string())?;
+        let rogue = RogueBeacon::start(&sim, beacon.identity(), Rogue::Reply(reply))?;
         let client = Beacon::new(
-            machine.endpoint().map_err(|error| error.to_string())?,
+            machine.endpoint().str_err()?,
             sim.clock().runtime(),
             rogue.address(),
             beacon.key(),
             machine.identity.clone(),
         );
-        let session = within(&sim, BUDGET, client.connect())
-            .await?
-            .map_err(|error| error.to_string())?;
+        let session = within(&sim, BUDGET, client.connect()).await?.str_err()?;
         match within(&sim, BUDGET, session.register(handle)).await? {
             Err(BeaconError::VersionMismatch {
                 beacon: found,
@@ -617,7 +609,7 @@ pub(crate) fn impostor_beacon_gives_no_answers() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
 
         let client = Beacon::new(
-            machine.endpoint().map_err(|error| error.to_string())?,
+            machine.endpoint().str_err()?,
             sim.clock().runtime(),
             impostor.address(),
             beacon.key(),
@@ -659,8 +651,7 @@ pub(crate) fn the_beacon_asks_no_caller_for_a_key() -> Result<(), String> {
         let key = sealed_key(&machine.fingerprint(), machine.identity.public_key())
             .ok_or("the key did not seal")?;
 
-        let config = mahbot_peers::internals::beacon::client_config(beacon.key())
-            .map_err(|error| error.to_string())?;
+        let config = mahbot_peers::internals::beacon::client_config(beacon.key()).str_err()?;
         let raw = within(
             &sim,
             BUDGET,
@@ -674,7 +665,7 @@ pub(crate) fn the_beacon_asks_no_caller_for_a_key() -> Result<(), String> {
             raw.send(&Request::Register { handle, key }.encode()),
         )
         .await??;
-        match Response::decode(&frame).map_err(|error| error.to_string())? {
+        match Response::decode(&frame).str_err()? {
             Response::Registered { .. } => {}
             other => {
                 return Err(format!(
@@ -700,7 +691,7 @@ pub(crate) fn the_beacon_asks_no_caller_for_a_key() -> Result<(), String> {
         }
 
         let frame = within(&sim, BUDGET, raw.send(&Request::Lookup(handle).encode())).await??;
-        let found = match Response::decode(&frame).map_err(|error| error.to_string())? {
+        let found = match Response::decode(&frame).str_err()? {
             Response::Address(Some(found)) => found,
             other => return Err(format!("the anonymous lookup was answered {other:?}")),
         };
@@ -735,9 +726,8 @@ pub(crate) fn addresses_round_trip() -> Result<(), String> {
         7,
     )));
     for address in addresses {
-        let frame = Frame::parse(&Response::Observed(address).encode())
-            .map_err(|error| error.to_string())?;
-        match Response::decode(&frame).map_err(|error| error.to_string())? {
+        let frame = Frame::parse(&Response::Observed(address).encode()).str_err()?;
+        match Response::decode(&frame).str_err()? {
             Response::Observed(decoded) if decoded == address => {}
             other => return Err(format!("{address} round-tripped as {other:?}")),
         }
@@ -746,15 +736,15 @@ pub(crate) fn addresses_round_trip() -> Result<(), String> {
             key: vec![1, 2, 3, 4],
         };
         let answer = Response::Address(Some(found.clone()));
-        let frame = Frame::parse(&answer.encode()).map_err(|error| error.to_string())?;
-        match Response::decode(&frame).map_err(|error| error.to_string())? {
+        let frame = Frame::parse(&answer.encode()).str_err()?;
+        match Response::decode(&frame).str_err()? {
             Response::Address(Some(decoded)) if decoded == found => {}
             other => return Err(format!("{address} with a key round-tripped as {other:?}")),
         }
     }
     let none = Response::Address(None);
-    let frame = Frame::parse(&none.encode()).map_err(|error| error.to_string())?;
-    match Response::decode(&frame).map_err(|error| error.to_string())? {
+    let frame = Frame::parse(&none.encode()).str_err()?;
+    match Response::decode(&frame).str_err()? {
         Response::Address(None) => Ok(()),
         other => Err(format!("an empty address round-tripped as {other:?}")),
     }
@@ -778,10 +768,10 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
         })
         .await?;
         let first_tunnel = first_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let second_tunnel = second_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut first_send, mut first_recv, _) = first_tunnel.into_parts();
         let (mut second_send, mut second_recv, _) = second_tunnel.into_parts();
@@ -1495,10 +1485,10 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         })
         .await?;
         let first_tunnel = first_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let second_tunnel = second_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut first_send, _first_recv, _) = first_tunnel.into_parts();
         let (_second_send, mut second_recv, _) = second_tunnel.into_parts();
@@ -1542,10 +1532,10 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         })
         .await?;
         let third_tunnel = third_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let fourth_tunnel = fourth_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut third_send, _third_recv, _) = third_tunnel.into_parts();
         let (_fourth_send, mut fourth_recv, _) = fourth_tunnel.into_parts();
@@ -1594,10 +1584,10 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
         })
         .await?;
         let first_tunnel = first_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let second_tunnel = second_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         if !rendered(&beacon, &sim).contains("carried") {
             return Err("the beacon did not record the tunnel it carries".to_owned());
@@ -1642,20 +1632,20 @@ pub(crate) fn wire_tunnel() -> Result<(), String> {
         from: handle_of(&machine.fingerprint(), 0),
         to: handle_of(&other.fingerprint(), 0),
     };
-    let frame = Frame::parse(&request.encode()).map_err(|error| error.to_string())?;
+    let frame = Frame::parse(&request.encode()).str_err()?;
     if frame.version() != PROTOCOL_VERSION {
         return Err(format!(
             "a tunnel request travelled under version {}, not {PROTOCOL_VERSION}",
             frame.version()
         ));
     }
-    let decoded = Request::decode(&frame).map_err(|error| error.to_string())?;
+    let decoded = Request::decode(&frame).str_err()?;
     if decoded != request {
         return Err("the tunnel request did not round-trip".to_owned());
     }
     let answer = Response::Tunneled;
-    let frame = Frame::parse(&answer.encode()).map_err(|error| error.to_string())?;
-    let decoded = Response::decode(&frame).map_err(|error| error.to_string())?;
+    let frame = Frame::parse(&answer.encode()).str_err()?;
+    let decoded = Response::decode(&frame).str_err()?;
     if decoded != answer {
         return Err(format!("the tunnel answer round-tripped as {decoded:?}"));
     }
@@ -1665,8 +1655,8 @@ pub(crate) fn wire_tunnel() -> Result<(), String> {
         Refusal::TunnelCarried,
     ] {
         let answer = Response::Refused(refusal);
-        let frame = Frame::parse(&answer.encode()).map_err(|error| error.to_string())?;
-        let decoded = Response::decode(&frame).map_err(|error| error.to_string())?;
+        let frame = Frame::parse(&answer.encode()).str_err()?;
+        let decoded = Response::decode(&frame).str_err()?;
         if decoded != answer {
             return Err(format!(
                 "the refusal {refusal:?} round-tripped as {decoded:?}"
@@ -1685,7 +1675,7 @@ async fn lookup(
     for handle in handles {
         let found = within(sim, BUDGET, session.lookup(handle))
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if let Some(found) = found {
             if open_sealed_key(id, &found.key).is_none() {
                 return Err(format!("the stored key for {id} did not open"));
@@ -1738,15 +1728,13 @@ async fn pushed(
     key: mahbot_peers::identity::Fingerprint,
 ) -> Result<Result<Introduction, BeaconError>, String> {
     let client = Beacon::new(
-        machine.endpoint().map_err(|error| error.to_string())?,
+        machine.endpoint().str_err()?,
         sim.clock().runtime(),
         rogue.address(),
         key,
         machine.identity.clone(),
     );
-    let session = within(sim, BUDGET, client.connect())
-        .await?
-        .map_err(|error| error.to_string())?;
+    let session = within(sim, BUDGET, client.connect()).await?.str_err()?;
     match within(sim, BUDGET, session.next_introduction_within(BUDGET)).await? {
         Ok(Some(introduction)) => Ok(Ok(introduction)),
         Ok(None) => Err("the rogue beacon pushed no introduction within the budget".to_owned()),
@@ -1771,7 +1759,7 @@ async fn refused(raw: &RawClient, bytes: &[u8]) -> Result<Refusal, String> {
             frame.version()
         ));
     }
-    match Response::decode(&frame).map_err(|error| error.to_string())? {
+    match Response::decode(&frame).str_err()? {
         Response::Refused(refusal) => Ok(refusal),
         other => Err(format!("the beacon answered {other:?} instead of refusing")),
     }
@@ -1860,10 +1848,9 @@ pub(crate) fn the_beacon_cannot_drive_refresh_faster_than_the_floor() -> Result<
                 bytes: reply,
                 requests: Arc::clone(&requests),
             },
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
         let client = Beacon::new(
-            machine.endpoint().map_err(|error| error.to_string())?,
+            machine.endpoint().str_err()?,
             sim.clock().runtime(),
             rogue.address(),
             beacon.key(),
@@ -1907,13 +1894,13 @@ pub(crate) fn the_reader_cannot_be_pushed_faster_than_its_floor() -> Result<(), 
             let sender = sim.machine().map_err(io_error)?;
             store
                 .record_pairing(sender.identity.public_key(), NOW)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             let payload =
                 coordination_payload(&[sender.addr()]).ok_or("a candidate did not encode")?;
             let introduction = signed_introduction(&sender, &recipient, payload)?;
             let blob = introduction
                 .seal(recipient.identity.public_key())
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             pushes.push(push(blob));
             machines.push(sender);
         }
@@ -1925,10 +1912,9 @@ pub(crate) fn the_reader_cannot_be_pushed_faster_than_its_floor() -> Result<(), 
             &sim,
             beacon.identity(),
             Rogue::PushAfterRegister { reply, pushes },
-        )
-        .map_err(|error| error.to_string())?;
+        )?;
         let client = Beacon::new(
-            recipient.endpoint().map_err(|error| error.to_string())?,
+            recipient.endpoint().str_err()?,
             sim.clock().runtime(),
             rogue.address(),
             beacon.key(),
@@ -2026,13 +2012,12 @@ pub(crate) fn the_beacon_endpoint_holds_the_in_flight_cap() -> Result<(), String
                 &source.identity,
                 Arc::new(TrustSet::default()),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
             endpoints.push(endpoint);
         }
         let mut attempts = Vec::new();
         for endpoint in endpoints {
-            let config = mahbot_peers::internals::beacon::client_config(beacon.key())
-                .map_err(|error| error.to_string())?;
+            let config = mahbot_peers::internals::beacon::client_config(beacon.key()).str_err()?;
             attempts.push(tokio::spawn(async move {
                 endpoint
                     .connect_with(
@@ -2040,9 +2025,9 @@ pub(crate) fn the_beacon_endpoint_holds_the_in_flight_cap() -> Result<(), String
                         beacon_addr,
                         mahbot_peers::internals::beacon::SERVER_NAME,
                     )
-                    .map_err(|error| error.to_string())?
+                    .str_err()?
                     .await
-                    .map_err(|error| error.to_string())
+                    .str_err()
             }));
         }
         // Each distinct source has one blocked handshake; the beacon's response to every source is

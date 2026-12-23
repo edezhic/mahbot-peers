@@ -20,7 +20,7 @@ use super::connection::Managed;
 use super::messages::raw_peer;
 use super::peer::NOW;
 use super::rights::{label, paired_machines, person, refused, wait_claim};
-use super::support::{answer_exchange, answer_version, io_error, spawn_keeper, world};
+use super::support::{StrErr, answer_exchange, answer_version, io_error, spawn_keeper, world};
 use super::transfers::raw_side;
 
 const FACT_MAGIC: &[u8] = b"mahbot-peer-binding";
@@ -31,17 +31,14 @@ const EXCHANGE_TURNS: usize = 32;
 
 fn binding_at(assistant: &Label) -> Result<Binding, String> {
     Ok(Binding::new(
-        Account::new("main-account").map_err(|error| error.to_string())?,
-        Instance::new("main-instance").map_err(|error| error.to_string())?,
+        Account::new("main-account").str_err()?,
+        Instance::new("main-instance").str_err()?,
         assistant.clone(),
     ))
 }
 
 fn fact_at(assistant: &Label) -> Result<Vec<u8>, String> {
-    binding_at(assistant)?
-        .fact()
-        .encode()
-        .map_err(|error| error.to_string())
+    binding_at(assistant)?.fact().encode().str_err()
 }
 
 async fn wait_no_live(sim: &Sim, connections: &Connections, peer: &PeerId) -> Result<(), String> {
@@ -73,7 +70,7 @@ fn without_field(bytes: &[u8], drop_tag: u8) -> Result<Vec<u8>, String> {
             .ok_or("a fact field runs past the end")?;
         if tag != drop_tag {
             out.push(tag);
-            let length = u16::try_from(body.len()).map_err(|error| error.to_string())?;
+            let length = u16::try_from(body.len()).str_err()?;
             out.extend_from_slice(&length.to_be_bytes());
             out.extend_from_slice(body);
         }
@@ -117,13 +114,13 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         let decided = |assistant: &Label| -> Result<Vec<u8>, String> {
             rights
                 .bind(&laptop.fingerprint(), binding_at(assistant)?)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             let binding = main
                 .records()
                 .get(&laptop.fingerprint())
                 .and_then(|record| record.binding().cloned())
                 .ok_or("the main's record holds no binding")?;
-            binding.fact().encode().map_err(|error| error.to_string())
+            binding.fact().encode().str_err()
         };
         let second_at_older = decided(&second)?;
         moment.shift(Duration::from_secs(1));
@@ -131,9 +128,7 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
         moment.shift(Duration::from_secs(1));
         let second_at_newer = decided(&second)?;
 
-        store
-            .record_claim(&peer, &first_at_now)
-            .map_err(|error| error.to_string())?;
+        store.record_claim(&peer, &first_at_now).str_err()?;
         let record = store.get(&peer).ok_or("the first fact left no record")?;
         let claim = record.claim().ok_or("the first fact left no claim")?;
         if claim.fact().assistant() != &first || claim.decided_at() != NOW {
@@ -145,9 +140,7 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             ));
         }
 
-        store
-            .record_claim(&peer, &second_at_older)
-            .map_err(|error| error.to_string())?;
+        store.record_claim(&peer, &second_at_older).str_err()?;
         let record = store
             .get(&peer)
             .ok_or("the stale fact removed the record")?;
@@ -160,9 +153,7 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             ));
         }
 
-        store
-            .record_claim(&peer, &second_at_newer)
-            .map_err(|error| error.to_string())?;
+        store.record_claim(&peer, &second_at_newer).str_err()?;
         let record = store.get(&peer).ok_or("the claim's record vanished")?;
         let claim = record.claim().ok_or("the newer fact left no claim")?;
         if claim.fact().assistant() != &second || claim.decided_at() != newer {
@@ -174,18 +165,12 @@ pub(crate) fn a_claim_keeps_the_newer_decision() -> Result<(), String> {
             ));
         }
         let stranger = sim.machine().map_err(io_error)?.fingerprint();
-        store
-            .record_claim(&stranger, &first_at_now)
-            .map_err(|error| error.to_string())?;
+        store.record_claim(&stranger, &first_at_now).str_err()?;
         if laptop.reopen_records()?.get(&stranger).is_some() {
             return Err("a claim for a peer with no record created one".to_owned());
         }
-        store
-            .record_failure(&stranger)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_claim(&stranger, &first_at_now)
-            .map_err(|error| error.to_string())?;
+        store.record_failure(&stranger).str_err()?;
+        store.record_claim(&stranger, &first_at_now).str_err()?;
         if laptop.reopen_records()?.get(&stranger).is_some() {
             return Err("a failure or claim for a stranger wrote a record file".to_owned());
         }
@@ -199,9 +184,9 @@ pub(crate) fn a_fact_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
         let admin = label("admin")?;
         let fact = binding_at(&admin)?.fact().clone();
-        let bytes = fact.encode().map_err(|error| error.to_string())?;
+        let bytes = fact.encode().str_err()?;
 
-        let decoded = Fact::decode(&bytes).map_err(|error| error.to_string())?;
+        let decoded = Fact::decode(&bytes).str_err()?;
         same_fields(&decoded, &fact)?;
 
         let mut newer = bytes.clone();
@@ -278,9 +263,7 @@ pub(crate) fn a_malformed_fact_changes_nothing() -> Result<(), String> {
         let store = laptop.records();
         let peer = main.fingerprint();
         let admin = label("admin")?;
-        store
-            .record_claim(&peer, &fact_at(&admin)?)
-            .map_err(|error| error.to_string())?;
+        store.record_claim(&peer, &fact_at(&admin)?).str_err()?;
         let before = store
             .get(&peer)
             .and_then(|record| record.claim())
@@ -328,7 +311,7 @@ pub(crate) fn a_binding_only_connection_carried_nothing() -> Result<(), String> 
         let admin = label("admin")?;
         main.rights()?
             .bind(&laptop.fingerprint(), binding_at(&admin)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let claims = laptop.reopen_records()?;
@@ -613,7 +596,7 @@ fn refused_versions(machine: &Machine) -> Result<Vec<Entry>, String> {
     Ok(machine
         .audit()?
         .entries()
-        .map_err(|error| error.to_string())?
+        .str_err()?
         .into_iter()
         .filter(|entry| matches!(entry.act, Act::VersionRefused { .. }))
         .collect())
@@ -642,7 +625,7 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
             copy.trust(&main);
             main.records()
                 .record_address(&peer, copy.addr(), NOW)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             let at_copy = Arc::clone(&answered);
             let served = raw_side(&copy, move |connection| {
                 let at_copy = Arc::clone(&at_copy);
@@ -656,7 +639,7 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
         }
         main.records()
             .record_address(&peer, laptop.addr(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let managed = Managed::start_without_beacon(&sim, &main, &main.records())?;
         let (state, failure) = within(
             &sim,
@@ -688,7 +671,7 @@ pub(crate) fn a_copy_of_the_peer_on_another_build_is_not_a_route() -> Result<(),
         let record = main
             .records()
             .reread(&peer)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the pair's record is gone after the dial")?;
         for (copy, _) in &copies {
             if record.addresses().contains(&copy.addr()) {
@@ -733,7 +716,7 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         let admin = label("admin")?;
         main.rights()?
             .bind(&laptop.fingerprint(), binding_at(&admin)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         managed_laptop
@@ -762,7 +745,7 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         laptop
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !laptop
             .records()
             .get(&main.fingerprint())
@@ -817,7 +800,7 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         let admin = label("admin")?;
         main.rights()?
             .bind(&laptop.fingerprint(), binding_at(&admin)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let manager_store = laptop.reopen_records()?;
         let handshake_store = laptop.reopen_records()?;
@@ -840,7 +823,7 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         laptop
             .rights()?
             .withdraw_trust(&main.fingerprint(), person("egor")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if manager_store
             .get(&main.fingerprint())
             .is_some_and(|record| record.is_withdrawn())
@@ -902,7 +885,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         let (rights, moment) = main.rights_with_moment()?;
         rights
             .bind(&laptop.fingerprint(), binding_at(&first)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         managed_laptop
@@ -920,7 +903,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         let at = mahbot_peers::peer::Moment::now(&*moment);
         rights
             .bind(&laptop.fingerprint(), binding_at(&second)?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if !managed_main.connections.disconnect(&laptop.fingerprint()) {
             return Err("the rebind held no live connection to close".to_owned());
         }
@@ -941,7 +924,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
                 &NoFloor,
                 at,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal
             != (Refusal::NoRight {
@@ -982,7 +965,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         let term = NOW.plus(Duration::from_secs(60));
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         rights
             .grant(
                 &pair,
@@ -990,7 +973,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
                 egor.clone(),
                 Some(Duration::from_secs(60)),
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         managed_laptop
@@ -1015,7 +998,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
                 &NoFloor,
                 NOW,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
             if decision.allowed().is_none() {
                 return Err(format!(
                     "`{capability}` was not allowed before it stopped: {decision:?}"
@@ -1025,9 +1008,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
         let withdrawn_at = NOW.plus(Duration::from_secs(1));
         sim.clock()
             .advance_to(sim.clock().now() + Duration::from_secs(1));
-        rights
-            .withdraw(&pair, Capability::WORK, egor)
-            .map_err(|error| error.to_string())?;
+        rights.withdraw(&pair, Capability::WORK, egor).str_err()?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(
                 &rights,
@@ -1035,7 +1016,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
                 &NoFloor,
                 withdrawn_at,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal != (Refusal::RightWithdrawn { at: withdrawn_at }) {
             return Err(format!(
@@ -1050,7 +1031,7 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
                 &NoFloor,
                 after,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         )?;
         if refusal != (Refusal::RightEnded { at: term }) {
             return Err(format!(
@@ -1088,9 +1069,9 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         let egor = person("egor")?;
         first
             .grant(&pair, Capability::WORK, egor.clone(), None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let allowed = mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         if allowed.allowed().is_none() {
             return Err(format!(
                 "the second store did not see the grant written after it loaded: {allowed:?}"
@@ -1099,12 +1080,9 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
         let at = NOW.plus(Duration::from_secs(1));
         let (later, later_moment) = main.rights_with_moment()?;
         later_moment.shift(Duration::from_secs(1));
-        later
-            .withdraw(&pair, Capability::WORK, egor)
-            .map_err(|error| error.to_string())?;
+        later.withdraw(&pair, Capability::WORK, egor).str_err()?;
         let refusal = refused(
-            mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, at)
-                .map_err(|error| error.to_string())?,
+            mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, at).str_err()?,
         )?;
         if refusal != (Refusal::RightWithdrawn { at }) {
             return Err(format!(

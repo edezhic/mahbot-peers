@@ -7,7 +7,9 @@ use std::sync::Arc;
 use crate::clock::block_on;
 
 use super::super::rights::{empty_log, label, person};
-use super::super::support::{field, holds_bytes, io_error, pair, single_ending, wait_live, world};
+use super::super::support::{
+    StrErr, field, holds_bytes, io_error, pair, single_ending, wait_live, world,
+};
 use super::{PROMPT, action_field, action_frame, id, offer_bytes, ran_with, ready, request};
 
 pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
@@ -23,7 +25,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
             .main
             .rights()?
             .withdraw(&pair, Capability::WORK, egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let refused = request(&ready, id(1), b"echo").await?;
         let step = match &refused {
             ActionAnswer::Refused { step } => *step,
@@ -44,11 +46,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
                 "a refused action was handed to the machine's code {ran} times, not none"
             ));
         }
-        let recorded = ready
-            .main
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let recorded = ready.main.audit()?.entries().str_err()?;
         if !recorded.iter().any(|entry| {
             matches!(&entry.act, Act::Refused { pair: named, capability, .. }
                 if *named == pair && *capability == Capability::WORK)
@@ -59,7 +57,7 @@ pub(crate) fn a_refused_action_names_its_step_and_runs_once_the_right_is_given()
             .main
             .rights()?
             .grant(&pair, Capability::WORK, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let again = request(&ready, id(1), b"echo").await?;
         if !ran_with(&again, b"ok") {
             return Err(format!(
@@ -116,17 +114,8 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
         ready.main_messages.executions.run(b"ok");
         ready.serve_main();
         let pair = pair(&ready.laptop, &label("admin")?);
-        let before = ready
-            .main
-            .rights()?
-            .rights(&pair)
-            .map_err(|error| error.to_string())?;
-        let logged = ready
-            .main
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?
-            .len();
+        let before = ready.main.rights()?.rights(&pair).str_err()?;
+        let logged = ready.main.audit()?.entries().str_err()?.len();
         let mut body = field(0x02, b"grant");
         body.extend_from_slice(&field(0x03, b"screen"));
         body.extend_from_slice(br#"{"act":"grant","capability":"see the screen"}"#);
@@ -147,11 +136,7 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
                 body.len()
             ));
         }
-        let after = ready
-            .main
-            .rights()?
-            .rights(&pair)
-            .map_err(|error| error.to_string())?;
+        let after = ready.main.rights()?.rights(&pair).str_err()?;
         if after != before {
             return Err(format!(
                 "the body changed the pair's rights: {} rows became {}",
@@ -159,11 +144,7 @@ pub(crate) fn an_action_body_cannot_choose_a_right() -> Result<(), String> {
                 after.len()
             ));
         }
-        let entries = ready
-            .main
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = ready.main.audit()?.entries().str_err()?;
         if entries.len() != logged + 1 {
             return Err(format!(
                 "the action wrote {} entries, not one",
@@ -236,7 +217,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             .main
             .rights()?
             .withdraw(&pair, Capability::WORK, egor.clone())
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let refused = offer_bytes(&connection, &unknown_kind(id(9), None)).await?;
         match &refused {
             ActionAnswer::Refused { step: Step::Right } => {}
@@ -251,7 +232,7 @@ pub(crate) fn an_unknown_kind_is_refused() -> Result<(), String> {
             .main
             .rights()?
             .grant(&pair, Capability::WORK, egor, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let action = id(1);
         let answer = offer_bytes(&connection, &unknown_kind(action, None)).await?;
         if answer != ActionAnswer::Unsupported {
@@ -332,11 +313,7 @@ pub(crate) fn an_action_that_cannot_be_recorded_does_not_run() -> Result<(), Str
         if ran != 1 {
             return Err(format!("the action was run {ran} times, not once"));
         }
-        let entries = ready
-            .main
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = ready.main.audit()?.entries().str_err()?;
         let executed: Vec<_> = entries
             .iter()
             .filter(|entry| matches!(entry.act, Act::ActionExecuted { .. }))

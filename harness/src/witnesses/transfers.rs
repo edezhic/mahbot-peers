@@ -35,8 +35,8 @@ use crate::transfers::{Generated, Received, Store, drive_transfer, drive_transfe
 use super::connection::{self, Managed};
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    answer_exchange, binding, counted_dial, field, io_error, keep_findable, offer_frame, pair,
-    pair_both, pair_without_address, round_trip, spawn_keeper, wait_live, world,
+    StrErr, answer_exchange, binding, counted_dial, field, io_error, keep_findable, offer_frame,
+    pair, pair_both, pair_without_address, round_trip, spawn_keeper, wait_live, world,
 };
 
 /// How long the connection, the layers and the transfer may take, in virtual time.
@@ -243,14 +243,14 @@ fn wire_pair(
             &receiver.fingerprint(),
             binding("first-account", "first-instance", &receiving_assistant)?,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     receiver
         .rights()?
         .bind(
             &sender.fingerprint(),
             binding("second-account", "second-instance", &assistant)?,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
     let sending = wired(
         sim,
         beacon,
@@ -328,7 +328,7 @@ fn allow_files(duo: &Duo) -> Result<(), String> {
             None,
         )
         .map(|_| ())
-        .map_err(|error| error.to_string())
+        .str_err()
 }
 
 fn offer(duo: &Duo, file: &Arc<Generated>) -> Result<Transfer, String> {
@@ -339,7 +339,7 @@ fn offer(duo: &Duo, file: &Arc<Generated>) -> Result<Transfer, String> {
         &duo.receiver.fingerprint(),
         file.offering(),
     )
-    .map_err(|error| error.to_string())
+    .str_err()
 }
 
 /// Same keys, same records, no transfer in memory.
@@ -485,11 +485,7 @@ pub(crate) fn a_transfer_is_not_a_message() -> Result<(), String> {
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
         let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
-        let queued = duo
-            .arriving
-            .messages
-            .pending(&from)
-            .map_err(|error| error.to_string())?;
+        let queued = duo.arriving.messages.pending(&from).str_err()?;
         if !queued.is_empty() {
             return Err(format!(
                 "the receiving machine's queue holds {} messages after a transfer",
@@ -502,19 +498,14 @@ pub(crate) fn a_transfer_is_not_a_message() -> Result<(), String> {
                 duo.arriving.collected.len()
             ));
         }
-        let sent = duo
-            .sending
-            .messages
-            .pending(&to)
-            .map_err(|error| error.to_string())?;
+        let sent = duo.sending.messages.pending(&to).str_err()?;
         if !sent.is_empty() {
             return Err(format!(
                 "the sending machine's queue holds {} entries after offering a file",
                 sent.len()
             ));
         }
-        messages::send(&duo.sending.messages, &to, b"a word after the file")
-            .map_err(|error| error.to_string())?;
+        messages::send(&duo.sending.messages, &to, b"a word after the file").str_err()?;
         let delivered = wait_for(&sim, &duo.arriving.collected, 1, BUDGET).await?;
         let first = delivered
             .first()
@@ -695,7 +686,7 @@ pub(crate) fn a_restart_forgets_the_transfer_and_the_product_offers_again() -> R
             &to,
             file.offering(),
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &again).await?;
         ended(state, TransferState::Finished { bytes: LONG_BYTES })?;
         let held = holding.bytes(&from, &name);
@@ -841,7 +832,7 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
         &to,
         file.offering(),
     )
-    .map_err(|error| error.to_string())?;
+    .str_err()?;
     let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &again).await?;
     ended(state, TransferState::Finished { bytes: LONG_BYTES })?;
     let want = file.bytes(0, usize::try_from(LONG_BYTES).expect("half a mebibyte"));
@@ -1408,7 +1399,7 @@ pub(crate) fn a_finished_transfer_tells_the_sink_matched() -> Result<(), String>
             &duo.receiver.fingerprint(),
             offering,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         failed(
             drive_transfer(&sim, BUDGET, &wrong).await?,
             TransferFailure::DigestMismatch,
@@ -1631,7 +1622,7 @@ pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> R
             &duo.receiver.fingerprint(),
             offering,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         failed(
             drive_transfer(&sim, BUDGET, &second).await?,
             TransferFailure::Conflict,
@@ -1699,7 +1690,7 @@ pub(crate) fn a_withdrawn_right_does_not_stop_a_running_transfer() -> Result<(),
                 Capability::PUT_FILES,
                 person("the operator")?,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         hashing.start_accepting();
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
@@ -1740,7 +1731,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
                 &duo.sender.fingerprint(),
                 binding("second-account", "second-instance", &moved)?,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         duo.receiver
             .rights()?
             .grant(
@@ -1749,7 +1740,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
                 person("the operator")?,
                 None,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         hashing.accept_burst(usize::MAX);
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
         failed(state, TransferFailure::Refused { step: Step::Right })?;
@@ -1793,7 +1784,7 @@ pub(crate) fn a_withdrawn_trust_ends_the_transfer() -> Result<(), String> {
         duo.sender
             .rights()?
             .withdraw_trust(&duo.receiver.fingerprint(), person("the operator")?)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         duo.sending
             .managed
             .connections
@@ -2133,7 +2124,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
             &duo.receiver.fingerprint(),
             offering,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         failed(state, TransferFailure::Malformed)
     })
@@ -2416,11 +2407,7 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
                 "the log holds {recorded} refusals for one offer a product with no sink refused"
             ));
         }
-        let entries = duo
-            .receiver
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = duo.receiver.audit()?.entries().str_err()?;
         let at_the_floor = entries
             .iter()
             .filter(|entry| {
@@ -2447,7 +2434,7 @@ pub(crate) fn a_peer_with_no_sink_is_refused_at_the_floor() -> Result<(), String
                 Capability::PUT_FILES,
                 person("the operator")?,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let second = Generated::new("a-file-with-no-right.bin", FILE_BYTES);
         let transfer = offer(&duo, &second)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
@@ -2511,7 +2498,7 @@ pub(crate) fn a_slow_sink_slows_the_sender() -> Result<(), String> {
             &duo.receiver.fingerprint(),
             b"a word beside the file",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let delivered = wait_for(&sim, &duo.arriving.collected, 1, BUDGET).await?;
         let first = delivered
             .first()
@@ -2818,7 +2805,7 @@ pub(crate) fn the_transport_bounds_what_a_peer_can_buffer() -> Result<(), String
         for _ in 0..fill_streams {
             let opened = within(&sim, BUDGET, connection.open_bi())
                 .await?
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
             streams.push(opened);
         }
         let chunk = vec![0x5a; TRANSFER_CHUNK];
@@ -2923,9 +2910,7 @@ pub(crate) fn a_transfer_beyond_the_running_limit_is_refused() -> Result<(), Str
             source: Arc::clone(&one) as Arc<dyn Source>,
         };
         let names = (0..MAX_RUNNING_TRANSFERS)
-            .map(|index| {
-                TransferName::new(&format!("held-{index}.bin")).map_err(|error| error.to_string())
-            })
+            .map(|index| TransferName::new(&format!("held-{index}.bin")).str_err())
             .collect::<Result<Vec<_>, _>>()?;
         transfer::seed_outgoing(transfers, peer, names);
         if transfer::send(
@@ -2959,10 +2944,9 @@ pub(crate) fn a_transfer_beyond_the_running_limit_is_refused() -> Result<(), Str
             .receiver
             .rights()?
             .grant(&bound, Capability::PUT_FILES, person("the operator")?, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         for index in 0..MAX_RUNNING_TRANSFERS {
-            let name = TransferName::new(&format!("seeded-{index}.bin"))
-                .map_err(|error| error.to_string())?;
+            let name = TransferName::new(&format!("seeded-{index}.bin")).str_err()?;
             transfer::seed_running(
                 duo.arriving.transfers(),
                 duo.sender.fingerprint(),
@@ -3085,7 +3069,7 @@ pub(crate) fn the_start_limit_is_checked_before_the_decision() -> Result<(), Str
             &duo.sender.fingerprint(),
             NOW.plus(sim.clock().elapsed()),
         );
-        let beyond = TransferName::new("a-taken-beyond.bin").map_err(|error| error.to_string())?;
+        let beyond = TransferName::new("a-taken-beyond.bin").str_err()?;
         let bytes = offer_bytes(&beyond, FILE_BYTES, &digest);
         let answer = within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
         let fields = answer_fields(&answer)?;
@@ -3113,11 +3097,7 @@ pub(crate) fn the_start_limit_is_checked_before_the_decision() -> Result<(), Str
 }
 
 fn audit_len(machine: &Machine) -> Result<usize, String> {
-    Ok(machine
-        .audit()?
-        .entries()
-        .map_err(|error| error.to_string())?
-        .len())
+    Ok(machine.audit()?.entries().str_err()?.len())
 }
 
 pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), String> {
@@ -3159,8 +3139,7 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
             NOW.plus(sim.clock().elapsed()),
         );
         let filler = Generated::new("filler.bin", FILE_BYTES);
-        let probe =
-            TransferName::new("start-limit-probe.bin").map_err(|error| error.to_string())?;
+        let probe = TransferName::new("start-limit-probe.bin").str_err()?;
         let bytes = offer_bytes(&probe, FILE_BYTES, &filler.digest());
         let answer = within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
         let fields = answer_fields(&answer)?;
@@ -3191,13 +3170,9 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
 
 fn place_bytes(received: &Received) -> Result<u64, String> {
     let mut total = 0u64;
-    for entry in
-        fs::read_dir(received.dir().join(UNFINISHED_DIR)).map_err(|error| error.to_string())?
-    {
-        let entry = entry.map_err(|error| error.to_string())?;
-        let length = fs::metadata(entry.path())
-            .map_err(|error| error.to_string())?
-            .len();
+    for entry in fs::read_dir(received.dir().join(UNFINISHED_DIR)).str_err()? {
+        let entry = entry.str_err()?;
+        let length = fs::metadata(entry.path()).str_err()?.len();
         total = total.saturating_add(length);
     }
     Ok(total)
@@ -3257,12 +3232,10 @@ pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
             .receiver
             .rights()?
             .grant(&bound, Capability::PUT_FILES, person("the operator")?, None)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let connection = wait_live(&sim, &rate_duo.sending.managed.connections, &peer).await?;
         let names = (0..2)
-            .map(|index| {
-                TransferName::new(&format!("resume-{index}.bin")).map_err(|error| error.to_string())
-            })
+            .map(|index| TransferName::new(&format!("resume-{index}.bin")).str_err())
             .collect::<Result<Vec<_>, _>>()?;
         for name in &names {
             transfer::seed_running(
@@ -3413,9 +3386,9 @@ pub(crate) fn the_unfinished_place_is_bounded() -> Result<(), String> {
         let filler = received.dir().join(UNFINISHED_DIR).join("filler");
         let fill = MAX_UNFINISHED_BYTES - LONG_BYTES - kept + 1;
         fs::File::create(&filler)
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .set_len(fill)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let before = place_bytes(&received)?;
         sim.link().resume(duo.receiver.addr());
         let other = Generated::new("another-report.pdf", LONG_BYTES);
@@ -3491,11 +3464,7 @@ pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), S
         let transfer = offer(&duo, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        let entries = duo
-            .receiver
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+        let entries = duo.receiver.audit()?.entries().str_err()?;
         let mut allowed = Vec::new();
         for entry in &entries {
             if matches!(entry.act, Act::TransferAllowed { .. }) {
@@ -3564,12 +3533,8 @@ pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), S
                 person("the operator")?,
                 None,
             )
-            .map_err(|error| error.to_string())?;
-        let entries = duo
-            .receiver
-            .audit()?
-            .entries()
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
+        let entries = duo.receiver.audit()?.entries().str_err()?;
         if !entries.iter().any(|entry| {
             entry.at == granted_at
                 && matches!(
@@ -3957,18 +3922,11 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
 
 /// The magic, the version, the body's length, then the name, the length and the digest.
 async fn offer_answer(connection: &quinn::Connection, bytes: &[u8]) -> Result<Vec<u8>, String> {
-    let (mut send, mut recv) = connection
-        .open_bi()
-        .await
-        .map_err(|error| error.to_string())?;
-    send.write_all(bytes)
-        .await
-        .map_err(|error| error.to_string())?;
+    let (mut send, mut recv) = connection.open_bi().await.str_err()?;
+    send.write_all(bytes).await.str_err()?;
     let magic = b"mahbot-peer-transfer-answer";
     let mut head = vec![0u8; magic.len() + 5];
-    recv.read_exact(&mut head)
-        .await
-        .map_err(|error| error.to_string())?;
+    recv.read_exact(&mut head).await.str_err()?;
     if !head.starts_with(magic) {
         return Err("the answer does not open with a transfer answer's magic".to_owned());
     }
@@ -3978,9 +3936,7 @@ async fn offer_answer(connection: &quinn::Connection, bytes: &[u8]) -> Result<Ve
             .expect("the answer header has its four length bytes"),
     );
     let mut body = vec![0u8; usize::try_from(length).expect("a body is far below 4 GiB")];
-    recv.read_exact(&mut body)
-        .await
-        .map_err(|error| error.to_string())?;
+    recv.read_exact(&mut body).await.str_err()?;
     let _ = send.reset(quinn::VarInt::from_u32(1));
     head.extend_from_slice(&body);
     Ok(head)
@@ -4029,7 +3985,7 @@ where
     F: Fn(quinn::Connection) -> Fut + Send + 'static,
     Fut: Future<Output = ()> + Send + 'static,
 {
-    let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
+    let endpoint = machine.endpoint().str_err()?;
     Ok(tokio::spawn(async move {
         while let Some(incoming) = endpoint.accept().await {
             let Ok(connecting) = incoming.accept() else {
@@ -4463,10 +4419,7 @@ fn answer_fields(bytes: &[u8]) -> Result<AnswerFields, String> {
 }
 
 fn refusals(machine: &Machine) -> Result<u64, String> {
-    let entries = machine
-        .audit()?
-        .entries()
-        .map_err(|error| error.to_string())?;
+    let entries = machine.audit()?.entries().str_err()?;
     let refusals = entries
         .iter()
         .filter(|entry| {
@@ -4480,10 +4433,7 @@ fn refusals(machine: &Machine) -> Result<u64, String> {
 }
 
 fn allowed_transfers(machine: &Machine) -> Result<usize, String> {
-    let entries = machine
-        .audit()?
-        .entries()
-        .map_err(|error| error.to_string())?;
+    let entries = machine.audit()?.entries().str_err()?;
     Ok(entries
         .iter()
         .filter(|entry| matches!(entry.act, Act::TransferAllowed { .. }))
@@ -4533,14 +4483,14 @@ impl Raw {
             &self.receiver.fingerprint(),
             file.offering(),
         )
-        .map_err(|error| error.to_string())
+        .str_err()
     }
 }
 
 type Handoff = Arc<Mutex<Option<quinn::Connection>>>;
 
 fn accept_raw(machine: &Machine) -> Result<(tokio::task::JoinHandle<()>, Handoff), String> {
-    let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
+    let endpoint = machine.endpoint().str_err()?;
     let first: Handoff = Arc::new(Mutex::new(None));
     let handoff = Arc::clone(&first);
     let task = tokio::spawn(async move {
@@ -4583,13 +4533,9 @@ async fn raw_connection(
     client: &Machine,
     server: &Machine,
 ) -> Result<quinn::Connection, String> {
-    let endpoint = client.endpoint().map_err(|error| error.to_string())?;
-    let connecting = endpoint
-        .connect(server.addr(), SERVER_NAME)
-        .map_err(|error| error.to_string())?;
-    within(sim, BUDGET, connecting)
-        .await?
-        .map_err(|error| error.to_string())
+    let endpoint = client.endpoint().str_err()?;
+    let connecting = endpoint.connect(server.addr(), SERVER_NAME).str_err()?;
+    within(sim, BUDGET, connecting).await?.str_err()
 }
 
 /// A stream with no credit for one more chunk parks the write.
@@ -4633,7 +4579,7 @@ pub(crate) fn the_hosts_floor_can_allow_messages_and_refuse_files() -> Result<()
             &duo.receiver.fingerprint(),
             b"a word the floor allows",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let delivered = wait_for(&sim, &duo.arriving.collected, 1, BUDGET).await?;
         if delivered.len() != 1 {
             return Err(format!(
@@ -4651,7 +4597,7 @@ pub(crate) fn the_hosts_floor_can_allow_messages_and_refuse_files() -> Result<()
             },
         )?;
         let audit = duo.receiver.audit()?;
-        let entries = audit.entries().map_err(|error| error.to_string())?;
+        let entries = audit.entries().str_err()?;
         let recorded = entries.iter().any(|entry| {
             matches!(
                 &entry.act,
@@ -5088,7 +5034,7 @@ pub(crate) fn a_mismatched_digest_discards_the_file() -> Result<(), String> {
             &duo.receiver.fingerprint(),
             offering,
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         failed(
             drive_transfer(&sim, BUDGET, &wrong).await?,
             TransferFailure::DigestMismatch,
@@ -5521,7 +5467,7 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
         duo.receiver
             .records()
             .record_pairing(duo.sender.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
@@ -5567,7 +5513,7 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
                 &duo.sender.fingerprint(),
                 binding("second-account", "second-instance", &duo.assistant)?,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
         if hashing.held_bytes(&from, &name) != FILE_BYTES {
@@ -5596,7 +5542,7 @@ pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
         duo.receiver
             .records()
             .record_pairing(duo.sender.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
@@ -6137,7 +6083,7 @@ pub(crate) fn a_decision_outlives_its_round() -> Result<(), String> {
             &duo.sender.fingerprint(),
             b"queued behind a queue that cannot be read",
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         duo.receiver
             .storage()
             .set_message_mode(&duo.sender.fingerprint(), 0o000)
@@ -6322,7 +6268,7 @@ pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
             .receiver
             .audit()?
             .entries()
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .map(|entry| entry.act)
             .collect::<Vec<_>>();
@@ -6355,7 +6301,7 @@ pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
             .sender
             .audit()?
             .entries()
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .map(|entry| entry.act)
             .collect::<Vec<_>>();

@@ -36,7 +36,8 @@ use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
 use super::support::{
-    answer_version, io_error, pair_both, pair_without_address, rendered, spawn_keeper, world,
+    StrErr, answer_version, io_error, pair_both, pair_without_address, rendered, spawn_keeper,
+    world,
 };
 
 struct TunnelPair {
@@ -221,8 +222,8 @@ pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
         let right_moment = crate::messages::layer_moment(sim.clock().clone());
         right_moment.shift(Duration::from_secs(HANDLE_EPOCH_SECS + 17));
         let runtime = sim.clock().runtime();
-        let left_client = beacon.client(&left).map_err(|error| error.to_string())?;
-        let right_client = beacon.client(&right).map_err(|error| error.to_string())?;
+        let left_client = beacon.client(&left)?;
+        let right_client = beacon.client(&right)?;
         let left_id = left.fingerprint();
         let right_id = right.fingerprint();
         let left_identity = left.identity.clone();
@@ -356,7 +357,7 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
         sim.link().blocks(main.addr(), laptop.addr());
         sim.link().blocks(laptop.addr(), main.addr());
         let managed = Managed::start(&sim, &beacon, &main, &main.records())?;
-        let client = beacon.client(&laptop).map_err(|error| error.to_string())?;
+        let client = beacon.client(&laptop)?;
         let runtime = sim.clock().runtime();
         let policy: Arc<dyn PeerPolicy> = Arc::new(laptop.records());
         let identity = laptop.identity.clone();
@@ -445,10 +446,9 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
             ));
         }
         let rows = main
-            .audit()
-            .map_err(|error| error.to_string())?
+            .audit()?
             .entries()
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .into_iter()
             .filter(|entry| {
                 matches!(
@@ -551,7 +551,7 @@ pub(crate) fn direct_wins() -> Result<(), String> {
         pair.left
             .records()
             .record_address(&pair.right.fingerprint(), pair.right.addr(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         pair.left_managed
             .connections
             .disconnect(&pair.right.fingerprint());
@@ -686,11 +686,8 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
         sim.link().blocks(right.addr(), left.addr());
         right
             .rights()?
-            .withdraw_trust(
-                &left.fingerprint(),
-                PersonName::new("egor").map_err(|error| error.to_string())?,
-            )
-            .map_err(|error| error.to_string())?;
+            .withdraw_trust(&left.fingerprint(), PersonName::new("egor").str_err()?)
+            .str_err()?;
         let left_dials = right.fingerprint();
         let right_dials = left.fingerprint();
         let (left_answer, right_answer) = within(&sim, Duration::from_secs(180), async {
@@ -751,7 +748,7 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         let silent = sim.machine().map_err(io_error)?;
         left.records()
             .record_pairing(empty.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let managed = Managed::start_without_beacon(&sim, &left, &left.records())?;
         let nowhere = within(
             &sim,
@@ -775,10 +772,10 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         let dead: SocketAddr = "198.51.100.77:1".parse().expect("a valid address");
         left.records()
             .record_pairing(silent.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         left.records()
             .record_address(&silent.fingerprint(), dead, NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let direct = within(
             &sim,
             Duration::from_secs(60),
@@ -841,8 +838,8 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
             let peer = sim.machine().map_err(io_error)?;
             left.records()
                 .record_pairing(peer.identity.public_key(), NOW)
-                .map_err(|error| error.to_string())?;
-            let endpoint = left.endpoint().map_err(|error| error.to_string())?;
+                .str_err()?;
+            let endpoint = left.endpoint().str_err()?;
             let manager = Connections::new(
                 &left.identity,
                 left.records(),
@@ -857,7 +854,7 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
                 sim.clock().runtime(),
                 &left.transport,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
             let failure = within(
                 &sim,
                 Duration::from_secs(120),
@@ -1311,7 +1308,7 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
         left_runner
             .machine
             .send(&scaffold.right.fingerprint(), b"will you take this?")
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         super::support::floor_refused(
             &scaffold.sim,
             left_runner.machine.audit(),
@@ -1368,9 +1365,9 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         pairing::joined_over(&scaffold, &left_runner, &right_runner, Route::Beacon).await?;
         let pair = Pair::new(
             scaffold.left.fingerprint(),
-            &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
+            &Label::new(RIGHT_ASSISTANT).str_err()?,
         );
-        let person = PersonName::new("egor").map_err(|error| error.to_string())?;
+        let person = PersonName::new("egor").str_err()?;
         for capability in [
             Capability::WORK,
             Capability::PUT_FILES,
@@ -1380,13 +1377,13 @@ pub(crate) fn carries_everything() -> Result<(), String> {
                 .machine
                 .rights()
                 .grant(&pair, capability, person.clone(), None)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
         }
         let body = b"carried by the beacon";
         left_runner
             .machine
             .send(&scaffold.right.fingerprint(), body)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         within(&scaffold.sim, SEAM_BUDGET, async {
             loop {
                 let held = deliveries.deliveries();
@@ -1414,13 +1411,13 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             ),
         )
         .await?
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         match answer {
             ActionAnswer::Ran { result } if result == b"done" => {}
             other => return Err(format!("the action answered {other:?}")),
         }
         let offering = source.offering();
-        let name = TransferName::new("tunnel-file").map_err(|error| error.to_string())?;
+        let name = TransferName::new("tunnel-file").str_err()?;
         let transfer = left_runner
             .machine
             .offer(
@@ -1429,7 +1426,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
                 offering.length,
                 offering.digest,
             )
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         within(&scaffold.sim, SEAM_BUDGET, async {
             loop {
                 match transfer.state() {
@@ -1588,9 +1585,7 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
                 scaffold.left.addr(),
             ),
         ] {
-            store
-                .record_address(&peer, address, NOW)
-                .map_err(|error| error.to_string())?;
+            store.record_address(&peer, address, NOW).str_err()?;
         }
         scaffold
             .sim
@@ -1653,16 +1648,16 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
         for peer in [&asked_for, &other] {
             left.records()
                 .record_pairing(peer.identity.public_key(), NOW)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
         }
         other
             .records()
             .record_pairing(left.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let client =
             |machine: &Machine| -> Result<mahbot_peers::internals::beacon::Beacon, String> {
                 Ok(mahbot_peers::internals::beacon::Beacon::new(
-                    machine.endpoint().map_err(|error| error.to_string())?,
+                    machine.endpoint().str_err()?,
                     sim.clock().runtime(),
                     rogue.address(),
                     identity.fingerprint(),
@@ -1678,7 +1673,7 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
                 sim.clock().runtime(),
                 &left.transport,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         );
         let other_manager = Arc::new(
             Connections::new(
@@ -1689,10 +1684,10 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
                 sim.clock().runtime(),
                 &other.transport,
             )
-            .map_err(|error| error.to_string())?,
+            .str_err()?,
         );
-        let left_endpoint = left.endpoint().map_err(|error| error.to_string())?;
-        let other_endpoint = other.endpoint().map_err(|error| error.to_string())?;
+        let left_endpoint = left.endpoint().str_err()?;
+        let other_endpoint = other.endpoint().str_err()?;
         let left_accept = tokio::spawn(Arc::clone(&left_manager).serve(left_endpoint.clone()));
         let other_accept = tokio::spawn(Arc::clone(&other_manager).serve(other_endpoint.clone()));
         let wanted = asked_for.fingerprint();

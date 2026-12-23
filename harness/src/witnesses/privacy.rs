@@ -22,8 +22,8 @@ use crate::sim::{Sim, within};
 
 use super::peer::{NOW, Pairing, Shown, initiate_opening, pair_together, paired};
 use super::support::{
-    BUDGET, holds_bytes, io_error, keep_findable, moment_now, open_session, register, rendered,
-    snapshot, world,
+    BUDGET, StrErr, holds_bytes, io_error, keep_findable, moment_now, open_session, register,
+    rendered, snapshot, world,
 };
 
 /// A handle is one-way over the fingerprint, changes with the epoch, and the beacon's stored
@@ -83,7 +83,7 @@ pub(crate) fn beacon_serves_verified_key_material() -> Result<(), String> {
         for handle in handles_for(&recipient.fingerprint(), now) {
             if let Some(answer) = within(&sim, BUDGET, session.lookup(handle))
                 .await?
-                .map_err(|error| error.to_string())?
+                .str_err()?
             {
                 found = Some(answer);
                 break;
@@ -170,7 +170,7 @@ pub(crate) fn beacon_cannot_compute_the_pairing_symbols() -> Result<(), String> 
             right.identity.public_key(),
             opening.clone(),
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         if holds_bytes(&blob, &opening)
             || holds_bytes(&blob, left.identity.public_key().as_bytes())
             || holds_bytes(&blob, right.fingerprint().as_bytes())
@@ -216,7 +216,7 @@ pub(crate) fn beacon_frames_name_handles_only() -> Result<(), String> {
             peer.identity.public_key(),
             b"payload".to_vec(),
         )
-        .map_err(|error| error.to_string())?;
+        .str_err()?;
         let introduce = Request::Introduce {
             to: theirs,
             blob: blob.clone(),
@@ -255,7 +255,7 @@ pub(crate) fn beacon_frames_name_handles_only() -> Result<(), String> {
         if holds_bytes(&push, peer.fingerprint().as_bytes()) || holds_bytes(&push, b"payload") {
             return Err("a pushed introduction carried an identity or its payload".to_owned());
         }
-        let frame = Frame::parse(&register).map_err(|error| error.to_string())?;
+        let frame = Frame::parse(&register).str_err()?;
         if frame.body().is_empty() {
             return Err("a registration frame has no body".to_owned());
         }
@@ -292,15 +292,14 @@ pub(crate) fn fingerprint_covers_the_encryption_key() -> Result<(), String> {
             original,
             payload.clone(),
         )
-        .map_err(|error| error.to_string())?;
-        let opened =
-            Introduction::open(&machine.identity, &blob).map_err(|error| error.to_string())?;
+        .str_err()?;
+        let opened = Introduction::open(&machine.identity, &blob).str_err()?;
         if opened.payload() != payload.as_slice() {
             return Err("a sealed introduction did not arrive byte for byte".to_owned());
         }
         let substituted =
             Introduction::sealed(&peer.identity, machine.fingerprint(), &mutated, payload)
-                .map_err(|error| error.to_string())?;
+                .str_err()?;
         if Introduction::open(&machine.identity, &substituted).is_ok() {
             return Err("an introduction sealed to a substituted encryption key opened".to_owned());
         }
@@ -321,17 +320,17 @@ pub(crate) fn repeated_registrations_are_unlinkable() -> Result<(), String> {
         let handle = handle_of(&machine.fingerprint(), moment_now(&sim));
         within(&sim, BUDGET, session.register(handle))
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let found1 = within(&sim, BUDGET, session.lookup(handle))
             .await?
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon did not serve the first registration")?;
         within(&sim, BUDGET, session.register(handle))
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let found2 = within(&sim, BUDGET, session.lookup(handle))
             .await?
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon did not serve the second registration")?;
         if found1.key == found2.key {
             return Err("two registrations of one handle sealed the same key blob".to_owned());
@@ -414,7 +413,7 @@ pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
             for handle in handles_for(&looked.fingerprint(), now) {
                 if let Some(answer) = within(&sim, BUDGET, looker.lookup(handle))
                     .await?
-                    .map_err(|error| error.to_string())?
+                    .str_err()?
                 {
                     any_found = true;
                     if answer.address != looked.addr() {
@@ -449,7 +448,7 @@ pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
             for handle in handles_for(&looked.fingerprint(), now) {
                 within(&sim, BUDGET, looker.lookup(handle))
                     .await?
-                    .map_err(|error| error.to_string())?;
+                    .str_err()?;
             }
         }
         let held = snapshot(&beacon);
@@ -480,10 +479,10 @@ pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
         })
         .await?;
         let left_tunnel = left_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let right_tunnel = right_tunnel
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the beacon was silent within the tunnel budget")?;
         let _held = (left_tunnel, right_tunnel);
         let render = rendered(&beacon, &sim);
@@ -605,7 +604,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
         let first = handle_of(&machine.fingerprint(), first_now);
         within(&sim, BUDGET, session.register(first))
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let held = snapshot(&beacon);
         if held.len() != 1 || held[0].0 != first {
             return Err(format!(
@@ -614,7 +613,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
         }
         let first_blob = within(&sim, BUDGET, session.lookup(first))
             .await?
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the first registration was not served")?
             .key;
         sim.clock()
@@ -627,7 +626,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
         }
         within(&sim, BUDGET, session.register(second))
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
         let held = snapshot(&beacon);
         let handles: Vec<_> = held.iter().map(|(handle, _)| *handle).collect();
         if held.len() != 1 || held[0].0 != second {
@@ -637,7 +636,7 @@ pub(crate) fn consecutive_registrations_share_no_handle() -> Result<(), String> 
         }
         let second_blob = within(&sim, BUDGET, session.lookup(second))
             .await?
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the second registration was not served")?
             .key;
         if second_blob == first_blob {
@@ -668,7 +667,7 @@ pub(crate) fn lookup_meets_a_clock_one_epoch_apart() -> Result<(), String> {
                 lookup_on(&session, &peer.fingerprint(), shifted),
             )
             .await?
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or_else(|| {
                 format!("a lookup from a clock one epoch apart at {shifted} found nothing")
             })?;
@@ -713,14 +712,14 @@ pub(crate) fn introduction_meets_a_clock_one_epoch_apart() -> Result<(), String>
                 ),
             )
             .await?
-            .map_err(|error| error.to_string())?;
+            .str_err()?;
             let introduction = within(
                 &sim,
                 BUDGET,
                 recipient_session.next_introduction_within(BUDGET),
             )
             .await?
-            .map_err(|error| error.to_string())?
+            .str_err()?
             .ok_or("the recipient heard nothing within the budget")?;
             if introduction.from() != sender.fingerprint() {
                 return Err("the recipient read another sender's introduction".to_owned());
