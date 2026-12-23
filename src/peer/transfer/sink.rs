@@ -401,22 +401,19 @@ struct Place {
     bytes: u64,
 }
 
-/// Starts from [`TransferName::new`]'s rule and adds what a filesystem adds: the place's own name,
-/// a trailing dot or space, Windows' refused characters and device names — the same verdict on
-/// every target.
+/// Adds what a filesystem adds to [`TransferName`]'s rule: the place's own name, a trailing dot or
+/// space, Windows' refused characters and device names — the same verdict on every target.
 fn bare(name: &TransferName) -> Option<Bare<'_>> {
     let text = name.as_str();
-    // In any case: a case-insensitive filesystem would let `.UNFINISHED` be both.
-    if text.is_empty() || text == "." || text == ".." || text.eq_ignore_ascii_case(UNFINISHED_DIR) {
+    // In any case: a case-insensitive filesystem would let `.UNFINISHED` be both. A trailing dot
+    // also covers `.` and `..`.
+    if text.eq_ignore_ascii_case(UNFINISHED_DIR) || text.ends_with('.') || text.ends_with(' ') {
         return None;
     }
-    if text.ends_with('.') || text.ends_with(' ') {
-        return None;
-    }
-    if text.chars().any(|letter| {
-        letter.is_control()
-            || matches!(letter, '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*')
-    }) {
+    if text
+        .chars()
+        .any(|letter| matches!(letter, '<' | '>' | '"' | '|' | '?' | '*'))
+    {
         return None;
     }
     // Trimmed, so a space before the extension does not hide the device: `CON .txt` is refused.
