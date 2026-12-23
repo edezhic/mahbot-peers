@@ -31,15 +31,13 @@ pub(super) const FRAME_CAP: usize = 128;
 /// The longest magic a viewer reads before it knows which frame it has; the end's fills it exactly.
 pub(super) const MAGIC_BYTES: usize = END_MAGIC.len();
 
-pub(super) const HEADER_BYTES: usize = 1 + 4;
-
 const MAX_BODY: usize = super::MAX_FRAME_BYTES;
 
 // A request's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads.
 const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
 // A picture's magic plus header must fit `MAGIC_BYTES`, the prefix a reader takes to tell frames.
-const _: () = assert!(FRAME_MAGIC.len() + HEADER_BYTES <= MAGIC_BYTES);
+const _: () = assert!(FRAME_MAGIC.len() + crate::peer::stream::FRAME_HEADER_BYTES <= MAGIC_BYTES);
 
 mod request_tag {
     pub const BYTES: u8 = 0x01;
@@ -142,7 +140,7 @@ pub(super) fn request(want: Want) -> Vec<u8> {
     let mut body = Vec::new();
     put_u32(&mut body, request_tag::BYTES, size(want.bytes()));
     put_u32(&mut body, request_tag::EVERY, millis(want.every()));
-    frame(REQUEST_MAGIC, &body)
+    tlv::framed(REQUEST_MAGIC, &body)
 }
 
 pub(super) fn decode_request(body: &[u8]) -> Option<Want> {
@@ -189,7 +187,7 @@ pub(super) fn answer(answer: &Answer) -> Vec<u8> {
         Answer::Failed => status::FAILED,
     };
     tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
-    frame(ANSWER_MAGIC, &body)
+    tlv::framed(ANSWER_MAGIC, &body)
 }
 
 pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
@@ -202,11 +200,11 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         match tag {
-            answer_tag::STATUS => status = one_byte(value),
+            answer_tag::STATUS => status = tlv::one_byte(value),
             answer_tag::BYTES => bytes_allowed = u32_of(value),
             answer_tag::EVERY => every = u32_of(value),
             answer_tag::RETRY => retry = u32_of(value),
-            answer_tag::STEP => step = Step::from_byte(one_byte(value)?),
+            answer_tag::STEP => step = Step::from_byte(tlv::one_byte(value)?),
             answer_tag::VIEW => view = Some(ViewId(value.try_into().ok()?)),
             _ => return None,
         }
@@ -255,7 +253,7 @@ pub(super) fn end(end: &End) -> Vec<u8> {
     if let Some(at) = at {
         tlv::put_short(&mut body, end_tag::AT, &at.unix_seconds().to_be_bytes());
     }
-    frame(END_MAGIC, &body)
+    tlv::framed(END_MAGIC, &body)
 }
 
 pub(super) fn decode_end(body: &[u8]) -> Option<End> {
@@ -264,7 +262,7 @@ pub(super) fn decode_end(body: &[u8]) -> Option<End> {
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         match tag {
-            end_tag::REASON => reason = one_byte(value),
+            end_tag::REASON => reason = tlv::one_byte(value),
             end_tag::AT => at = Some(Timestamp::from_unix_seconds(tlv::u64_of(tag, value).ok()?)),
             _ => return None,
         }
@@ -286,7 +284,7 @@ pub(super) fn decode_end(body: &[u8]) -> Option<End> {
 }
 
 pub(super) fn frame_header(length: usize) -> Vec<u8> {
-    header(FRAME_MAGIC, length)
+    tlv::frame_header(FRAME_MAGIC, length)
 }
 
 /// `header` must open with `magic` and hold its five header bytes; the body may follow them.
@@ -304,37 +302,12 @@ pub(super) fn body_length(header: &[u8], magic: &[u8]) -> Option<usize> {
     (length <= MAX_BODY).then_some(length)
 }
 
-fn frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
-    let mut bytes = header(magic, body.len());
-    bytes.extend_from_slice(body);
-    bytes
-}
-
-fn header(magic: &[u8], length: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(magic.len() + HEADER_BYTES);
-    bytes.extend_from_slice(magic);
-    bytes.push(FORM);
-    bytes.extend_from_slice(
-        &u32::try_from(length)
-            .expect("a frame's body is shorter than a u32")
-            .to_be_bytes(),
-    );
-    bytes
-}
-
 fn put_u32(body: &mut Vec<u8>, tag: u8, value: u32) {
     tlv::put_short(body, tag, &value.to_be_bytes());
 }
 
 fn u32_of(body: &[u8]) -> Option<u32> {
     Some(u32::from_be_bytes(<[u8; 4]>::try_from(body).ok()?))
-}
-
-fn one_byte(body: &[u8]) -> Option<u8> {
-    match body {
-        [only] => Some(*only),
-        _ => None,
-    }
 }
 
 fn size(bytes: usize) -> u32 {

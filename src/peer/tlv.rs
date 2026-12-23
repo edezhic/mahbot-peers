@@ -1,6 +1,6 @@
-//! `[tag][len u16 big-endian][body]`: the one framing every peer file and frame shares, with the
-//! action and message wires' four-byte lengths read by `Fields::wide`. Every reader refuses a
-//! length that runs past the end the same way.
+//! Fields as `[tag][len u16 big-endian][body]` (four-byte lengths read by `Fields::wide` on the
+//! action and message wires) inside the frame `[magic][form][u32 body length]` every peer service
+//! shares. Every reader refuses a length that runs past the end the same way.
 
 use std::fmt;
 
@@ -46,6 +46,27 @@ pub(crate) fn open_frame(bytes: &mut Vec<u8>, magic: &[u8]) {
 /// Fill in the body length once the fields are written.
 pub(crate) fn close_frame(bytes: &mut [u8], magic: &[u8]) {
     let body = bytes.len() - (magic.len() + FRAME_HEADER_BYTES);
+    set_frame_length(bytes, magic, body);
+}
+
+/// One frame's header: its magic, form and body length.
+pub(crate) fn frame_header(magic: &[u8], length: usize) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(magic.len() + FRAME_HEADER_BYTES);
+    open_frame(&mut bytes, magic);
+    set_frame_length(&mut bytes, magic, length);
+    bytes
+}
+
+/// One whole frame in a single allocation.
+pub(crate) fn framed(magic: &[u8], body: &[u8]) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(magic.len() + FRAME_HEADER_BYTES + body.len());
+    open_frame(&mut bytes, magic);
+    bytes.extend_from_slice(body);
+    close_frame(&mut bytes, magic);
+    bytes
+}
+
+fn set_frame_length(bytes: &mut [u8], magic: &[u8], body: usize) {
     let length = u32::try_from(body).expect("a frame fits a u32");
     let at = magic.len() + 1;
     bytes[at..at + 4].copy_from_slice(&length.to_be_bytes());
@@ -72,6 +93,14 @@ pub(crate) fn open_fields<'a>(bytes: &'a [u8], magic: &[u8]) -> Result<&'a [u8],
         return Err(FramingFault::Truncated);
     }
     Ok(rest)
+}
+
+/// A field body that is exactly one byte.
+pub(crate) fn one_byte(body: &[u8]) -> Option<u8> {
+    match body {
+        [only] => Some(*only),
+        _ => None,
+    }
 }
 
 pub(crate) fn u64_of(tag: u8, body: &[u8]) -> Result<u64, FieldError> {

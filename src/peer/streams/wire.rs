@@ -7,7 +7,6 @@
 
 use std::time::Duration;
 
-use crate::peer::FORM;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::Capability;
 use crate::peer::refusal::Step;
@@ -25,9 +24,6 @@ pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-stream-answer";
 /// The most bytes one request or answer frame may have: a handful of small fields and tags.
 pub(super) const FRAME_CAP: usize = 128;
 
-/// The form byte and the body's length, after the magic.
-pub(super) const HEADER_BYTES: usize = 1 + 4;
-
 // A request's magic and an answer's must fit whole in the `stream::PREFIX_BYTES` prefix the inbox
 // reads.
 const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
@@ -35,7 +31,8 @@ const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 // A whole request with one capability is exactly the prefix the inbox reads, so the inbox never
 // waits for the stream to end to decide whose frame it is.
 const _: () = assert!(
-    REQUEST_MAGIC.len() + HEADER_BYTES + tlv::HEADER_BYTES + 1 == crate::peer::stream::PREFIX_BYTES
+    REQUEST_MAGIC.len() + crate::peer::stream::FRAME_HEADER_BYTES + tlv::HEADER_BYTES + 1
+        == crate::peer::stream::PREFIX_BYTES
 );
 
 mod request_tag {
@@ -71,7 +68,7 @@ pub(super) enum Answer {
 pub(super) fn encode_request(capability: Capability) -> Vec<u8> {
     let mut body = Vec::new();
     tlv::put_short(&mut body, request_tag::CAPABILITY, &[capability.as_byte()]);
-    frame(REQUEST_MAGIC, &body)
+    tlv::framed(REQUEST_MAGIC, &body)
 }
 
 /// One request from the whole frame bytes, or `None` when the frame is not one this build reads.
@@ -116,7 +113,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         Answer::RefusedByProduct => status::PRODUCT_REFUSED,
     };
     tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
-    frame(ANSWER_MAGIC, &body)
+    tlv::framed(ANSWER_MAGIC, &body)
 }
 
 /// One answer from the whole frame bytes, or `None` when the frame is not one this build reads.
@@ -132,8 +129,8 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<Answer> {
             return None;
         }
         match tag {
-            answer_tag::STATUS => status = one_byte(value),
-            answer_tag::STEP => step = Some(Step::from_byte(one_byte(value)?)?),
+            answer_tag::STATUS => status = tlv::one_byte(value),
+            answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(value)?)?),
             answer_tag::RETRY_AFTER => {
                 let seconds = u32::from_be_bytes(<[u8; 4]>::try_from(value).ok()?);
                 retry = Some(Duration::from_secs(u64::from(seconds)));
@@ -155,41 +152,6 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<Answer> {
 }
 
 fn frame_body<'a>(bytes: &'a [u8], magic: &[u8]) -> Option<&'a [u8]> {
-    let rest = bytes.strip_prefix(magic)?;
-    let (&form, rest) = rest.split_first()?;
-    if form != FORM {
-        return None;
-    }
-    let length = u32::from_be_bytes(<[u8; 4]>::try_from(rest.get(..4)?).ok()?);
-    let length = usize::try_from(length).ok()?;
-    if length > FRAME_CAP {
-        return None;
-    }
-    let body = rest.get(4..)?;
-    (body.len() == length).then_some(body)
-}
-
-fn frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
-    let mut bytes = header(magic, body.len());
-    bytes.extend_from_slice(body);
-    bytes
-}
-
-fn header(magic: &[u8], length: usize) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(magic.len() + HEADER_BYTES);
-    bytes.extend_from_slice(magic);
-    bytes.push(FORM);
-    bytes.extend_from_slice(
-        &u32::try_from(length)
-            .expect("a stream frame's body is shorter than a u32")
-            .to_be_bytes(),
-    );
-    bytes
-}
-
-fn one_byte(body: &[u8]) -> Option<u8> {
-    let [byte] = body else {
-        return None;
-    };
-    Some(*byte)
+    let body = tlv::open_fields(bytes, magic).ok()?;
+    (body.len() <= FRAME_CAP).then_some(body)
 }

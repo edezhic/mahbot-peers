@@ -29,7 +29,7 @@ pub(crate) const REQUEST_BUDGET: Duration = Duration::from_secs(10);
 
 pub(crate) const REQUEST_DRAIN: Duration = Duration::from_secs(2);
 
-/// The form byte and the four length bytes every peer frame header carries after its magic.
+/// The form byte and four length bytes a length-carrying peer frame header has after its magic.
 pub(crate) const FRAME_HEADER_BYTES: usize = 1 + 4;
 
 /// Why a frame could not be read whole.

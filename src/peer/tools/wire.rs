@@ -53,7 +53,7 @@ pub(super) fn request() -> Vec<u8> {
 }
 
 pub(super) fn decodes_request(bytes: &[u8]) -> bool {
-    matches!(strip(bytes, LISTING_MAGIC), Some([]))
+    matches!(tlv::open_form(bytes, LISTING_MAGIC), Ok([]))
 }
 
 pub(super) fn catalogue(catalogue: &Catalogue) -> Vec<u8> {
@@ -92,7 +92,7 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
     let mut catalogue = None;
     let mut retry_after = None;
     let mut step = None;
-    for field in tlv::Fields::new(strip(bytes, ANSWER_MAGIC)?) {
+    for field in tlv::Fields::new(tlv::open_form(bytes, ANSWER_MAGIC).ok()?) {
         let (tag, body) = field.ok()?;
         match tag {
             answer_tag::STATUS => {
@@ -135,10 +135,4 @@ fn answer(status: u8) -> Vec<u8> {
     bytes.push(FORM);
     tlv::put_short(&mut bytes, answer_tag::STATUS, &[status]);
     bytes
-}
-
-fn strip<'a>(bytes: &'a [u8], magic: &[u8]) -> Option<&'a [u8]> {
-    let rest = bytes.strip_prefix(magic)?;
-    let (&form, rest) = rest.split_first()?;
-    (form == FORM).then_some(rest)
 }

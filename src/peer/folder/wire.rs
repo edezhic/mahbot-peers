@@ -15,7 +15,6 @@
 
 use std::time::Duration;
 
-use crate::peer::FORM;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::record::Timestamp;
 use crate::peer::refusal::Step;
@@ -328,7 +327,7 @@ pub(super) fn encode_request(request: &Request) -> Vec<u8> {
             tlv::put_short(&mut body, request_tag::OFFSET, &offset.to_be_bytes());
         }
     }
-    frame(REQUEST_MAGIC, &body)
+    tlv::framed(REQUEST_MAGIC, &body)
 }
 
 /// The whole request from its frame bytes, or `None` when the frame is not one this build reads.
@@ -340,7 +339,7 @@ pub(super) fn encode_request(request: &Request) -> Vec<u8> {
               clearer than seven helpers"
 )]
 pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
-    let body = frame_body(bytes, REQUEST_MAGIC)?;
+    let body = tlv::open_fields(bytes, REQUEST_MAGIC).ok()?;
     let mut which = None;
     let mut folder = None;
     let mut name = None;
@@ -356,7 +355,7 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             return None;
         }
         match tag {
-            request_tag::OP => which = Some(one_byte(body)?),
+            request_tag::OP => which = Some(tlv::one_byte(body)?),
             request_tag::FOLDER => {
                 folder = Some(FolderName::new(std::str::from_utf8(body).ok()?).ok()?);
             }
@@ -540,7 +539,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         Answer::Unauthorised => status::UNAUTHORISED,
     };
     tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
-    frame(ANSWER_MAGIC, &body)
+    tlv::framed(ANSWER_MAGIC, &body)
 }
 
 /// Frame a listing whose fields were already encoded by [`encode_listing`], so a listing is
@@ -549,7 +548,7 @@ pub(super) fn encode_listing_answer(listing: &[u8]) -> Vec<u8> {
     let mut body = Vec::with_capacity(listing.len() + tlv::HEADER_BYTES + 1);
     body.extend_from_slice(listing);
     tlv::put_short(&mut body, answer_tag::STATUS, &[status::LISTING]);
-    frame(ANSWER_MAGIC, &body)
+    tlv::framed(ANSWER_MAGIC, &body)
 }
 
 /// Frame a listing of folder names.
@@ -559,7 +558,7 @@ pub(super) fn encode_folders_answer(names: &[FolderName]) -> Vec<u8> {
         tlv::put_short(&mut body, answer_tag::FOLDERS, name.as_bytes());
     }
     tlv::put_short(&mut body, answer_tag::STATUS, &[status::FOLDERS]);
-    frame(ANSWER_MAGIC, &body)
+    tlv::framed(ANSWER_MAGIC, &body)
 }
 
 fn put_retry_after(body: &mut Vec<u8>, after: Duration) {
@@ -569,7 +568,7 @@ fn put_retry_after(body: &mut Vec<u8>, after: Duration) {
 }
 
 pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
-    let body = frame_body(bytes, ANSWER_MAGIC)?;
+    let body = tlv::open_fields(bytes, ANSWER_MAGIC).ok()?;
     let mut status = None;
     let mut step = None;
     let mut retry_after = None;
@@ -591,8 +590,8 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
             return None;
         }
         match tag {
-            answer_tag::STATUS => status = Some(one_byte(body)?),
-            answer_tag::STEP => step = Some(Step::from_byte(one_byte(body)?)?),
+            answer_tag::STATUS => status = Some(tlv::one_byte(body)?),
+            answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(body)?)?),
             answer_tag::RETRY_AFTER => {
                 let seconds: [u8; 4] = body.try_into().ok()?;
                 retry_after = Some(Duration::from_secs(u64::from(u32::from_be_bytes(seconds))));
@@ -607,7 +606,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
                     .extend_from_slice(body);
             }
             answer_tag::EOF => {
-                let byte = one_byte(body)?;
+                let byte = tlv::one_byte(body)?;
                 eof = Some(match byte {
                     0 => false,
                     1 => true,
@@ -742,11 +741,11 @@ pub(super) fn encode_event(event: &Event) -> Vec<u8> {
             }
         }
     }
-    frame(EVENT_MAGIC, &body)
+    tlv::framed(EVENT_MAGIC, &body)
 }
 
 pub(super) fn decode_event(bytes: &[u8]) -> Option<Event> {
-    let body = frame_body(bytes, EVENT_MAGIC)?;
+    let body = tlv::open_fields(bytes, EVENT_MAGIC).ok()?;
     let mut kind = None;
     let mut name = None;
     let mut change = None;
@@ -760,15 +759,15 @@ pub(super) fn decode_event(bytes: &[u8]) -> Option<Event> {
             return None;
         }
         match tag {
-            event_tag::KIND => kind = Some(one_byte(body)?),
+            event_tag::KIND => kind = Some(tlv::one_byte(body)?),
             event_tag::NAME => {
                 name = Some(FolderPath::new(std::str::from_utf8(body).ok()?).ok()?);
             }
-            event_tag::CHANGE => change = Some(one_byte(body)?),
+            event_tag::CHANGE => change = Some(tlv::one_byte(body)?),
             event_tag::TO => {
                 to = Some(FolderPath::new(std::str::from_utf8(body).ok()?).ok()?);
             }
-            event_tag::REASON => reason = Some(one_byte(body)?),
+            event_tag::REASON => reason = Some(tlv::one_byte(body)?),
             event_tag::AT => {
                 at = Some(Timestamp::from_unix_seconds(tlv::u64_of(tag, body).ok()?));
             }
@@ -816,33 +815,4 @@ pub(super) fn decode_event(bytes: &[u8]) -> Option<Event> {
         }
         _ => None,
     }
-}
-
-fn frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
-    let length = u32::try_from(body.len()).expect("a folder frame is far below four gibibytes");
-    let mut bytes = Vec::with_capacity(magic.len() + 5 + body.len());
-    bytes.extend_from_slice(magic);
-    bytes.push(FORM);
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(body);
-    bytes
-}
-
-fn frame_body<'a>(bytes: &'a [u8], magic: &[u8]) -> Option<&'a [u8]> {
-    let rest = bytes.strip_prefix(magic)?;
-    let (&form, rest) = rest.split_first()?;
-    if form != FORM {
-        return None;
-    }
-    let length = u32::from_be_bytes(<[u8; 4]>::try_from(rest.get(..4)?).ok()?);
-    let length = usize::try_from(length).ok()?;
-    let body = rest.get(4..)?;
-    (body.len() == length).then_some(body)
-}
-
-fn one_byte(body: &[u8]) -> Option<u8> {
-    let [byte] = body else {
-        return None;
-    };
-    Some(*byte)
 }

@@ -6,7 +6,6 @@
 //! A status or tag this build does not write is refused, never guessed.
 //! A `running` answer is the first frame on a stream, or one that follows a `resume`.
 
-use crate::peer::FORM;
 use crate::peer::transfer::{Digest, TransferAnswer, TransferLimit, TransferName};
 use crate::peer::{Step, tlv};
 use std::time::Duration;
@@ -71,13 +70,13 @@ pub(super) fn encode_offer(name: &TransferName, length: u64, digest: &Digest) ->
     tlv::put_short(&mut body, offer_tag::NAME, name.as_bytes());
     tlv::put_short(&mut body, offer_tag::LENGTH, &length.to_be_bytes());
     tlv::put_short(&mut body, offer_tag::DIGEST, digest.as_bytes());
-    frame(OFFER_MAGIC, &body)
+    tlv::framed(OFFER_MAGIC, &body)
 }
 
 /// The name goes through [`TransferName::new`] first, so a separator, a drive designator, a
 /// control character, `.` or `..` is `malformed` before the name is used.
 pub(super) fn decode_offer(bytes: &[u8]) -> Option<Offer> {
-    let body = body_of(OFFER_MAGIC, bytes)?;
+    let body = tlv::open_fields(bytes, OFFER_MAGIC).ok()?;
     let mut name = None;
     let mut length = None;
     let mut digest = None;
@@ -133,11 +132,11 @@ pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
         let seconds = u32::try_from(after).unwrap_or(u32::MAX);
         tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
     }
-    frame(ANSWER_MAGIC, &body)
+    tlv::framed(ANSWER_MAGIC, &body)
 }
 
 pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
-    let body = body_of(ANSWER_MAGIC, bytes)?;
+    let body = tlv::open_fields(bytes, ANSWER_MAGIC).ok()?;
     let mut status = None;
     let mut offset = None;
     let mut retry_after = None;
@@ -145,13 +144,13 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
     for field in tlv::Fields::new(body) {
         let (tag, body) = field.ok()?;
         match tag {
-            answer_tag::STATUS => status = Some(one_byte(body)?),
+            answer_tag::STATUS => status = Some(tlv::one_byte(body)?),
             answer_tag::OFFSET => offset = Some(tlv::u64_of(tag, body).ok()?),
             answer_tag::RETRY_AFTER => {
                 let seconds: [u8; 4] = body.try_into().ok()?;
                 retry_after = Some(u64::from(u32::from_be_bytes(seconds)));
             }
-            answer_tag::WHICH => which = Some(one_byte(body)?),
+            answer_tag::WHICH => which = Some(tlv::one_byte(body)?),
             _ => return None,
         }
     }
@@ -188,42 +187,9 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
     })
 }
 
-fn frame(magic: &[u8], body: &[u8]) -> Vec<u8> {
-    let length = u32::try_from(body.len()).expect("a transfer frame is far below four gibibytes");
-    let mut bytes = Vec::with_capacity(magic.len() + 5 + body.len());
-    bytes.extend_from_slice(magic);
-    bytes.push(FORM);
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(body);
-    bytes
-}
-
-fn body_of<'a>(magic: &[u8], bytes: &'a [u8]) -> Option<&'a [u8]> {
-    let rest = bytes.strip_prefix(magic)?;
-    let (&form, rest) = rest.split_first()?;
-    if form != FORM {
-        return None;
-    }
-    let (length, rest) = rest.split_first_chunk::<4>()?;
-    let length = usize::try_from(u32::from_be_bytes(*length)).ok()?;
-    rest.get(..length)
-}
-
-pub(super) fn is_open_magic(magic: &[u8], bytes: &[u8]) -> bool {
-    let open = magic.len().min(bytes.len());
-    magic.get(..open) == bytes.get(..open)
-}
-
 pub(super) fn body_length(bytes: &[u8], header: usize) -> Option<usize> {
     let rest = bytes.get(header.checked_sub(4)?..header)?;
     usize::try_from(u32::from_be_bytes(<[u8; 4]>::try_from(rest).ok()?)).ok()
-}
-
-fn one_byte(body: &[u8]) -> Option<u8> {
-    let [byte] = body else {
-        return None;
-    };
-    Some(*byte)
 }
 
 const fn limit_byte(which: TransferLimit) -> u8 {

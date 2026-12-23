@@ -2440,7 +2440,7 @@ async fn read_frame(
     let recv = &mut *words.recv;
     let partial = &mut words.partial;
     let mut ended = stream::read_upto(runtime, recv, partial, magic.len(), left()).await;
-    if !wire::is_open_magic(magic, partial) {
+    if !stream::is_open_magic(magic, partial) {
         return Frame::Broken;
     }
     if partial.len() < magic.len() {
@@ -2461,6 +2461,7 @@ async fn read_frame(
     if partial.len() < total {
         return if ended { Frame::Gone } else { Frame::Quiet };
     }
+    partial.truncate(total);
     Frame::Whole(std::mem::take(partial))
 }
 

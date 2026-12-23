@@ -1572,7 +1572,7 @@ impl Views {
     ) -> Result<Vec<u8>, Unread> {
         let deadline = self.runtime.now() + budget;
         let left = || deadline.saturating_duration_since(self.runtime.now());
-        let header = magic.len() + wire::HEADER_BYTES;
+        let header = magic.len() + stream::FRAME_HEADER_BYTES;
         self.fill(recv, &mut bytes, header, left(), stop).await?;
         let length = wire::body_length(&bytes, magic).ok_or(Unread::Unreadable)?;
         if length > cap {
