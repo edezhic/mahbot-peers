@@ -10,7 +10,7 @@ description = "The beacon's process entry point, built for the owner's Unix host
 
 [dependencies]
 mahbot-beacon = { path = "../beacon" }
-mahbot-peers = { path = "..", version = "0.1.0", features = ["internals"] }
+mahbot-peers = { path = "..", version = "0.1.4", features = ["internals"] }
 # One of the two packages that enable quinn's tokio runtime; the harness keeps no `time` feature.
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "signal", "macros"] }

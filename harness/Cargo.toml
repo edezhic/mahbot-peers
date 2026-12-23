@@ -10,7 +10,7 @@ description = "Test harness for mahbot-peers: machines, a faulty link, an inject
 
 [dependencies]
 mahbot-beacon = { path = "../beacon" }
-mahbot-peers = { path = "..", version = "0.1.0", features = ["internals"] }
+mahbot-peers = { path = "..", version = "0.1.4", features = ["internals"] }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls.workspace = true
 # No `time`, no runtime feature: the harness's runtime has no timer driver, so a timer sleep must

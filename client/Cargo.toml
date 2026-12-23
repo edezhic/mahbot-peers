@@ -10,7 +10,7 @@ description = "The client an operator runs on two machines to exercise mahbot-pe
 
 # Like the beacon server it enables quinn's tokio runtime, so it is outside `default-members`.
 [dependencies]
-mahbot-peers = { path = "..", version = "0.1.0" }
+mahbot-peers = { path = "..", version = "0.1.4" }
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs", "runtime-tokio"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time"] }
 # `rustls-no-provider` keeps it off rustls's `ring`, so the build keeps the library's one provider.

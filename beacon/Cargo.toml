@@ -9,7 +9,7 @@ repository = "https://github.com/edezhic/mahbot-peers"
 description = "The beacon server: introduction, address service and fallback carrier for mahbot peers. Not published; the owner runs it."
 
 [dependencies]
-mahbot-peers = { path = "..", version = "0.1.0", features = ["internals"] }
+mahbot-peers = { path = "..", version = "0.1.4", features = ["internals"] }
 # No `runtime-tokio`: the server is handed a runtime; enabling it would give the harness `time`.
 quinn = { version = "0.11.12", default-features = false, features = ["rustls-aws-lc-rs"] }
 rustls.workspace = true
