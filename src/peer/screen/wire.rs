@@ -12,9 +12,8 @@
 
 use std::time::Duration;
 
-use crate::peer::FORM;
 use crate::peer::record::Timestamp;
-use crate::peer::{MIN_THROTTLE_WAIT, Step, tlv};
+use crate::peer::{MIN_THROTTLE_WAIT, Step, stream, tlv};
 
 use super::{SCREEN_START_WINDOW, ViewId, Want};
 
@@ -36,10 +35,10 @@ pub(super) const MAGIC_BYTES: usize = END_MAGIC.len();
 const MAX_BODY: usize = super::MAX_FRAME_BYTES;
 
 // A request's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads.
-const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
+const _: () = assert!(REQUEST_MAGIC.len() < stream::PREFIX_BYTES);
 
 // A picture's magic plus header must fit `MAGIC_BYTES`, the prefix a reader takes to tell frames.
-const _: () = assert!(FRAME_MAGIC.len() + crate::peer::stream::FRAME_HEADER_BYTES <= MAGIC_BYTES);
+const _: () = assert!(FRAME_MAGIC.len() + stream::FRAME_HEADER_BYTES <= MAGIC_BYTES);
 
 mod request_tag {
     pub const BYTES: u8 = 0x01;
@@ -168,7 +167,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         Answer::Allowed { want, view } => {
             put_u32(&mut body, answer_tag::BYTES, size(want.bytes()));
             put_u32(&mut body, answer_tag::EVERY, millis(want.every()));
-            tlv::put_short(&mut body, answer_tag::VIEW, &view.as_bytes()[..]);
+            tlv::put_short(&mut body, answer_tag::VIEW, view.as_bytes());
             status::ALLOWED
         }
         Answer::Refused { step } => {
@@ -294,13 +293,7 @@ pub(super) fn body_length(header: &[u8], magic: &[u8]) -> Option<usize> {
     if !header.starts_with(magic) {
         return None;
     }
-    let rest = header.get(magic.len()..)?;
-    let (&form, length) = rest.split_first()?;
-    if form != FORM {
-        return None;
-    }
-    let length = u32::from_be_bytes(<[u8; 4]>::try_from(length.get(..4)?).ok()?);
-    let length = usize::try_from(length).ok()?;
+    let length = stream::body_length(header, magic.len() + stream::FRAME_HEADER_BYTES)?;
     (length <= MAX_BODY).then_some(length)
 }
 

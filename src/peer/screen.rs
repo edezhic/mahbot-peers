@@ -456,6 +456,20 @@ struct Shared {
 }
 
 impl Shared {
+    /// Build a view; `want` must already be clamped.
+    fn new(id: ViewId, peer: Fingerprint, side: Side, want: Want) -> Arc<Self> {
+        Arc::new(Self {
+            id,
+            peer,
+            side,
+            want,
+            frames: AtomicU64::new(0),
+            stopping: AtomicBool::new(false),
+            wake: Signal::default(),
+            state: Mutex::new(None),
+        })
+    }
+
     fn lock(&self) -> MutexGuard<'_, Option<ViewOutcome>> {
         self.state.lock().expect("a view's state is not poisoned")
     }
@@ -814,16 +828,7 @@ impl Views {
                     pair: pair?.clone(),
                 },
             };
-            let shared = Arc::new(Shared {
-                id,
-                peer,
-                side,
-                want: want.clamped(),
-                frames: AtomicU64::new(0),
-                stopping: AtomicBool::new(false),
-                wake: Signal::default(),
-                state: Mutex::new(None),
-            });
+            let shared = Shared::new(id, peer, side, want.clamped());
             table.live.insert(id, shared);
             return Some(id);
         }
@@ -893,16 +898,7 @@ impl Views {
             armed: true,
         };
         let (applied, id, send, recv) = self.ask(&traffic, want.clamped()).await?;
-        let shared = Arc::new(Shared {
-            id,
-            peer: *peer,
-            side: Side::Viewer,
-            want: applied,
-            frames: AtomicU64::new(0),
-            stopping: AtomicBool::new(false),
-            wake: Signal::default(),
-            state: Mutex::new(None),
-        });
+        let shared = Shared::new(id, *peer, Side::Viewer, applied);
         if !self.table().commit_reserved(Arc::clone(&shared)) {
             return Err(ViewRefusal::DuplicateId);
         }
@@ -1192,16 +1188,7 @@ impl Views {
             return Ok(Claimed::refused(Answer::RefusedByProduct));
         }
         let applied = want.clamped();
-        let shared = Arc::new(Shared {
-            id,
-            peer,
-            side: Side::Watched { pair: pair.clone() },
-            want: applied,
-            frames: AtomicU64::new(0),
-            stopping: AtomicBool::new(false),
-            wake: Signal::default(),
-            state: Mutex::new(None),
-        });
+        let shared = Shared::new(id, peer, Side::Watched { pair: pair.clone() }, applied);
         // The act is recorded before the view becomes live or captures anything.
         let recorded = self.rights.audit().append(&Entry {
             at: now,
@@ -1265,10 +1252,10 @@ impl Views {
                 }
                 continue;
             }
-            let captured = panic::catch_unwind(AssertUnwindSafe(|| {
-                capture.capture(&peer_key, shared.id, shared.want)
-            }))
-            .unwrap_or(Captured::Failed);
+            let captured = stream::caught(
+                || capture.capture(&peer_key, shared.id, shared.want),
+                Captured::Failed,
+            );
             match captured {
                 Captured::Frame(bytes) => {
                     last = self.runtime.now();
@@ -1409,9 +1396,7 @@ impl Views {
                 return Err(ending);
             }
             let elapsed = self.runtime.now().saturating_duration_since(start);
-            let Some(remaining) = bound.checked_sub(elapsed) else {
-                break;
-            };
+            let remaining = bound.saturating_sub(elapsed);
             if remaining.is_zero() {
                 break;
             }
@@ -1644,11 +1629,7 @@ impl Views {
                 return Err(Unread::Stopped);
             }
             let elapsed = self.runtime.now().saturating_duration_since(start);
-            let Some(remaining) = budget.checked_sub(elapsed) else {
-                return Err(Unread::Late {
-                    begun: !bytes.is_empty(),
-                });
-            };
+            let remaining = budget.saturating_sub(elapsed);
             if remaining.is_zero() {
                 return Err(Unread::Late {
                     begun: !bytes.is_empty(),
@@ -1703,10 +1684,10 @@ impl Views {
         let start = self.runtime.now();
         loop {
             // A sink that panics is a sink that refused.
-            let taken = panic::catch_unwind(AssertUnwindSafe(|| {
-                frames.take(&shared.peer, shared.id, body)
-            }))
-            .unwrap_or(Taken::Refused);
+            let taken = stream::caught(
+                || frames.take(&shared.peer, shared.id, body),
+                Taken::Refused,
+            );
             match taken {
                 Taken::Accepted => return Ok(()),
                 Taken::Refused => return Err(ViewOutcome::SinkRefused),
@@ -1777,9 +1758,7 @@ impl Views {
                 return unfinished(written);
             }
             let elapsed = self.runtime.now().saturating_duration_since(start);
-            let Some(remaining) = budget.checked_sub(elapsed) else {
-                return unfinished(written);
-            };
+            let remaining = budget.saturating_sub(elapsed);
             if remaining.is_zero() {
                 return unfinished(written);
             }
