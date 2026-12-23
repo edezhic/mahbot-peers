@@ -3555,20 +3555,16 @@ pub(crate) fn an_allowed_transfer_is_recorded_before_it_starts() -> Result<(), S
                 "the entry names a term of {expires_at:?} for a right granted with none"
             ));
         }
-        let moment = crate::messages::layer_moment(duo.receiver.clock.clone());
+        let (rights, moment) = duo.receiver.rights_with_moment()?;
         let granted_at = mahbot_peers::peer::Moment::now(&*moment);
-        mahbot_peers::internals::peer::rights::new(
-            duo.receiver.records(),
-            duo.receiver.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        )
-        .grant(
-            &pair(&duo.sender, &duo.assistant),
-            Capability::WORK,
-            person("the operator")?,
-            None,
-        )
-        .map_err(|error| error.to_string())?;
+        rights
+            .grant(
+                &pair(&duo.sender, &duo.assistant),
+                Capability::WORK,
+                person("the operator")?,
+                None,
+            )
+            .map_err(|error| error.to_string())?;
         let entries = duo
             .receiver
             .audit()?

@@ -266,13 +266,8 @@ pub(crate) fn the_default_never_acts_again() -> Result<(), String> {
             return Err("the second acquaintance changed the rights on file".to_owned());
         }
         let at = NOW.plus(Duration::from_secs(2));
-        let later = crate::messages::layer_moment(main.clock.clone());
-        later.shift(Duration::from_secs(2));
-        let later = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&later) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (later, later_moment) = main.rights_with_moment()?;
+        later_moment.shift(Duration::from_secs(2));
         let egor = person("egor")?;
         let withdrawn = later
             .withdraw(&pair, Capability::WRITE, egor.clone())
@@ -338,12 +333,7 @@ pub(crate) fn a_right_withdrawn_refuses_the_next_question() -> Result<(), String
         let sim = Sim::new().map_err(io_error)?;
         let guest = label("guest")?;
         let (main, laptop) = paired_to(&sim, &guest)?;
-        let moment = crate::messages::layer_moment(main.clock.clone());
-        let rights = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (rights, moment) = main.rights_with_moment()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
         rights
@@ -945,12 +935,7 @@ pub(crate) fn restoring_trust_reissues_only_the_default() -> Result<(), String> 
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
-        let moment = crate::messages::layer_moment(main.clock.clone());
-        let rights = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (rights, moment) = main.rights_with_moment()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
         mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
@@ -1025,12 +1010,7 @@ pub(crate) fn a_withdrawal_removes_the_file_grant_and_a_return_does_not_reissue_
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
-        let moment = crate::messages::layer_moment(main.clock.clone());
-        let rights = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (rights, moment) = main.rights_with_moment()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
         mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW)
@@ -1333,12 +1313,7 @@ pub(crate) fn the_audit_records_every_act() -> Result<(), String> {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let guest = label("guest")?;
-        let moment = crate::messages::layer_moment(main.clock.clone());
-        let rights = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (rights, moment) = main.rights_with_moment()?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
         let granted = NOW;
@@ -2046,12 +2021,7 @@ pub(crate) fn a_full_log_makes_room_and_a_peer_keeps_to_its_own() -> Result<(), 
         let egor = person("egor")?;
         let at = NOW;
         small_log(&main)?;
-        let moment = crate::messages::layer_moment(main.clock.clone());
-        let rights = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (rights, moment) = main.rights_with_moment()?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
             .map_err(|error| error.to_string())?;
@@ -2138,12 +2108,7 @@ pub(crate) fn a_log_over_its_cap_is_brought_back_under_it() -> Result<(), String
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
         small_log(&main)?;
-        let moment = crate::messages::layer_moment(main.clock.clone());
-        let rights = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (rights, moment) = main.rights_with_moment()?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
             .map_err(|error| error.to_string())?;
@@ -2197,12 +2162,7 @@ pub(crate) fn a_missing_log_reads_as_empty_and_is_recreated() -> Result<(), Stri
         let guest = label("guest")?;
         let pair = pair(&laptop, &guest);
         let egor = person("egor")?;
-        let moment = crate::messages::layer_moment(main.clock.clone());
-        let rights = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (rights, moment) = main.rights_with_moment()?;
         rights
             .grant(&pair, Capability::WORK, egor.clone(), None)
             .map_err(|error| error.to_string())?;
@@ -2250,13 +2210,8 @@ pub(crate) fn a_missing_log_reads_as_empty_and_is_recreated() -> Result<(), Stri
             .map_err(|error| error.to_string())?,
         )?;
         main.storage().remove_audit().map_err(io_error)?;
-        let other_moment = crate::messages::layer_moment(main.clock.clone());
+        let (other, other_moment) = main.rights_with_moment()?;
         other_moment.shift(Duration::from_secs(3));
-        let other = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&other_moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
         for _ in 0..8u64 {
             other
                 .grant(&pair, Capability::WORK, egor.clone(), None)

@@ -15,11 +15,12 @@ use mahbot_peers::internals::identity::{Identity, PeerId};
 use mahbot_peers::internals::peer::RecordStore;
 use mahbot_peers::internals::peer::tools::Layer;
 use mahbot_peers::peer::{
-    Actions, AuditError, AuditLog, Catalogue, Executor, Floor, Moment, RecordError,
+    Actions, AuditError, AuditLog, Catalogue, Executor, Floor, Moment, RecordError, Rights,
 };
 
 use crate::connect::Unclaimed;
 use crate::link::{Link, LinkedSocket};
+use crate::messages::{SimMoment, layer_moment};
 use crate::root::Hidden;
 use crate::root::Root;
 
@@ -134,12 +135,19 @@ impl Machine {
         self.root.audit()
     }
 
-    pub fn rights(&self) -> Result<mahbot_peers::peer::Rights, String> {
-        Ok(mahbot_peers::internals::peer::rights::new(
+    /// The rights handle over this machine's records and log, and the layer clock it reads.
+    pub fn rights_with_moment(&self) -> Result<(Rights, Arc<SimMoment>), String> {
+        let moment = layer_moment(self.clock.clone());
+        let rights = mahbot_peers::internals::peer::rights::new(
             self.records.clone(),
             self.audit()?,
-            crate::messages::layer_moment(self.clock.clone()),
-        ))
+            Arc::clone(&moment) as Arc<dyn Moment>,
+        );
+        Ok((rights, moment))
+    }
+
+    pub fn rights(&self) -> Result<Rights, String> {
+        self.rights_with_moment().map(|(rights, _)| rights)
     }
 
     pub fn messages(

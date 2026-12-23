@@ -899,12 +899,7 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
         let (main, laptop) = paired_machines(&sim)?;
         let first = label("first")?;
         let second = label("second")?;
-        let moment = crate::messages::layer_moment(main.clock.clone());
-        let rights = mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&moment) as Arc<dyn mahbot_peers::peer::Moment>,
-        );
+        let (rights, moment) = main.rights_with_moment()?;
         rights
             .bind(&laptop.fingerprint(), binding_at(&first)?)
             .map_err(|error| error.to_string())?;
@@ -1102,15 +1097,11 @@ pub(crate) fn a_withdrawal_by_another_store_refuses_the_next_question() -> Resul
             ));
         }
         let at = NOW.plus(Duration::from_secs(1));
-        let later = crate::messages::layer_moment(main.clock.clone());
-        later.shift(Duration::from_secs(1));
-        mahbot_peers::internals::peer::rights::new(
-            main.records(),
-            main.audit()?,
-            Arc::clone(&later) as Arc<dyn mahbot_peers::peer::Moment>,
-        )
-        .withdraw(&pair, Capability::WORK, egor)
-        .map_err(|error| error.to_string())?;
+        let (later, later_moment) = main.rights_with_moment()?;
+        later_moment.shift(Duration::from_secs(1));
+        later
+            .withdraw(&pair, Capability::WORK, egor)
+            .map_err(|error| error.to_string())?;
         let refusal = refused(
             mahbot_peers::internals::peer::rights::decide(&second, &ask, &NoFloor, at)
                 .map_err(|error| error.to_string())?,
