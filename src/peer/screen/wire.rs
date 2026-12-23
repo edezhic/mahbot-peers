@@ -151,8 +151,8 @@ pub(super) fn decode_request(body: &[u8]) -> Option<Want> {
     for field in tlv::Fields::new(body) {
         let (tag, value) = field.ok()?;
         match tag {
-            request_tag::BYTES => bytes_asked = u32_of(value),
-            request_tag::EVERY => every = u32_of(value),
+            request_tag::BYTES => bytes_asked = tlv::u32_of(tag, value).ok(),
+            request_tag::EVERY => every = tlv::u32_of(tag, value).ok(),
             _ => return None,
         }
     }
@@ -203,9 +203,9 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
         let (tag, value) = field.ok()?;
         match tag {
             answer_tag::STATUS => status = tlv::one_byte(value),
-            answer_tag::BYTES => bytes_allowed = u32_of(value),
-            answer_tag::EVERY => every = u32_of(value),
-            answer_tag::RETRY => retry = u32_of(value),
+            answer_tag::BYTES => bytes_allowed = tlv::u32_of(tag, value).ok(),
+            answer_tag::EVERY => every = tlv::u32_of(tag, value).ok(),
+            answer_tag::RETRY => retry = tlv::u32_of(tag, value).ok(),
             answer_tag::STEP => step = Step::from_byte(tlv::one_byte(value)?),
             answer_tag::VIEW => view = Some(ViewId(value.try_into().ok()?)),
             _ => return None,
@@ -305,11 +305,7 @@ pub(super) fn body_length(header: &[u8], magic: &[u8]) -> Option<usize> {
 }
 
 fn put_u32(body: &mut Vec<u8>, tag: u8, value: u32) {
-    tlv::put_short(body, tag, &value.to_be_bytes());
-}
-
-fn u32_of(body: &[u8]) -> Option<u32> {
-    Some(u32::from_be_bytes(<[u8; 4]>::try_from(body).ok()?))
+    tlv::put_short(body, tag, &tlv::u32_bytes(value));
 }
 
 fn size(bytes: usize) -> u32 {

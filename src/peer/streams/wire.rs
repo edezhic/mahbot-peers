@@ -105,7 +105,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         Answer::SlowDown { retry_after } => {
             let retry_after = (*retry_after).clamp(MIN_THROTTLE_WAIT, STREAM_THROTTLE_CAP);
             let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
-            tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
+            tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &tlv::u32_bytes(seconds));
             status::SLOW_DOWN
         }
         Answer::Malformed => status::MALFORMED,
@@ -132,8 +132,9 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<Answer> {
             answer_tag::STATUS => status = tlv::one_byte(value),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(value)?)?),
             answer_tag::RETRY_AFTER => {
-                let seconds = u32::from_be_bytes(<[u8; 4]>::try_from(value).ok()?);
-                retry = Some(Duration::from_secs(u64::from(seconds)));
+                retry = Some(Duration::from_secs(u64::from(
+                    tlv::u32_of(tag, value).ok()?,
+                )));
             }
             _ => return None,
         }

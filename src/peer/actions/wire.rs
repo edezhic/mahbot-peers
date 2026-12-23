@@ -152,7 +152,7 @@ pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
         ActionAnswer::Unknown => (8, None, None, None),
         ActionAnswer::SlowDown { retry_after } => {
             let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
-            (9, None, None, Some(seconds.to_be_bytes()))
+            (9, None, None, Some(tlv::u32_bytes(seconds)))
         }
         ActionAnswer::MemoryFull => (10, None, None, None),
         ActionAnswer::NotRecorded => (11, None, None, None),
@@ -215,10 +215,9 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
                 result = Some(field.to_vec());
             }
             answer_tag::RETRY_AFTER => {
-                let seconds: [u8; 4] = field
-                    .try_into()
-                    .map_err(|_| field_fault(tag, "is not four bytes"))?;
-                retry_after = Some(Duration::from_secs(u64::from(u32::from_be_bytes(seconds))));
+                retry_after = Some(Duration::from_secs(u64::from(
+                    tlv::u32_of(tag, field).map_err(field_error)?,
+                )));
             }
             _ => return Err(field_fault(tag, "is not a field this build reads")),
         }

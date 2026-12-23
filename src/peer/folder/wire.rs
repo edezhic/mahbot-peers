@@ -286,7 +286,7 @@ pub(super) fn encode_request(request: &Request) -> Vec<u8> {
             tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
             tlv::put_short(&mut body, request_tag::NAME, name.as_bytes());
             tlv::put_short(&mut body, request_tag::OFFSET, &offset.to_be_bytes());
-            tlv::put_short(&mut body, request_tag::WANT, &want.to_be_bytes());
+            tlv::put_short(&mut body, request_tag::WANT, &tlv::u32_bytes(*want));
         }
         Request::Write {
             folder,
@@ -368,10 +368,7 @@ pub(super) fn decode_request(bytes: &[u8]) -> Option<Request> {
             request_tag::OFFSET => offset = Some(tlv::u64_of(tag, body).ok()?),
             request_tag::LENGTH => length = Some(tlv::u64_of(tag, body).ok()?),
             request_tag::DIGEST => digest = Some(Digest::from_slice(body)?),
-            request_tag::WANT => {
-                let bytes: [u8; 4] = body.try_into().ok()?;
-                want = Some(u32::from_be_bytes(bytes));
-            }
+            request_tag::WANT => want = Some(tlv::u32_of(tag, body).ok()?),
             _ => return None,
         }
     }
@@ -564,7 +561,7 @@ pub(super) fn encode_folders_answer(names: &[FolderName]) -> Vec<u8> {
 fn put_retry_after(body: &mut Vec<u8>, after: Duration) {
     let after = after.clamp(MIN_THROTTLE_WAIT, FOLDER_THROTTLE_CAP);
     let seconds = u32::try_from(after.as_secs()).unwrap_or(u32::MAX);
-    tlv::put_short(body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
+    tlv::put_short(body, answer_tag::RETRY_AFTER, &tlv::u32_bytes(seconds));
 }
 
 pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
@@ -593,8 +590,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
             answer_tag::STATUS => status = Some(tlv::one_byte(body)?),
             answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(body)?)?),
             answer_tag::RETRY_AFTER => {
-                let seconds: [u8; 4] = body.try_into().ok()?;
-                retry_after = Some(Duration::from_secs(u64::from(u32::from_be_bytes(seconds))));
+                retry_after = Some(Duration::from_secs(u64::from(tlv::u32_of(tag, body).ok()?)));
             }
             answer_tag::ENTRIES => entries.push(decode_entry(body)?),
             answer_tag::FOLDERS => {

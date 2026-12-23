@@ -1552,10 +1552,7 @@ fn read_moment(tag: u8, body: &[u8]) -> Result<Timestamp, String> {
 }
 
 fn read_u32(tag: u8, body: &[u8]) -> Result<u32, String> {
-    let bytes: [u8; 4] = body
-        .try_into()
-        .map_err(|_| field_detail(tag, "is not four bytes"))?;
-    Ok(u32::from_be_bytes(bytes))
+    tlv::u32_of(tag, body).map_err(field_error)
 }
 
 /// A `DROPPED` field: 24-byte records of a count and an identifier.

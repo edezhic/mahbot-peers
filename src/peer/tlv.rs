@@ -111,6 +111,19 @@ pub(crate) fn u64_of(tag: u8, body: &[u8]) -> Result<u64, FieldError> {
     Ok(u64::from_be_bytes(bytes))
 }
 
+/// The four-byte big-endian encoding every four-byte field carries.
+pub(crate) fn u32_bytes(value: u32) -> [u8; 4] {
+    value.to_be_bytes()
+}
+
+pub(crate) fn u32_of(tag: u8, body: &[u8]) -> Result<u32, FieldError> {
+    let bytes: [u8; 4] = body.try_into().map_err(|_| FieldError {
+        tag,
+        detail: "is not four bytes",
+    })?;
+    Ok(u32::from_be_bytes(bytes))
+}
+
 pub(crate) fn id_of(tag: u8, body: &[u8]) -> Result<[u8; 16], FieldError> {
     body.try_into().map_err(|_| FieldError {
         tag,

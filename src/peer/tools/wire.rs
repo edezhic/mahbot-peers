@@ -69,7 +69,11 @@ pub(super) fn not_ready() -> Vec<u8> {
 pub(super) fn slow_down(retry_after: Duration) -> Vec<u8> {
     let mut bytes = answer(status::SLOW_DOWN);
     let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
-    tlv::put_short(&mut bytes, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
+    tlv::put_short(
+        &mut bytes,
+        answer_tag::RETRY_AFTER,
+        &tlv::u32_bytes(seconds),
+    );
     bytes
 }
 
@@ -103,8 +107,7 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
             }
             answer_tag::CATALOGUE => catalogue = Some(body),
             answer_tag::RETRY_AFTER => {
-                let seconds: [u8; 4] = body.try_into().ok()?;
-                retry_after = Some(u32::from_be_bytes(seconds));
+                retry_after = Some(tlv::u32_of(tag, body).ok()?);
             }
             answer_tag::STEP => {
                 let [byte] = body else {

@@ -130,7 +130,7 @@ pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
     }
     if let Some(after) = retry_after {
         let seconds = u32::try_from(after).unwrap_or(u32::MAX);
-        tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
+        tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &tlv::u32_bytes(seconds));
     }
     tlv::framed(ANSWER_MAGIC, &body)
 }
@@ -147,8 +147,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
             answer_tag::STATUS => status = Some(tlv::one_byte(body)?),
             answer_tag::OFFSET => offset = Some(tlv::u64_of(tag, body).ok()?),
             answer_tag::RETRY_AFTER => {
-                let seconds: [u8; 4] = body.try_into().ok()?;
-                retry_after = Some(u64::from(u32::from_be_bytes(seconds)));
+                retry_after = Some(u64::from(tlv::u32_of(tag, body).ok()?));
             }
             answer_tag::WHICH => which = Some(tlv::one_byte(body)?),
             _ => return None,
