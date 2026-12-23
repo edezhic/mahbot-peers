@@ -592,9 +592,9 @@ fn open_layers(
         Arc::clone(&tools),
         Arc::clone(&config.runtime),
     );
-    if config.sink.is_some() {
-        inbox = inbox.with_transfers(Arc::clone(&transfers));
-    }
+    // The transfer layer is built even on a machine with no sink: the layer is what refuses an
+    // offer at the floor.
+    inbox = inbox.with_transfers(Arc::clone(&transfers));
     // The screen layer is built even on a machine that cannot capture: the layer is what a served
     // view runs on.
     let views = Arc::new(Views::open(

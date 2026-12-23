@@ -229,20 +229,22 @@ impl Inbox {
                 .receive(peer, send, recv, prefix)
                 .await
                 .map_err(|error| InboxError::Rights(Box::new(error)))
-        } else if prefix.starts_with(screen::REQUEST_MAGIC)
-            && let Some(screens) = &self.screens
-        {
-            screens
-                .receive(peer, traffic, send, recv, prefix)
-                .await
-                .map_err(|error| InboxError::Rights(Box::new(error)))
-        } else if prefix.starts_with(transfer::OFFER_MAGIC)
-            && let Some(transfers) = &self.transfers
-        {
-            transfers
-                .receive(peer, send, recv, prefix)
-                .await
-                .map_err(|error| InboxError::Transfers(Box::new(error)))
+        } else if prefix.starts_with(screen::REQUEST_MAGIC) {
+            match &self.screens {
+                Some(screens) => screens
+                    .receive(peer, traffic, send, recv, prefix)
+                    .await
+                    .map_err(|error| InboxError::Rights(Box::new(error))),
+                None => Ok(()),
+            }
+        } else if prefix.starts_with(transfer::OFFER_MAGIC) {
+            match &self.transfers {
+                Some(transfers) => transfers
+                    .receive(peer, send, recv, prefix)
+                    .await
+                    .map_err(|error| InboxError::Transfers(Box::new(error))),
+                None => Ok(()),
+            }
         } else if prefix.starts_with(folder::REQUEST_MAGIC) {
             match &self.folders {
                 Some(folders) => folders

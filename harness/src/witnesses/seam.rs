@@ -13,7 +13,8 @@ use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Envelope, Instance,
     Issuer, Label, Listing, Listings, MAX_ACTION_BODY_BYTES, MessageError, NoFloor, Opening,
     Outcome, Pair, PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError,
-    Standing, Step, Tool, TransferName, TransferOutcome, TransferState, TunnelReason,
+    Standing, Step, Tool, Transfer, TransferFailure, TransferName, TransferOutcome, TransferState,
+    TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -1667,6 +1668,19 @@ pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() 
     })
 }
 
+async fn settled(sim: &Sim, transfer: &Transfer) -> Result<TransferState, String> {
+    within(sim, SEAM_BUDGET, async {
+        loop {
+            let state = transfer.state();
+            if state.is_over() {
+                return Ok::<_, String>(state);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?
+}
+
 pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
     block_on(async {
         let source = Generated::new("seam-file", 4096);
@@ -1701,20 +1715,66 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
                 offering.digest,
             )
             .map_err(|error| error.to_string())?;
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                match transfer.state() {
-                    TransferState::Finished { .. } => return Ok::<(), String>(()),
-                    TransferState::Failed { failure } => {
-                        return Err(format!("the transfer failed: {failure:?}"));
-                    }
-                    _ => tokio::task::yield_now().await,
-                }
-            }
-        })
-        .await??;
+        if settled(&pair.sim, &transfer).await? != (TransferState::Finished { bytes: 4096 }) {
+            return Err("the transfer did not finish".to_owned());
+        }
         if sink.bytes(&pair.left.fingerprint(), &name).len() != 4096 {
             return Err("the receiver does not hold the whole file".to_owned());
+        }
+        // A receiver configured without a sink still answers an offer through the transfer layer:
+        // the floor refusal, not the message layer's unreadable answer.
+        let refused_source = Generated::new("seam-file-refused", 4096);
+        let pair = SeamPair::start_catalogued(
+            Some(refused_source.clone()),
+            None,
+            Catalogue::new(Vec::new()),
+            Catalogue::new(Vec::new()),
+        )
+        .await?;
+        pair.connected().await?;
+        let name = TransferName::new("seam-file-refused").map_err(|error| error.to_string())?;
+        let offering = refused_source.offering();
+        let transfer = pair
+            .left_runner
+            .machine
+            .offer(
+                &pair.right.fingerprint(),
+                name,
+                offering.length,
+                offering.digest,
+            )
+            .map_err(|error| error.to_string())?;
+        let state = settled(&pair.sim, &transfer).await?;
+        if !matches!(
+            state,
+            TransferState::Failed {
+                failure: TransferFailure::Refused { step: Step::Floor }
+            }
+        ) {
+            return Err(format!(
+                "the sinkless receiver answered `{state:?}`, not a refusal at the floor"
+            ));
+        }
+        let refusals = pair
+            .right
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .filter(|entry| {
+                matches!(
+                    entry.act,
+                    Act::Refused {
+                        capability: Capability::PUT_FILES,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if refusals != 1 {
+            return Err(format!(
+                "the sinkless receiver logged {refusals} refusals of one offer, not one"
+            ));
         }
         Ok(())
     })
