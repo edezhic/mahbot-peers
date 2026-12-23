@@ -200,6 +200,18 @@ pub mod peer {
         connections.rearmed_at(peer)
     }
 
+    /// How many connections of this machine are in the binding exchange now.
+    #[must_use]
+    pub fn exchanging(machine: &crate::peer::Machine) -> usize {
+        machine.exchanging()
+    }
+
+    /// How many projection pushes this machine has prepared.
+    #[must_use]
+    pub fn projection_sends(machine: &crate::peer::Machine) -> usize {
+        machine.projection_sends()
+    }
+
     #[must_use]
     pub fn fact_decided_at(fact: &crate::peer::access::Fact) -> crate::peer::Timestamp {
         fact.decided_at()

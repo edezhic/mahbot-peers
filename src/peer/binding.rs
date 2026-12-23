@@ -61,7 +61,7 @@ pub(super) struct Exchanged {
 pub(super) async fn exchange(
     connection: &Connection,
     local: Option<Fact>,
-    projection: Projection,
+    projection: impl Fn() -> Projection + Send,
     started: Started,
     budget: Duration,
     runtime: &dyn Runtime,
@@ -78,36 +78,42 @@ pub(super) async fn exchange(
 async fn exchange_within(
     connection: &Connection,
     local: Option<Fact>,
-    projection: Projection,
+    projection: impl Fn() -> Projection + Send,
     started: Started,
 ) -> Greeting {
-    let mut own = vec![PROTOCOL_VERSION];
     let fact = local.and_then(|fact| fact.encode().ok());
     let fact_len = fact.as_ref().map_or(0u16, |bytes| {
         u16::try_from(bytes.len()).expect("a fact fits")
     });
-    own.extend_from_slice(&fact_len.to_be_bytes());
-    if let Some(bytes) = &fact {
-        own.extend_from_slice(bytes);
-    }
-    own.extend_from_slice(&projection.encode());
-    let bytes = match started {
+    let frame = |projection: &Projection| {
+        let mut own = vec![PROTOCOL_VERSION];
+        own.extend_from_slice(&fact_len.to_be_bytes());
+        if let Some(bytes) = &fact {
+            own.extend_from_slice(bytes);
+        }
+        own.extend_from_slice(&projection.encode());
+        own
+    };
+    let (bytes, ours) = match started {
         // Write first: the peer is waiting for our frame, and its read must complete with our
         // version even when it is the one that is wrong.
         Started::Here => {
             let Ok((mut send, mut recv)) = connection.open_bi().await else {
                 return Greeting::Unfinished;
             };
+            let ours = projection();
+            let own = frame(&ours);
             if send.write_all(&own).await.is_err() || send.finish().is_err() {
                 return Greeting::Unfinished;
             }
             match recv.read_to_end(MAX_EXCHANGE_BYTES).await {
-                Ok(bytes) => bytes,
+                Ok(bytes) => (bytes, ours),
                 Err(_) => return Greeting::Unfinished,
             }
         }
         // Read first, then write: the peer wrote before it read, and its read must complete with
-        // our version whichever it sent.
+        // our version whichever it sent. The snapshot is taken after the peer's frame arrived, so
+        // a right changed while the exchange was in flight is the one this frame carries.
         Started::There => {
             let Ok((mut send, mut recv)) = connection.accept_bi().await else {
                 return Greeting::Unfinished;
@@ -115,10 +121,12 @@ async fn exchange_within(
             let Ok(bytes) = recv.read_to_end(MAX_EXCHANGE_BYTES).await else {
                 return Greeting::Unfinished;
             };
+            let ours = projection();
+            let own = frame(&ours);
             if send.write_all(&own).await.is_err() || send.finish().is_err() {
                 return Greeting::Unfinished;
             }
-            bytes
+            (bytes, ours)
         }
     };
     let Some((&version, rest)) = bytes.split_first() else {
@@ -143,6 +151,6 @@ async fn exchange_within(
     Greeting::Fact(Exchanged {
         fact: fact.to_vec(),
         theirs,
-        ours: projection,
+        ours,
     })
 }

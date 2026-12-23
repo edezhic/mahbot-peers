@@ -766,6 +766,18 @@ impl Machine {
         }))
     }
 
+    /// How many connections are in the binding exchange now.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn exchanging(&self) -> usize {
+        self.inner.connections.exchanging()
+    }
+
+    /// How many projection pushes this machine has prepared.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn projection_sends(&self) -> usize {
+        self.inner.connections.projection_sends()
+    }
+
     /// Reads the records directory rather than this handle's copy, so one record this machine
     /// cannot read is listed with its peer's trouble instead of hiding the peers after it, and a
     /// record another process wrote is seen here.
@@ -1481,9 +1493,10 @@ impl Peer {
 /// fresh connection closed by the runner that just ended.
 struct Running(Arc<Peer>);
 
-/// Push this machine's projection whenever a right changes or a live term ends, while the pair's
-/// connection is live. A connection's exchange already carries the current projection, and a lost
-/// push is made good by the next change or the next connection.
+/// Push this machine's projection whenever the pair's granted set changes or a live term ends,
+/// while the pair's connection is live; a live term's countdown alone opens no push. A connection's
+/// exchange already carries the projection, a change made while no connection was live is settled
+/// when one is adopted, and a lost push is made good by the next change or the next connection.
 async fn push_loop(
     runtime: Arc<dyn Runtime>,
     connections: Arc<Connections>,

@@ -66,11 +66,23 @@ pub struct HeldRight {
 }
 
 /// One complete projection as it travels: a sequence that orders pushes on one connection, and
-/// the entries themselves.
+/// the entries themselves. `at` is when the record was read for a local snapshot, never on the
+/// wire.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct Projection {
     pub seq: u64,
     pub entries: Vec<HeldRight>,
+    pub at: Option<Timestamp>,
+}
+
+/// The part of a projection that is a real change: a live term is compared by the absolute second
+/// it ends, so its countdown alone is not one.
+#[derive(PartialEq, Eq)]
+struct Grant {
+    assistant: Label,
+    capability: Capability,
+    status: HeldStatus,
+    end: Option<u64>,
 }
 
 impl Projection {
@@ -78,6 +90,7 @@ impl Projection {
         Self {
             seq: 0,
             entries: Vec::new(),
+            at: None,
         }
     }
 
@@ -107,7 +120,11 @@ impl Projection {
             })
             .collect();
         entries.sort_by_key(|entry| entry.capability.as_byte());
-        Self { seq: 0, entries }
+        Self {
+            seq: 0,
+            entries,
+            at: Some(now),
+        }
     }
 
     /// `None` when there is no trusted, paired record to project; a paired record with no rights
@@ -133,10 +150,44 @@ impl Projection {
             .filter_map(|entry| entry.remaining)
             .min()
     }
+
+    /// Whether two snapshots describe the same granted set. A live term is compared by the
+    /// absolute second it ends, so a countdown ticked between snapshots is not a change while a
+    /// renewed, widened or shortened term is; the capability, standing and assistant label are
+    /// compared as they stand. A snapshot without a local read time (an empty or wire-decoded
+    /// projection) has no absolute end to compare, so such a pair falls back to exact entry
+    /// equality.
+    pub(crate) fn same_grants_as(&self, other: &Self) -> bool {
+        if self.at.is_none() || other.at.is_none() {
+            return self.entries == other.entries;
+        }
+        self.grants() == other.grants()
+    }
+
+    fn grants(&self) -> Vec<Grant> {
+        let at = self.at.map(Timestamp::unix_seconds);
+        let mut grants: Vec<Grant> = self
+            .entries
+            .iter()
+            .map(|entry| Grant {
+                assistant: entry.assistant.clone(),
+                capability: entry.capability,
+                status: entry.status,
+                end: match (entry.status, entry.remaining, at) {
+                    (HeldStatus::Live, Some(remaining), Some(at)) => {
+                        Some(at.saturating_add(remaining.as_secs()))
+                    }
+                    _ => None,
+                },
+            })
+            .collect();
+        grants.sort_by_key(|grant| grant.capability.as_byte());
+        grants
+    }
 }
 
-/// One change signal per peer, shared by every `Rights` over the same record store: a right
-/// changed through any layer wakes the peer runner that pushes the projection.
+/// One change signal per peer, shared by every `Rights` over the same record store: a right that
+/// changes the granted set through any layer wakes the peer runner that pushes the projection.
 #[derive(Default)]
 pub(crate) struct Changes {
     peers: Mutex<BTreeMap<PeerId, Arc<Signal>>>,

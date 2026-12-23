@@ -36,6 +36,7 @@ use crate::peer::rate::Rate;
 use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::recovery::{ConnectFailure, NotTrustedCause, Recovery, StopCause, recheck};
 use crate::peer::refusal::Refusal;
+use crate::peer::rights::Rights;
 use crate::peer::stream::{self, either};
 use crate::peer::traverse::{self, Candidates, PUNCH_DIAL_BUDGET, PUNCH_REARM, PUNCH_WINDOW};
 use crate::peer::tunnel::{self, Tunnelled};
@@ -160,6 +161,21 @@ pub enum Started {
     There,
 }
 
+struct Exchanging<'a>(&'a AtomicUsize);
+
+impl<'a> Exchanging<'a> {
+    fn new(counter: &'a AtomicUsize) -> Self {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Self(counter)
+    }
+}
+
+impl Drop for Exchanging<'_> {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
 /// One live connection, who started it, and what the keeper judges its use by.
 struct Live {
     connection: Connection,
@@ -178,7 +194,7 @@ struct ProjectionState {
     /// The sequence of the last projection this machine sent on this connection.
     sent_seq: u64,
     /// What this machine last sent, so a signal that changed nothing opens no stream.
-    last_sent: Vec<HeldRight>,
+    last_sent: Projection,
 }
 
 struct ReceivedProjection {
@@ -196,7 +212,7 @@ impl ProjectionState {
                 entries: theirs.entries,
             },
             sent_seq: ours.seq,
-            last_sent: ours.entries.clone(),
+            last_sent: ours.clone(),
         }
     }
 
@@ -645,6 +661,11 @@ pub struct Connections {
     swept: Mutex<Option<Instant>>,
     /// How many incoming connections are in a handshake now; see [`ACCEPT_IN_FLIGHT`].
     in_flight: Arc<AtomicUsize>,
+    /// How many connections are in the binding exchange now, for a rig that waits for the
+    /// accepting side to reach it.
+    exchanges: AtomicUsize,
+    /// How many projection pushes this machine has prepared, for a rig that watches a non-event.
+    projection_sends: AtomicUsize,
     /// The coarse limit on new handshakes; see [`HANDSHAKE_BURST`].
     handshake_rate: Mutex<Rate<IpAddr>>,
     /// The seam's rights, so the binding exchange can issue the default for the pair a claim names.
@@ -703,6 +724,8 @@ impl Connections {
             })),
             swept: Mutex::new(None),
             in_flight: Arc::new(AtomicUsize::new(0)),
+            exchanges: AtomicUsize::new(0),
+            projection_sends: AtomicUsize::new(0),
             handshake_rate: Mutex::new(handshake_rate(now)),
             rights: Mutex::new(None),
         })
@@ -718,6 +741,14 @@ impl Connections {
     /// Hand the manager the rights a claim's default is issued through.
     pub(crate) fn attach_rights(&self, rights: Arc<crate::peer::rights::Rights>) {
         *self.rights.lock().expect("the rights slot is not poisoned") = Some(rights);
+    }
+
+    pub(crate) fn exchanging(&self) -> usize {
+        self.exchanges.load(Ordering::SeqCst)
+    }
+
+    pub(crate) fn projection_sends(&self) -> usize {
+        self.projection_sends.load(Ordering::SeqCst)
     }
 
     /// The last refusal this pair met, kept after a connection comes up.
@@ -958,9 +989,9 @@ impl Connections {
         };
     }
 
-    /// Push the current projection over the pair's live connection, when it differs from what this
-    /// connection last sent. A lost push leaves the old projection until the next change or the
-    /// next connection.
+    /// Push the current projection over the pair's live connection, when its granted set differs
+    /// from what this connection last sent. A lost push leaves the old projection until the next
+    /// change or the next connection.
     pub(crate) async fn push_projection(
         &self,
         peer: &PeerId,
@@ -988,7 +1019,7 @@ impl Connections {
         &self,
         peer: &PeerId,
         traffic: &Traffic,
-        projection: Projection,
+        mut projection: Projection,
     ) -> Option<Vec<u8>> {
         let pairs = self.pairs();
         let live = open(&pairs, peer)?;
@@ -999,23 +1030,17 @@ impl Connections {
             .projection
             .lock()
             .expect("the projection is not poisoned");
-        if state.last_sent == projection.entries {
+        if state.last_sent.same_grants_as(&projection) {
             return None;
         }
         state.sent_seq = state.sent_seq.wrapping_add(1);
         let seq = state.sent_seq;
-        state.last_sent.clone_from(&projection.entries);
+        state.last_sent.clone_from(&projection);
         drop(state);
         drop(pairs);
-        Some(held::encode_push(&Projection {
-            seq,
-            entries: projection.entries,
-        }))
-    }
-
-    /// This machine's own projection for the pair the connection serves, for the exchange.
-    fn local_projection(&self, peer: &PeerId) -> Projection {
-        Projection::of_store(&self.store, peer, self.moment.now()).unwrap_or_else(Projection::empty)
+        self.projection_sends.fetch_add(1, Ordering::SeqCst);
+        projection.seq = seq;
+        Some(held::encode_push(&projection))
     }
 
     /// The last connection the manager adopted for `peer`, with the cell the keeper judges it by.
@@ -1494,7 +1519,13 @@ impl Connections {
         started: Started,
         budget: Duration,
     ) -> binding::Greeting {
-        let projection = self.local_projection(peer);
+        let store = self.store.clone();
+        let moment = Arc::clone(&self.moment);
+        let peer_id = *peer;
+        let projection = move || {
+            Projection::of_store(&store, &peer_id, moment.now()).unwrap_or_else(Projection::empty)
+        };
+        let _exchanging = Exchanging::new(&self.exchanges);
         match binding::exchange(
             connection,
             self.local_fact(peer),
@@ -2456,23 +2487,20 @@ impl Connections {
     }
 
     /// Keep the peer's fact as its claim, and issue the default for a pair a person already made.
+    /// The connection's exchange frame is what the far side was told, so a change made here or
+    /// while the exchange was in flight is settled by comparing the current projection with it.
     fn claim(&self, peer: &PeerId, fact: &[u8]) {
-        let recorded = self.store.record_claim(peer, fact);
+        let _ = self.store.record_claim(peer, fact);
         // A pair a person already made works as soon as the other side's fact arrives.
         let rights = self
             .rights
             .lock()
             .expect("the rights slot is not poisoned")
             .clone();
-        if recorded.is_ok()
-            && let Some(rights) = &rights
-        {
-            // A changed claim can change the pair the projection is scoped to, even without a
-            // default being issued.
-            rights.mark_changed(peer);
-        }
-        if let Some(rights) = rights
-            && let Ok(Some(record)) = self.store.reread(peer)
+        let Some(rights) = rights else {
+            return;
+        };
+        if let Ok(Some(record)) = self.store.reread(peer)
             && record.is_paired()
             && !record.is_withdrawn()
             && let Some(claim) = record.claim()
@@ -2481,6 +2509,30 @@ impl Connections {
                 &crate::peer::access::Pair::of_claim(&claim),
                 self.moment.now(),
             );
+        }
+        self.settle_projection(peer, &rights, rights.projection(peer));
+    }
+
+    /// Wake the peer runner when the current projection differs from what this connection's
+    /// exchange frame told the far side. This settles a change made while no connection was live,
+    /// and a change made during the exchange after a dialling side wrote its frame.
+    fn settle_projection(&self, peer: &PeerId, rights: &Rights, current: Option<Projection>) {
+        let Some(current) = current else {
+            return;
+        };
+        let differs = {
+            let pairs = self.pairs();
+            let Some(live) = open(&pairs, peer) else {
+                return;
+            };
+            let state = live
+                .projection
+                .lock()
+                .expect("the projection is not poisoned");
+            !state.last_sent.same_grants_as(&current)
+        };
+        if differs {
+            rights.mark_changed(peer);
         }
     }
 

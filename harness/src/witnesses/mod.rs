@@ -1039,7 +1039,12 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "the_projection_is_exchanged_on_connect",
-        ["library.peer.held.exchange_on_connect"],
+        [
+            "library.peer.held.exchange_on_connect",
+            "library.peer.held.exchange_current_accepting",
+            "library.peer.held.exchange_current_dialing",
+            "library.peer.held.push_default_after_exchange"
+        ],
         held::the_projection_is_exchanged_on_connect
     ),
     witness!(
@@ -1052,7 +1057,10 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "the_remaining_term_is_a_relative_wait",
-        ["library.peer.held.relative_remaining"],
+        [
+            "library.peer.held.relative_remaining",
+            "library.peer.held.countdown_no_push"
+        ],
         held::the_remaining_term_is_a_relative_wait
     ),
     witness!(
@@ -1075,7 +1083,11 @@ const WITNESSES: &[Witness] = &[
     ),
     witness!(
         "a_term_ending_is_pushed",
-        ["library.peer.held.push_term_end"],
+        [
+            "library.peer.held.push_term_end",
+            "library.peer.held.push_term_renewal",
+            "library.peer.held.push_term_shortening"
+        ],
         held::a_term_ending_is_pushed
     ),
     witness!(

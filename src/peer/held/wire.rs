@@ -75,7 +75,11 @@ impl Projection {
         if !rest.is_empty() {
             return None;
         }
-        Some(Self { seq, entries })
+        Some(Self {
+            seq,
+            entries,
+            at: None,
+        })
     }
 }
 

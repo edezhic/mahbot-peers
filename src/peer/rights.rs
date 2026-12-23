@@ -15,8 +15,9 @@ use crate::identity::Fingerprint;
 use crate::peer::access::{Binding, Capability, Issuer, Pair, PersonName, Right, Standing};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry, GrantKind};
 use crate::peer::folder::FolderName;
+use crate::peer::held::Projection;
 use crate::peer::moment::Moment;
-use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
+use crate::peer::record::{Locked, PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::store::Locking;
 
 pub use crate::peer::refusal::Step;
@@ -288,9 +289,26 @@ impl Rights {
         self.changes.mark(peer);
     }
 
+    /// Wake the peer runner only when the pair's granted set changed between the two snapshots.
+    fn mark_if_changed(
+        &self,
+        peer: &Fingerprint,
+        before: Option<Projection>,
+        after: Option<Projection>,
+    ) {
+        let changed = match (before, after) {
+            (None, None) => false,
+            (Some(before), Some(after)) => !before.same_grants_as(&after),
+            _ => true,
+        };
+        if changed {
+            self.mark_changed(peer);
+        }
+    }
+
     /// What this machine grants `peer` under the pair the connection serves, as the granting
     /// machine sees it now; `None` when there is no trusted, paired record.
-    pub(crate) fn projection(&self, peer: &Fingerprint) -> Option<crate::peer::held::Projection> {
+    pub(crate) fn projection(&self, peer: &Fingerprint) -> Option<Projection> {
         crate::peer::held::Projection::of_store(&self.records, peer, self.moment.now())
     }
 
@@ -689,6 +707,12 @@ impl Rights {
         // The records' lock, then the entry, then the act: an act that cannot have the lock is
         // refused before anything is written.
         let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
+        let before = Some(Projection::of_record(
+            &locked
+                .current()?
+                .ok_or(RightsError::Refused(Refusal::NotPaired))?,
+            now,
+        ));
         self.audit.append(&Entry {
             at: now,
             act: Act::Granted {
@@ -700,17 +724,31 @@ impl Rights {
             },
         })?;
         locked.put_right(right.clone())?;
-        self.mark_changed(pair.peer());
+        drop(locked);
+        self.mark_if_changed(pair.peer(), before, self.projection(pair.peer()));
         Ok(right)
     }
 
     /// It acts once per pair, and never re-creates a right a person withdrew or a term ended. A
     /// machine with nowhere to put a message issues nothing and does not mark its act spent.
-    fn issue_default(&self, pair: &Pair, now: Timestamp) -> Result<DefaultAct, RightsError> {
+    fn issue_default_locked(
+        &self,
+        locked: &mut Locked<'_>,
+        pair: &Pair,
+        now: Timestamp,
+    ) -> Result<DefaultAct, RightsError> {
         if !self.supplies.serves(Capability::WRITE) {
             return Ok(DefaultAct::Unserved);
         }
-        let record = self.paired(pair.peer())?;
+        let Some(record) = locked.current()? else {
+            return Err(RightsError::Refused(Refusal::NotPaired));
+        };
+        if !record.is_paired() {
+            return Err(RightsError::Refused(Refusal::NotPaired));
+        }
+        if record.is_withdrawn() {
+            return Err(RightsError::Refused(Refusal::TrustWithdrawn));
+        }
         if record.default_spent(pair).is_some() {
             return Ok(DefaultAct::Spent);
         }
@@ -732,7 +770,6 @@ impl Rights {
         };
         // The default's one act is its right and its marker, and the entry is written before
         // either can land.
-        let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
         self.audit.append(&Entry {
             at: now,
             act: Act::Granted {
@@ -761,8 +798,8 @@ impl Rights {
     ) -> Result<Option<Right>, RightsError> {
         let _acts = self.acts();
         let pair = decided_pair(&self.paired(pair.peer())?, pair);
-        let act = self.issue_default(&pair, now);
-        self.mark_changed(pair.peer());
+        let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
+        let act = self.issue_default_locked(&mut locked, &pair, now);
         Ok(issued(act?))
     }
 
@@ -772,10 +809,15 @@ impl Rights {
         let _acts = self.acts();
         let binding = binding.stamped(now);
         let pair = Pair::of_binding(*peer, &binding);
-        self.paired(peer)?;
-        self.records.set_binding(peer, binding)?;
-        let act = self.issue_default(&pair, now);
-        self.mark_changed(peer);
+        let _ = self.paired(peer)?;
+        let mut locked = self.records.locked(peer, Locking::Bounded)?;
+        let before = locked
+            .current()?
+            .map(|record| Projection::of_record(&record, now));
+        locked.set_binding(binding)?;
+        let act = self.issue_default_locked(&mut locked, &pair, now);
+        drop(locked);
+        self.mark_if_changed(peer, before, self.projection(peer));
         Ok(issued(act?))
     }
 
@@ -801,6 +843,12 @@ impl Rights {
         }
         let right = right.withdrawn(now);
         let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
+        let before = Some(Projection::of_record(
+            &locked
+                .current()?
+                .ok_or(RightsError::Refused(Refusal::NotPaired))?,
+            now,
+        ));
         self.audit.append(&Entry {
             at: now,
             act: Act::Withdrawn {
@@ -810,7 +858,8 @@ impl Rights {
             },
         })?;
         locked.put_right(right.clone())?;
-        self.mark_changed(pair.peer());
+        drop(locked);
+        self.mark_if_changed(pair.peer(), before, self.projection(pair.peer()));
         Ok(right)
     }
 
@@ -860,8 +909,15 @@ impl Rights {
             return Err(RightsError::Refused(Refusal::NotPaired));
         }
         let pair = decided_pair(&record, pair);
-        if record.is_withdrawn() {
-            let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
+        let mut locked = self.records.locked(pair.peer(), Locking::Bounded)?;
+        let Some(current) = locked.current()? else {
+            return Err(RightsError::Refused(Refusal::NotPaired));
+        };
+        if !current.is_paired() {
+            return Err(RightsError::Refused(Refusal::NotPaired));
+        }
+        let before = Some(Projection::of_record(&current, now));
+        if current.is_withdrawn() {
             self.audit.append(&Entry {
                 at: now,
                 act: Act::TrustRestored {
@@ -870,11 +926,12 @@ impl Rights {
                 },
             })?;
             locked.restore_trust()?;
-        } else if record.default_spent(&pair).is_some() {
+        } else if current.default_spent(&pair).is_some() {
             return Err(RightsError::NotWithdrawn { peer: *pair.peer() });
         }
-        let default = self.issue_default(&pair, now);
-        self.mark_changed(pair.peer());
+        let default = self.issue_default_locked(&mut locked, &pair, now);
+        drop(locked);
+        self.mark_if_changed(pair.peer(), before, self.projection(pair.peer()));
         let default = default?;
         let record = self.existing(pair.peer())?;
         let limits = self.records.limits();
@@ -1091,7 +1148,10 @@ impl Rights {
         };
         // The record under this lock is the one the act decides on, so an ending is recorded
         // once.
-        if !locked.ends(pair, capability, now)? {
+        let Some(record) = locked.current()? else {
+            return Ok(false);
+        };
+        if !record.ends(pair, capability, now) {
             return Ok(false);
         }
         if !self.record_softly(&Entry {
@@ -1103,11 +1163,7 @@ impl Rights {
         })? {
             return Ok(false);
         }
-        let marked = locked.mark_ended(pair, capability, now)?;
-        if marked {
-            self.mark_changed(pair.peer());
-        }
-        Ok(marked)
+        Ok(locked.mark_ended(pair, capability, now)?)
     }
 
     fn paired(&self, peer: &Fingerprint) -> Result<PeerRecord, RightsError> {

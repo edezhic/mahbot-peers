@@ -1496,19 +1496,46 @@ pub(super) async fn raw_peer_exchange(
     frame: &[u8],
 ) -> Result<(quinn::Endpoint, Connection, Vec<u8>), String> {
     let (endpoint, connection) = raw_connection(sim, peer, trusts, at, None).await?;
+    let answer = raw_exchange(&connection, frame, async { Ok(()) }).await?;
+    Ok((endpoint, connection, answer))
+}
+
+/// As [`raw_peer_exchange`], running `before_frame` after the exchange stream is opened and
+/// before the raw frame is written.
+pub(super) async fn raw_peer_exchange_after<F, Fut>(
+    sim: &Sim,
+    peer: &Machine,
+    trusts: Fingerprint,
+    at: SocketAddr,
+    frame: &[u8],
+    before_frame: F,
+) -> Result<(quinn::Endpoint, Connection, Vec<u8>), String>
+where
+    F: FnOnce() -> Fut,
+    Fut: std::future::Future<Output = Result<(), String>>,
+{
+    let (endpoint, connection) = raw_connection(sim, peer, trusts, at, None).await?;
+    let answer = raw_exchange(&connection, frame, before_frame()).await?;
+    Ok((endpoint, connection, answer))
+}
+
+async fn raw_exchange(
+    connection: &Connection,
+    frame: &[u8],
+    before_frame: impl std::future::Future<Output = Result<(), String>>,
+) -> Result<Vec<u8>, String> {
     let (mut send, mut recv) = connection
         .open_bi()
         .await
         .map_err(|error| error.to_string())?;
+    before_frame.await?;
     send.write_all(frame)
         .await
         .map_err(|error| error.to_string())?;
     send.finish().map_err(|error| error.to_string())?;
-    let answer = recv
-        .read_to_end(MAX_EXCHANGE_BYTES)
+    recv.read_to_end(MAX_EXCHANGE_BYTES)
         .await
-        .map_err(|error| error.to_string())?;
-    Ok((endpoint, connection, answer))
+        .map_err(|error| error.to_string())
 }
 
 async fn raw_connection(

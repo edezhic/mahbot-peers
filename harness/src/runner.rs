@@ -5,6 +5,7 @@
 //! consumer can call.
 
 use std::future::Future as _;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -263,8 +264,38 @@ impl Runner {
     }
 
     pub fn run_peer(self: &Arc<Self>, peer: &Machine) -> Result<(), String> {
+        self.spawn_peer(peer, None)
+    }
+
+    /// As [`Self::run_peer`], returning once the runner has been polled once so its push loop has
+    /// made its first attempt.
+    pub async fn run_peer_polled(self: &Arc<Self>, peer: &Machine) -> Result<(), String> {
+        let polled = Arc::new(AtomicBool::new(false));
+        self.spawn_peer(peer, Some(Arc::clone(&polled)))?;
+        while !polled.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        Ok(())
+    }
+
+    fn spawn_peer(
+        self: &Arc<Self>,
+        peer: &Machine,
+        polled: Option<Arc<AtomicBool>>,
+    ) -> Result<(), String> {
         let runner = self.peer(peer)?;
-        let handle = tokio::spawn(async move { runner.run().await });
+        let handle = tokio::spawn(async move {
+            let mut run = Box::pin(runner.run());
+            let mut polled = polled;
+            std::future::poll_fn(|context| {
+                let result = run.as_mut().poll(context);
+                if let Some(polled) = polled.take() {
+                    polled.store(true, Ordering::SeqCst);
+                }
+                result
+            })
+            .await
+        });
         self.endings
             .lock()
             .expect("the runner's endings are not poisoned")

@@ -57,19 +57,20 @@ the stateful layer handles are public, but the machine runner is the only way in
 
 `peer.state()` also carries `held_rights`: the rights the peer granted to this machine as the peer
 last reported them. The projection belongs to the live connection — it is exchanged when the
-connection is established beside the binding fact, pushed as the complete current projection when
-it changes (a grant, a withdrawal, a term ending, a rebind, the default on acquaintance or a
-restored trust), and cleared when the connection ends — so a restarted machine starts empty and its
-next connection brings the current state. Each entry names the granting machine's assistant label,
-the capability, whether it stands live, withdrawn or ended, and for a live term the remaining wait
-the granting machine measured, counted down on this machine's clock (a relative wait, not an
-instant). Never-granted capabilities are not listed, gone rights carry no wait, and only the
-connection's pair appears. The projection is informational only: the granting machine still checks
-every request against its own record, so a stale, missing or raced projection grants nothing, and
-the library never pre-refuses a request on it. It lives in memory only, adds no audit act and no
-durable format, and its push is the peer's `mahbot-peer-rights` request on the pair's connection.
-The peer protocol version is bumped with this exchange, so a peer of another build is refused by
-name rather than adopted.
+connection is established beside the binding fact, pushed as the complete current projection only
+when the granted set changes (a capability granted or withdrawn, a term renewed, widened, shortened
+or ended, a rebind, the default on acquaintance or a restored trust) and never as a live term's
+remaining wait counts down, and cleared when the connection ends — so a restarted machine starts
+empty and its next connection brings the current state. Each entry names the granting machine's
+assistant label, the capability, whether it stands live, withdrawn or ended, and for a live term
+the remaining wait the granting machine measured, counted down on this machine's clock (a relative
+wait, not an instant). Never-granted capabilities are not listed, gone rights carry no wait, and
+only the connection's pair appears. The projection is informational only: the granting machine
+still checks every request against its own record, so a stale, missing or raced projection grants
+nothing, and the library never pre-refuses a request on it. It lives in memory only, adds no audit
+act and no durable format, and its push is the peer's `mahbot-peer-rights` request on the pair's
+connection. The peer protocol version is bumped with this exchange, so a peer of another build is
+refused by name rather than adopted.
 
 The product supplies each folder it exposes (`.folder(name, folder)`) and each named destination
 fetched files land in (`.fetch_sink(name, sink)`); one implementation per name, and the library

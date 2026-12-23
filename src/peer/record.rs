@@ -471,6 +471,15 @@ impl PeerRecord {
             .find(|right| right.assistant() == pair.assistant() && right.capability() == capability)
     }
 
+    #[must_use]
+    pub(crate) fn ends(&self, pair: &Pair, capability: Capability, at: Timestamp) -> bool {
+        self.rights.iter().any(|right| {
+            right.assistant() == pair.assistant()
+                && right.capability() == capability
+                && ends_now(right, at)
+        })
+    }
+
     /// Absence means the default's one act is still owed: a machine that serves no "write to me"
     /// marks nothing when it is asked.
     #[must_use]
@@ -981,23 +990,6 @@ impl RecordStore {
         Ok(Some(record))
     }
 
-    /// The old pair's rights stay on file: nothing is inherited and nothing is unmade.
-    pub(crate) fn set_binding(&self, peer: &PeerId, binding: Binding) -> Result<(), RecordError> {
-        self.write(
-            peer,
-            Absent::Refuse("binding"),
-            Locking::Bounded,
-            |record, _| {
-                if record.binding.as_ref() == Some(&binding) {
-                    return Ok(Change::Nothing);
-                }
-                record.binding = Some(binding);
-                Ok(Change::Write)
-            },
-        )
-        .map(drop)
-    }
-
     /// The bytes are decoded and re-encoded, so a claim on file is always the fact this build
     /// writes. A fact older than the one kept is ignored, and an empty body is kept with
     /// nothing written.
@@ -1314,26 +1306,25 @@ impl Locked<'_> {
         .map(drop)
     }
 
-    /// The record is read under the lock, so a right another process ended first is not ended a
-    /// second time.
-    pub(crate) fn ends(
-        &self,
-        pair: &Pair,
-        capability: Capability,
-        at: Timestamp,
-    ) -> Result<bool, RecordError> {
-        let Some(record) = read_file(
+    /// The record as it stands under this lock; a caller that changes it compares against this
+    /// snapshot, so a write another process made before the lock was taken is not missed.
+    pub(crate) fn current(&self) -> Result<Option<PeerRecord>, RecordError> {
+        read_file(
             &store::path_in(&self.store.inner.dir, &self.peer, RECORD_EXTENSION),
             &self.peer,
-        )?
-        else {
-            return Ok(false);
-        };
-        Ok(record.rights.iter().any(|right| {
-            right.assistant() == pair.assistant()
-                && right.capability() == capability
-                && ends_now(right, at)
-        }))
+        )
+    }
+
+    /// The old pair's rights stay on file: nothing is inherited and nothing is unmade.
+    pub(crate) fn set_binding(&mut self, binding: Binding) -> Result<(), RecordError> {
+        self.change(Absent::Refuse("binding"), |record, _| {
+            if record.binding.as_ref() == Some(&binding) {
+                return Ok(Change::Nothing);
+            }
+            record.binding = Some(binding);
+            Ok(Change::Write)
+        })
+        .map(drop)
     }
 
     /// A right that is absent, or whose ending is already recorded, changes nothing; `false` is a

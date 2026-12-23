@@ -5,13 +5,16 @@ use std::time::Duration;
 
 use crate::actions::Executions;
 use crate::clock::{MockClock, block_on};
+use crate::connect::TrustSet;
 use crate::machine::Machine;
-use crate::messages::Collected;
+use crate::messages::{Collected, NOW};
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, within};
+use mahbot_peers::internals::net::Transport;
+use mahbot_peers::internals::peer::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
 use mahbot_peers::peer::{
-    Act, ActionAnswer, ActionId, Capability, Catalogue, Deliveries, Executor, HeldRight,
+    Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Deliveries, Executor, HeldRight,
     HeldStatus, Label, Pair, Tool,
 };
 
@@ -34,6 +37,16 @@ impl HeldPair {
     /// The two machines paired, with both machine runners active but no peer runner: a raw peer
     /// can then connect to one side with nothing pushing a projection after the exchange.
     async fn paired(right_tools: Catalogue, left_clock: Option<MockClock>) -> Result<Self, String> {
+        Self::paired_with(right_tools, left_clock, Some(binding(LEFT_ASSISTANT)?)).await
+    }
+
+    /// As [`Self::paired`], with the left machine's own binding, or none for a machine that hosts
+    /// no assistant and issues no default until a claim arrives.
+    async fn paired_with(
+        right_tools: Catalogue,
+        left_clock: Option<MockClock>,
+        left_binding: Option<Binding>,
+    ) -> Result<Self, String> {
         let pairing::Scaffold {
             sim,
             beacon,
@@ -63,7 +76,7 @@ impl HeldPair {
                 &left,
                 left_supplies,
                 Some(executor),
-                Some(binding(LEFT_ASSISTANT)?),
+                left_binding.clone(),
                 clock,
             )?,
             None => pairing::runner(
@@ -71,7 +84,7 @@ impl HeldPair {
                 &beacon,
                 &left,
                 left_supplies,
-                Some(binding(LEFT_ASSISTANT)?),
+                left_binding.clone(),
                 &executions,
             )?,
         };
@@ -125,9 +138,18 @@ impl HeldPair {
     }
 
     fn receiving_pair(&self) -> Result<Pair, String> {
+        self.granting_pair(Side::Right)
+    }
+
+    /// The pair under which `side` grants rights to the other machine.
+    fn granting_pair(&self, side: Side) -> Result<Pair, String> {
+        let (peer, assistant) = match side {
+            Side::Left => (self.right.fingerprint(), LEFT_ASSISTANT),
+            Side::Right => (self.left.fingerprint(), RIGHT_ASSISTANT),
+        };
         Ok(Pair::new(
-            self.left.fingerprint(),
-            &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
+            peer,
+            &Label::new(assistant).map_err(|error| error.to_string())?,
         ))
     }
 
@@ -199,7 +221,7 @@ fn projection_bytes(seq: u64, capability: Capability, assistant: &str, remaining
 }
 
 fn exchange_frame(projection: &[u8]) -> Vec<u8> {
-    let mut frame = vec![mahbot_peers::internals::peer::PROTOCOL_VERSION, 0, 0];
+    let mut frame = vec![PROTOCOL_VERSION, 0, 0];
     frame.extend_from_slice(projection);
     frame
 }
@@ -208,7 +230,7 @@ fn answered_projection(answer: &[u8]) -> Result<&[u8], String> {
     let Some((&version, rest)) = answer.split_first() else {
         return Err("the exchange answer was empty".to_owned());
     };
-    if version != mahbot_peers::internals::peer::PROTOCOL_VERSION {
+    if version != PROTOCOL_VERSION {
         return Err(format!("the exchange answer spoke version {version}"));
     }
     let Some((length, rest)) = rest.split_first_chunk::<2>() else {
@@ -219,6 +241,110 @@ fn answered_projection(answer: &[u8]) -> Result<&[u8], String> {
         return Err("the exchange answer's fact ran past its end".to_owned());
     };
     Ok(projection)
+}
+
+#[derive(Debug)]
+struct DecodedEntry {
+    capability: Capability,
+    status: HeldStatus,
+    remaining: Option<u64>,
+    assistant: String,
+}
+
+fn decode_projection(bytes: &[u8]) -> Result<(u64, Vec<DecodedEntry>), String> {
+    let Some((seq, rest)) = bytes.split_first_chunk::<8>() else {
+        return Err("a projection is shorter than its sequence".to_owned());
+    };
+    let seq = u64::from_be_bytes(*seq);
+    let Some((&count, mut rest)) = rest.split_first() else {
+        return Err("a projection is shorter than its count".to_owned());
+    };
+    let mut entries = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let Some((&capability, after)) = rest.split_first() else {
+            return Err("a projection entry has no capability".to_owned());
+        };
+        let capability = Capability::from_byte(capability)
+            .ok_or_else(|| format!("unknown capability byte {capability}"))?;
+        let Some((&status, after)) = after.split_first() else {
+            return Err("a projection entry has no status".to_owned());
+        };
+        let status = match status {
+            1 => HeldStatus::Live,
+            2 => HeldStatus::Withdrawn,
+            3 => HeldStatus::Ended,
+            other => return Err(format!("unknown projection status byte {other}")),
+        };
+        let Some((remaining, after)) = after.split_first_chunk::<8>() else {
+            return Err("a projection entry has no remaining wait".to_owned());
+        };
+        let seconds = u64::from_be_bytes(*remaining);
+        let remaining = (status == HeldStatus::Live && seconds != 0).then_some(seconds);
+        let Some((length, after)) = after.split_first_chunk::<2>() else {
+            return Err("a projection entry has no label length".to_owned());
+        };
+        let length = usize::from(u16::from_be_bytes(*length));
+        let Some((label, after)) = after.split_at_checked(length) else {
+            return Err("a projection entry's label runs past its end".to_owned());
+        };
+        let assistant = String::from_utf8(label.to_vec())
+            .map_err(|_| "a projection entry's label is not utf-8".to_owned())?;
+        entries.push(DecodedEntry {
+            capability,
+            status,
+            remaining,
+            assistant,
+        });
+        rest = after;
+    }
+    if !rest.is_empty() {
+        return Err(format!(
+            "a projection carries {} trailing bytes",
+            rest.len()
+        ));
+    }
+    Ok((seq, entries))
+}
+
+fn decoded_entry<'a>(
+    entries: &'a [DecodedEntry],
+    assistant: &str,
+    capability: Capability,
+) -> Option<&'a DecodedEntry> {
+    entries
+        .iter()
+        .find(|entry| entry.assistant == assistant && entry.capability == capability)
+}
+
+fn decoded_live(entries: &[DecodedEntry], assistant: &str, capability: Capability) -> bool {
+    decoded_entry(entries, assistant, capability)
+        .is_some_and(|entry| entry.status == HeldStatus::Live && entry.remaining.is_none())
+}
+
+/// The projection bytes after a push frame's magic, form and four-byte body length.
+fn pushed_projection(frame: &[u8]) -> Result<&[u8], String> {
+    const MAGIC: &[u8] = b"mahbot-peer-rights";
+    let rest = frame
+        .strip_prefix(MAGIC)
+        .ok_or("the push did not open with the rights magic")?;
+    let Some((&form, rest)) = rest.split_first() else {
+        return Err("the push had no form byte".to_owned());
+    };
+    if form != 1 {
+        return Err(format!("the push spoke form {form}"));
+    }
+    let Some((length, rest)) = rest.split_first_chunk::<4>() else {
+        return Err("the push had no body length".to_owned());
+    };
+    let length = usize::try_from(u32::from_be_bytes(*length))
+        .map_err(|_| "the push's body length is too wide".to_owned())?;
+    if rest.len() != length {
+        return Err(format!(
+            "the push named {length} body bytes and carried {}",
+            rest.len()
+        ));
+    }
+    Ok(rest)
 }
 
 pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
@@ -288,8 +414,187 @@ pub(crate) fn the_projection_is_exchanged_on_connect() -> Result<(), String> {
         }
         drop(connection);
         endpoint.close(0u32.into(), b"done");
-        Ok(())
+        exchange_snapshot_is_current_after_the_round_trip().await?;
+        dialling_exchange_change_is_pushed().await?;
+        default_after_exchange_is_pushed().await
     })
+}
+
+/// A right granted while the accepting side is reading the peer's frame is carried in its answer.
+async fn exchange_snapshot_is_current_after_the_round_trip() -> Result<(), String> {
+    let wire = HeldPair::paired(Catalogue::new(Vec::new()), None).await?;
+    let offered = projection_bytes(0, Capability::TAKE_FILES, RIGHT_ASSISTANT, 0);
+    let left_runner = Arc::clone(&wire.left_runner);
+    let pair = wire.granting_pair(Side::Left)?;
+    let egor = person_name("egor")?;
+    let (endpoint, connection, answer) = within(
+        &wire.sim,
+        SEAM_BUDGET,
+        super::messages::raw_peer_exchange_after(
+            &wire.sim,
+            &wire.right,
+            wire.left.fingerprint(),
+            wire.left.addr(),
+            &exchange_frame(&offered),
+            move || async move {
+                let machine = &left_runner.machine;
+                while mahbot_peers::internals::peer::exchanging(machine.as_ref()) == 0 {
+                    tokio::task::yield_now().await;
+                }
+                machine
+                    .rights()
+                    .grant(&pair, Capability::WORK, egor, None)
+                    .map_err(|error| error.to_string())?;
+                Ok(())
+            },
+        ),
+    )
+    .await??;
+    let carried = answered_projection(&answer)?;
+    let (_, entries) = decode_projection(carried)?;
+    if !decoded_live(&entries, LEFT_ASSISTANT, Capability::WORK)
+        || !decoded_live(&entries, LEFT_ASSISTANT, Capability::WRITE)
+    {
+        return Err(format!(
+            "the accepting exchange frame carried {entries:?}, not the right granted while the \
+             round-trip was in flight"
+        ));
+    }
+    drop(connection);
+    endpoint.close(0u32.into(), b"done");
+    Ok(())
+}
+
+/// A right granted after the dialling side wrote its exchange frame is pushed once the
+/// connection is adopted, because the frame cannot carry it without a wire change.
+async fn dialling_exchange_change_is_pushed() -> Result<(), String> {
+    let dial = HeldPair::paired(Catalogue::new(Vec::new()), None).await?;
+    let policy = Arc::new(TrustSet::default());
+    policy.insert(dial.left.fingerprint());
+    let server = mahbot_peers::internals::net::server_config(
+        &Transport::default(),
+        &dial.right.identity,
+        policy,
+    )
+    .map_err(|error| error.to_string())?;
+    let socket = dial.sim.link().attach_next();
+    let raw_addr = socket.addr();
+    let endpoint = quinn::Endpoint::new_with_abstract_socket(
+        quinn::EndpointConfig::default(),
+        Some(server),
+        socket,
+        dial.sim.clock().runtime(),
+    )
+    .map_err(|error| error.to_string())?;
+    let now = NOW.plus(dial.sim.clock().elapsed());
+    let records = dial.left.records();
+    if records
+        .reread(&dial.right.fingerprint())
+        .map_err(|error| error.to_string())?
+        .is_some_and(|record| !record.addresses().is_empty())
+    {
+        records
+            .forget_address(&dial.right.fingerprint(), dial.right.addr(), now)
+            .map_err(|error| error.to_string())?;
+    }
+    records
+        .record_address(&dial.right.fingerprint(), raw_addr, now)
+        .map_err(|error| error.to_string())?;
+    dial.left_runner.run_peer(&dial.right)?;
+    let left_runner = Arc::clone(&dial.left_runner);
+    let pair = dial.granting_pair(Side::Left)?;
+    let egor = person_name("egor")?;
+    within(&dial.sim, SEAM_BUDGET, async {
+        let incoming = endpoint
+            .accept()
+            .await
+            .ok_or("the raw server accepted no dial")?;
+        let connection = incoming.await.map_err(|error| error.to_string())?;
+        let (mut send, mut recv) = connection
+            .accept_bi()
+            .await
+            .map_err(|error| error.to_string())?;
+        let frame = recv
+            .read_to_end(MAX_EXCHANGE_BYTES)
+            .await
+            .map_err(|error| error.to_string())?;
+        let carried = answered_projection(&frame)?;
+        let (_, before) = decode_projection(carried)?;
+        if decoded_entry(&before, LEFT_ASSISTANT, Capability::WORK).is_some() {
+            return Err(
+                "the dialling exchange carried the right granted after it was written".to_owned(),
+            );
+        }
+        left_runner
+            .machine
+            .rights()
+            .grant(&pair, Capability::WORK, egor, None)
+            .map_err(|error| error.to_string())?;
+        let mut answer = vec![PROTOCOL_VERSION, 0, 0];
+        answer.extend_from_slice(&[0u8; 9]);
+        send.write_all(&answer)
+            .await
+            .map_err(|error| error.to_string())?;
+        send.finish().map_err(|error| error.to_string())?;
+        let (mut push_send, mut push_recv) = connection
+            .accept_bi()
+            .await
+            .map_err(|error| format!("the dialling machine pushed nothing: {error}"))?;
+        let pushed = push_recv
+            .read_to_end(MAX_EXCHANGE_BYTES)
+            .await
+            .map_err(|error| error.to_string())?;
+        let _ = push_send.finish();
+        let body = pushed_projection(&pushed)?;
+        let (_, entries) = decode_projection(body)?;
+        if !decoded_live(&entries, LEFT_ASSISTANT, Capability::WORK)
+            || !decoded_live(&entries, LEFT_ASSISTANT, Capability::WRITE)
+        {
+            return Err(format!(
+                "the dialling machine pushed {entries:?}, not the right granted during the exchange"
+            ));
+        }
+        Ok::<(), String>(())
+    })
+    .await??;
+    endpoint.close(0u32.into(), b"done");
+    Ok(())
+}
+
+/// A machine with no binding issues its default only when the peer's claim arrives, after the
+/// exchange frame, so the adoption settlement pushes it.
+async fn default_after_exchange_is_pushed() -> Result<(), String> {
+    let pair = HeldPair::paired_with(Catalogue::new(Vec::new()), None, None).await?;
+    let record = pair
+        .left
+        .records()
+        .reread(&pair.right.fingerprint())
+        .map_err(|error| error.to_string())?
+        .ok_or("the unbound left machine holds no record for the right")?;
+    if record.binding().is_some() || !record.rights().is_empty() {
+        return Err(
+            "the unbound left machine already held a binding or a right before its first \
+             connection"
+                .to_owned(),
+        );
+    }
+    pair.left_runner.run_peer(&pair.right)?;
+    pair.right_runner.run_peer(&pair.left)?;
+    pair.connected().await?;
+    let rows = pair
+        .wait_held(
+            Side::Right,
+            "the default issued after the exchange is pushed",
+            |rows| live(rows, RIGHT_ASSISTANT, Capability::WRITE),
+        )
+        .await?;
+    if rows.len() != 1 {
+        return Err(format!(
+            "the right machine held {} entries, not the one default issued after the exchange",
+            rows.len()
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
@@ -388,8 +693,68 @@ pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
                 row.status, row.remaining
             ));
         }
-        Ok(())
+        drop(pair);
+        countdown_does_not_push_on_an_unrelated_wake().await
     })
+}
+
+/// A live term's remaining wait is counted down by the far side; the granting machine's own wake
+/// with only that countdown ticked opens no push.
+async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
+    let left_clock = MockClock::new();
+    let pair = HeldPair::paired(Catalogue::new(Vec::new()), Some(left_clock.clone())).await?;
+    let receiving = pair.receiving_pair()?;
+    let egor = person_name("egor")?;
+    pair.right_runner
+        .machine
+        .rights()
+        .grant(
+            &receiving,
+            Capability::WORK,
+            egor,
+            Some(Duration::from_secs(120)),
+        )
+        .map_err(|error| error.to_string())?;
+    // Only the left peer runner is active: the right machine's accept loop adopts the connection
+    // and exchanges its projection, but nothing on the right pushes yet. The left clock is driven
+    // because the left machine is the one dialling.
+    pair.left_runner.run_peer(&pair.right)?;
+    let arrived = within(&pair.sim, SEAM_BUDGET, async {
+        loop {
+            left_clock.advance(Duration::from_secs(1)).await;
+            let rows = pair.rows(Side::Left)?;
+            if entry(&rows, RIGHT_ASSISTANT, Capability::WORK)
+                .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_some())
+            {
+                return Ok::<_, String>(rows);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await??;
+    let baseline = entry(&arrived, RIGHT_ASSISTANT, Capability::WORK)
+        .and_then(|row| row.remaining)
+        .ok_or("the term carried no remaining wait")?;
+    // The granting machine's clock moves twenty seconds into the term while the left clock stays
+    // put: a push would visibly reset the left's remaining wait. The right runner is polled once
+    // so its push loop makes that attempt before this side is read.
+    pair.sim.clock().advance(Duration::from_secs(20)).await;
+    let sends = mahbot_peers::internals::peer::projection_sends(&pair.right_runner.machine);
+    pair.right_runner.run_peer_polled(&pair.left).await?;
+    if mahbot_peers::internals::peer::projection_sends(&pair.right_runner.machine) != sends {
+        return Err("a countdown-only wake prepared a projection push".to_owned());
+    }
+    let rows = pair.rows(Side::Left)?;
+    let row = entry(&rows, RIGHT_ASSISTANT, Capability::WORK)
+        .ok_or("the live term left the projection")?;
+    if row.status != HeldStatus::Live || row.remaining != Some(baseline) {
+        return Err(format!(
+            "a countdown-only wake pushed the term as {:?} with {:?} remaining, not the \
+             {baseline:?} the far side counts down itself",
+            row.status, row.remaining
+        ));
+    }
+    Ok(())
 }
 
 pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
@@ -610,7 +975,7 @@ pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
             .grant(
                 &receiving,
                 Capability::WORK,
-                egor,
+                egor.clone(),
                 Some(Duration::from_secs(60)),
             )
             .map_err(|error| error.to_string())?;
@@ -619,7 +984,39 @@ pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
                 .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_some())
         })
         .await?;
-        pair.sim.clock().advance(Duration::from_secs(61)).await;
+        pair.right_runner
+            .machine
+            .rights()
+            .grant(
+                &receiving,
+                Capability::WORK,
+                egor.clone(),
+                Some(Duration::from_secs(120)),
+            )
+            .map_err(|error| error.to_string())?;
+        pair.wait_held(Side::Left, "the renewed term is pushed", |rows| {
+            entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_some_and(|row| {
+                row.status == HeldStatus::Live && row.remaining == Some(Duration::from_secs(120))
+            })
+        })
+        .await?;
+        pair.right_runner
+            .machine
+            .rights()
+            .grant(
+                &receiving,
+                Capability::WORK,
+                egor,
+                Some(Duration::from_secs(30)),
+            )
+            .map_err(|error| error.to_string())?;
+        pair.wait_held(Side::Left, "the shortened term is pushed", |rows| {
+            entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_some_and(|row| {
+                row.status == HeldStatus::Live && row.remaining == Some(Duration::from_secs(30))
+            })
+        })
+        .await?;
+        pair.sim.clock().advance(Duration::from_secs(31)).await;
         pair.wait_held(Side::Left, "the ending is pushed", |rows| {
             entry(rows, RIGHT_ASSISTANT, Capability::WORK)
                 .is_some_and(|row| row.status == HeldStatus::Ended && row.remaining.is_none())
