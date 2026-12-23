@@ -30,12 +30,13 @@ use crate::beacon::{BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Session, sleep,
 use crate::identity::{Fingerprint, Identity, PeerId, PublicKey};
 use crate::net::{InFlight, SERVER_NAME, Transport, TransportError};
 use crate::peer::binding;
+use crate::peer::held::{self, HeldRight, HeldStatus, Projection};
 use crate::peer::presence::{Looked, Presence};
 use crate::peer::rate::Rate;
 use crate::peer::record::{PeerRecord, RecordError, RecordStore, Timestamp};
 use crate::peer::recovery::{ConnectFailure, NotTrustedCause, Recovery, StopCause, recheck};
 use crate::peer::refusal::Refusal;
-use crate::peer::stream::either;
+use crate::peer::stream::{self, either};
 use crate::peer::traverse::{self, Candidates, PUNCH_DIAL_BUDGET, PUNCH_REARM, PUNCH_WINDOW};
 use crate::peer::tunnel::{self, Tunnelled};
 use crate::peer::{Act, Entry, Fact, Moment, PROTOCOL_VERSION};
@@ -166,6 +167,62 @@ struct Live {
     /// Made once per connection and shared with every handle on it: two handles are the same
     /// connection exactly when they share this cell.
     watch: Arc<Watch>,
+    /// The rights projection exchanged on this connection and updated by pushes; it belongs to
+    /// this connection and is dropped with it.
+    projection: Arc<Mutex<ProjectionState>>,
+}
+
+struct ProjectionState {
+    /// What the peer last said, with the instant this machine received it.
+    held: ReceivedProjection,
+    /// The sequence of the last projection this machine sent on this connection.
+    sent_seq: u64,
+    /// What this machine last sent, so a signal that changed nothing opens no stream.
+    last_sent: Vec<HeldRight>,
+}
+
+struct ReceivedProjection {
+    seq: u64,
+    received_at: Instant,
+    entries: Vec<HeldRight>,
+}
+
+impl ProjectionState {
+    fn new(theirs: Projection, ours: &Projection, now: Instant) -> Self {
+        Self {
+            held: ReceivedProjection {
+                seq: theirs.seq,
+                received_at: now,
+                entries: theirs.entries,
+            },
+            sent_seq: ours.seq,
+            last_sent: ours.entries.clone(),
+        }
+    }
+
+    /// The entries as this machine shows them now: a live term counts down on this machine's own
+    /// clock and reads ended the instant it reaches zero.
+    fn view(&self, now: Instant) -> Vec<HeldRight> {
+        let elapsed = now.saturating_duration_since(self.held.received_at);
+        self.held
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut shown = entry.clone();
+                if entry.status == HeldStatus::Live
+                    && let Some(remaining) = entry.remaining
+                {
+                    if elapsed >= remaining {
+                        shown.status = HeldStatus::Ended;
+                        shown.remaining = None;
+                    } else {
+                        shown.remaining = Some(remaining.saturating_sub(elapsed));
+                    }
+                }
+                shown
+            })
+            .collect()
+    }
 }
 
 struct Carriage {
@@ -256,7 +313,14 @@ impl Life {
 }
 
 impl Live {
-    fn new(connection: Connection, started_by: Started, now: Instant, carriage: Carriage) -> Self {
+    fn new(
+        connection: Connection,
+        started_by: Started,
+        now: Instant,
+        carriage: Carriage,
+        theirs: Projection,
+        ours: &Projection,
+    ) -> Self {
         let datagrams = connection.stats().udp_rx.datagrams;
         let watch = Arc::new(Watch {
             carried_from: Frames::of(&connection),
@@ -273,6 +337,7 @@ impl Live {
             connection,
             started_by,
             watch,
+            projection: Arc::new(Mutex::new(ProjectionState::new(theirs, ours, now))),
         }
     }
 }
@@ -849,6 +914,110 @@ impl Connections {
         open(&pairs, peer).is_some_and(|live| Arc::ptr_eq(&live.watch, &traffic.watch))
     }
 
+    /// The rights the peer granted to this machine, as last reported on the pair's live
+    /// connection; empty when no connection is live.
+    pub(crate) fn held_rights(&self, peer: &PeerId) -> Vec<HeldRight> {
+        let pairs = self.pairs();
+        let Some(live) = open(&pairs, peer) else {
+            return Vec::new();
+        };
+        let now = self.runtime.now();
+        live.projection
+            .lock()
+            .expect("the projection is not poisoned")
+            .view(now)
+    }
+
+    /// Keep a push's complete projection when it is newer than the one already held on the live
+    /// connection; a repeated or reordered push cannot move the projection backwards.
+    pub(crate) fn receive_projection(
+        &self,
+        peer: &PeerId,
+        traffic: &Traffic,
+        projection: Projection,
+    ) {
+        let now = self.runtime.now();
+        let pairs = self.pairs();
+        let Some(live) = open(&pairs, peer) else {
+            return;
+        };
+        if !Arc::ptr_eq(&live.watch, &traffic.watch) {
+            return;
+        }
+        let mut state = live
+            .projection
+            .lock()
+            .expect("the projection is not poisoned");
+        if projection.seq <= state.held.seq {
+            return;
+        }
+        state.held = ReceivedProjection {
+            seq: projection.seq,
+            received_at: now,
+            entries: projection.entries,
+        };
+    }
+
+    /// Push the current projection over the pair's live connection, when it differs from what this
+    /// connection last sent. A lost push leaves the old projection until the next change or the
+    /// next connection.
+    pub(crate) async fn push_projection(
+        &self,
+        peer: &PeerId,
+        traffic: &Traffic,
+        projection: Projection,
+    ) {
+        let Some(bytes) = self.prepare_push(peer, traffic, projection) else {
+            return;
+        };
+        let Some(Ok((mut send, _recv))) = timeout(
+            &*self.runtime,
+            stream::REQUEST_BUDGET,
+            traffic.connection().open_bi(),
+        )
+        .await
+        else {
+            return;
+        };
+        if stream::write_whole(&*self.runtime, &mut send, &bytes, stream::REQUEST_BUDGET).await {
+            let _ = send.finish();
+        }
+    }
+
+    fn prepare_push(
+        &self,
+        peer: &PeerId,
+        traffic: &Traffic,
+        projection: Projection,
+    ) -> Option<Vec<u8>> {
+        let pairs = self.pairs();
+        let live = open(&pairs, peer)?;
+        if !Arc::ptr_eq(&live.watch, &traffic.watch) {
+            return None;
+        }
+        let mut state = live
+            .projection
+            .lock()
+            .expect("the projection is not poisoned");
+        if state.last_sent == projection.entries {
+            return None;
+        }
+        state.sent_seq = state.sent_seq.wrapping_add(1);
+        let seq = state.sent_seq;
+        state.last_sent.clone_from(&projection.entries);
+        drop(state);
+        drop(pairs);
+        Some(held::encode_push(&Projection {
+            seq,
+            entries: projection.entries,
+        }))
+    }
+
+    /// This machine's own projection for the pair the connection serves, for the exchange.
+    fn local_projection(&self, peer: &PeerId) -> Projection {
+        Projection::of_store(&self.store, peer, self.moment.now()).unwrap_or_else(Projection::empty)
+    }
+
     /// The last connection the manager adopted for `peer`, with the cell the keeper judges it by.
     fn judgeable(&self, peer: &PeerId) -> Option<(Connection, Arc<Watch>)> {
         let pairs = self.pairs();
@@ -1240,7 +1409,7 @@ impl Connections {
         let mut versions = Vec::new();
         for (address, connection, greeting) in traverse::join_all(exchanges).await {
             match greeting {
-                binding::Greeting::Fact(fact) => self.here(peer, connection, &fact),
+                binding::Greeting::Fact(greeting) => self.here(peer, connection, greeting),
                 binding::Greeting::Version { theirs } => {
                     versions.push((address, connection, theirs));
                 }
@@ -1300,13 +1469,19 @@ impl Connections {
     }
 
     /// Adopt this machine's own dial and answer the pair's connection.
-    fn here(&self, peer: &Fingerprint, connection: Connection, fact: &[u8]) {
-        if let Some((kept, kept_this, _)) =
-            self.adopt(*peer, connection, Started::Here, Carriage::direct())
-            && kept_this
+    fn here(&self, peer: &Fingerprint, connection: Connection, exchanged: binding::Exchanged) {
+        let binding::Exchanged { fact, theirs, ours } = exchanged;
+        if let Some((kept, kept_this, _)) = self.adopt(
+            *peer,
+            connection,
+            Started::Here,
+            Carriage::direct(),
+            theirs,
+            &ours,
+        ) && kept_this
         {
             self.note_address(peer, kept.remote_address());
-            self.claim(peer, fact);
+            self.claim(peer, &fact);
         }
     }
 
@@ -1319,9 +1494,11 @@ impl Connections {
         started: Started,
         budget: Duration,
     ) -> binding::Greeting {
+        let projection = self.local_projection(peer);
         match binding::exchange(
             connection,
             self.local_fact(peer),
+            projection,
             started,
             budget,
             &*self.runtime,
@@ -1362,11 +1539,11 @@ impl Connections {
             return Err(refused);
         }
         // The version is read before adoption, as on a direct connection.
-        let fact = match self
+        let binding::Exchanged { fact, theirs, ours } = match self
             .agreed(peer, &connection, started_by, binding::EXCHANGE_BUDGET)
             .await
         {
-            binding::Greeting::Fact(fact) => fact,
+            binding::Greeting::Fact(exchanged) => exchanged,
             binding::Greeting::Version { theirs } => {
                 // The dial spends the episode once, whichever stage met another build.
                 self.note_version(peer, theirs, attempt);
@@ -1409,7 +1586,14 @@ impl Connections {
         // have closed it already.
         let ended = Arc::clone(&link);
         let died = connection.clone();
-        match self.adopt(*peer, connection, started_by, Carriage::tunnel(link)) {
+        match self.adopt(
+            *peer,
+            connection,
+            started_by,
+            Carriage::tunnel(link),
+            theirs,
+            &ours,
+        ) {
             Some((connection, kept_this, _)) => {
                 if kept_this {
                     self.claim(peer, &fact);
@@ -1468,21 +1652,27 @@ impl Connections {
         let left = DEFAULT_CONNECT_BUDGET
             .saturating_sub(self.runtime.now().saturating_duration_since(started))
             .clamp(EXCHANGE_FLOOR, binding::EXCHANGE_BUDGET);
-        let fact = match self.agreed(&peer, &connection, Started::There, left).await {
-            binding::Greeting::Fact(fact) => fact,
-            binding::Greeting::Version { theirs } => {
-                // The row is written before the close it records.
-                self.refuse_arrival(&peer, theirs);
-                connection.close(0u32.into(), VERSION_CAUSE.as_bytes());
-                return;
-            }
-            binding::Greeting::Unfinished => return,
-        };
+        let binding::Exchanged { fact, theirs, ours } =
+            match self.agreed(&peer, &connection, Started::There, left).await {
+                binding::Greeting::Fact(exchanged) => exchanged,
+                binding::Greeting::Version { theirs } => {
+                    // The row is written before the close it records.
+                    self.refuse_arrival(&peer, theirs);
+                    connection.close(0u32.into(), VERSION_CAUSE.as_bytes());
+                    return;
+                }
+                binding::Greeting::Unfinished => return,
+            };
         // The tie-break runs before the address write: the write is a hint that would outlive a
         // connection that loses.
-        if let Some((kept, kept_this, _)) =
-            self.adopt(peer, connection, Started::There, Carriage::direct())
-            && kept_this
+        if let Some((kept, kept_this, _)) = self.adopt(
+            peer,
+            connection,
+            Started::There,
+            Carriage::direct(),
+            theirs,
+            &ours,
+        ) && kept_this
         {
             self.note_address(&peer, kept.remote_address());
             self.claim(&peer, &fact);
@@ -2267,13 +2457,20 @@ impl Connections {
 
     /// Keep the peer's fact as its claim, and issue the default for a pair a person already made.
     fn claim(&self, peer: &PeerId, fact: &[u8]) {
-        let _ = self.store.record_claim(peer, fact);
+        let recorded = self.store.record_claim(peer, fact);
         // A pair a person already made works as soon as the other side's fact arrives.
         let rights = self
             .rights
             .lock()
             .expect("the rights slot is not poisoned")
             .clone();
+        if recorded.is_ok()
+            && let Some(rights) = &rights
+        {
+            // A changed claim can change the pair the projection is scoped to, even without a
+            // default being issued.
+            rights.mark_changed(peer);
+        }
         if let Some(rights) = rights
             && let Ok(Some(record)) = self.store.reread(peer)
             && record.is_paired()
@@ -2423,6 +2620,8 @@ impl Connections {
         connection: Connection,
         started_by: Started,
         carriage: Carriage,
+        theirs: Projection,
+        ours: &Projection,
     ) -> Option<(Connection, bool, Arc<Watch>)> {
         self.start_liveness();
         let now = self.runtime.now();
@@ -2433,7 +2632,7 @@ impl Connections {
         };
         let mut pairs = self.pairs();
         let Some(existing) = pairs.remove(&peer) else {
-            let live = Live::new(connection, started_by, now, carriage);
+            let live = Live::new(connection, started_by, now, carriage, theirs, ours);
             let answer = (live.connection.clone(), true, live.watch.clone());
             pairs.insert(peer, live);
             self.reached(&peer);
@@ -2466,9 +2665,15 @@ impl Connections {
             && (connection.close_reason().is_none()
                 || existing.connection.close_reason().is_some());
         let (kept, dropped) = if keep_new {
-            (Live::new(connection, started_by, now, carriage), existing)
+            (
+                Live::new(connection, started_by, now, carriage, theirs, ours),
+                existing,
+            )
         } else {
-            (existing, Live::new(connection, started_by, now, carriage))
+            (
+                existing,
+                Live::new(connection, started_by, now, carriage, theirs, ours),
+            )
         };
         // A connection that has already closed keeps the reason it ended with.
         if dropped.connection.close_reason().is_none() {

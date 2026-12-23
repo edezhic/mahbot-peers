@@ -29,6 +29,7 @@ mod binding;
 mod checks;
 mod connection;
 mod folders;
+mod held;
 mod identity;
 mod messages;
 mod peer;
@@ -1035,6 +1036,52 @@ const WITNESSES: &[Witness] = &[
         "a_right_for_an_unknown_capability_is_refused",
         ["library.peer.record.unknown_capability"],
         rights::a_right_for_an_unknown_capability_is_refused
+    ),
+    witness!(
+        "the_projection_is_exchanged_on_connect",
+        ["library.peer.held.exchange_on_connect"],
+        held::the_projection_is_exchanged_on_connect
+    ),
+    witness!(
+        "a_grant_and_a_withdrawal_are_pushed",
+        [
+            "library.peer.held.push_grant",
+            "library.peer.held.push_withdrawal"
+        ],
+        held::a_grant_and_a_withdrawal_are_pushed
+    ),
+    witness!(
+        "the_remaining_term_is_a_relative_wait",
+        ["library.peer.held.relative_remaining"],
+        held::the_remaining_term_is_a_relative_wait
+    ),
+    witness!(
+        "a_reconnect_resynchronises",
+        ["library.peer.held.reconnect_resync"],
+        held::a_reconnect_resynchronises
+    ),
+    witness!(
+        "a_restarted_machine_starts_empty",
+        ["library.peer.held.restart_empty"],
+        held::a_restarted_machine_starts_empty
+    ),
+    witness!(
+        "a_stale_projection_refuses_nothing",
+        [
+            "library.peer.held.refused_without_push",
+            "library.peer.held.no_pre_refusal"
+        ],
+        held::a_stale_projection_refuses_nothing
+    ),
+    witness!(
+        "a_term_ending_is_pushed",
+        ["library.peer.held.push_term_end"],
+        held::a_term_ending_is_pushed
+    ),
+    witness!(
+        "a_rebind_is_pushed",
+        ["library.peer.held.push_rebind"],
+        held::a_rebind_is_pushed
     ),
     witness!(
         "a_claim_keeps_the_newer_decision",

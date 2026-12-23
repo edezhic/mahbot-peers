@@ -10,6 +10,7 @@ pub(crate) mod access;
 pub(crate) mod actions;
 pub(crate) mod audit;
 pub(crate) mod folder;
+pub(crate) mod held;
 pub(crate) mod messages;
 pub(crate) mod moment;
 pub(crate) mod pair;
@@ -99,6 +100,7 @@ pub use folder::{
     MAX_FOLDER_LISTING_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDER_PATH_BYTES, MAX_FOLDERS,
     MAX_WATCH_QUEUE, MAX_WATCHES, OnStale,
 };
+pub use held::{HeldRight, HeldStatus};
 pub use listings::Listings;
 pub use messages::{
     Acceptance, Deliveries, Delivery, Envelope, EnvelopeId, FramingFault, Gap, MAX_BODY_BYTES,

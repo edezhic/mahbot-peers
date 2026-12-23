@@ -17,6 +17,7 @@ use crate::identity::{Fingerprint, PeerId};
 use crate::peer::actions::{ACTION_MAGIC, ActionError, Actions};
 use crate::peer::connect::{Connections, Traffic, presented};
 use crate::peer::folder::{self, FolderError, Folders};
+use crate::peer::held;
 use crate::peer::messages::{MessageError, Messages, Offering};
 use crate::peer::rights::RightsError;
 use crate::peer::screen::{self, Views};
@@ -198,6 +199,7 @@ impl Inbox {
 
     async fn answer_stream(
         self: Arc<Self>,
+        connections: Arc<Connections>,
         peer: PeerId,
         traffic: Traffic,
         send: SendStream,
@@ -205,7 +207,19 @@ impl Inbox {
         fault: Fault,
     ) {
         let prefix = stream::read_prefix(&*self.runtime, &mut recv).await;
-        let result = if prefix.starts_with(ACTION_MAGIC) {
+        let result = if prefix.starts_with(held::PUSH_MAGIC) {
+            receive_push(
+                &connections,
+                &peer,
+                &traffic,
+                &*self.runtime,
+                send,
+                recv,
+                prefix,
+            )
+            .await;
+            Ok(())
+        } else if prefix.starts_with(ACTION_MAGIC) {
             self.actions
                 .receive(peer, send, recv, prefix)
                 .await
@@ -257,6 +271,34 @@ impl Inbox {
     }
 }
 
+/// A push is unsolicited: the peer opens one stream with the complete current projection and
+/// this side replaces what it holds with the newest one. A frame this layer cannot read is
+/// answered nothing and changes nothing.
+async fn receive_push(
+    connections: &Connections,
+    peer: &PeerId,
+    traffic: &Traffic,
+    runtime: &dyn Runtime,
+    mut send: SendStream,
+    mut recv: RecvStream,
+    prefix: Vec<u8>,
+) {
+    let frame = stream::read_rest(
+        runtime,
+        &mut recv,
+        prefix,
+        held::PUSH_FRAME_BYTES,
+        stream::REQUEST_BUDGET,
+    )
+    .await;
+    if let Ok(bytes) = frame
+        && let Some(projection) = held::decode_push(&bytes)
+    {
+        connections.receive_projection(peer, traffic, projection);
+    }
+    let _ = send.finish();
+}
+
 async fn reader(
     inbox: Arc<Inbox>,
     connections: Arc<Connections>,
@@ -288,6 +330,7 @@ async fn reader(
             return;
         }
         inbox.runtime.spawn(Box::pin(inbox.clone().answer_stream(
+            Arc::clone(&connections),
             peer,
             traffic.clone(),
             send,

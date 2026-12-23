@@ -17,6 +17,7 @@ use mahbot_peers::peer::{
 use quinn::AsyncUdpSocket;
 
 use crate::beacon::TestBeacon;
+use crate::clock::MockClock;
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW, SimMoment};
 use crate::sim::Sim;
@@ -79,11 +80,24 @@ impl Runner {
         executor: Option<Arc<dyn Executor>>,
         binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
+        Self::start_on_clock(beacon, machine, supplies, executor, binding, sim.clock())
+    }
+
+    /// A machine whose runtime and moment run on their own clock, for a case that needs two
+    /// machines' clocks to differ.
+    pub fn start_on_clock(
+        beacon: Option<&TestBeacon>,
+        machine: &Machine,
+        supplies: Supplies,
+        executor: Option<Arc<dyn Executor>>,
+        binding: Option<Binding>,
+        clock: &MockClock,
+    ) -> Result<Arc<Self>, String> {
         let transport = Transport::default()
             .with_idle_timeout(machine.transport.idle_timeout())
             .with_keep_alive(machine.transport.keep_alive());
-        let config = Self::config(
-            sim,
+        let moment = Arc::new(SimMoment::new(clock.clone(), NOW));
+        let config = Self::config_with_moment(
             beacon,
             machine,
             machine.root.path().to_owned(),
@@ -92,7 +106,8 @@ impl Runner {
             binding,
             Limits::default(),
             transport,
-            sim.clock().runtime(),
+            clock.runtime(),
+            Arc::clone(&moment),
         );
         let machine = Seam::open(config).map_err(|error| error.to_string())?;
         Ok(Arc::new(Self {
@@ -119,6 +134,28 @@ impl Runner {
         transport: Transport,
         runtime: Arc<dyn Runtime>,
     ) -> MachineConfig {
+        let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
+        Self::config_with_moment(
+            beacon, machine, root, supplies, executor, binding, limits, transport, runtime, moment,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one argument per machine fact a case has to vary, as MachineConfig has one per field"
+    )]
+    fn config_with_moment(
+        beacon: Option<&TestBeacon>,
+        machine: &Machine,
+        root: std::path::PathBuf,
+        supplies: Supplies,
+        executor: Option<Arc<dyn Executor>>,
+        binding: Option<Binding>,
+        limits: Limits,
+        transport: Transport,
+        runtime: Arc<dyn Runtime>,
+        moment: Arc<SimMoment>,
+    ) -> MachineConfig {
         let Supplies {
             floor,
             deliveries,
@@ -133,7 +170,6 @@ impl Runner {
             listings,
             tools,
         } = supplies;
-        let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
         let mut config = MachineConfig::new(
             root,
             Arc::clone(&machine.socket) as Arc<dyn AsyncUdpSocket>,

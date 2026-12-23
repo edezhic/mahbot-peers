@@ -28,8 +28,8 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    Ready, binding, field, holds_bytes, io_error, main_binding, offer_frame, pair, ready,
-    single_ending, spawn_keeper, wait_live,
+    Ready, binding, exchange_frame, field, holds_bytes, io_error, main_binding, offer_frame, pair,
+    ready, single_ending, spawn_keeper, wait_live,
 };
 
 async fn offer_raw(connection: &Connection, message: &Message) -> Result<Answer, String> {
@@ -1471,6 +1471,53 @@ pub(super) async fn raw_peer(
     window: Option<u32>,
     version: Option<u8>,
 ) -> Result<(quinn::Endpoint, Connection), String> {
+    let (endpoint, connection) = raw_connection(sim, peer, trusts, at, window).await?;
+    if let Some(version) = version {
+        let (mut send, mut recv) = connection
+            .open_bi()
+            .await
+            .map_err(|error| error.to_string())?;
+        send.write_all(&exchange_frame(version))
+            .await
+            .map_err(|error| error.to_string())?;
+        send.finish().map_err(|error| error.to_string())?;
+        let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
+    }
+    Ok((endpoint, connection))
+}
+
+/// A raw peer that sends `frame` as the connection exchange and answers with the machine's own
+/// exchange frame.
+pub(super) async fn raw_peer_exchange(
+    sim: &Sim,
+    peer: &Machine,
+    trusts: Fingerprint,
+    at: SocketAddr,
+    frame: &[u8],
+) -> Result<(quinn::Endpoint, Connection, Vec<u8>), String> {
+    let (endpoint, connection) = raw_connection(sim, peer, trusts, at, None).await?;
+    let (mut send, mut recv) = connection
+        .open_bi()
+        .await
+        .map_err(|error| error.to_string())?;
+    send.write_all(frame)
+        .await
+        .map_err(|error| error.to_string())?;
+    send.finish().map_err(|error| error.to_string())?;
+    let answer = recv
+        .read_to_end(MAX_EXCHANGE_BYTES)
+        .await
+        .map_err(|error| error.to_string())?;
+    Ok((endpoint, connection, answer))
+}
+
+async fn raw_connection(
+    sim: &Sim,
+    peer: &Machine,
+    trusts: Fingerprint,
+    at: SocketAddr,
+    window: Option<u32>,
+) -> Result<(quinn::Endpoint, Connection), String> {
     let policy = TrustSet::default();
     policy.insert(trusts);
     let tls = mahbot_peers::internals::tls::client_config(
@@ -1500,17 +1547,6 @@ pub(super) async fn raw_peer(
         .map_err(|error| error.to_string())?
         .await
         .map_err(|error| error.to_string())?;
-    if let Some(version) = version {
-        let (mut send, mut recv) = connection
-            .open_bi()
-            .await
-            .map_err(|error| error.to_string())?;
-        send.write_all(&[version])
-            .await
-            .map_err(|error| error.to_string())?;
-        send.finish().map_err(|error| error.to_string())?;
-        let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
-    }
     Ok((endpoint, connection))
 }
 

@@ -24,6 +24,7 @@ use crate::peer::folder::{
     FolderName, FolderPath, FolderSink, FolderSource, FolderWatch, Folders, MAX_FETCH_DESTINATIONS,
     MAX_FOLDERS, OnStale,
 };
+use crate::peer::held::HeldRight;
 use crate::peer::inbox::Inbox;
 use crate::peer::listings::Listings;
 use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages};
@@ -419,6 +420,10 @@ pub struct PeerState {
     pub last: Option<Refusal>,
     pub rights: Vec<Right>,
     pub live_rights: Vec<Right>,
+    /// The rights the peer granted to this machine, as the peer last reported them on the live
+    /// connection; empty when no connection is live. Informational only: the granting machine
+    /// still decides every request against its own record.
+    pub held_rights: Vec<HeldRight>,
     pub waiting: usize,
     pub trouble: Option<Refusal>,
 }
@@ -1361,6 +1366,7 @@ impl Peer {
         {
             public = Recovery::Idle;
         }
+        let held_rights = inner.connections.held_rights(peer);
         PeerState {
             peer: *peer,
             route,
@@ -1368,6 +1374,7 @@ impl Peer {
             last,
             rights,
             live_rights,
+            held_rights,
             waiting,
             trouble,
         }
@@ -1414,10 +1421,28 @@ impl Peer {
                             Ok(never) => match never {},
                         })
                     };
+                    let push_machine = Arc::clone(&machine);
+                    let pusher = async move {
+                        push_loop(
+                            Arc::clone(&push_machine.runtime),
+                            Arc::clone(&push_machine.connections),
+                            Arc::clone(&push_machine.rights),
+                            peer,
+                        )
+                        .await;
+                        None
+                    };
                     // Boxed and joined rather than spawned: each half is a whole service loop, and
                     // the joined future is too large to keep on the runner's stack unboxed.
                     let service = async move {
-                        crate::peer::stream::either(Box::pin(keeper), Box::pin(reader)).await
+                        crate::peer::stream::either(
+                            Box::pin(keeper),
+                            Box::pin(crate::peer::stream::either(
+                                Box::pin(reader),
+                                Box::pin(pusher),
+                            )),
+                        )
+                        .await
                     };
                     let stopped_machine = Arc::clone(&machine);
                     let stopped = async move {
@@ -1455,6 +1480,43 @@ impl Peer {
 /// before releasing the claim keeps a restart that begins after the claim clears from having its
 /// fresh connection closed by the runner that just ended.
 struct Running(Arc<Peer>);
+
+/// Push this machine's projection whenever a right changes or a live term ends, while the pair's
+/// connection is live. A connection's exchange already carries the current projection, and a lost
+/// push is made good by the next change or the next connection.
+async fn push_loop(
+    runtime: Arc<dyn Runtime>,
+    connections: Arc<Connections>,
+    rights: Arc<Rights>,
+    peer: Fingerprint,
+) {
+    let signal = rights.changes().signal(&peer);
+    loop {
+        let projection = rights.projection(&peer);
+        let mut wait = projection
+            .as_ref()
+            .and_then(crate::peer::held::Projection::next_ending);
+        if let Some(projection) = projection
+            && let Some(traffic) = connections.traffic(&peer)
+        {
+            connections
+                .push_projection(&peer, &traffic, projection)
+                .await;
+            if wait.is_some() {
+                wait = rights
+                    .projection(&peer)
+                    .and_then(|fresh| fresh.next_ending());
+            }
+        }
+        match wait {
+            Some(after) => {
+                crate::peer::stream::either(signal.wait(), crate::beacon::sleep(&*runtime, after))
+                    .await;
+            }
+            None => signal.wait().await,
+        }
+    }
+}
 
 impl Drop for Running {
     fn drop(&mut self) {

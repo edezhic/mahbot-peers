@@ -444,9 +444,17 @@ const TRAFFIC: &[u8] = b"traffic";
 pub(super) async fn answer_version(connection: &Connection, version: u8) {
     if let Ok((mut send, mut recv)) = connection.accept_bi().await {
         let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
-        let _ = send.write_all(&[version]).await;
+        let _ = send.write_all(&exchange_frame(version)).await;
         let _ = send.finish();
     }
+}
+
+/// The exchange frame a raw peer answers with: its version, no binding fact, an empty projection.
+pub(crate) fn exchange_frame(version: u8) -> Vec<u8> {
+    let mut bytes = vec![version, 0, 0];
+    bytes.extend_from_slice(&0u64.to_be_bytes());
+    bytes.push(0);
+    bytes
 }
 
 pub(super) async fn answer_exchange(connection: &Connection) {

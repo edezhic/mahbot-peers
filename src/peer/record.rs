@@ -567,6 +567,8 @@ struct Inner {
     /// rejection counts against it without writing a file, and the map is bounded.
     pending: Mutex<BTreeMap<PeerId, Pending>>,
     next_pending: AtomicU64,
+    /// One change signal per peer, shared by every layer's `Rights` over this store.
+    changes: Arc<crate::peer::held::Changes>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -627,8 +629,13 @@ impl RecordStore {
                 unpublished: Mutex::new(BTreeMap::new()),
                 pending: Mutex::new(BTreeMap::new()),
                 next_pending: AtomicU64::new(1),
+                changes: Arc::new(crate::peer::held::Changes::default()),
             }),
         })
+    }
+
+    pub(crate) fn changes(&self) -> Arc<crate::peer::held::Changes> {
+        Arc::clone(&self.inner.changes)
     }
 
     /// Only an expired attempt goes, and each file is re-read so an attempt another process

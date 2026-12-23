@@ -253,6 +253,8 @@ pub struct Rights {
     /// and its clones. Two `Rights` built separately do not share it; the record's own write
     /// guard keeps their writes from being lost.
     acts: Arc<Mutex<()>>,
+    /// The per-peer change signals every layer's `Rights` over the same store shares.
+    changes: Arc<crate::peer::held::Changes>,
 }
 
 impl Rights {
@@ -263,13 +265,33 @@ impl Rights {
         supplies: Supplies,
         moment: Arc<dyn Moment>,
     ) -> Self {
+        let changes = records.changes();
         Self {
             records,
             audit,
             supplies,
             moment,
             acts: Arc::new(Mutex::new(())),
+            changes,
         }
+    }
+
+    /// The peer runner wakes on this when a right of `peer` changed and the projection must be
+    /// pushed.
+    pub(crate) fn changes(&self) -> Arc<crate::peer::held::Changes> {
+        Arc::clone(&self.changes)
+    }
+
+    /// Record that this peer's granted set changed, so a live connection pushes the new
+    /// projection. A change made through any layer's `Rights` wakes the same signal.
+    pub(crate) fn mark_changed(&self, peer: &Fingerprint) {
+        self.changes.mark(peer);
+    }
+
+    /// What this machine grants `peer` under the pair the connection serves, as the granting
+    /// machine sees it now; `None` when there is no trusted, paired record.
+    pub(crate) fn projection(&self, peer: &Fingerprint) -> Option<crate::peer::held::Projection> {
+        crate::peer::held::Projection::of_store(&self.records, peer, self.moment.now())
     }
 
     fn acts(&self) -> MutexGuard<'_, ()> {
@@ -678,6 +700,7 @@ impl Rights {
             },
         })?;
         locked.put_right(right.clone())?;
+        self.mark_changed(pair.peer());
         Ok(right)
     }
 
@@ -738,7 +761,9 @@ impl Rights {
     ) -> Result<Option<Right>, RightsError> {
         let _acts = self.acts();
         let pair = decided_pair(&self.paired(pair.peer())?, pair);
-        Ok(issued(self.issue_default(&pair, now)?))
+        let act = self.issue_default(&pair, now);
+        self.mark_changed(pair.peer());
+        Ok(issued(act?))
     }
 
     /// A new assistant is a new pair, which starts from the default and inherits nothing.
@@ -749,7 +774,9 @@ impl Rights {
         let pair = Pair::of_binding(*peer, &binding);
         self.paired(peer)?;
         self.records.set_binding(peer, binding)?;
-        Ok(issued(self.issue_default(&pair, now)?))
+        let act = self.issue_default(&pair, now);
+        self.mark_changed(peer);
+        Ok(issued(act?))
     }
 
     /// A repeated withdrawal is not a new act: the row is answered as it stands and nothing is
@@ -783,6 +810,7 @@ impl Rights {
             },
         })?;
         locked.put_right(right.clone())?;
+        self.mark_changed(pair.peer());
         Ok(right)
     }
 
@@ -845,7 +873,9 @@ impl Rights {
         } else if record.default_spent(&pair).is_some() {
             return Err(RightsError::NotWithdrawn { peer: *pair.peer() });
         }
-        let default = self.issue_default(&pair, now)?;
+        let default = self.issue_default(&pair, now);
+        self.mark_changed(pair.peer());
+        let default = default?;
         let record = self.existing(pair.peer())?;
         let limits = self.records.limits();
         let closed = record.is_closed(&limits).then_some(Closed {
@@ -1073,7 +1103,11 @@ impl Rights {
         })? {
             return Ok(false);
         }
-        Ok(locked.mark_ended(pair, capability, now)?)
+        let marked = locked.mark_ended(pair, capability, now)?;
+        if marked {
+            self.mark_changed(pair.peer());
+        }
+        Ok(marked)
     }
 
     fn paired(&self, peer: &Fingerprint) -> Result<PeerRecord, RightsError> {

@@ -27,8 +27,8 @@ use crate::sim::{Sim, within};
 use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
-    BUDGET, carries, counted_dial, io_error, keep_findable, moment_now, pair, round_trip,
-    send_via_beacon, spawn_keeper,
+    BUDGET, carries, counted_dial, exchange_frame, io_error, keep_findable, moment_now, pair,
+    round_trip, send_via_beacon, spawn_keeper,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -576,9 +576,11 @@ pub(crate) fn tie_break_closes_the_dropped_connection() -> Result<(), String> {
             .await?
             .map_err(|error| error.to_string())?;
         let (mut send, mut recv) = dropped.open_bi().await.map_err(|error| error.to_string())?;
-        send.write_all(&[mahbot_peers::internals::peer::PROTOCOL_VERSION])
-            .await
-            .map_err(|error| error.to_string())?;
+        send.write_all(&exchange_frame(
+            mahbot_peers::internals::peer::PROTOCOL_VERSION,
+        ))
+        .await
+        .map_err(|error| error.to_string())?;
         send.finish().map_err(|error| error.to_string())?;
         let _ = recv.read_to_end(MAX_EXCHANGE_BYTES).await;
         let end = within(&sim, Duration::from_secs(10), dropped.closed())
