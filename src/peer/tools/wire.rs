@@ -4,7 +4,8 @@
 //! `mahbot-peer-tools-answer`: `0x01` status (1 catalogue, 2 not ready, 3 slow-down, 4 refused,
 //! 5 refused by the product, 6 unauthorised),
 //! `0x02` the catalogue (each tool `0x01` name and `0x02` description, in declaration order),
-//! `0x03` the delay in seconds and `0x04` the step. Fields are `[tag][len u16 big-endian][body]`.
+//! `0x03` the delay in seconds and `0x04` the step. Fields are `[tag][len u16 big-endian][body]`;
+//! unknown tags are refused, at the answer's fields and inside the catalogue's tool fields.
 
 use std::time::Duration;
 

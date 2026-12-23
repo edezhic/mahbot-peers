@@ -177,7 +177,8 @@ impl Catalogue {
         bytes
     }
 
-    /// One catalogue, from the bytes a listing carried; `None` when they are not one.
+    /// One catalogue, from the bytes a listing carried; `None` when they are not one, including a
+    /// tool field with an unknown tag.
     pub(crate) fn decode(bytes: &[u8]) -> Option<Self> {
         let mut tools = Vec::new();
         let mut name = None;
@@ -194,7 +195,7 @@ impl Catalogue {
                     let name = name.take()?;
                     tools.push(Tool::new(name, std::str::from_utf8(body).ok()?));
                 }
-                _ => {}
+                _ => return None,
             }
         }
         if name.is_some() {
