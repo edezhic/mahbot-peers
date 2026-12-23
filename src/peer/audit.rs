@@ -542,10 +542,7 @@ impl Header {
     /// The fields after the magic are read at the offsets this build chose, so a version this
     /// build did not write is refused.
     fn decode(bytes: &[u8], path: &Path) -> Result<Self, AuditError> {
-        let malformed = |detail: &str| AuditError::Malformed {
-            path: path.to_owned(),
-            detail: detail.to_owned(),
-        };
+        let malformed = |detail: &str| malformed_fault(path, detail);
         if bytes.len() < HEADER_LEN {
             return Err(malformed("the file is shorter than the log's header"));
         }
@@ -700,21 +697,16 @@ impl AuditLog {
     /// the act it describes. Room is always made: the entry's own part gives way first, and a
     /// log over its cap is brought back under it.
     pub(crate) fn append(&self, entry: &Entry) -> Result<(), AuditError> {
-        let body = encode_entry(entry).map_err(|detail| AuditError::Malformed {
-            path: self.path.clone(),
-            detail,
-        })?;
-        let length = u32::try_from(body.len()).map_err(|_| AuditError::TooLarge {
-            path: self.path.clone(),
-            bytes: body.len() as u64,
-            cap: u64::from(MAX_ENTRY_BYTES),
+        let body = encode_entry(entry).map_err(|detail| malformed_fault(&self.path, detail))?;
+        let length = u32::try_from(body.len()).map_err(|_| {
+            too_large_fault(&self.path, body.len() as u64, u64::from(MAX_ENTRY_BYTES))
         })?;
         if length > MAX_ENTRY_BYTES {
-            return Err(AuditError::TooLarge {
-                path: self.path.clone(),
-                bytes: u64::from(length),
-                cap: u64::from(MAX_ENTRY_BYTES),
-            });
+            return Err(too_large_fault(
+                &self.path,
+                u64::from(length),
+                u64::from(MAX_ENTRY_BYTES),
+            ));
         }
         let mut framed = Vec::with_capacity(body.len() + 4);
         framed.extend_from_slice(&length.to_be_bytes());
@@ -744,24 +736,16 @@ impl AuditLog {
             cache = self.scan(&mut file, &header)?;
         }
         file.seek(SeekFrom::Start(cache.length))
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+            .map_err(|source| io_fault(&self.path, source))?;
         if let Err(source) = file.write_all(&framed) {
             // A partial write would leave a torn entry with nothing after it, which the next
             // append or open cuts back; cutting it here keeps the log readable for the appends
             // that follow if the space is freed.
             let _ = file.set_len(cache.length);
-            return Err(AuditError::Io {
-                path: self.path.clone(),
-                source,
-            });
+            return Err(io_fault(&self.path, source));
         }
-        file.sync_all().map_err(|source| AuditError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+        file.sync_all()
+            .map_err(|source| io_fault(&self.path, source))?;
         let after = Cache {
             generation: cache.generation,
             length: cache.length + frame,
@@ -832,10 +816,7 @@ impl AuditLog {
             return Ok(Some(lock));
         }
         let lock = self.lock_file()?;
-        lock.lock().map_err(|source| AuditError::Io {
-            path: self.lock.clone(),
-            source,
-        })?;
+        lock.lock().map_err(|source| io_fault(&self.lock, source))?;
         Ok(Some(lock))
     }
 
@@ -870,53 +851,32 @@ impl AuditLog {
         let header = Header::fresh(self.budgets).encode();
         let mut there = vec![0u8; usize::try_from(length).unwrap_or(0)];
         file.seek(SeekFrom::Start(0))
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+            .map_err(|source| io_fault(&self.path, source))?;
         file.read_exact(&mut there)
-            .map_err(|source| AuditError::Unreadable {
-                path: self.path.clone(),
-                source,
-            })?;
+            .map_err(|source| unreadable_fault(&self.path, source))?;
         if !header.starts_with(&there) {
             // A short file with the magic and another build's version is that fact, not a
             // truncated start.
             if let Some(&version) = there.strip_prefix(MAGIC).and_then(<[u8]>::first)
                 && version != VERSION
             {
-                return Err(AuditError::Malformed {
-                    path: self.path.clone(),
-                    detail: version_detail(version),
-                });
+                return Err(malformed_fault(&self.path, version_detail(version)));
             }
-            return Err(AuditError::Malformed {
-                path: self.path.clone(),
-                detail: "the file is shorter than the log's header and is not its start".to_owned(),
-            });
+            return Err(malformed_fault(
+                &self.path,
+                "the file is shorter than the log's header and is not its start",
+            ));
         }
-        file.set_len(0).map_err(|source| AuditError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+        file.set_len(0)
+            .map_err(|source| io_fault(&self.path, source))?;
         file.seek(SeekFrom::Start(0))
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-        file.write_all(&header).map_err(|source| AuditError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-        file.sync_all().map_err(|source| AuditError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
+            .map_err(|source| io_fault(&self.path, source))?;
+        file.write_all(&header)
+            .map_err(|source| io_fault(&self.path, source))?;
+        file.sync_all()
+            .map_err(|source| io_fault(&self.path, source))?;
         file.seek(SeekFrom::Start(0))
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+            .map_err(|source| io_fault(&self.path, source))?;
         Ok(())
     }
 
@@ -926,15 +886,9 @@ impl AuditLog {
         let mut bytes = [0u8; 8];
         if at >= 8 {
             file.seek(SeekFrom::Start(at - 8))
-                .map_err(|source| AuditError::Io {
-                    path: self.path.clone(),
-                    source,
-                })?;
+                .map_err(|source| io_fault(&self.path, source))?;
             file.read_exact(&mut bytes)
-                .map_err(|source| AuditError::Unreadable {
-                    path: self.path.clone(),
-                    source,
-                })?;
+                .map_err(|source| unreadable_fault(&self.path, source))?;
         }
         Ok(bytes)
     }
@@ -964,11 +918,7 @@ impl AuditLog {
         // A log longer than one torn entry past its cap is not a torn write: it is refused
         // rather than walked, so a hostile file cannot make this allocate.
         if length > READ_LIMIT {
-            return Err(AuditError::TooLarge {
-                path: self.path.clone(),
-                bytes: length,
-                cap: READ_LIMIT,
-            });
+            return Err(too_large_fault(&self.path, length, READ_LIMIT));
         }
         if let Some(start) = self.cached(file, header, length)? {
             if let Ok((cache, None)) = self.walk(file, length, start) {
@@ -978,14 +928,10 @@ impl AuditLog {
         }
         let (cache, torn) = self.walk(file, length, Cache::start(header))?;
         if let Some(whole) = torn {
-            file.set_len(whole).map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
-            file.sync_all().map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+            file.set_len(whole)
+                .map_err(|source| io_fault(&self.path, source))?;
+            file.sync_all()
+                .map_err(|source| io_fault(&self.path, source))?;
         }
         Ok(self.remembered(cache))
     }
@@ -999,17 +945,11 @@ impl AuditLog {
         let tail = length.saturating_sub(start.length);
         let mut bytes = Vec::with_capacity(usize::try_from(tail).unwrap_or(0));
         file.seek(SeekFrom::Start(start.length))
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+            .map_err(|source| io_fault(&self.path, source))?;
         (&mut *file)
             .take(tail)
             .read_to_end(&mut bytes)
-            .map_err(|source| AuditError::Unreadable {
-                path: self.path.clone(),
-                source,
-            })?;
+            .map_err(|source| unreadable_fault(&self.path, source))?;
         let mut person = start.person;
         let mut peer = start.peer;
         let torn = walk_frames(
@@ -1048,25 +988,15 @@ impl AuditLog {
     ) -> Result<(), AuditError> {
         let length = self.length(&file)?;
         if length > READ_LIMIT {
-            return Err(AuditError::TooLarge {
-                path: self.path.clone(),
-                bytes: length,
-                cap: READ_LIMIT,
-            });
+            return Err(too_large_fault(&self.path, length, READ_LIMIT));
         }
         let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
         file.seek(SeekFrom::Start(0))
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })?;
+            .map_err(|source| io_fault(&self.path, source))?;
         (&mut file)
             .take(length)
             .read_to_end(&mut bytes)
-            .map_err(|source| AuditError::Unreadable {
-                path: self.path.clone(),
-                source,
-            })?;
+            .map_err(|source| unreadable_fault(&self.path, source))?;
         let mut frames = Vec::new();
         walk_frames(
             &bytes[HEADER_LEN..],
@@ -1108,10 +1038,7 @@ impl AuditLog {
     fn length(&self, file: &File) -> Result<u64, AuditError> {
         file.metadata()
             .map(|metadata| metadata.len())
-            .map_err(|source| AuditError::Io {
-                path: self.path.clone(),
-                source,
-            })
+            .map_err(|source| io_fault(&self.path, source))
     }
 
     fn remember(&self, cache: Cache) {
@@ -1241,20 +1168,46 @@ fn victims(frames: &[Frame], short: &Shortfall) -> Eviction {
     Eviction { gone, person, peer }
 }
 
+fn io_fault(path: &Path, source: io::Error) -> AuditError {
+    AuditError::Io {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn unreadable_fault(path: &Path, source: io::Error) -> AuditError {
+    AuditError::Unreadable {
+        path: path.to_owned(),
+        source,
+    }
+}
+
+fn malformed_fault(path: &Path, detail: impl Into<String>) -> AuditError {
+    AuditError::Malformed {
+        path: path.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+fn too_large_fault(path: &Path, bytes: u64, cap: u64) -> AuditError {
+    AuditError::TooLarge {
+        path: path.to_owned(),
+        bytes,
+        cap,
+    }
+}
+
 /// One byte more than the cap is read, so a file past the cap is refused with the size it
 /// holds.
 fn capped(file: File, cap: u64, path: &Path) -> Result<Vec<u8>, AuditError> {
     let (bytes, length) =
-        private::read_capped(file, cap + 1).map_err(|source| AuditError::Unreadable {
-            path: path.to_owned(),
-            source,
-        })?;
+        private::read_capped(file, cap + 1).map_err(|source| unreadable_fault(path, source))?;
     if length.is_some_and(|length| length > cap) || bytes.len() as u64 > cap {
-        return Err(AuditError::TooLarge {
-            path: path.to_owned(),
-            bytes: length.unwrap_or(bytes.len() as u64),
+        return Err(too_large_fault(
+            path,
+            length.unwrap_or(bytes.len() as u64),
             cap,
-        });
+        ));
     }
     Ok(bytes)
 }
@@ -1265,10 +1218,7 @@ fn opened_error(path: &Path, error: private::PrivateFileError) -> AuditError {
             path: path.to_owned(),
             reason,
         },
-        private::PrivateFileError::Io(source) => AuditError::Unreadable {
-            path: path.to_owned(),
-            source,
-        },
+        private::PrivateFileError::Io(source) => unreadable_fault(path, source),
     }
 }
 
@@ -1279,10 +1229,7 @@ fn created_error(path: &Path, error: private::PrivateFileError) -> AuditError {
             path: path.to_owned(),
             reason,
         },
-        private::PrivateFileError::Io(source) => AuditError::Io {
-            path: path.to_owned(),
-            source,
-        },
+        private::PrivateFileError::Io(source) => io_fault(path, source),
     }
 }
 
@@ -1290,10 +1237,7 @@ fn read_header(file: &File, path: &Path) -> Result<Header, AuditError> {
     let mut bytes = Vec::with_capacity(HEADER_LEN);
     file.take(HEADER_BYTES)
         .read_to_end(&mut bytes)
-        .map_err(|source| AuditError::Unreadable {
-            path: path.to_owned(),
-            source,
-        })?;
+        .map_err(|source| unreadable_fault(path, source))?;
     Header::decode(&bytes, path)
 }
 
@@ -1315,22 +1259,19 @@ fn walk_frames(
         if length == 0 || length > MAX_ENTRY_BYTES {
             // A complete length word this build never writes is corruption: a partial write
             // leaves fewer than four bytes, or a body short of the length they name.
-            return Err(AuditError::Malformed {
-                path: path.to_owned(),
-                detail: format!(
+            return Err(malformed_fault(
+                path,
+                format!(
                     "the entry at byte {} names a length of {length}",
                     base + offset as u64
                 ),
-            });
+            ));
         }
         let length = length as usize;
         let Some((frame, after)) = after.split_at_checked(length) else {
             return Ok(Some(base + offset as u64));
         };
-        let entry = decode_entry(frame).map_err(|detail| AuditError::Malformed {
-            path: path.to_owned(),
-            detail,
-        })?;
+        let entry = decode_entry(frame).map_err(|detail| malformed_fault(path, detail))?;
         on_frame(&entry, base + offset as u64, 4 + length as u64);
         rest = after;
         offset += 4 + length;
@@ -1908,6 +1849,10 @@ fn put_allowed(
 ) -> Result<(), String> {
     put_capability(act, pair, capability)?;
     put_issuer(act, issuer)?;
+    put_expiry(act, expires_at)
+}
+
+fn put_expiry(act: &mut Vec<u8>, expires_at: Option<Timestamp>) -> Result<(), String> {
     if let Some(expires_at) = expires_at {
         put_field(
             act,
@@ -1943,14 +1888,7 @@ fn put_screen_allowed(
     let every = u32::try_from(every.as_millis()).map_err(|_| "a view's pace is bounded")?;
     put_field(act, field_tag::SCREEN_EVERY, &every.to_be_bytes())?;
     put_issuer(act, issuer)?;
-    if let Some(expires_at) = expires_at {
-        put_field(
-            act,
-            field_tag::EXPIRY,
-            &expires_at.unix_seconds().to_be_bytes(),
-        )?;
-    }
-    Ok(())
+    put_expiry(act, expires_at)
 }
 
 fn put_granted(
@@ -1961,15 +1899,8 @@ fn put_granted(
     expires_at: Option<Timestamp>,
     kind: GrantKind,
 ) -> Result<(), String> {
-    put_capability(act, pair, capability)?;
-    put_issuer(act, issuer)?;
-    if let Some(expires_at) = expires_at {
-        put_field(
-            act,
-            field_tag::EXPIRY,
-            &expires_at.unix_seconds().to_be_bytes(),
-        )?;
-    }
+    // Granted shares the allowed prefix (capability, issuer, expiry) before its kind.
+    put_allowed(act, pair, capability, issuer, expires_at)?;
     put_field(act, field_tag::KIND, &[grant_kind_byte(kind)])
 }
 
@@ -1988,14 +1919,7 @@ fn put_action_executed(
         put_field(act, field_tag::TOOL_NAME, name)?;
     }
     put_issuer(act, issuer)?;
-    if let Some(expires_at) = expires_at {
-        put_field(
-            act,
-            field_tag::EXPIRY,
-            &expires_at.unix_seconds().to_be_bytes(),
-        )?;
-    }
-    Ok(())
+    put_expiry(act, expires_at)
 }
 
 fn put_transfer_allowed(
@@ -2012,14 +1936,7 @@ fn put_transfer_allowed(
     put_field(act, field_tag::TRANSFER_LENGTH, &length.to_be_bytes())?;
     put_field(act, field_tag::TRANSFER_DIGEST, digest)?;
     put_issuer(act, issuer)?;
-    if let Some(expires_at) = expires_at {
-        put_field(
-            act,
-            field_tag::EXPIRY,
-            &expires_at.unix_seconds().to_be_bytes(),
-        )?;
-    }
-    Ok(())
+    put_expiry(act, expires_at)
 }
 
 fn put_message_refused(
