@@ -6,7 +6,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-use mahbot_peers::identity::PeerId;
+use mahbot_peers::identity::{Fingerprint, PeerId};
 use mahbot_peers::internals::beacon::{
     BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Request, handle_of, handles_for,
 };
@@ -41,6 +41,22 @@ pub(super) struct Managed {
 }
 
 impl Managed {
+    /// Dial the peer under a time bound, reporting a failed dial as its message.
+    pub(super) async fn dial(
+        &self,
+        sim: &Sim,
+        peer: &Fingerprint,
+        budget: Duration,
+    ) -> Result<quinn::Connection, String> {
+        within(
+            sim,
+            budget,
+            crate::connect::dial(sim.clock(), &self.connections, &self.endpoint, peer),
+        )
+        .await?
+        .map_err(|error| error.to_string())
+    }
+
     /// Close the pair's live connection, or report that there was none to close.
     pub(super) fn disconnect(&self, peer: &PeerId) -> Result<(), String> {
         if self.connections.disconnect(peer) {
@@ -188,18 +204,9 @@ pub(crate) fn pairing_then_direct_connection() -> Result<(), String> {
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         sim.clock().advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
-        let connection = within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_left.connections,
-                &managed_left.endpoint,
-                &right.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        let connection = managed_left
+            .dial(&sim, &right.fingerprint(), Duration::from_secs(60))
+            .await?;
         if connection.remote_address() != right.addr() {
             return Err(format!(
                 "the connection reached {} instead of {}",
@@ -242,18 +249,9 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let mark = sim.link().trace().len();
-        let connection = within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_left.connections,
-                &managed_left.endpoint,
-                &right.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        let connection = managed_left
+            .dial(&sim, &right.fingerprint(), Duration::from_secs(60))
+            .await?;
         if connection.remote_address() != right.addr() {
             return Err("the remembered address was not the one dialed".to_owned());
         }
@@ -291,18 +289,9 @@ pub(crate) fn reconnect_falls_back_to_the_beacon() -> Result<(), String> {
         let _right_presence = keep_findable(&sim, &beacon, &right).await?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let mark = sim.link().trace().len();
-        let connection = within(
-            &sim,
-            Duration::from_secs(120),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_left.connections,
-                &managed_left.endpoint,
-                &right.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        let connection = managed_left
+            .dial(&sim, &right.fingerprint(), Duration::from_secs(120))
+            .await?;
         if connection.remote_address() != fresh {
             return Err(format!(
                 "the connection reached {} instead of the fresh {fresh}",
@@ -329,18 +318,9 @@ pub(crate) fn reconnect_falls_back_to_the_beacon() -> Result<(), String> {
         {
             return Err("the address a completed dial reached was not remembered".to_owned());
         }
-        let again = within(
-            &sim,
-            Duration::from_secs(120),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_left.connections,
-                &managed_left.endpoint,
-                &right.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        let again = managed_left
+            .dial(&sim, &right.fingerprint(), Duration::from_secs(120))
+            .await?;
         if again.remote_address() != fresh {
             return Err(format!(
                 "the second dial reached {} instead of the remembered {fresh}",
@@ -560,18 +540,9 @@ pub(crate) fn tie_break_closes_the_dropped_connection() -> Result<(), String> {
         };
         let managed_small = Managed::start(&sim, &beacon, &small, &small_store)?;
         let managed_large = Managed::start(&sim, &beacon, &large, &large_store)?;
-        let kept = within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_small.connections,
-                &managed_small.endpoint,
-                &large.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        let kept = managed_small
+            .dial(&sim, &large.fingerprint(), Duration::from_secs(60))
+            .await?;
         let connecting = managed_large
             .endpoint
             .connect(small.addr(), mahbot_peers::internals::net::SERVER_NAME)
@@ -621,34 +592,16 @@ pub(crate) fn tie_break_drop_records_no_address() -> Result<(), String> {
             } else {
                 (&right, &left, &managed_right, &managed_left, &left_store)
             };
-        within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &small_managed.connections,
-                &small_managed.endpoint,
-                &large.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        small_managed
+            .dial(&sim, &large.fingerprint(), Duration::from_secs(60))
+            .await?;
         let sentinel = SocketAddr::from(([10, 9, 9, 9], 1));
         large_store
             .record_address(&small.fingerprint(), sentinel, NOW)
             .map_err(|error| error.to_string())?;
-        within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &large_managed.connections,
-                &large_managed.endpoint,
-                &small.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        large_managed
+            .dial(&sim, &small.fingerprint(), Duration::from_secs(60))
+            .await?;
         sim.clock().advance(Duration::from_secs(1)).await;
         tokio::task::yield_now().await;
         if small_managed.connections.started_by(&large.fingerprint()) != Some(Started::Here) {
@@ -749,18 +702,9 @@ pub(crate) fn pairing_then_reconnect_after_restart() -> Result<(), String> {
         let _right_presence = keep_findable(&sim, &beacon, &right).await?;
         sim.clock().advance(Duration::from_secs(2)).await;
         tokio::task::yield_now().await;
-        let second = within(
-            &sim,
-            Duration::from_secs(120),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_left.connections,
-                &managed_left.endpoint,
-                &right.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        let second = managed_left
+            .dial(&sim, &right.fingerprint(), Duration::from_secs(120))
+            .await?;
         if second.remote_address() != right.addr() {
             return Err(format!(
                 "the reconnection reached {} instead of {}",
@@ -792,18 +736,9 @@ pub(crate) fn pairing_restart_then_keeper_reconnects() -> Result<(), String> {
         let right_store = right.records();
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
-        let first = within(
-            &sim,
-            Duration::from_secs(120),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_left.connections,
-                &managed_left.endpoint,
-                &right.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        let first = managed_left
+            .dial(&sim, &right.fingerprint(), Duration::from_secs(120))
+            .await?;
         let learned = right_store
             .get(&left.fingerprint())
             .and_then(|record| record.last_address());
@@ -962,18 +897,9 @@ pub(crate) fn quiet_pair_stays_connected() -> Result<(), String> {
         let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
-        within(
-            &sim,
-            Duration::from_secs(30),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_left.connections,
-                &managed_left.endpoint,
-                &right.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        managed_left
+            .dial(&sim, &right.fingerprint(), Duration::from_secs(30))
+            .await?;
         sim.clock()
             .advance(mahbot_peers::internals::net::DEFAULT_IDLE_TIMEOUT * 2)
             .await;

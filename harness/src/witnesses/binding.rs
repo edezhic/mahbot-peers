@@ -736,18 +736,9 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
-        within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_laptop.connections,
-                &managed_laptop.endpoint,
-                &main.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        managed_laptop
+            .dial(&sim, &main.fingerprint(), Duration::from_secs(60))
+            .await?;
         let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), None).await?;
         if claim.fact().assistant() != &admin {
             return Err(format!(
@@ -831,18 +822,9 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
         let manager_store = laptop.reopen_records()?;
         let handshake_store = laptop.reopen_records()?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &manager_store)?;
-        within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_laptop.connections,
-                &managed_laptop.endpoint,
-                &main.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        managed_laptop
+            .dial(&sim, &main.fingerprint(), Duration::from_secs(60))
+            .await?;
         wait_claim(&sim, &manager_store, &main.fingerprint(), None).await?;
         let keeper = spawn_keeper(&managed_laptop, &main);
         within(&sim, Duration::from_secs(60), async {
@@ -928,18 +910,9 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
             .map_err(|error| error.to_string())?;
         let managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
-        within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_laptop.connections,
-                &managed_laptop.endpoint,
-                &main.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        managed_laptop
+            .dial(&sim, &main.fingerprint(), Duration::from_secs(60))
+            .await?;
         let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), None).await?;
         if claim.fact().assistant() != &first {
             return Err(format!(
@@ -957,18 +930,9 @@ pub(crate) fn a_rebind_takes_effect_at_the_next_connection() -> Result<(), Strin
             return Err("the rebind held no live connection to close".to_owned());
         }
         wait_no_live(&sim, &managed_laptop.connections, &main.fingerprint()).await?;
-        within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_laptop.connections,
-                &managed_laptop.endpoint,
-                &main.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        managed_laptop
+            .dial(&sim, &main.fingerprint(), Duration::from_secs(60))
+            .await?;
         let claim = wait_claim(&sim, &laptop.records(), &main.fingerprint(), Some(&second)).await?;
 
         let refusal = refused(
@@ -1034,18 +998,9 @@ pub(crate) fn a_right_withdrawn_or_ended_while_connected_refuses() -> Result<(),
             .map_err(|error| error.to_string())?;
         let _managed_main = Managed::start(&sim, &beacon, &main, &main.records())?;
         let managed_laptop = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
-        within(
-            &sim,
-            Duration::from_secs(60),
-            crate::connect::dial(
-                sim.clock(),
-                &managed_laptop.connections,
-                &managed_laptop.endpoint,
-                &main.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        managed_laptop
+            .dial(&sim, &main.fingerprint(), Duration::from_secs(60))
+            .await?;
         if managed_laptop
             .connections
             .live(&main.fingerprint())

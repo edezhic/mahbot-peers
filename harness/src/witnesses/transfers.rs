@@ -278,18 +278,10 @@ fn paired_without_addresses(sim: &Sim) -> Result<(Machine, Machine), String> {
 }
 
 async fn connect(sim: &Sim, duo: &Duo) -> Result<(), String> {
-    within(
-        sim,
-        BUDGET,
-        crate::connect::dial(
-            sim.clock(),
-            &duo.sending.managed.connections,
-            &duo.sending.managed.endpoint,
-            &duo.receiver.fingerprint(),
-        ),
-    )
-    .await?
-    .map_err(|error| error.to_string())?;
+    duo.sending
+        .managed
+        .dial(sim, &duo.receiver.fingerprint(), BUDGET)
+        .await?;
     wait_live(
         sim,
         &duo.sending.managed.connections,
@@ -688,18 +680,10 @@ pub(crate) fn a_restart_forgets_the_transfer_and_the_product_offers_again() -> R
             Files::taking(Arc::clone(&sink)),
             Arc::new(NoFloor),
         )?;
-        within(
-            &sim,
-            BUDGET,
-            crate::connect::dial(
-                sim.clock(),
-                &sending.managed.connections,
-                &sending.managed.endpoint,
-                &receiver.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        sending
+            .managed
+            .dial(&sim, &receiver.fingerprint(), BUDGET)
+            .await?;
         wait_live(&sim, &sending.managed.connections, &to).await?;
         wait_live(&sim, &arriving.managed.connections, &from).await?;
         let writes_before = holding.writes();
@@ -843,18 +827,10 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
         Files::taking(next.sink()),
         Arc::new(NoFloor),
     )?;
-    within(
-        &sim,
-        BUDGET,
-        crate::connect::dial(
-            sim.clock(),
-            &sending.managed.connections,
-            &sending.managed.endpoint,
-            &receiver.fingerprint(),
-        ),
-    )
-    .await?
-    .map_err(|error| error.to_string())?;
+    sending
+        .managed
+        .dial(&sim, &receiver.fingerprint(), BUDGET)
+        .await?;
     wait_live(&sim, &sending.managed.connections, &to).await?;
     wait_live(&sim, &arriving.managed.connections, &from).await?;
     file.stall_every(0);
@@ -4535,18 +4511,7 @@ async fn raw_pair_with(
     let managed = Managed::start(sim, beacon, &sender, &sender.records())?;
     let transfers = Arc::new(sender.transfers(floor, moment, None)?);
     let _raw = peer(&receiver)?;
-    within(
-        sim,
-        BUDGET,
-        crate::connect::dial(
-            sim.clock(),
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-        ),
-    )
-    .await?
-    .map_err(|error| error.to_string())?;
+    managed.dial(sim, &receiver.fingerprint(), BUDGET).await?;
     wait_live(sim, &managed.connections, &receiver.fingerprint()).await?;
     Ok(Raw {
         _sender: sender,

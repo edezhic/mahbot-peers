@@ -519,18 +519,9 @@ pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<
             }
         }
         hidden.restore().map_err(io_error)?;
-        let connection = within(
-            &sim,
-            BUDGET,
-            crate::connect::dial(
-                sim.clock(),
-                &managed_left.connections,
-                &managed_left.endpoint,
-                &right.fingerprint(),
-            ),
-        )
-        .await?
-        .map_err(|error| error.to_string())?;
+        let connection = managed_left
+            .dial(&sim, &right.fingerprint(), BUDGET)
+            .await?;
         if connection.remote_address() != right.addr() {
             return Err(format!(
                 "the restored dial reached {} instead of {}",
