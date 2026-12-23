@@ -1855,8 +1855,7 @@ impl Folders {
                     return Err(FolderError::Stale);
                 }
                 OnStale::Restart => {
-                    let _ =
-                        stream::settled_of(|| sink.ended(peer, name, TransferOutcome::Unfinished));
+                    let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                     0
                 }
             }
@@ -1915,9 +1914,7 @@ impl Folders {
                     if code == VarInt::from_u32(FOLDER_FAILED_CODE) =>
                 {
                     if wrote {
-                        let _ = stream::settled_of(|| {
-                            sink.ended(peer, name, TransferOutcome::Unfinished)
-                        });
+                        let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                     }
                     let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                     return Err(FolderError::StoreFailed);
@@ -1926,18 +1923,14 @@ impl Folders {
                     if code == VarInt::from_u32(FOLDER_REFUSED_CODE) =>
                 {
                     if wrote {
-                        let _ = stream::settled_of(|| {
-                            sink.ended(peer, name, TransferOutcome::Unfinished)
-                        });
+                        let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                     }
                     let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                     return Err(FolderError::RefusedByProduct);
                 }
                 Some(Ok(None | Some(_)) | Err(_)) | None => {
                     if wrote {
-                        let _ = stream::settled_of(|| {
-                            sink.ended(peer, name, TransferOutcome::Unfinished)
-                        });
+                        let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                     }
                     let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                     return Err(FolderError::Lost);
@@ -1948,9 +1941,7 @@ impl Folders {
                     Stored::Accepted => break,
                     Stored::Refused => {
                         if wrote {
-                            let _ = stream::settled_of(|| {
-                                sink.ended(peer, name, TransferOutcome::Unfinished)
-                            });
+                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                         }
                         let audit = self
                             .rights
@@ -1962,9 +1953,7 @@ impl Folders {
                     }
                     Stored::Failed => {
                         if wrote {
-                            let _ = stream::settled_of(|| {
-                                sink.ended(peer, name, TransferOutcome::Unfinished)
-                            });
+                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                         }
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         return Err(FolderError::StoreFailed);
@@ -1972,9 +1961,7 @@ impl Folders {
                     Stored::NotNow => {
                         if runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
                             if wrote {
-                                let _ = stream::settled_of(|| {
-                                    sink.ended(peer, name, TransferOutcome::Unfinished)
-                                });
+                                let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                             }
                             let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                             return Err(FolderError::StoreFailed);
@@ -1989,9 +1976,7 @@ impl Folders {
         }
         match stream::assembled_of(|| sink.assembled(peer, name)) {
             Some(found) if found == digest => {
-                if stream::settled_of(|| sink.ended(peer, name, TransferOutcome::Matched))
-                    == Settled::Failed
-                {
+                if settle_sink(sink, peer, name, TransferOutcome::Matched) == Settled::Failed {
                     return Err(FolderError::StoreFailed);
                 }
                 Ok(Fetched {
@@ -2000,11 +1985,11 @@ impl Folders {
                 })
             }
             Some(_) => {
-                let _ = stream::settled_of(|| sink.ended(peer, name, TransferOutcome::Mismatched));
+                let _ = settle_sink(sink, peer, name, TransferOutcome::Mismatched);
                 Err(FolderError::DigestMismatch)
             }
             None => {
-                let _ = stream::settled_of(|| sink.ended(peer, name, TransferOutcome::Unfinished));
+                let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
                 Err(FolderError::StoreFailed)
             }
         }
@@ -2132,15 +2117,7 @@ impl Folders {
         folder: FolderName,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, backing, send)) = self
-            .admit_folder(
-                self.rights
-                    .may_take_files(&peer, &*self.floor, now, Some(&folder)),
-                &folder,
-                now,
-                send,
-            )
-            .await?
+        let Some((pair, right, backing, send)) = self.admit_take(&peer, &folder, now, send).await?
         else {
             return Ok(());
         };
@@ -2212,6 +2189,34 @@ impl Folders {
             return Ok(None);
         };
         Ok(Some((pair, right, implementation.as_ref(), send)))
+    }
+
+    /// Admit a "take files from me" operation and resolve the named folder.
+    async fn admit_take<'a>(
+        &'a self,
+        peer: &Fingerprint,
+        folder: &FolderName,
+        now: Timestamp,
+        send: SendStream,
+    ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
+        let admission = self
+            .rights
+            .may_take_files(peer, &*self.floor, now, Some(folder));
+        self.admit_folder(admission, folder, now, send).await
+    }
+
+    /// Admit a "put files on me" operation and resolve the named folder.
+    async fn admit_put<'a>(
+        &'a self,
+        peer: &Fingerprint,
+        folder: &FolderName,
+        now: Timestamp,
+        send: SendStream,
+    ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
+        let admission = self
+            .rights
+            .may_put_file(peer, &*self.floor, now, Some(folder));
+        self.admit_folder(admission, folder, now, send).await
     }
 
     fn folder_refuses(
@@ -2319,15 +2324,8 @@ impl Folders {
         want: u32,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, send)) = self
-            .admit_folder(
-                self.rights
-                    .may_take_files(&peer, &*self.floor, now, Some(&folder_name)),
-                &folder_name,
-                now,
-                send,
-            )
-            .await?
+        let Some((pair, right, folder, send)) =
+            self.admit_take(&peer, &folder_name, now, send).await?
         else {
             return Ok(());
         };
@@ -2430,15 +2428,8 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, mut send)) = self
-            .admit_folder(
-                self.rights
-                    .may_put_file(&peer, &*self.floor, now, Some(&folder_name)),
-                &folder_name,
-                now,
-                send,
-            )
-            .await?
+        let Some((pair, right, folder, mut send)) =
+            self.admit_put(&peer, &folder_name, now, send).await?
         else {
             return Ok(());
         };
@@ -2509,24 +2500,20 @@ impl Folders {
                     Stored::Accepted => break,
                     Stored::NotNow => {
                         if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
-                            let _ = stream::settled_of(|| {
-                                folder.ended(&name, TransferOutcome::Unfinished)
-                            });
+                            let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
                             self.answer(send, &wire::Answer::StoreFailed).await;
                             return Ok(());
                         }
                         sleep(&*self.runtime, FOLDER_POLL).await;
                     }
                     Stored::Refused => {
-                        let _ =
-                            stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
+                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
                         return self
                             .refuse_product(&pair, &right, Some(&folder_name), now, send)
                             .await;
                     }
                     Stored::Failed => {
-                        let _ =
-                            stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
+                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
                         self.answer(send, &wire::Answer::StoreFailed).await;
                         return Ok(());
                     }
@@ -2543,7 +2530,7 @@ impl Folders {
             let count = match read {
                 Some(Ok(Some(count))) if count > 0 => count,
                 Some(Ok(None | Some(_)) | Err(_)) | None => {
-                    let _ = stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
+                    let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
                     return Ok(());
                 }
             };
@@ -2557,24 +2544,20 @@ impl Folders {
                     }
                     Stored::NotNow => {
                         if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
-                            let _ = stream::settled_of(|| {
-                                folder.ended(&name, TransferOutcome::Unfinished)
-                            });
+                            let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
                             self.answer(send, &wire::Answer::StoreFailed).await;
                             return Ok(());
                         }
                         sleep(&*self.runtime, FOLDER_POLL).await;
                     }
                     Stored::Refused => {
-                        let _ =
-                            stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
+                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
                         return self
                             .refuse_product(&pair, &right, Some(&folder_name), now, send)
                             .await;
                     }
                     Stored::Failed => {
-                        let _ =
-                            stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
+                        let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
                         self.answer(send, &wire::Answer::StoreFailed).await;
                         return Ok(());
                     }
@@ -2592,7 +2575,7 @@ impl Folders {
             wire::Answer::DigestMismatch => TransferOutcome::Mismatched,
             _ => TransferOutcome::Unfinished,
         };
-        let settled = stream::settled_of(|| folder.ended(&name, outcome));
+        let settled = settle_folder(folder, &name, outcome);
         let verdict = if matches!(&verdict, wire::Answer::Complete) && settled == Settled::Failed {
             wire::Answer::StoreFailed
         } else {
@@ -2619,15 +2602,8 @@ impl Folders {
         name: FolderPath,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, send)) = self
-            .admit_folder(
-                self.rights
-                    .may_put_file(&peer, &*self.floor, now, Some(&folder_name)),
-                &folder_name,
-                now,
-                send,
-            )
-            .await?
+        let Some((pair, right, folder, send)) =
+            self.admit_put(&peer, &folder_name, now, send).await?
         else {
             return Ok(());
         };
@@ -2693,15 +2669,8 @@ impl Folders {
         to: FolderPath,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, send)) = self
-            .admit_folder(
-                self.rights
-                    .may_put_file(&peer, &*self.floor, now, Some(&folder_name)),
-                &folder_name,
-                now,
-                send,
-            )
-            .await?
+        let Some((pair, right, folder, send)) =
+            self.admit_put(&peer, &folder_name, now, send).await?
         else {
             return Ok(());
         };
@@ -2786,15 +2755,8 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, mut send)) = self
-            .admit_folder(
-                self.rights
-                    .may_take_files(&peer, &*self.floor, now, Some(&folder_name)),
-                &folder_name,
-                now,
-                send,
-            )
-            .await?
+        let Some((pair, right, folder, mut send)) =
+            self.admit_take(&peer, &folder_name, now, send).await?
         else {
             return Ok(());
         };
@@ -2920,15 +2882,8 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, backing, mut send)) = self
-            .admit_folder(
-                self.rights
-                    .may_take_files(&peer, &*self.floor, now, Some(&folder)),
-                &folder,
-                now,
-                send,
-            )
-            .await?
+        let Some((pair, right, backing, mut send)) =
+            self.admit_take(&peer, &folder, now, send).await?
         else {
             return Ok(());
         };
@@ -3160,6 +3115,21 @@ async fn write_stream(
         }
     }
     WriteEnd::Done
+}
+
+/// Settle a fetch sink's outcome under `stream::settled_of`'s panic-catching contract.
+fn settle_sink(
+    sink: &dyn FolderSink,
+    peer: &Fingerprint,
+    name: &FolderPath,
+    outcome: TransferOutcome,
+) -> Settled {
+    stream::settled_of(|| sink.ended(peer, name, outcome))
+}
+
+/// Settle a folder's outcome under `stream::settled_of`'s panic-catching contract.
+fn settle_folder(folder: &dyn Folder, name: &FolderPath, outcome: TransferOutcome) -> Settled {
+    stream::settled_of(|| folder.ended(name, outcome))
 }
 
 /// The folder's listing when it fits the count bound, or the answer that says why not; a panic
