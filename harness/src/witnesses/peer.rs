@@ -29,8 +29,8 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::person;
 use super::support::{
-    BUDGET, io_error, keep_findable, moment_now, send_via_beacon, signed_introduction, snapshot,
-    world,
+    BUDGET, io_error, keep_findable, moment_now, pair_both, send_via_beacon, signed_introduction,
+    snapshot, world,
 };
 
 pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
@@ -483,27 +483,7 @@ pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
         let right_store = right.records();
-        for (store, peer, key, address) in [
-            (
-                &left_store,
-                right.fingerprint(),
-                right.identity.public_key(),
-                right.addr(),
-            ),
-            (
-                &right_store,
-                left.fingerprint(),
-                left.identity.public_key(),
-                left.addr(),
-            ),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-            store
-                .record_address(&peer, address, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_both(&left, &right)?;
         let _managed_right =
             super::connection::Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = super::connection::Managed::start(&sim, &beacon, &left, &left_store)?;

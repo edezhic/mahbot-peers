@@ -35,7 +35,9 @@ use crate::transfers::{Generated, Store};
 use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
-use super::support::{answer_version, io_error, rendered, spawn_keeper, world};
+use super::support::{
+    answer_version, io_error, pair_both, pair_without_address, rendered, spawn_keeper, world,
+};
 
 struct TunnelPair {
     left: Machine,
@@ -60,14 +62,7 @@ async fn tunnelled_with(
     left: Machine,
     right: Machine,
 ) -> Result<TunnelPair, String> {
-    for (store, key) in [
-        (left.records(), right.identity.public_key()),
-        (right.records(), left.identity.public_key()),
-    ] {
-        store
-            .record_pairing(key, NOW)
-            .map_err(|error| error.to_string())?;
-    }
+    pair_without_address(&left, &right)?;
     let left_managed = Managed::start(sim, beacon, &left, &left.records())?;
     let right_managed = Managed::start(sim, beacon, &right, &right.records())?;
     sim.link().blocks(left.addr(), right.addr());
@@ -164,27 +159,7 @@ pub(crate) fn never_when_direct() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, peer, key, address) in [
-            (
-                left.records(),
-                right.fingerprint(),
-                right.identity.public_key(),
-                right.addr(),
-            ),
-            (
-                right.records(),
-                left.fingerprint(),
-                left.identity.public_key(),
-                left.addr(),
-            ),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-            store
-                .record_address(&peer, address, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_both(&left, &right)?;
         let left_managed = Managed::start(&sim, &beacon, &left, &left.records())?;
         let right_managed = Managed::start(&sim, &beacon, &right, &right.records())?;
         let left_live = within(
@@ -241,14 +216,7 @@ pub(crate) fn tunnel_pairs_across_a_clock_skew() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, key) in [
-            (left.records(), right.identity.public_key()),
-            (right.records(), left.identity.public_key()),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_without_address(&left, &right)?;
         let left_moment = crate::messages::layer_moment(sim.clock().clone());
         let right_moment = crate::messages::layer_moment(sim.clock().clone());
         right_moment.shift(Duration::from_secs(HANDLE_EPOCH_SECS + 17));
@@ -384,14 +352,7 @@ pub(crate) fn a_tunnel_of_another_build_is_refused() -> Result<(), String> {
         let laptop = sim.machine().map_err(io_error)?;
         let laptop_id = laptop.fingerprint();
         let main_id = main.fingerprint();
-        for (store, key) in [
-            (main.records(), laptop.identity.public_key()),
-            (laptop.records(), main.identity.public_key()),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_without_address(&main, &laptop)?;
         sim.link().blocks(main.addr(), laptop.addr());
         sim.link().blocks(laptop.addr(), main.addr());
         let managed = Managed::start(&sim, &beacon, &main, &main.records())?;
@@ -650,14 +611,7 @@ pub(crate) fn asks_apart() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, key) in [
-            (left.records(), right.identity.public_key()),
-            (right.records(), left.identity.public_key()),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_without_address(&left, &right)?;
         let left_managed = Managed::start(&sim, &beacon, &left, &left.records())?;
         let right_managed = Managed::start(&sim, &beacon, &right, &right.records())?;
         sim.link().blocks(left.addr(), right.addr());
@@ -725,14 +679,7 @@ pub(crate) fn a_withdrawal_is_not_bypassed() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        for (store, key) in [
-            (left.records(), right.identity.public_key()),
-            (right.records(), left.identity.public_key()),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_without_address(&left, &right)?;
         let left_managed = Managed::start(&sim, &beacon, &left, &left.records())?;
         let right_managed = Managed::start(&sim, &beacon, &right, &right.records())?;
         sim.link().blocks(left.addr(), right.addr());
@@ -1057,27 +1004,7 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
         let pair = tunnelled(&sim, &beacon).await?;
         pair.assert_tunnelled()?;
         let other = sim.machine().map_err(io_error)?;
-        for (store, peer, key, address) in [
-            (
-                pair.left.records(),
-                other.fingerprint(),
-                other.identity.public_key(),
-                other.addr(),
-            ),
-            (
-                other.records(),
-                pair.left.fingerprint(),
-                pair.left.identity.public_key(),
-                pair.left.addr(),
-            ),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-            store
-                .record_address(&peer, address, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_both(&pair.left, &other)?;
         let _other_managed = Managed::start(&sim, &beacon, &other, &other.records())?;
         let direct = within(
             &sim,

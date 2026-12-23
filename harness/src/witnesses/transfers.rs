@@ -36,7 +36,7 @@ use super::connection::{self, Managed};
 use super::rights::{label, paired_machines, person};
 use super::support::{
     answer_exchange, binding, counted_dial, field, io_error, keep_findable, offer_frame, pair,
-    round_trip, spawn_keeper, wait_live, world,
+    pair_both, pair_without_address, round_trip, spawn_keeper, wait_live, world,
 };
 
 /// How long the connection, the layers and the transfer may take, in virtual time.
@@ -273,12 +273,7 @@ fn wire_pair(
 fn paired_without_addresses(sim: &Sim) -> Result<(Machine, Machine), String> {
     let sender = sim.machine().map_err(io_error)?;
     let receiver = sim.machine().map_err(io_error)?;
-    for (machine, peer) in [(&sender, &receiver), (&receiver, &sender)] {
-        machine
-            .records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-    }
+    pair_without_address(&sender, &receiver)?;
     Ok((sender, receiver))
 }
 
@@ -4534,16 +4529,7 @@ async fn raw_pair_with(
     peer: impl FnOnce(&Machine) -> Result<tokio::task::JoinHandle<()>, String>,
 ) -> Result<Raw, String> {
     let (sender, receiver) = sim.trusting_pair().map_err(io_error)?;
-    for (machine, peer) in [(&sender, &receiver), (&receiver, &sender)] {
-        machine
-            .records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        machine
-            .records()
-            .record_address(&peer.fingerprint(), peer.addr(), NOW)
-            .map_err(|error| error.to_string())?;
-    }
+    pair_both(&sender, &receiver)?;
     let moment: Arc<dyn Moment> = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
     let floor: Arc<dyn Floor> = Arc::new(NoFloor);
     let managed = Managed::start(sim, beacon, &sender, &sender.records())?;

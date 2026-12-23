@@ -28,8 +28,8 @@ use super::super::support::Ready;
 #[cfg(unix)]
 use super::super::support::carries;
 use super::super::support::{
-    io_error, keep_findable, main_binding, pair, ready_without_tunnel, single_ending, socket,
-    spawn_keeper, wait_live, world,
+    io_error, keep_findable, main_binding, pair, pair_both, ready_without_tunnel, single_ending,
+    socket, spawn_keeper, wait_live, world,
 };
 use super::{
     ACTION_FORM, ACTION_MAGIC, LONG, NOW, PROMPT, RUN_STEP, action_field, action_frame, id, invoke,
@@ -399,24 +399,7 @@ pub(crate) fn a_slow_execution_is_unknown_and_another_pair_is_unaffected() -> Re
         let (sim, beacon) = world()?;
         let ready = ready(&sim, &beacon, Arc::new(NoFloor)).await?;
         let third = sim.machine().map_err(io_error)?;
-        ready
-            .main
-            .records()
-            .record_pairing(third.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        ready
-            .main
-            .records()
-            .record_address(&third.fingerprint(), third.addr(), NOW)
-            .map_err(|error| error.to_string())?;
-        third
-            .records()
-            .record_pairing(ready.main.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        third
-            .records()
-            .record_address(&ready.main.fingerprint(), ready.main.addr(), NOW)
-            .map_err(|error| error.to_string())?;
+        pair_both(&ready.main, &third)?;
         let admin = label("admin")?;
         ready
             .main

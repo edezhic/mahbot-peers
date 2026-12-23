@@ -22,7 +22,7 @@ use crate::machine::Machine;
 use crate::sim::{Sim, within};
 
 use super::peer::NOW;
-use super::support::{binding, field, io_error, main_binding, pair};
+use super::support::{binding, field, io_error, main_binding, pair, pair_both};
 
 /// The product's guest declaration changes no decision the crate makes, so the crate keeps the
 /// name alone.
@@ -90,15 +90,7 @@ pub(super) fn paired_to(sim: &Sim, assistant: &Label) -> Result<(Machine, Machin
 pub(super) fn paired_machines(sim: &Sim) -> Result<(Machine, Machine), String> {
     let left = sim.machine().map_err(io_error)?;
     let right = sim.machine().map_err(io_error)?;
-    for (machine, peer) in [(&left, &right), (&right, &left)] {
-        let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_address(&peer.fingerprint(), peer.addr(), NOW)
-            .map_err(|error| error.to_string())?;
-    }
+    pair_both(&left, &right)?;
     Ok((left, right))
 }
 

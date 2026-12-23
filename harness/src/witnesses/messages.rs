@@ -29,7 +29,7 @@ use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
     Ready, binding, exchange_frame, field, holds_bytes, io_error, main_binding, offer_frame, pair,
-    ready, single_ending, spawn_keeper, wait_live, world,
+    pair_both, ready, single_ending, spawn_keeper, wait_live, world,
 };
 
 async fn offer_raw(connection: &Connection, message: &Message) -> Result<Answer, String> {
@@ -167,19 +167,6 @@ fn rewrite(
         return Err(format!("the frame has no {tag:#04x} field to rewrite"));
     }
     Ok(out)
-}
-
-fn pair_up(left: &Machine, right: &Machine) -> Result<(), String> {
-    for (machine, peer) in [(left, right), (right, left)] {
-        let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_address(&peer.fingerprint(), peer.addr(), NOW)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(())
 }
 
 pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> {
@@ -1204,8 +1191,8 @@ pub(crate) fn order_is_kept_within_a_pair_and_two_peers_do_not_share_it() -> Res
         let receiver = sim.machine().map_err(io_error)?;
         let first = sim.machine().map_err(io_error)?;
         let second = sim.machine().map_err(io_error)?;
-        pair_up(&receiver, &first)?;
-        pair_up(&receiver, &second)?;
+        pair_both(&receiver, &first)?;
+        pair_both(&receiver, &second)?;
         for sender in [&first, &second] {
             receiver
                 .rights()?

@@ -30,6 +30,7 @@ use crate::messages::{Messaging, wait_empty};
 use crate::sim::{Sim, within};
 
 use super::connection::Managed;
+use super::peer::NOW;
 use super::rights::{label, paired_machines, wait_claim};
 
 pub(crate) fn io_error(error: io::Error) -> String {
@@ -42,6 +43,45 @@ pub(super) fn world() -> Result<(Sim, TestBeacon), String> {
     let sim = Sim::new().map_err(io_error)?;
     let beacon = TestBeacon::start(&sim).map_err(io_error)?;
     Ok((sim, beacon))
+}
+
+/// Record the pairing on both machines, without an address in either record.
+pub(super) fn pair_without_address(left: &Machine, right: &Machine) -> Result<(), String> {
+    for (store, key) in [
+        (left.records(), right.identity.public_key()),
+        (right.records(), left.identity.public_key()),
+    ] {
+        store
+            .record_pairing(key, NOW)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+/// Record the pairing and each machine's address in the other's record.
+pub(super) fn pair_both(left: &Machine, right: &Machine) -> Result<(), String> {
+    for (store, peer, key, address) in [
+        (
+            left.records(),
+            right.fingerprint(),
+            right.identity.public_key(),
+            right.addr(),
+        ),
+        (
+            right.records(),
+            left.fingerprint(),
+            left.identity.public_key(),
+            left.addr(),
+        ),
+    ] {
+        store
+            .record_pairing(key, NOW)
+            .map_err(|error| error.to_string())?;
+        store
+            .record_address(&peer, address, NOW)
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 /// The beacon's registrations, ordered by handle.

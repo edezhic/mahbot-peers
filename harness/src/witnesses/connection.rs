@@ -29,7 +29,7 @@ use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
     BUDGET, carries, counted_dial, exchange_frame, io_error, keep_findable, moment_now, pair,
-    round_trip, send_via_beacon, snapshot, spawn_keeper, world,
+    pair_both, pair_without_address, round_trip, send_via_beacon, snapshot, spawn_keeper, world,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -1470,30 +1470,8 @@ pub(crate) fn keeper_survives_a_failed_dial_while_the_pair_connects() -> Result<
 }
 
 fn pair_records(left: &Machine, right: &Machine) -> Result<RecordStore, String> {
-    let left_store = left.records();
-    let right_store = right.records();
-    for (store, peer, key, address) in [
-        (
-            &left_store,
-            right.fingerprint(),
-            right.identity.public_key(),
-            right.addr(),
-        ),
-        (
-            &right_store,
-            left.fingerprint(),
-            left.identity.public_key(),
-            left.addr(),
-        ),
-    ] {
-        store
-            .record_pairing(key, NOW)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_address(&peer, address, NOW)
-            .map_err(|error| error.to_string())?;
-    }
-    Ok(left_store)
+    pair_both(left, right)?;
+    Ok(left.records())
 }
 
 pub(super) fn closing_peer(
@@ -2127,15 +2105,7 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
-        let right_store = right.records();
-        for (store, key) in [
-            (&left_store, right.identity.public_key()),
-            (&right_store, left.identity.public_key()),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_without_address(&left, &right)?;
         let connections = Connections::new(
             &left.identity,
             left_store.clone(),
@@ -2434,14 +2404,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
         let right = sim.machine().map_err(io_error)?;
         let left_store = left.records();
         let right_store = right.records();
-        for (store, key) in [
-            (&left_store, right.identity.public_key()),
-            (&right_store, left.identity.public_key()),
-        ] {
-            store
-                .record_pairing(key, NOW)
-                .map_err(|error| error.to_string())?;
-        }
+        pair_without_address(&left, &right)?;
         let left_manager = Arc::new(
             Connections::new(
                 &left.identity,
