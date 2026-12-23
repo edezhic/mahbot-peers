@@ -2182,21 +2182,12 @@ pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String>
             ],
         )
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
         for name in [
             "a-status-200.bin",
             "a-status-15.bin",
             "a-body-with-no-status.bin",
         ] {
-            let file = Generated::new(name, FILE_BYTES);
-            let transfer = transfer::send(
-                transfers,
-                &managed.connections,
-                &managed.endpoint,
-                &receiver.fingerprint(),
-                file.offering(),
-            )
-            .map_err(|error| error.to_string())?;
+            let transfer = raw.offer(&Generated::new(name, FILE_BYTES))?;
             let state = drive_transfer(&sim, BUDGET, &transfer).await?;
             failed(state, TransferFailure::NotUnderstood)?;
         }
@@ -2211,16 +2202,7 @@ pub(crate) fn a_peer_that_answers_resume_and_resets_is_abandoned() -> Result<(),
         body.extend_from_slice(&field(0x01, &[10]));
         body.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
         let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-thrown-away.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("a-thrown-away.bin", FILE_BYTES))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_STALL + BUDGET,
@@ -2247,16 +2229,7 @@ pub(crate) fn a_resume_past_the_end_is_not_understood() -> Result<(), String> {
         body.extend_from_slice(&field(0x01, &[10]));
         body.extend_from_slice(&field(0x02, &(FILE_BYTES + 1).to_be_bytes()));
         let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-past-the-end.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("a-past-the-end.bin", FILE_BYTES))?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         failed(state, TransferFailure::NotUnderstood)
     })
@@ -2278,16 +2251,7 @@ pub(crate) fn a_throttle_from_the_wire_is_bounded() -> Result<(), String> {
                 body.extend_from_slice(&field(0x03, &asked.to_be_bytes()));
             }
             let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
-            let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-            let file = Generated::new(name, FILE_BYTES);
-            let transfer = transfer::send(
-                transfers,
-                &managed.connections,
-                &managed.endpoint,
-                &receiver.fingerprint(),
-                file.offering(),
-            )
-            .map_err(|error| error.to_string())?;
+            let transfer = raw.offer(&Generated::new(name, FILE_BYTES))?;
             advance_until(&sim, BUDGET, Duration::from_millis(100), || {
                 matches!(transfer.state(), TransferState::Throttled { .. })
             })
@@ -2327,16 +2291,7 @@ pub(crate) fn a_peer_that_keeps_throttling_ends_the_transfer() -> Result<(), Str
             raw_throttling_receiver(receiver, throttle, lost)
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new(FILE_NAME, FILE_BYTES))?;
         let start = sim.clock().elapsed();
         let state = drive_transfer_in(
             &sim,
@@ -2378,16 +2333,7 @@ pub(crate) fn a_bound_pair_with_no_room_is_the_limit_it_met() -> Result<(), Stri
             .concat(),
         );
         let raw = raw_pair(&sim, &beacon, vec![throttle]).await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new(FILE_NAME, FILE_BYTES))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_WAIT + BUDGET,
@@ -2410,26 +2356,17 @@ pub(crate) fn a_pair_that_comes_back_and_moves_nothing_spends_the_wait() -> Resu
     block_on(async {
         let (sim, beacon) = world()?;
         let raw = raw_pair(&sim, &beacon, Vec::new()).await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new(FILE_NAME, FILE_BYTES))?;
         let start = sim.clock().elapsed();
-        sim.link().silence(receiver.addr());
-        managed.disconnect(&receiver.fingerprint())?;
+        sim.link().silence(raw.receiver.addr());
+        raw.managed.disconnect(&raw.receiver.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             transfer.state() == TransferState::Waiting
         })
         .await
         .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
         sim.clock().advance(TRANSFER_WAIT / 2).await;
-        sim.link().resume(receiver.addr());
+        sim.link().resume(raw.receiver.addr());
         let carried = sim.link().delivered();
         let spent = sim.clock().elapsed() - start;
         let left = TRANSFER_WAIT.saturating_sub(spent) + BUDGET;
@@ -4640,6 +4577,19 @@ struct Raw {
     transfers: Arc<Transfers>,
 }
 
+impl Raw {
+    fn offer(&self, file: &Arc<Generated>) -> Result<Transfer, String> {
+        transfer::send(
+            &self.transfers,
+            &self.managed.connections,
+            &self.managed.endpoint,
+            &self.receiver.fingerprint(),
+            file.offering(),
+        )
+        .map_err(|error| error.to_string())
+    }
+}
+
 type Handoff = Arc<Mutex<Option<quinn::Connection>>>;
 
 fn accept_raw(machine: &Machine) -> Result<(tokio::task::JoinHandle<()>, Handoff), String> {
@@ -5785,16 +5735,7 @@ pub(crate) fn a_verdict_past_the_receivers_stall_bound_is_heard() -> Result<(), 
             )
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new(FILE_NAME, FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new(FILE_NAME, FILE_BYTES))?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_millis(500), &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })
     })
@@ -5877,16 +5818,7 @@ pub(crate) fn a_truncated_answer_is_a_lost_attempt() -> Result<(), String> {
         refused.extend_from_slice(&field(0x01, &[3]));
         refused.extend_from_slice(&field(0x04, &[2]));
         let raw = raw_pair(&sim, &beacon, vec![cut, answer_frame(&refused)]).await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-cut-off.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("a-cut-off.bin", FILE_BYTES))?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
         failed(state, TransferFailure::Refused { step: Step::Right })
     })
@@ -5910,16 +5842,7 @@ pub(crate) fn a_peer_that_repeats_one_offset_is_abandoned() -> Result<(), String
             )
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("one-offset.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("one-offset.bin", FILE_BYTES))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_STALL + BUDGET,
@@ -5948,16 +5871,7 @@ pub(crate) fn an_offer_answered_with_nothing_new_is_abandoned() -> Result<(), St
             raw_slow_repeating_receiver(receiver, sim.clock(), LATE_ANSWER, counted)
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("one-hanging-offer.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("one-hanging-offer.bin", FILE_BYTES))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_STALL + BUDGET,
@@ -5997,16 +5911,7 @@ pub(crate) fn a_hanging_offer_spends_the_wait_bound() -> Result<(), String> {
             raw_mostly_silent_receiver(receiver, &clock, Silence::Hold, None, counted)
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-hanging-offer.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("a-hanging-offer.bin", FILE_BYTES))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_WAIT + BUDGET,
@@ -6050,16 +5955,7 @@ pub(crate) fn a_silent_pair_is_asked_again_at_a_doubling_gap() -> Result<(), Str
             raw_mostly_silent_receiver(receiver, &clock, Silence::End, None, counted)
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-silent-pair.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("a-silent-pair.bin", FILE_BYTES))?;
         let minute = Duration::from_secs(60);
         advance_until(&sim, BUDGET, Duration::from_secs(1), || {
             sim.clock().elapsed() > minute
@@ -6099,16 +5995,7 @@ pub(crate) fn an_answer_cut_by_a_poll_is_continued() -> Result<(), String> {
             raw_split_answer_receiver(receiver, &clock, Duration::from_secs(2))
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-cut-by-a-poll.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("a-cut-by-a-poll.bin", FILE_BYTES))?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })
     })
@@ -6133,16 +6020,7 @@ pub(crate) fn a_pair_that_answered_is_not_a_pair_that_was_not_there() -> Result<
             raw_running_then_throttling_receiver(receiver, lost, throttle)
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-answered-offer.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("a-answered-offer.bin", FILE_BYTES))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_WAIT + BUDGET,
@@ -6189,16 +6067,7 @@ pub(crate) fn a_pair_that_answered_and_then_went_silent_ends_as_the_pair() -> Re
             )
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("answered-then-silent.bin", FILE_BYTES);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new("answered-then-silent.bin", FILE_BYTES))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_WAIT + BUDGET,
@@ -6250,16 +6119,10 @@ pub(crate) fn a_store_that_spends_its_whole_bound_is_heard() -> Result<(), Strin
             )
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new("a-slow-store.bin", 2 * MAX_STREAM_BYTES as u64);
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        let transfer = raw.offer(&Generated::new(
+            "a-slow-store.bin",
+            2 * MAX_STREAM_BYTES as u64,
+        ))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_STALL + BUDGET,
@@ -6288,19 +6151,10 @@ pub(crate) fn a_write_the_stream_accepts_is_not_progress() -> Result<(), String>
             raw_slow_drain(receiver, &clock, 6 * 1024 * 1024, Duration::from_secs(10))
         })
         .await?;
-        let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
-        let file = Generated::new(
+        let transfer = raw.offer(&Generated::new(
             "a-slow-drain.bin",
             MAX_BUFFERED_BYTES as u64 + MAX_STREAM_BYTES as u64,
-        );
-        let transfer = transfer::send(
-            transfers,
-            &managed.connections,
-            &managed.endpoint,
-            &receiver.fingerprint(),
-            file.offering(),
-        )
-        .map_err(|error| error.to_string())?;
+        ))?;
         let state = drive_transfer_in(
             &sim,
             TRANSFER_STALL + Duration::from_secs(30),
