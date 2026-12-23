@@ -1,9 +1,11 @@
 //! The two frames the message layer speaks: one offer and one answer.
 //!
-//! A message is `mahbot-peer-message`: `0x01` the identifier (16 bytes), `0x02` the count (8, at
-//! least one), `0x03` the composed moment (8, seconds), `0x04` the body. An answer is
-//! `mahbot-peer-answer`: `0x01` the status (1 taken, 2 refused, 3 throttled, 4 unreadable, 5
-//! already taken), `0x02` the delay. Fields are `[tag][len u16 big-endian][body]`, unknown refused.
+//! A message is `mahbot-peer-message`, one form byte, the body's four-byte length, then `0x01` the
+//! identifier (16 bytes), `0x02` the count (8, at least one), `0x03` the composed moment (8,
+//! seconds) and `0x04` the body. Fields are `[tag][len u32 big-endian][body]`, wide enough for a
+//! four-mebibyte body; unknown tags are refused. An answer is `mahbot-peer-answer`: `0x01` the
+//! status (1 taken, 2 refused, 3 throttled, 4 unreadable, 5 already taken, 6 refused by the
+//! product), `0x02` the delay, in the shared two-byte durable framing.
 
 use std::time::Duration;
 
@@ -14,11 +16,15 @@ use crate::peer::messages::{
     MessageError,
 };
 use crate::peer::record::Timestamp;
+use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::tlv;
 
 const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
+
+/// One field's header: its tag and a four-byte length.
+const FIELD_HEADER_BYTES: usize = 1 + 4;
 
 mod message_tag {
     pub const ID: u8 = 0x01;
@@ -32,6 +38,13 @@ mod answer_tag {
     pub const RETRY_AFTER: u8 = 0x02;
 }
 
+// The magic, the form, the body length and every field around a full body fit the margin over the
+// cap the receiver reads.
+const _: () = assert!(
+    MESSAGE_MAGIC.len() + FRAME_HEADER_BYTES + (4 * FIELD_HEADER_BYTES) + 16 + 8 + 8
+        <= super::MAX_MESSAGE_BYTES - MAX_BODY_BYTES
+);
+
 pub(super) fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
     let body = message.body();
     if body.len() > MAX_BODY_BYTES {
@@ -41,39 +54,33 @@ pub(super) fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError>
         });
     }
     let envelope = message.envelope();
-    let mut bytes = Vec::with_capacity(48 + body.len());
-    bytes.extend_from_slice(MESSAGE_MAGIC);
-    bytes.push(FORM);
-    put(&mut bytes, message_tag::ID, envelope.id().as_bytes())?;
-    put(
+    let mut bytes = Vec::with_capacity(
+        MESSAGE_MAGIC.len() + FRAME_HEADER_BYTES + (4 * FIELD_HEADER_BYTES) + 32 + body.len(),
+    );
+    tlv::open_frame(&mut bytes, MESSAGE_MAGIC);
+    tlv::put_wide(&mut bytes, message_tag::ID, envelope.id().as_bytes());
+    tlv::put_wide(
         &mut bytes,
         message_tag::COUNT,
         &envelope.count().to_be_bytes(),
-    )?;
-    put(
+    );
+    tlv::put_wide(
         &mut bytes,
         message_tag::COMPOSED_AT,
         &envelope.composed_at().unix_seconds().to_be_bytes(),
-    )?;
-    put(&mut bytes, message_tag::BODY, body)?;
+    );
+    tlv::put_wide(&mut bytes, message_tag::BODY, body);
+    tlv::close_frame(&mut bytes, MESSAGE_MAGIC);
     Ok(bytes)
 }
 
 pub(super) fn decode_message(bytes: &[u8]) -> Result<Message, MessageError> {
-    let rest = bytes
-        .strip_prefix(MESSAGE_MAGIC)
-        .ok_or_else(|| frame(FramingFault::Magic))?;
-    let (&form, rest) = rest
-        .split_first()
-        .ok_or_else(|| frame(FramingFault::Truncated))?;
-    if form != FORM {
-        return Err(frame(FramingFault::Magic));
-    }
+    let rest = tlv::open_fields(bytes, MESSAGE_MAGIC).map_err(frame)?;
     let mut id = None;
     let mut count = None;
     let mut composed_at = None;
     let mut body = None;
-    for field in tlv::Fields::new(rest) {
+    for field in tlv::Fields::wide(rest) {
         let (tag, field) = field.map_err(field_error)?;
         match tag {
             message_tag::ID => {
@@ -126,6 +133,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         }
         Answer::Unreadable => (4, None),
         Answer::AlreadyTaken => (5, None),
+        Answer::RefusedByProduct => (6, None),
     };
     tlv::put_short(&mut bytes, answer_tag::STATUS, &[status]);
     if let Some(delay) = delay {
@@ -135,15 +143,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
 }
 
 pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
-    let rest = bytes
-        .strip_prefix(ANSWER_MAGIC)
-        .ok_or_else(|| frame(FramingFault::Magic))?;
-    let (&form, rest) = rest
-        .split_first()
-        .ok_or_else(|| frame(FramingFault::Truncated))?;
-    if form != FORM {
-        return Err(frame(FramingFault::Magic));
-    }
+    let rest = tlv::open_form(bytes, ANSWER_MAGIC).map_err(frame)?;
     let mut status = None;
     let mut retry_after = None;
     for field in tlv::Fields::new(rest) {
@@ -174,20 +174,12 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
         }),
         4 => Ok(Answer::Unreadable),
         5 => Ok(Answer::AlreadyTaken),
+        6 => Ok(Answer::RefusedByProduct),
         other => Err(field_fault(
             answer_tag::STATUS,
             &format!("is {other}, which is not one this build knows"),
         )),
     }
-}
-
-fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), MessageError> {
-    tlv::put(bytes, tag, body).map_err(|_| {
-        frame(FramingFault::Field {
-            tag,
-            detail: "is longer than 65535 bytes".to_owned(),
-        })
-    })
 }
 
 fn frame(reason: FramingFault) -> MessageError {

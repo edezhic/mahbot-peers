@@ -1243,6 +1243,11 @@ const WITNESSES: &[Witness] = &[
         messages::a_message_file_of_another_version_is_refused
     ),
     witness!(
+        "an_alternating_journal_keeps_only_live_messages",
+        ["library.peer.messages.format"],
+        messages::an_alternating_journal_keeps_only_live_messages
+    ),
+    witness!(
         "a_taken_message_leaves_a_receipt",
         ["library.peer.messages.receipt"],
         messages::a_taken_message_leaves_a_receipt
@@ -1268,9 +1273,9 @@ const WITNESSES: &[Witness] = &[
         messages::a_receipt_ages_out_after_the_taken_week_even_when_withdrawn
     ),
     witness!(
-        "a_receipt_list_keeps_the_newest_2048",
+        "a_receipt_list_keeps_the_newest_65536",
         ["library.peer.messages.receipt_bounded"],
-        messages::a_receipt_list_keeps_the_newest_2048
+        messages::a_receipt_list_keeps_the_newest_65536
     ),
     witness!(
         "an_action_runs_once_when_the_operation_is_offered_three_times",
@@ -2309,5 +2314,73 @@ const WITNESSES: &[Witness] = &[
         "a_freshly_paired_sender_is_held_as_known",
         ["library.peer.presence.stranger_pool"],
         peer::a_freshly_paired_sender_is_held_as_known
+    ),
+    witness!(
+        "a_product_refuses_a_message_and_the_sender_drops_it",
+        ["library.peer.messages.product_refusal"],
+        messages::a_product_refuses_a_message_and_the_sender_drops_it
+    ),
+    witness!(
+        "the_queue_appends_and_cuts_a_torn_tail",
+        ["library.peer.messages.journal"],
+        messages::the_queue_appends_and_cuts_a_torn_tail
+    ),
+    witness!(
+        "a_taken_list_keeps_the_newest_65536",
+        ["library.peer.messages.journal"],
+        messages::a_taken_list_keeps_the_newest_65536
+    ),
+    witness!(
+        "the_queue_compacts_under_the_next_generation",
+        ["library.peer.messages.journal_compaction"],
+        messages::the_queue_compacts_under_the_next_generation
+    ),
+    witness!(
+        "the_queue_compacts_at_its_ceiling",
+        ["library.peer.messages.journal_compaction"],
+        messages::the_queue_compacts_at_its_ceiling
+    ),
+    witness!(
+        "a_full_queue_churns_without_rewriting_every_message",
+        ["library.peer.messages.journal_compaction"],
+        messages::a_full_queue_churns_without_rewriting_every_message
+    ),
+    witness!(
+        "the_queue_compacts_its_tombstones",
+        ["library.peer.messages.journal_compaction"],
+        messages::the_queue_compacts_its_tombstones
+    ),
+    witness!(
+        "a_product_refuses_folder_requests_and_streams",
+        [
+            "library.peer.folder.product_refusal",
+            "library.peer.streams.product_refusal"
+        ],
+        folders::a_product_refuses_folder_requests_and_streams
+    ),
+    witness!(
+        "a_panicking_folder_is_a_store_failure",
+        ["library.peer.folder.panic_store_failure"],
+        folders::a_panicking_folder_is_a_store_failure
+    ),
+    witness!(
+        "a_failing_folder_is_a_store_failure",
+        ["library.peer.folder.failed_store_failure"],
+        folders::a_failing_folder_is_a_store_failure
+    ),
+    witness!(
+        "capture_refuses_per_peer_and_view",
+        ["library.peer.screen.product_refusal"],
+        screen::capture_refuses_per_peer_and_view
+    ),
+    witness!(
+        "a_product_refuses_a_transfer_offer",
+        ["library.peer.transfer.product_refusal"],
+        transfers::a_product_refuses_a_transfer_offer
+    ),
+    witness!(
+        "a_product_refuses_a_tool_listing",
+        ["library.peer.tools.listing_refusal"],
+        seam::a_product_refuses_a_tool_listing
     ),
 ];

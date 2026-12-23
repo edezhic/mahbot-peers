@@ -5,7 +5,8 @@
 //! Request tags `0x01` bytes, `0x02` every ms; answer `0x01` status, `0x02`/`0x03` size and
 //! interval, `0x04` retry ms, `0x05` step, `0x06` view id; end `0x01` reason, `0x02` moment in
 //! whole seconds.
-//! Only the request opens a stream; a tag, status or reason this build does not write is refused.
+//! Status 13 is refused by the product; only the request opens a stream; a tag, status or reason
+//! this build does not write is refused.
 
 use std::time::Duration;
 
@@ -73,6 +74,7 @@ mod status {
     pub const UNREADABLE: u8 = 10;
     pub const FAILED: u8 = 11;
     pub const TOO_MANY_VIEWS: u8 = 12;
+    pub const PRODUCT_REFUSED: u8 = 13;
 }
 
 /// Closed, for the reason the statuses are.
@@ -99,6 +101,7 @@ pub(super) enum Answer {
     Refused {
         step: Step,
     },
+    RefusedByProduct,
     NoScreen,
     Locked,
     NotPermitted,
@@ -180,6 +183,7 @@ pub(super) fn answer(answer: &Answer) -> Vec<u8> {
             status::TOO_MANY_STARTS
         }
         Answer::TooManyViews => status::TOO_MANY_VIEWS,
+        Answer::RefusedByProduct => status::PRODUCT_REFUSED,
         Answer::Unauthorised => status::UNAUTHORISED,
         Answer::Unreadable => status::UNREADABLE,
         Answer::Failed => status::FAILED,
@@ -224,6 +228,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
                 .clamp(MIN_THROTTLE_WAIT, SCREEN_START_WINDOW),
         },
         status::TOO_MANY_VIEWS => Answer::TooManyViews,
+        status::PRODUCT_REFUSED => Answer::RefusedByProduct,
         status::UNAUTHORISED => Answer::Unauthorised,
         status::UNREADABLE => Answer::Unreadable,
         status::FAILED => Answer::Failed,

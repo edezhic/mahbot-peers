@@ -11,7 +11,7 @@
 //! each other's beacon registration, or that both accept at once.
 
 use std::fs::{File, TryLockError};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -29,25 +29,6 @@ pub(crate) enum Fault {
     Io { path: PathBuf, source: io::Error },
     Insecure { path: PathBuf, reason: Insecurity },
     Busy(PeerId),
-}
-
-pub(crate) enum Malformed {
-    Empty,
-    TooLarge { bytes: u64 },
-}
-
-pub(crate) trait Coded: Sized {
-    const CAP: u64;
-    type Error;
-    fn absent() -> Self;
-    fn encode(&self, path: &Path) -> Result<Vec<u8>, Self::Error>;
-    fn decode(path: &Path, bytes: &[u8]) -> Result<Self, Self::Error>;
-    fn malformed(path: &Path, reason: Malformed) -> Self::Error;
-    fn too_large(path: &Path, bytes: u64) -> Self::Error;
-    fn fault(fault: Fault) -> Self::Error;
-    fn shed(&mut self, _over: u64) -> bool {
-        false
-    }
 }
 
 pub(crate) struct Files {
@@ -118,22 +99,6 @@ impl Files {
         })?;
         Ok(())
     }
-
-    pub(crate) fn write_coded<T: Coded>(
-        &self,
-        peer: &PeerId,
-        file: &mut T,
-    ) -> Result<(), T::Error> {
-        let path = self.path(peer);
-        let mut bytes = file.encode(&path)?;
-        while bytes.len() as u64 > T::CAP && file.shed(bytes.len() as u64 - T::CAP) {
-            bytes = file.encode(&path)?;
-        }
-        if bytes.len() as u64 > T::CAP {
-            return Err(T::too_large(&path, bytes.len() as u64));
-        }
-        self.publish(peer, &bytes).map_err(T::fault)
-    }
 }
 
 /// The lock is declared first so it drops first: fields drop in declaration order, and a
@@ -200,45 +165,6 @@ impl Drop for Lock {
     }
 }
 
-type Bytes = (Vec<u8>, Option<u64>);
-
-/// At most `max` bytes are read, and the length the file claimed comes back beside them.
-fn read(path: &Path, max: u64) -> Result<Option<Bytes>, Fault> {
-    let Some(file) = private::open_private(path).map_err(|error| mapped(error, path))? else {
-        return Ok(None);
-    };
-    let (bytes, length) = private::read_capped(file, max).map_err(|source| Fault::Io {
-        path: path.to_owned(),
-        source,
-    })?;
-    Ok(Some((bytes, length)))
-}
-
-/// One byte past the cap is read, so an oversized file is refused by its length; an empty
-/// file is refused too, because a write that never landed is not an empty file.
-pub(crate) fn read_coded<T: Coded>(path: &Path) -> Result<T, T::Error> {
-    let Some((bytes, length)) = read(path, T::CAP + 1).map_err(T::fault)? else {
-        return Ok(T::absent());
-    };
-    if let Some(length) = length
-        && length > T::CAP
-    {
-        return Err(T::malformed(path, Malformed::TooLarge { bytes: length }));
-    }
-    if bytes.is_empty() {
-        return Err(T::malformed(path, Malformed::Empty));
-    }
-    if bytes.len() as u64 > T::CAP {
-        return Err(T::malformed(
-            path,
-            Malformed::TooLarge {
-                bytes: bytes.len() as u64,
-            },
-        ));
-    }
-    T::decode(path, &bytes)
-}
-
 pub(crate) fn path_in(dir: &Path, peer: &PeerId, name: &str) -> PathBuf {
     dir.join(format!("{}.{name}", hex::encode(peer.as_bytes())))
 }
@@ -249,6 +175,22 @@ pub(crate) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
 
 pub(crate) fn shared_lock_in(dir: &Path) -> PathBuf {
     dir.join(LOCK)
+}
+
+/// The eight bytes before `at`, or zeros when the file is shorter than that.
+pub(crate) fn boundary(file: &mut File, at: u64) -> io::Result<[u8; 8]> {
+    let mut bytes = [0u8; 8];
+    if at >= 8 {
+        file.seek(SeekFrom::Start(at - 8))?;
+        file.read_exact(&mut bytes)?;
+    }
+    Ok(bytes)
+}
+
+pub(crate) fn last_eight(bytes: &[u8]) -> [u8; 8] {
+    bytes[bytes.len() - 8..]
+        .try_into()
+        .expect("a record or snapshot is at least eight bytes")
 }
 
 fn lock_file(path: &Path) -> Result<File, Fault> {

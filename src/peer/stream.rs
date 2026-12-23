@@ -145,9 +145,9 @@ pub(crate) fn held_of(call: impl FnOnce() -> Held) -> Option<Held> {
     panic::catch_unwind(AssertUnwindSafe(call)).ok()
 }
 
-/// Store one chunk through a product's sink or folder, with a panic answered as refused.
+/// Store one chunk through a product's sink or folder, with a panic answered as a store failure.
 pub(crate) fn stored_of(call: impl FnOnce() -> Stored) -> Stored {
-    panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(Stored::Refused)
+    panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(Stored::Failed)
 }
 
 /// Commit through a product's sink or folder, with a panic answered as no digest.

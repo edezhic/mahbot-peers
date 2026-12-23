@@ -1,8 +1,11 @@
 //! `[tag][len u16 big-endian][body]`: the one framing every peer file and frame shares, with the
-//! action wire's four-byte lengths read by `Fields::wide`. Every reader refuses a length that runs
-//! past the end the same way.
+//! action and message wires' four-byte lengths read by `Fields::wide`. Every reader refuses a
+//! length that runs past the end the same way.
 
 use std::fmt;
+
+use crate::peer::FORM;
+use crate::peer::stream::FRAME_HEADER_BYTES;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct TooLong {
@@ -23,6 +26,52 @@ pub(crate) fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), TooLo
 /// Append one field whose body its caller has already bounded, so the framing cannot refuse.
 pub(crate) fn put_short(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
     put(bytes, tag, body).expect("a short field fits its frame");
+}
+
+/// Append one field whose length is four bytes wide, as the action and message wires carry it.
+pub(crate) fn put_wide(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
+    let length = u32::try_from(body.len()).expect("a wide field fits a u32");
+    bytes.push(tag);
+    bytes.extend_from_slice(&length.to_be_bytes());
+    bytes.extend_from_slice(body);
+}
+
+/// Begin a frame with its magic, form and a placeholder body length.
+pub(crate) fn open_frame(bytes: &mut Vec<u8>, magic: &[u8]) {
+    bytes.extend_from_slice(magic);
+    bytes.push(FORM);
+    bytes.extend_from_slice(&[0u8; 4]);
+}
+
+/// Fill in the body length once the fields are written.
+pub(crate) fn close_frame(bytes: &mut [u8], magic: &[u8]) {
+    let body = bytes.len() - (magic.len() + FRAME_HEADER_BYTES);
+    let length = u32::try_from(body).expect("a frame fits a u32");
+    let at = magic.len() + 1;
+    bytes[at..at + 4].copy_from_slice(&length.to_be_bytes());
+}
+
+/// The bytes after a frame's magic and form.
+pub(crate) fn open_form<'a>(bytes: &'a [u8], magic: &[u8]) -> Result<&'a [u8], FramingFault> {
+    let rest = bytes.strip_prefix(magic).ok_or(FramingFault::Magic)?;
+    let (&form, rest) = rest.split_first().ok_or(FramingFault::Truncated)?;
+    if form != FORM {
+        return Err(FramingFault::Magic);
+    }
+    Ok(rest)
+}
+
+/// The frame's fields after its magic, form and body length, which must name exactly the rest.
+pub(crate) fn open_fields<'a>(bytes: &'a [u8], magic: &[u8]) -> Result<&'a [u8], FramingFault> {
+    let rest = open_form(bytes, magic)?;
+    let Some((length, rest)) = rest.split_first_chunk::<4>() else {
+        return Err(FramingFault::Truncated);
+    };
+    let length = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX);
+    if rest.len() != length {
+        return Err(FramingFault::Truncated);
+    }
+    Ok(rest)
 }
 
 pub(crate) fn u64_of(tag: u8, body: &[u8]) -> Result<u64, FieldError> {
@@ -59,7 +108,7 @@ impl<'a> Fields<'a> {
         }
     }
 
-    /// Fields whose lengths are four bytes wide, as the action wire carries them.
+    /// Fields whose lengths are four bytes wide, as the action and message wires carry them.
     pub(crate) const fn wide(bytes: &'a [u8]) -> Self {
         Self {
             rest: bytes,

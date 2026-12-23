@@ -1,7 +1,8 @@
 //! The decision: may this connection, as this assistant, exercise this capability on this
 //! machine now?
 //!
-//! One order and no other: authenticate, right, the floor. Only this machine's own person or
+//! One order and no other: authenticate, right, the floor; a product's supply may then refuse the
+//! request it was handed. Only this machine's own person or
 //! its own default writes; the record is re-read before every question and every write, and
 //! the audit entry is appended before the record changes, under the records' lock.
 
@@ -973,6 +974,57 @@ impl Rights {
     #[must_use]
     pub(crate) const fn audit(&self) -> &AuditLog {
         &self.audit
+    }
+
+    /// Append one refusal row a product's own decision leaves: it follows the right and the floor,
+    /// and its reason is the closed set's product reason.
+    pub(crate) fn audit_refusal(&self, at: Timestamp, act: Act) -> Result<(), RightsError> {
+        self.audit
+            .append(&Entry { at, act })
+            .map_err(RightsError::Audit)
+    }
+
+    /// Record this machine's own product refusing an outgoing put (a transfer source or a folder
+    /// write source) under the pair's putting capability.
+    pub(crate) fn audit_local_put_refusal(
+        &self,
+        peer: &Fingerprint,
+        folder: Option<FolderName>,
+    ) -> Result<(), RightsError> {
+        self.audit_local_product_refusal(peer, Capability::PUT_FILES, folder)
+    }
+
+    /// Record this machine's own product refusing an outgoing take (a fetch sink) under the
+    /// pair's taking capability.
+    pub(crate) fn audit_local_take_refusal(
+        &self,
+        peer: &Fingerprint,
+        folder: Option<FolderName>,
+    ) -> Result<(), RightsError> {
+        self.audit_local_product_refusal(peer, Capability::TAKE_FILES, folder)
+    }
+
+    fn audit_local_product_refusal(
+        &self,
+        peer: &Fingerprint,
+        capability: Capability,
+        folder: Option<FolderName>,
+    ) -> Result<(), RightsError> {
+        let Some(record) = self.records.reread(peer)? else {
+            return Ok(());
+        };
+        let Some(pair) = record.pair() else {
+            return Ok(());
+        };
+        self.audit_refusal(
+            self.moment.now(),
+            Act::Refused {
+                pair,
+                capability,
+                refusal: Refusal::Product,
+                folder,
+            },
+        )
     }
 
     pub fn bound_pair(&self, peer: &Fingerprint) -> Result<Option<Pair>, RightsError> {

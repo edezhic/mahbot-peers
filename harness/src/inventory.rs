@@ -1443,7 +1443,7 @@ const MOMENTARY_RUNNER_HOW: &str = "In a scratch root, run the case `a_momentary
 
 const CEREMONY_DEFAULT_HOW: &str = "In a scratch root, run the case `the_ceremony_leaves_a_working_pair` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it pairs two machines through their machine runners, requires both to hold a right, and sends a message that the far side's delivery sink receives; then, in a fresh pair, it hides the initiating machine's `peers/` directory after both people have answered the comparison and restores it while the ceremony's record write is still ahead, and requires the same `Paired` outcome and the same delivery. Nothing in the scratch root is kept";
 
-const BROKEN_QUEUE_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it closes a machine's `messages/` directory to writes and the service keeps running, then writes bytes that are not a record and the service returns that refusal. Nothing in the scratch root is kept";
+const BROKEN_QUEUE_HOW: &str = "In a scratch root, run the case `a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot_be_read_ends` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it makes one peer's queue file read-only with `chmod 400` and the service keeps running, then writes bytes that are not a record and the service returns that refusal. Nothing in the scratch root is kept";
 
 const PEER_RECORD_INSECURE_HOW: &str = "In a scratch root, run the case `peer_record_refuses_other_readers` (`cargo test -p mahbot-peers-harness` on a unix host runs it): it writes one record, `chmod 644` on that record file in the scratch root, and opens the store again, which refuses with `is not private`. `chmod 600` on the same file in the same scratch root makes the same store open and the pairing readable.";
 
@@ -2140,6 +2140,16 @@ const CAPABILITIES: &[Capability] = &[
     Capability::witnessed("library.peer.streams.backpressure"),
     Capability::witnessed("library.peer.streams.connection_lost"),
     Capability::witnessed("library.peer.folder.watch_connection"),
+    Capability::witnessed("library.peer.messages.product_refusal"),
+    Capability::witnessed("library.peer.messages.journal"),
+    Capability::witnessed("library.peer.messages.journal_compaction"),
+    Capability::witnessed("library.peer.folder.product_refusal"),
+    Capability::witnessed("library.peer.folder.panic_store_failure"),
+    Capability::witnessed("library.peer.folder.failed_store_failure"),
+    Capability::witnessed("library.peer.streams.product_refusal"),
+    Capability::witnessed("library.peer.screen.product_refusal"),
+    Capability::witnessed("library.peer.transfer.product_refusal"),
+    Capability::witnessed("library.peer.tools.listing_refusal"),
 ];
 
 /// A record is for an operator, who can fill nothing in: `<root>` is a guess, and the guess can

@@ -1,7 +1,8 @@
 //! The two frames the tools layer speaks: one request for the catalogue, one answer.
 //!
 //! A request is `mahbot-peer-tools` and one form byte, nothing more. An answer is
-//! `mahbot-peer-tools-answer`: `0x01` status (1 catalogue, 2 not ready, 3 slow-down, 4 refused),
+//! `mahbot-peer-tools-answer`: `0x01` status (1 catalogue, 2 not ready, 3 slow-down, 4 refused,
+//! 5 refused by the product, 6 unauthorised),
 //! `0x02` the catalogue (each tool `0x01` name and `0x02` description, in declaration order),
 //! `0x03` the delay in seconds and `0x04` the step. Fields are `[tag][len u16 big-endian][body]`.
 
@@ -40,6 +41,8 @@ mod status {
     pub const NOT_READY: u8 = 2;
     pub const SLOW_DOWN: u8 = 3;
     pub const REFUSED: u8 = 4;
+    pub const PRODUCT_REFUSED: u8 = 5;
+    pub const UNAUTHORISED: u8 = 6;
 }
 
 pub(super) fn request() -> Vec<u8> {
@@ -74,6 +77,14 @@ pub(super) fn refused(step: Step) -> Vec<u8> {
     let mut bytes = answer(status::REFUSED);
     tlv::put_short(&mut bytes, answer_tag::STEP, &[step.as_byte()]);
     bytes
+}
+
+pub(super) fn product_refused() -> Vec<u8> {
+    answer(status::PRODUCT_REFUSED)
+}
+
+pub(super) fn unauthorised() -> Vec<u8> {
+    answer(status::UNAUTHORISED)
 }
 
 pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
@@ -112,6 +123,8 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
                 .clamp(MIN_THROTTLE_WAIT, LISTING_WINDOW),
         },
         status::REFUSED => Listing::Refused { step: step? },
+        status::PRODUCT_REFUSED => Listing::RefusedByProduct,
+        status::UNAUTHORISED => Listing::Unauthorised,
         _ => return None,
     })
 }

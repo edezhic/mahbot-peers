@@ -3,7 +3,7 @@
 //! A view has a product surface at both ends — the watched machine's [`Capture`] and the viewer's
 //! [`Frames`] — so a case that proves the gate or the clamp controls both from here.
 
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mahbot_peers::identity::Fingerprint;
@@ -19,6 +19,9 @@ pub struct Reel {
     script: Vec<Captured>,
     captures: AtomicUsize,
     views: Mutex<Vec<ViewId>>,
+    refusals: Mutex<Vec<(Fingerprint, ViewId)>>,
+    refuse_peer: Mutex<Option<Fingerprint>>,
+    panic_refuses: AtomicBool,
 }
 
 impl Reel {
@@ -32,7 +35,33 @@ impl Reel {
             script,
             captures: AtomicUsize::new(0),
             views: Mutex::new(Vec::new()),
+            refusals: Mutex::new(Vec::new()),
+            refuse_peer: Mutex::new(None),
+            panic_refuses: AtomicBool::new(false),
         })
+    }
+
+    #[must_use]
+    pub fn refusing(peer: Fingerprint) -> Arc<Self> {
+        let reel = Self::scripted(vec![Captured::NotNow]);
+        *reel.refuse_peer.lock().expect("the reel is not poisoned") = Some(peer);
+        reel
+    }
+
+    pub fn allow(&self) {
+        *self.refuse_peer.lock().expect("the reel is not poisoned") = None;
+    }
+
+    pub fn panic_refuses(&self, panic: bool) {
+        self.panic_refuses.store(panic, Ordering::SeqCst);
+    }
+
+    #[must_use]
+    pub fn refusals(&self) -> Vec<(Fingerprint, ViewId)> {
+        self.refusals
+            .lock()
+            .expect("the reel is not poisoned")
+            .clone()
     }
 
     #[must_use]
@@ -56,6 +85,17 @@ impl Reel {
 impl Capture for Reel {
     fn available(&self) -> Available {
         Available::Ready
+    }
+
+    fn refuses(&self, peer: &Fingerprint, view: ViewId) -> bool {
+        if self.panic_refuses.load(Ordering::SeqCst) {
+            panic!("the capture supply was told to panic in refuses");
+        }
+        self.refusals
+            .lock()
+            .expect("the reel is not poisoned")
+            .push((*peer, view));
+        *self.refuse_peer.lock().expect("the reel is not poisoned") == Some(*peer)
     }
 
     fn capture(&self, _peer: &Fingerprint, view: ViewId, _want: Want) -> Captured {

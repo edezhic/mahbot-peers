@@ -2,8 +2,11 @@
 //! stream per operation, told from a message, an action, a listing, a transfer, a view or a byte
 //! stream by the frame's magic.
 //! The receiver decides every operation on its own machine, in one order: authenticate, right,
-//! the floor, then the folder; the one audit row is written before the effect and names the folder
-//! it concerns, if any.
+//! the floor, then the product's folder supply, which may refuse the request. A refusal before
+//! the effect is one refusal row; an accepted operation's effect row names the folder it concerns
+//! and is written before the product is asked to do the effect (before the product call for
+//! delete and rename, before the first bytes for write, replace and fetch). A product refusal
+//! mid-operation leaves the effect row it admitted and adds a refusal row.
 //! Listing, reading, fetching and watching are "take files from me"; writing, replacing, deleting
 //! and renaming are "put files on me"; listing folder names is a "take files" listing of the
 //! machine. A watch is one live stream per (peer, folder) that ends when the right is withdrawn or
@@ -33,6 +36,7 @@ use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::connect::{
     Connections, DIAL_BUDGET, REQUEST_RECORD_READ, TRUST_POLL, Traffic, Unvouched,
 };
+use crate::peer::listings::Listings;
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::refusal::{Refusal, Step};
@@ -128,6 +132,9 @@ pub(crate) const FOLDER_STOP_CODE: u32 = 1;
 
 /// A far-side folder failure after a fetch's raw bytes began; distinct from a local stop.
 const FOLDER_FAILED_CODE: u32 = 2;
+
+/// A reset naming the source folder's product refusal on a fetch already sending bytes.
+const FOLDER_REFUSED_CODE: u32 = 3;
 
 /// A relative path inside the exposed folder: a sequence of ordinary components joined by `/`.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -379,13 +386,30 @@ pub struct FolderChange {
     pub kind: ChangeKind,
 }
 
+/// The folder request a product's refusal decision is asked about.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FolderRequest {
+    Listing,
+    Read,
+    Write,
+    Replace,
+    Delete,
+    Rename,
+    Watch,
+}
+
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FolderDone {
     Done,
     Missing,
     Conflict,
+    /// The product refused the operation; the far side sees a product refusal, not a store failure.
     Refused,
+    /// The product's store could not perform the operation; the far side sees a store failure,
+    /// not a product refusal.
+    Failed,
 }
 
 /// The folder a product exposes to peers.
@@ -399,6 +423,12 @@ pub enum FolderDone {
 /// Every call is untrusted product code and can panic; the layer catches every panic and treats
 /// it as a refusal or a store failure.
 pub trait Folder: Send + Sync {
+    /// The product's decision on one request from `peer`, asked after the right and the floor and
+    /// before the operation runs. `false` accepts; a panic is caught and refuses.
+    fn refuses(&self, _peer: &Fingerprint, _folder: &FolderName, _request: FolderRequest) -> bool {
+        false
+    }
+
     /// The truth at the moment it is called; the library sorts by name and bounds the count and
     /// encoded size.
     fn listing(&self) -> Vec<FolderEntry>;
@@ -491,7 +521,11 @@ pub enum FolderError {
     Record(RecordError),
     Audit(AuditError),
     Rights(RightsError),
-    RefusedByPeer { step: Step },
+    RefusedByPeer {
+        step: Step,
+    },
+    /// The far machine's product, or this machine's own sink, refused; a person cannot mend it.
+    RefusedByProduct,
     NotReached,
     NoFetchSink,
     UnknownFolder,
@@ -499,8 +533,13 @@ pub enum FolderError {
     NotFound,
     Conflict,
     EmptyRead,
-    TooLarge { bytes: Option<u64>, limit: u64 },
-    TooManyEntries { limit: usize },
+    TooLarge {
+        bytes: Option<u64>,
+        limit: u64,
+    },
+    TooManyEntries {
+        limit: usize,
+    },
     DigestMismatch,
     StoreFailed,
     Stale,
@@ -510,12 +549,18 @@ pub enum FolderError {
     Lost,
     Ended,
     Busy,
-    RightWithdrawn { at: Timestamp },
-    RightEnded { at: Timestamp },
+    RightWithdrawn {
+        at: Timestamp,
+    },
+    RightEnded {
+        at: Timestamp,
+    },
     Rebound,
     PairGone,
     Lagged,
-    Limit { retry_after: Option<Duration> },
+    Limit {
+        retry_after: Option<Duration>,
+    },
     Unauthorised,
 }
 
@@ -563,7 +608,8 @@ impl FolderError {
             | Self::Busy
             | Self::Lagged
             | Self::Limit { .. }
-            | Self::Unauthorised => false,
+            | Self::Unauthorised
+            | Self::RefusedByProduct => false,
         }
     }
 }
@@ -578,6 +624,7 @@ impl fmt::Display for FolderError {
             Self::RefusedByPeer { step } => {
                 write!(f, "the peer refused the folder operation at step {step}")
             }
+            Self::RefusedByProduct => f.write_str("a product refused the folder operation"),
             Self::NotReached => f.write_str("the peer could not be reached"),
             Self::NoFetchSink => f.write_str("this machine has no sink for fetched files"),
             Self::UnknownFolder => f.write_str("no folder is exposed by that name"),
@@ -929,6 +976,7 @@ fn map_end(reason: wire::EndReason) -> FolderError {
 fn listing_answer_error(answer: &wire::Answer, limit: Option<usize>) -> FolderError {
     match answer {
         wire::Answer::Refused { step } => FolderError::RefusedByPeer { step: *step },
+        wire::Answer::RefusedByProduct => FolderError::RefusedByProduct,
         wire::Answer::SlowDown { retry_after } => FolderError::Limit {
             retry_after: Some(*retry_after),
         },
@@ -1088,6 +1136,7 @@ pub(crate) struct Folders {
     moment: Arc<dyn Moment>,
     folders: BTreeMap<FolderName, Arc<dyn Folder>>,
     fetch_sinks: BTreeMap<FolderName, Arc<dyn FolderSink>>,
+    listings: Option<Arc<dyn Listings>>,
     runtime: Arc<dyn Runtime>,
     windows: Windows,
     watches: Mutex<WatchTable>,
@@ -1115,6 +1164,10 @@ impl Folders {
     /// Build the layer over the records and the log; each supplied folder is exposed under its
     /// name and each fetch sink is a named destination, and without any folder every folder
     /// operation is refused at the floor step.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per product surface, named at the one call site that wires them"
+    )]
     #[must_use]
     pub(crate) fn open(
         records: RecordStore,
@@ -1123,6 +1176,7 @@ impl Folders {
         moment: Arc<dyn Moment>,
         folders: Vec<(FolderName, Arc<dyn Folder>)>,
         fetch_sinks: Vec<(FolderName, Arc<dyn FolderSink>)>,
+        listings: Option<Arc<dyn Listings>>,
         runtime: Arc<dyn Runtime>,
     ) -> Self {
         let has_folders = !folders.is_empty();
@@ -1137,6 +1191,7 @@ impl Folders {
             moment,
             folders: folders.into_iter().collect(),
             fetch_sinks: fetch_sinks.into_iter().collect(),
+            listings,
             runtime,
             windows: Windows::new(),
             watches: Mutex::new(WatchTable::default()),
@@ -1474,6 +1529,7 @@ impl Folders {
                 Ok(FileRead { bytes, eof })
             }
             wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
+            wire::Answer::RefusedByProduct => Err(FolderError::RefusedByProduct),
             wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
             wire::Answer::TooLarge => Err(FolderError::TooLarge {
                 bytes: None,
@@ -1565,6 +1621,10 @@ impl Folders {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 return Err(FolderError::RefusedByPeer { step });
             }
+            wire::Answer::RefusedByProduct => {
+                stream::abandon(send, recv, FOLDER_STOP_CODE);
+                return Err(FolderError::RefusedByProduct);
+            }
             wire::Answer::UnknownFolder => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 return Err(FolderError::UnknownFolder);
@@ -1626,6 +1686,11 @@ impl Folders {
             }
             WriteEnd::Failed(error) => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
+                if matches!(error, FolderError::RefusedByProduct) {
+                    self.rights
+                        .audit_local_put_refusal(peer, Some(folder.clone()))
+                        .map_err(FolderError::Rights)?;
+                }
                 return Err(error);
             }
         }
@@ -1659,6 +1724,7 @@ impl Folders {
                     offset += u64::try_from(count).expect("a chunk is far below a u64");
                     last = runtime.now();
                 }
+                Read::Refused => return WriteEnd::Failed(FolderError::RefusedByProduct),
                 Read::NotNow => {
                     if runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
                         return WriteEnd::Failed(FolderError::StoreFailed);
@@ -1705,6 +1771,7 @@ impl Folders {
             wire::Answer::Missing => Err(FolderError::NotFound),
             wire::Answer::Conflict => Err(FolderError::Conflict),
             wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
+            wire::Answer::RefusedByProduct => Err(FolderError::RefusedByProduct),
             wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
             wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
             wire::Answer::SlowDown { retry_after } => Err(FolderError::Limit {
@@ -1750,6 +1817,7 @@ impl Folders {
             wire::Answer::Missing => Err(FolderError::NotFound),
             wire::Answer::Conflict => Err(FolderError::Conflict),
             wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
+            wire::Answer::RefusedByProduct => Err(FolderError::RefusedByProduct),
             wire::Answer::UnknownFolder => Err(FolderError::UnknownFolder),
             wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
             wire::Answer::SlowDown { retry_after } => Err(FolderError::Limit {
@@ -1830,6 +1898,10 @@ impl Folders {
             wire::Answer::Refused { step } => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 return Err(FolderError::RefusedByPeer { step });
+            }
+            wire::Answer::RefusedByProduct => {
+                stream::abandon(send, recv, FOLDER_STOP_CODE);
+                return Err(FolderError::RefusedByProduct);
             }
             wire::Answer::UnknownFolder => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
@@ -1930,6 +2002,15 @@ impl Folders {
                         break;
                     }
                     Stored::Refused => {
+                        let audit = self
+                            .rights
+                            .audit_local_take_refusal(peer, Some(folder.clone()))
+                            .map_err(FolderError::Rights);
+                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                        audit?;
+                        return Err(FolderError::RefusedByProduct);
+                    }
+                    Stored::Failed => {
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         return Err(FolderError::StoreFailed);
                     }
@@ -1961,6 +2042,17 @@ impl Folders {
                     let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                     return Err(FolderError::StoreFailed);
                 }
+                Some(Err(ReadError::Reset(code)))
+                    if code == VarInt::from_u32(FOLDER_REFUSED_CODE) =>
+                {
+                    if wrote {
+                        let _ = stream::settled_of(|| {
+                            sink.ended(peer, name, TransferOutcome::Unfinished)
+                        });
+                    }
+                    let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                    return Err(FolderError::RefusedByProduct);
+                }
                 Some(Ok(None | Some(_)) | Err(_)) | None => {
                     if wrote {
                         let _ = stream::settled_of(|| {
@@ -1975,6 +2067,20 @@ impl Folders {
                 match stream::stored_of(|| sink.write(peer, name, &digest, pos, &buffer[..count])) {
                     Stored::Accepted => break,
                     Stored::Refused => {
+                        if wrote {
+                            let _ = stream::settled_of(|| {
+                                sink.ended(peer, name, TransferOutcome::Unfinished)
+                            });
+                        }
+                        let audit = self
+                            .rights
+                            .audit_local_take_refusal(peer, Some(folder.clone()))
+                            .map_err(FolderError::Rights);
+                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
+                        audit?;
+                        return Err(FolderError::RefusedByProduct);
+                    }
+                    Stored::Failed => {
                         if wrote {
                             let _ = stream::settled_of(|| {
                                 sink.ended(peer, name, TransferOutcome::Unfinished)
@@ -2085,6 +2191,10 @@ impl Folders {
             wire::Answer::Refused { step } => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 Err(FolderError::RefusedByPeer { step })
+            }
+            wire::Answer::RefusedByProduct => {
+                stream::abandon(send, recv, FOLDER_STOP_CODE);
+                Err(FolderError::RefusedByProduct)
             }
             wire::Answer::UnknownFolder => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
@@ -2226,6 +2336,11 @@ impl Folders {
         else {
             return Ok(());
         };
+        if Self::folder_refuses(backing, &peer, &folder, FolderRequest::Listing) {
+            return self
+                .refuse_product(&pair, &right, Some(&folder), now, send)
+                .await;
+        }
         let mut entries = match folder_listing(backing) {
             Ok(entries) => entries,
             Err(answer) => {
@@ -2326,6 +2441,58 @@ impl Folders {
         Ok(Some((pair, right, implementation.as_ref(), send)))
     }
 
+    fn folder_refuses(
+        folder: &dyn Folder,
+        peer: &Fingerprint,
+        folder_name: &FolderName,
+        request: FolderRequest,
+    ) -> bool {
+        stream::caught(|| folder.refuses(peer, folder_name, request), true)
+    }
+
+    fn listings_refuses_folders(&self, peer: &Fingerprint) -> bool {
+        crate::peer::listings::refuses(self.listings.as_ref(), |listings| {
+            listings.refuses_folders(peer)
+        })
+    }
+
+    /// Audit a product refusal and answer it with the closed product-refused status.
+    async fn refuse_product(
+        &self,
+        pair: &Pair,
+        right: &Right,
+        folder: Option<&FolderName>,
+        now: Timestamp,
+        send: SendStream,
+    ) -> Result<(), FolderError> {
+        if let Err(error) = self.rights.audit_refusal(
+            now,
+            Act::Refused {
+                pair: pair.clone(),
+                capability: right.capability(),
+                refusal: Refusal::Product,
+                folder: folder.cloned(),
+            },
+        ) {
+            stream::reply(
+                &*self.runtime,
+                send,
+                wire::encode_answer(&wire::Answer::Unauthorised),
+                FOLDER_ANSWER_BUDGET,
+            )
+            .await;
+            return Err(FolderError::Rights(error));
+        }
+        stream::reply(
+            &*self.runtime,
+            send,
+            wire::encode_answer(&wire::Answer::RefusedByProduct),
+            FOLDER_ANSWER_BUDGET,
+        )
+        .await;
+        Ok(())
+    }
+
     /// Audit and answer a refusal for a folder this machine does not expose.
     async fn refuse_unknown_folder(
         &self,
@@ -2379,6 +2546,9 @@ impl Folders {
         else {
             return Ok(());
         };
+        if self.listings_refuses_folders(&peer) {
+            return self.refuse_product(&pair, &right, None, now, send).await;
+        }
         let names: Vec<FolderName> = self.folders.keys().cloned().collect();
         let count = u64::try_from(names.len()).unwrap_or(u64::MAX);
         if let Err(error) = self.rights.audit().append(&Entry {
@@ -2438,6 +2608,11 @@ impl Folders {
         else {
             return Ok(());
         };
+        if Self::folder_refuses(folder, &peer, &folder_name, FolderRequest::Read) {
+            return self
+                .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                .await;
+        }
         let want_usize = usize::try_from(want).unwrap_or(0);
         if want_usize == 0 {
             stream::reply(
@@ -2492,6 +2667,11 @@ impl Folders {
                         return Ok(());
                     }
                     sleep(&*self.runtime, FOLDER_POLL).await;
+                }
+                Read::Refused => {
+                    return self
+                        .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                        .await;
                 }
                 Read::Bytes(_) | Read::Failed => {
                     stream::reply(
@@ -2586,6 +2766,16 @@ impl Folders {
         else {
             return Ok(());
         };
+        let request = if replace {
+            FolderRequest::Replace
+        } else {
+            FolderRequest::Write
+        };
+        if Self::folder_refuses(folder, &peer, &folder_name, request) {
+            return self
+                .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                .await;
+        }
         if length > MAX_TRANSFER_BYTES {
             stream::reply(
                 &*self.runtime,
@@ -2641,7 +2831,7 @@ impl Folders {
         }
         let act = if replace {
             Act::FileReplaced {
-                pair,
+                pair: pair.clone(),
                 capability: right.capability(),
                 folder: folder_name.clone(),
                 name: name.as_bytes().to_vec(),
@@ -2652,7 +2842,7 @@ impl Folders {
             }
         } else {
             Act::FileWritten {
-                pair,
+                pair: pair.clone(),
                 capability: right.capability(),
                 folder: folder_name.clone(),
                 name: name.as_bytes().to_vec(),
@@ -2699,6 +2889,13 @@ impl Folders {
                         sleep(&*self.runtime, FOLDER_POLL).await;
                     }
                     Stored::Refused => {
+                        let _ =
+                            stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
+                        return self
+                            .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                            .await;
+                    }
+                    Stored::Failed => {
                         let _ =
                             stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
                         stream::reply(
@@ -2752,6 +2949,13 @@ impl Folders {
                         sleep(&*self.runtime, FOLDER_POLL).await;
                     }
                     Stored::Refused => {
+                        let _ =
+                            stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
+                        return self
+                            .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                            .await;
+                    }
+                    Stored::Failed => {
                         let _ =
                             stream::settled_of(|| folder.ended(&name, TransferOutcome::Unfinished));
                         stream::reply(
@@ -2822,6 +3026,11 @@ impl Folders {
         else {
             return Ok(());
         };
+        if Self::folder_refuses(folder, &peer, &folder_name, FolderRequest::Delete) {
+            return self
+                .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                .await;
+        }
         match stream::caught(|| Some(folder.holds(&name)), None) {
             Some(true) => {}
             Some(false) => {
@@ -2848,7 +3057,7 @@ impl Folders {
         if let Err(error) = self.rights.audit().append(&Entry {
             at: now,
             act: Act::FileDeleted {
-                pair,
+                pair: pair.clone(),
                 capability: right.capability(),
                 folder: folder_name.clone(),
                 name: name.as_bytes().to_vec(),
@@ -2865,7 +3074,22 @@ impl Folders {
             .await;
             return Err(FolderError::Audit(error));
         }
-        let answer = match stream::caught(|| folder.remove(&name), FolderDone::Refused) {
+        let Some(done) = stream::caught(|| Some(folder.remove(&name)), None) else {
+            stream::reply(
+                &*self.runtime,
+                send,
+                wire::encode_answer(&wire::Answer::StoreFailed),
+                FOLDER_ANSWER_BUDGET,
+            )
+            .await;
+            return Ok(());
+        };
+        let answer = match done {
+            FolderDone::Refused => {
+                return self
+                    .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                    .await;
+            }
             FolderDone::Done => {
                 self.notify(
                     &folder_name,
@@ -2878,7 +3102,7 @@ impl Folders {
             }
             FolderDone::Missing => wire::Answer::Missing,
             FolderDone::Conflict => wire::Answer::Conflict,
-            FolderDone::Refused => wire::Answer::StoreFailed,
+            FolderDone::Failed => wire::Answer::StoreFailed,
         };
         stream::reply(
             &*self.runtime,
@@ -2916,6 +3140,11 @@ impl Folders {
         else {
             return Ok(());
         };
+        if Self::folder_refuses(folder, &peer, &folder_name, FolderRequest::Rename) {
+            return self
+                .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                .await;
+        }
         match stream::caught(|| Some(folder.holds(&from)), None) {
             Some(true) => {}
             Some(false) => {
@@ -2967,7 +3196,7 @@ impl Folders {
         if let Err(error) = self.rights.audit().append(&Entry {
             at: now,
             act: Act::FileRenamed {
-                pair,
+                pair: pair.clone(),
                 capability: right.capability(),
                 folder: folder_name.clone(),
                 name: from.as_bytes().to_vec(),
@@ -2985,7 +3214,22 @@ impl Folders {
             .await;
             return Err(FolderError::Audit(error));
         }
-        let answer = match stream::caught(|| folder.rename(&from, &to), FolderDone::Refused) {
+        let Some(done) = stream::caught(|| Some(folder.rename(&from, &to)), None) else {
+            stream::reply(
+                &*self.runtime,
+                send,
+                wire::encode_answer(&wire::Answer::StoreFailed),
+                FOLDER_ANSWER_BUDGET,
+            )
+            .await;
+            return Ok(());
+        };
+        let answer = match done {
+            FolderDone::Refused => {
+                return self
+                    .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                    .await;
+            }
             FolderDone::Done => {
                 self.notify(
                     &folder_name,
@@ -2998,7 +3242,7 @@ impl Folders {
             }
             FolderDone::Missing => wire::Answer::Missing,
             FolderDone::Conflict => wire::Answer::Conflict,
-            FolderDone::Refused => wire::Answer::StoreFailed,
+            FolderDone::Failed => wire::Answer::StoreFailed,
         };
         stream::reply(
             &*self.runtime,
@@ -3036,6 +3280,11 @@ impl Folders {
         else {
             return Ok(());
         };
+        if Self::folder_refuses(folder, &peer, &folder_name, FolderRequest::Read) {
+            return self
+                .refuse_product(&pair, &right, Some(&folder_name), now, send)
+                .await;
+        }
         let entries = match folder_listing(folder) {
             Ok(entries) => entries,
             Err(answer) => {
@@ -3072,9 +3321,9 @@ impl Folders {
         if let Err(error) = self.rights.audit().append(&Entry {
             at: now,
             act: Act::FileFetched {
-                pair,
+                pair: pair.clone(),
                 capability: right.capability(),
-                folder: folder_name,
+                folder: folder_name.clone(),
                 name: name.as_bytes().to_vec(),
                 length: entry.size,
                 digest: *entry.digest.as_bytes(),
@@ -3166,6 +3415,22 @@ impl Folders {
                     }
                     sleep(&*self.runtime, FOLDER_POLL).await;
                 }
+                Read::Refused => {
+                    if let Err(error) = self.rights.audit_refusal(
+                        now,
+                        Act::Refused {
+                            pair,
+                            capability: right.capability(),
+                            refusal: Refusal::Product,
+                            folder: Some(folder_name.clone()),
+                        },
+                    ) {
+                        let _ = send.reset(VarInt::from_u32(FOLDER_FAILED_CODE));
+                        return Err(FolderError::Rights(error));
+                    }
+                    let _ = send.reset(VarInt::from_u32(FOLDER_REFUSED_CODE));
+                    return Ok(());
+                }
                 Read::Bytes(_) | Read::Ended | Read::Missing | Read::Failed => {
                     let _ = send.reset(VarInt::from_u32(FOLDER_FAILED_CODE));
                     return Ok(());
@@ -3190,7 +3455,7 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, _, mut send)) = self
+        let Some((pair, right, backing, mut send)) = self
             .admit_folder(
                 self.rights
                     .may_take_files(&peer, &*self.floor, now, Some(&folder)),
@@ -3202,6 +3467,11 @@ impl Folders {
         else {
             return Ok(());
         };
+        if Self::folder_refuses(backing, &peer, &folder, FolderRequest::Watch) {
+            return self
+                .refuse_product(&pair, &right, Some(&folder), now, send)
+                .await;
+        }
         let key = (peer, folder.clone());
         let state = Arc::new(WatchState::new(pair.clone()));
         let reserved = {
@@ -3381,6 +3651,7 @@ async fn read_write_verdict(
         wire::Answer::Conflict => Err(FolderError::Conflict),
         wire::Answer::Limit { retry_after } => Err(FolderError::Limit { retry_after }),
         wire::Answer::Refused { step } => Err(FolderError::RefusedByPeer { step }),
+        wire::Answer::RefusedByProduct => Err(FolderError::RefusedByProduct),
         _ => Err(FolderError::Malformed),
     }
 }

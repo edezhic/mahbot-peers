@@ -4,8 +4,9 @@
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Act, Capability, Deliveries, Delivery, Entry, Label, Outcome, PairedPeer, PeerState, Recovery,
-    Refusal, Registration, Right, Rights, Route, Standing, TransferName, TransferState,
+    Acceptance, Act, Capability, Deliveries, Delivery, Entry, Label, Outcome, PairedPeer,
+    PeerState, Recovery, Refusal, Registration, Right, Rights, Route, Standing, TransferName,
+    TransferState,
 };
 
 const CAPABILITIES: &str = "write, take-files, work, see-screen, put-files";
@@ -178,17 +179,31 @@ pub fn escaped(text: impl std::fmt::Display) -> String {
     out
 }
 
+/// The most body bytes the operator's terminal is shown; the rest is only its size.
+const MESSAGE_PREVIEW_BYTES: usize = 256;
+
 pub struct Printer;
 
 impl Deliveries for Printer {
-    fn deliver(&self, delivery: Delivery) -> bool {
-        // The author is the connection's attested peer, never anything in the body.
-        println!(
-            "message from {}: {}",
-            delivery.sender,
-            escaped(String::from_utf8_lossy(&delivery.body))
-        );
-        true
+    fn deliver(&self, delivery: Delivery) -> Acceptance {
+        // The author is the connection's attested peer, never anything in the body. A body may be
+        // four mebibytes, so the terminal is shown a bounded escaped preview and its size.
+        println!("{}", message_line(&delivery.sender, &delivery.body));
+        Acceptance::Taken
+    }
+}
+
+fn message_line(sender: &Fingerprint, body: &[u8]) -> String {
+    let preview = escaped(String::from_utf8_lossy(
+        &body[..body.len().min(MESSAGE_PREVIEW_BYTES)],
+    ));
+    if body.len() > MESSAGE_PREVIEW_BYTES {
+        format!(
+            "message from {sender} ({} bytes, first {MESSAGE_PREVIEW_BYTES} shown): {preview}…",
+            body.len()
+        )
+    } else {
+        format!("message from {sender} ({} bytes): {preview}", body.len())
     }
 }
 

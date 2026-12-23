@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use mahbot_peers::internals::peer::screen::{clear_live_views, seed_live_view};
 use mahbot_peers::peer::{
-    Capability, Direction, Label, MAX_VIEWS, MIN_INTERVAL, Pair, PersonName, ViewOutcome,
-    ViewRefusal, ViewState, Want,
+    Act, Capability, Direction, Label, MAX_VIEWS, MIN_INTERVAL, Pair, PersonName, Refusal,
+    ViewOutcome, ViewRefusal, ViewState, Want,
 };
 
 use crate::clock::block_on;
@@ -370,6 +370,137 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
                 return Err(format!("a view refusal said a person can help: {refusal}"));
             }
         }
+        Ok(())
+    })
+}
+
+pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
+    block_on(async {
+        let scaffold = pairing::scaffold()?;
+        let reel = Reel::refusing(scaffold.left.fingerprint());
+        let viewer = Viewer::taking();
+        let watch = WatchLog::new();
+        let left = Supplies {
+            frames: Some(viewer.clone()),
+            ..Supplies::default()
+        };
+        let right = Supplies {
+            capture: Some(reel.clone()),
+            watcher: Some(watch.clone()),
+            ..Supplies::default()
+        };
+        let (left_runner, right_runner) = pairing::runners(
+            &scaffold,
+            left,
+            right,
+            Some(pairing::binding(LEFT_ASSISTANT)?),
+            Some(pairing::binding(RIGHT_ASSISTANT)?),
+        )?;
+        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
+        pairing::ceremony(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.right,
+            Shown::accepting(),
+            Shown::accepting(),
+        )
+        .await?;
+        left_runner.run_peer(&scaffold.right)?;
+        right_runner.run_peer(&scaffold.left)?;
+        pairing::connected(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.left,
+            &scaffold.right,
+        )
+        .await?;
+        let bound = Pair::new(
+            scaffold.left.fingerprint(),
+            &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
+        );
+        right_runner
+            .machine
+            .rights()
+            .grant(&bound, Capability::SEE_SCREEN, person("operator")?, None)
+            .map_err(|error| error.to_string())?;
+        let refused = within(
+            &scaffold.sim,
+            Duration::from_secs(20),
+            left_runner.machine.view(
+                &scaffold.right.fingerprint(),
+                Want::new(FRAME_BYTES, MIN_INTERVAL),
+            ),
+        )
+        .await?;
+        if !matches!(refused, Err(ViewRefusal::RefusedByProduct)) {
+            return Err(format!(
+                "a capture supply that refuses answered {refused:?}, not the product refusal"
+            ));
+        }
+        if ViewRefusal::RefusedByProduct.person_can_help() {
+            return Err("a capture product refusal claims a person can mend it".to_owned());
+        }
+        let seen = reel.refusals();
+        if seen.len() != 1 || seen[0].0 != scaffold.left.fingerprint() {
+            return Err(format!(
+                "the capture supply's decision saw {seen:?}, not the asking peer and one view"
+            ));
+        }
+        if !right_runner.machine.views().running().is_empty() || !watch.started().is_empty() {
+            return Err("a refused view was admitted or announced".to_owned());
+        }
+        let acts = right_runner
+            .machine
+            .audit()
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|entry| entry.act)
+            .collect::<Vec<_>>();
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    capability: Capability::SEE_SCREEN,
+                    ..
+                }
+            )
+        }) {
+            return Err("the capture product refusal left no refusal row".to_owned());
+        }
+        reel.allow();
+        reel.panic_refuses(true);
+        let panicked = within(
+            &scaffold.sim,
+            Duration::from_secs(20),
+            left_runner.machine.view(
+                &scaffold.right.fingerprint(),
+                Want::new(FRAME_BYTES, MIN_INTERVAL),
+            ),
+        )
+        .await?;
+        if !matches!(panicked, Err(ViewRefusal::RefusedByProduct)) {
+            return Err(format!(
+                "a panicking capture refusal answered {panicked:?}, not the product refusal"
+            ));
+        }
+        reel.panic_refuses(false);
+        let view = within(
+            &scaffold.sim,
+            Duration::from_secs(20),
+            left_runner.machine.view(
+                &scaffold.right.fingerprint(),
+                Want::new(FRAME_BYTES, MIN_INTERVAL),
+            ),
+        )
+        .await?
+        .map_err(|refusal| {
+            format!("the same peer was refused after the product allowed: {refusal}")
+        })?;
+        let _ = view;
         Ok(())
     })
 }

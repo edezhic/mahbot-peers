@@ -11,9 +11,9 @@ use std::time::Duration;
 
 use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Envelope, Instance,
-    Issuer, Label, Listing, MAX_ACTION_BODY_BYTES, MessageError, NoFloor, Opening, Outcome, Pair,
-    PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError, Standing, Step, Tool,
-    TransferName, TransferOutcome, TransferState, TunnelReason,
+    Issuer, Label, Listing, Listings, MAX_ACTION_BODY_BYTES, MessageError, NoFloor, Opening,
+    Outcome, Pair, PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError,
+    Standing, Step, Tool, TransferName, TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -21,6 +21,7 @@ use mahbot_peers::peer::{Confirmation, Person};
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
 use crate::clock::{block_on, block_on_slow};
+use crate::folders::ListingsGate;
 use crate::link::{FaultPlan, Rates};
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
@@ -2198,6 +2199,159 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
             .any(|right| right.capability() == Capability::WORK && right.ended_at().is_some())
         {
             return Err("the lapsed term was not ended at start-up".to_owned());
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn a_product_refuses_a_tool_listing() -> Result<(), String> {
+    block_on(async {
+        let scaffold = pairing::scaffold()?;
+        let gate = ListingsGate::new();
+        let left = Supplies::default();
+        let right = Supplies {
+            tools: Catalogue::new(vec![Tool::new("read-file", "read a file the person names")]),
+            listings: Some(Arc::clone(&gate) as Arc<dyn Listings>),
+            ..Supplies::default()
+        };
+        let (left_runner, right_runner) = pairing::runners(
+            &scaffold,
+            left,
+            right,
+            Some(binding(LEFT_ASSISTANT)?),
+            Some(binding(RIGHT_ASSISTANT)?),
+        )?;
+        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
+        pairing::ceremony(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.right,
+            Shown::accepting(),
+            Shown::accepting(),
+        )
+        .await?;
+        left_runner.run_peer(&scaffold.right)?;
+        right_runner.run_peer(&scaffold.left)?;
+        pairing::connected(
+            &scaffold.sim,
+            &left_runner,
+            &right_runner,
+            &scaffold.left,
+            &scaffold.right,
+        )
+        .await?;
+        let bound = Pair::new(
+            scaffold.left.fingerprint(),
+            &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
+        );
+        right_runner
+            .machine
+            .rights()
+            .grant(&bound, Capability::WORK, person_name("egor")?, None)
+            .map_err(|error| error.to_string())?;
+        gate.refuse_tools(scaffold.left.fingerprint());
+        let refused = within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_tools(&scaffold.right.fingerprint()),
+        )
+        .await?;
+        match &refused {
+            Ok(Listing::RefusedByProduct) => {
+                if refused.as_ref().ok().and_then(Listing::person_can_help) != Some(false) {
+                    return Err(
+                        "a product-refused listing does not answer as a product refusal".to_owned(),
+                    );
+                }
+            }
+            other => return Err(format!("a refused listing answered {other:?}")),
+        }
+        if gate.seen_tools() != vec![scaffold.left.fingerprint()] {
+            return Err("the listing refusal was not asked with the asking peer".to_owned());
+        }
+        let acts = right_runner
+            .machine
+            .audit()
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|entry| entry.act)
+            .collect::<Vec<_>>();
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::ListingRefused {
+                    refusal: Refusal::Product,
+                    capability: Capability::WORK,
+                    ..
+                }
+            )
+        }) {
+            return Err("the refused tool listing left no listing refusal row".to_owned());
+        }
+        gate.allow();
+        gate.panic_refuses(true);
+        let panicked = within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_tools(&scaffold.right.fingerprint()),
+        )
+        .await?;
+        if !matches!(panicked, Ok(Listing::RefusedByProduct)) {
+            return Err(format!(
+                "a panicking listing refusal answered {panicked:?}, not the product refusal"
+            ));
+        }
+        gate.panic_refuses(false);
+        let allowed = within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_tools(&scaffold.right.fingerprint()),
+        )
+        .await?;
+        if !matches!(allowed, Ok(Listing::Catalogue(_))) {
+            return Err(format!("a listing the product allows answered {allowed:?}"));
+        }
+        gate.refuse_tools(scaffold.left.fingerprint());
+        scaffold
+            .right
+            .storage()
+            .write_audit(b"not an audit")
+            .map_err(io_error)?;
+        let unauthorised = within(
+            &scaffold.sim,
+            SEAM_BUDGET,
+            left_runner
+                .machine
+                .list_tools(&scaffold.right.fingerprint()),
+        )
+        .await?;
+        match &unauthorised {
+            Ok(Listing::Unauthorised) => {
+                if unauthorised
+                    .as_ref()
+                    .ok()
+                    .and_then(Listing::person_can_help)
+                    != Some(false)
+                {
+                    return Err(
+                        "an unauthorised listing does not answer as an unauthorised refusal"
+                            .to_owned(),
+                    );
+                }
+            }
+            other => {
+                return Err(format!(
+                    "a listing whose refusal audit failed answered {other:?}, not unauthorised"
+                ));
+            }
         }
         Ok(())
     })

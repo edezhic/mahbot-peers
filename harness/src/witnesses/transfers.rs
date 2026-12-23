@@ -15,7 +15,7 @@ use mahbot_peers::internals::peer::{
     Act, Capability, Catalogue, Deliveries, Digest, Executor, Floor, Held, InboxError, Issuer,
     MAX_PUBLISHED_NAMES, MAX_RUNNING_TRANSFERS, MAX_TRANSFER_BYTES, MAX_TRANSFER_RESUMES,
     MAX_UNFINISHED_BYTES, MIN_THROTTLE_WAIT, Messages, Moment, NoFloor, Offering, Pair,
-    RECOVERY_DIALS, Recovery, Route, SILENT_OFFERS, Settled, Sink, Source, Step, Stored,
+    RECOVERY_DIALS, Recovery, Refusal, Route, SILENT_OFFERS, Settled, Sink, Source, Step, Stored,
     TRANSFER_ANSWER_BUDGET, TRANSFER_CHUNK, TRANSFER_STALL, TRANSFER_START_WINDOW,
     TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, Transfer, TransferError, TransferFailure, TransferLimit,
     TransferName, TransferNameError, TransferOutcome, TransferState, Transfers, UNFINISHED_DIR,
@@ -1298,7 +1298,7 @@ pub(crate) fn a_partial_name_with_no_digest_is_a_conflict() -> Result<(), String
         .map_err(|why| format!("{why}: the sink holds no byte of the file"))?;
         holding.refuse();
         let state = drive_transfer(&sim, BUDGET, &first).await?;
-        failed(state, TransferFailure::StoreFailed)?;
+        failed(state, TransferFailure::RefusedByProduct)?;
         let held = holding.held_bytes(&from, &name);
         if held == 0 || held >= FILE_BYTES {
             return Err(format!(
@@ -2273,8 +2273,8 @@ pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String>
             &beacon,
             vec![
                 answer_frame(&field(0x01, &[200])),
-                // Status 14 is a byte from a vocabulary this build cannot speak.
-                answer_frame(&field(0x01, &[14])),
+                // Status 15 is a byte from a vocabulary this build cannot speak.
+                answer_frame(&field(0x01, &[15])),
                 answer_frame(&field(0x09, b"a body with no status field")),
             ],
         )
@@ -2282,7 +2282,7 @@ pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String>
         let (receiver, managed, transfers) = (&raw.receiver, &raw.managed, &raw.transfers);
         for name in [
             "a-status-200.bin",
-            "a-status-14.bin",
+            "a-status-15.bin",
             "a-body-with-no-status.bin",
         ] {
             let file = Generated::new(name, FILE_BYTES);
@@ -4984,7 +4984,7 @@ pub(crate) fn a_sink_that_refuses_is_its_own_answer() -> Result<(), String> {
         ended(
             state,
             TransferState::Failed {
-                failure: TransferFailure::StoreFailed,
+                failure: TransferFailure::RefusedByProduct,
             },
         )?;
         if hashing.held_bytes(&from, &name) != 0 {
@@ -6734,5 +6734,130 @@ pub(crate) fn the_sink_directory_is_private() -> Result<(), String> {
             )),
             Ok(_) => Err("a linked directory was accepted".to_owned()),
         }
+    })
+}
+
+pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let hashing = Store::hashing();
+        let sink: Arc<dyn Sink> = hashing.clone();
+        let mut duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
+        allow_files(&duo)?;
+        hashing.refuse_offer();
+        let file = Generated::new(FILE_NAME, FILE_BYTES);
+        let name = file.name().clone();
+        let from = duo.sender.fingerprint();
+        let transfer = offer(&duo, &file)?;
+        let state = drive_transfer_in(&sim, BUDGET, Duration::from_millis(100), &transfer).await?;
+        ended(
+            state,
+            TransferState::Failed {
+                failure: TransferFailure::RefusedByProduct,
+            },
+        )?;
+        if TransferFailure::RefusedByProduct.person_can_help() {
+            return Err("a transfer product refusal claims a person can mend it".to_owned());
+        }
+        if hashing.held_bytes(&from, &name) != 0 || hashing.writes() != 0 {
+            return Err("a refused transfer offer moved bytes".to_owned());
+        }
+        hashing.panic_refuses(true);
+        let panicking = Generated::new("panic.bin", FILE_BYTES);
+        let panicked_transfer = offer(&duo, &panicking)?;
+        let panicked_state =
+            drive_transfer_in(&sim, BUDGET, Duration::from_millis(100), &panicked_transfer).await?;
+        ended(
+            panicked_state,
+            TransferState::Failed {
+                failure: TransferFailure::RefusedByProduct,
+            },
+        )?;
+        if hashing.held_bytes(&from, panicking.name()) != 0 {
+            return Err("a panicking refusal supply moved bytes".to_owned());
+        }
+        hashing.panic_refuses(false);
+        let acts = duo
+            .receiver
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|entry| entry.act)
+            .collect::<Vec<_>>();
+        if !acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    capability: Capability::PUT_FILES,
+                    ..
+                }
+            )
+        }) {
+            return Err("a refused transfer offer left no product refusal row".to_owned());
+        }
+
+        hashing.allow_offer();
+        let refusing = Generated::new("source-refused.bin", FILE_BYTES);
+        refusing.refuse_at(CHUNK);
+        let refused_source = offer(&duo, &refusing)?;
+        let state =
+            drive_transfer_in(&sim, BUDGET, Duration::from_millis(100), &refused_source).await?;
+        ended(
+            state,
+            TransferState::Failed {
+                failure: TransferFailure::RefusedByProduct,
+            },
+        )?;
+        let sender_acts = duo
+            .sender
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|entry| entry.act)
+            .collect::<Vec<_>>();
+        if !sender_acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    capability: Capability::PUT_FILES,
+                    ..
+                }
+            )
+        }) {
+            return Err("a refused transfer source left no product refusal row".to_owned());
+        }
+        duo.receiver
+            .storage()
+            .write_audit(b"not an audit")
+            .map_err(io_error)?;
+        hashing.refuse_offer();
+        let unreported = Generated::new("unreported-refusal.bin", FILE_BYTES);
+        let transfer = offer(&duo, &unreported)?;
+        let state = drive_transfer_in(&sim, BUDGET, Duration::from_millis(100), &transfer).await?;
+        ended(
+            state,
+            TransferState::Failed {
+                failure: TransferFailure::NotRecorded,
+            },
+        )?;
+        let ending = within(&sim, BUDGET, &mut duo.arriving.service)
+            .await?
+            .map_err(|error| format!("the receiving service did not finish: {error}"))?;
+        match ending {
+            Err(InboxError::Transfers(error))
+                if matches!(&*error, TransferError::Rights(_))
+                    && error.to_string().contains("audit") => {}
+            other => {
+                return Err(format!(
+                    "a product refusal the receiver could not audit ended the service as `{other:?}`, not an audit fault"
+                ));
+            }
+        }
+        Ok(())
     })
 }

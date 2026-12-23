@@ -11,8 +11,8 @@ use std::time::Duration;
 use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
     BeaconConfig, Binding, Capture, Catalogue, Deliveries, Executor, Floor, Folder, FolderName,
-    FolderSink, Frames, Limits, Machine as Seam, MachineConfig, MachineState, Moment, Peer,
-    PeerState, Refusal, Runtime, Sink, Source, StreamHandler, Watcher,
+    FolderSink, Frames, Limits, Listings, Machine as Seam, MachineConfig, MachineState, Moment,
+    Peer, PeerState, Refusal, Runtime, Sink, Source, StreamHandler, Watcher,
 };
 use quinn::AsyncUdpSocket;
 
@@ -130,6 +130,7 @@ impl Runner {
             capture,
             frames,
             watcher,
+            listings,
             tools,
         } = supplies;
         let moment = Arc::new(SimMoment::new(sim.clock().clone(), NOW));
@@ -176,6 +177,9 @@ impl Runner {
         }
         if let Some(watcher) = watcher {
             config = config.watcher(watcher);
+        }
+        if let Some(listings) = listings {
+            config = config.listings(listings);
         }
         if let Some(binding) = binding {
             config = config.binding(binding);
@@ -299,6 +303,7 @@ pub struct Supplies {
     pub capture: Option<Arc<dyn Capture>>,
     pub frames: Option<Arc<dyn Frames>>,
     pub watcher: Option<Arc<dyn Watcher>>,
+    pub listings: Option<Arc<dyn Listings>>,
     pub tools: Catalogue,
 }
 
@@ -315,6 +320,7 @@ impl Default for Supplies {
             capture: None,
             frames: None,
             watcher: None,
+            listings: None,
             tools: Catalogue::new(Vec::new()),
         }
     }

@@ -1,9 +1,10 @@
 //! A message one machine composes for another, and what happens to it on the way.
 //!
-//! One file per peer under `messages/`, named by the 64 lowercase hex of the peer's key, holding
-//! the queue, the taken identifiers and the receipts; `MESSAGE_RETENTION` drops a queued message
-//! and `TAKEN_RETENTION` ages identifiers and receipts. A message is delivered at least once:
-//! `Deliveries::deliver` runs before the identifier is recorded; only a remembered one suppresses.
+//! One append-only journal per peer under `messages/`, named by the 64 lowercase hex of the peer's
+//! key, holding the queue, the taken identifiers and the receipts; `MESSAGE_RETENTION` drops a
+//! queued message and `TAKEN_RETENTION` ages identifiers and receipts. A message is delivered at
+//! least once: `Deliveries::deliver` runs before the identifier is recorded; only a remembered one
+//! suppresses, and a product's refusal drops it at the sender with a refusal row.
 
 mod store;
 mod wire;
@@ -33,41 +34,65 @@ use crate::peer::recovery::ConnectFailure;
 use crate::peer::rights::{Admission, Floor, Refusal, Rights, RightsError, Supplies, Writing};
 use crate::peer::stream::{self, ReadFault};
 use crate::peer::sweep::Due;
-use crate::peer::tlv;
 use crate::peer::window::Windows;
 
 /// The magic the durable queue file opens with.
 pub(crate) const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
 
 /// The most bytes one message body may have.
-pub const MAX_BODY_BYTES: usize = 4096;
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 
 /// The bytes in an envelope's identifier.
 pub(crate) const ENVELOPE_ID_BYTES: usize = 16;
 
 pub const MAX_QUEUE: usize = 1024;
 
-pub(crate) const MAX_TAKEN: usize = 2048;
+/// How many taken identifiers one peer's memory keeps: the newest, oldest forgotten first.
+pub const MAX_TAKEN: usize = 65_536;
 
 /// How many receipts one peer's queue keeps: the newest, oldest forgotten first.
 pub const MAX_RECEIPTS: usize = MAX_TAKEN;
 
-/// One queued message's bytes, framing included: its outer field, five inner fields, its
-/// identifier, three numbers and a full body.
-const QUEUED_ENTRY_BYTES: u64 =
-    (tlv::HEADER_BYTES + 5 * tlv::HEADER_BYTES + ENVELOPE_ID_BYTES + 3 * 8 + MAX_BODY_BYTES) as u64;
+/// One queue record's tag and four-byte length.
+pub(crate) const RECORD_HEADER_BYTES: u64 = 1 + 4;
 
-/// One taken identifier's or receipt's bytes, framing included.
-const ENTRY_BYTES: u64 = (tlv::HEADER_BYTES + 2 * tlv::HEADER_BYTES + ENVELOPE_ID_BYTES + 8) as u64;
+/// One queued record's fixed prefix: identifier, count, composed moment and queued moment.
+pub(crate) const QUEUED_PREFIX_BYTES: usize = ENVELOPE_ID_BYTES + 3 * 8;
 
-/// The queue file's magic, version and two counts.
-const QUEUE_HEADER_BYTES: u64 = (QUEUE_MAGIC.len() + 1 + 2 * (tlv::HEADER_BYTES + 8)) as u64;
+/// One queued message's record, framing included: its header, fixed fields and a full body.
+pub(crate) const QUEUED_RECORD_BYTES: u64 =
+    RECORD_HEADER_BYTES + QUEUED_PREFIX_BYTES as u64 + MAX_BODY_BYTES as u64;
 
-/// The most bytes one peer's queue file may have: a full queue of largest bodies plus every
-/// taken identifier and receipt. The cap keeps a hostile file out of memory.
+/// One taken identifier's record, framing included: header, identifier, count and moment.
+pub(crate) const TAKEN_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + (ENVELOPE_ID_BYTES + 2 * 8) as u64;
+
+/// One receipt's record, framing included: header, identifier and moment.
+pub(crate) const RECEIPT_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + (ENVELOPE_ID_BYTES + 8) as u64;
+
+/// One cut's record, framing included: header and moment.
+pub(crate) const CUT_RECORD_BYTES: u64 = RECORD_HEADER_BYTES + 8;
+
+/// The queue file's magic, version, generation, two counts and record count.
+const QUEUE_HEADER_BYTES: u64 = (QUEUE_MAGIC.len() + 1 + 4 * 8) as u64;
+
+/// The most bytes one peer's queue may hold live: a full queue of largest bodies plus every
+/// taken identifier and receipt, and one cut. The cap keeps a hostile file out of memory; a file
+/// may be larger by the churn room MAX_QUEUE_FILE_BYTES adds and is refused from its declared
+/// length before a byte is read.
 pub const MAX_MESSAGES_BYTES: u64 = QUEUE_HEADER_BYTES
-    + MAX_QUEUE as u64 * QUEUED_ENTRY_BYTES
-    + (MAX_TAKEN as u64 + MAX_RECEIPTS as u64) * ENTRY_BYTES;
+    + MAX_QUEUE as u64 * QUEUED_RECORD_BYTES
+    + MAX_TAKEN as u64 * TAKEN_RECORD_BYTES
+    + MAX_RECEIPTS as u64 * RECEIPT_RECORD_BYTES
+    + CUT_RECORD_BYTES;
+
+/// The dead records a full queue can leave between compactions: one full queue of bodies plus the
+/// taken, receipt and cut records churn writes beside them.
+pub(crate) const MAX_CHURN_BYTES: u64 = MAX_QUEUE as u64
+    * (QUEUED_RECORD_BYTES + TAKEN_RECORD_BYTES + RECEIPT_RECORD_BYTES + CUT_RECORD_BYTES);
+
+/// The most bytes one peer's queue file may have: what the queue holds plus room for the churn a
+/// full queue produces before it compacts.
+pub(crate) const MAX_QUEUE_FILE_BYTES: u64 = MAX_MESSAGES_BYTES + MAX_CHURN_BYTES;
 
 /// How long a queued message waits before it is dropped.
 pub const MESSAGE_RETENTION: Duration = Duration::from_hours(72);
@@ -82,10 +107,22 @@ pub const MAX_OFFERS_PER_WINDOW: u32 = 1024;
 /// How long the service waits between rounds when there is nothing to offer.
 pub(crate) const MESSAGE_POLL: Duration = Duration::from_secs(1);
 
-/// How long one offer and its answer may take, measured by the injected runtime.
-pub const MESSAGE_BUDGET: Duration = Duration::from_secs(10);
+/// How long one four-mebibyte offer and its answer may take on a slow path, measured by the
+/// injected runtime: about thirty-four KiB/s, the same allowance the action wire gives one frame.
+pub const MESSAGE_BUDGET: Duration = Duration::from_secs(120);
 
 pub(crate) const MAX_MESSAGE_BYTES: usize = MAX_BODY_BYTES + 256;
+
+// A message frame fits one stream's window, and one message both ways fits the connection's
+// beside two full streams.
+const _: () = assert!(
+    MAX_MESSAGE_BYTES <= crate::net::MAX_STREAM_BYTES,
+    "a message frame is longer than one stream's window"
+);
+const _: () = assert!(
+    2 * MAX_MESSAGE_BYTES + 2 * crate::net::MAX_STREAM_BYTES <= crate::net::MAX_BUFFERED_BYTES,
+    "a message both ways does not fit the connection window beside two full streams"
+);
 
 /// How many bytes of an answer this build reads; a longer one is no answer at all.
 const ANSWER_WIRE_BYTES: usize = 256;
@@ -220,6 +257,8 @@ pub enum Answer {
     AlreadyTaken,
     /// The receiver decided against it: its rights or floor; the class is all the sender is told.
     Refused,
+    /// The receiving machine's product refused it; the sender drops the message and audits it.
+    RefusedByProduct,
     Throttled {
         /// How long until the receiver's window turns, at least `MIN_THROTTLE_WAIT`.
         retry_after: Duration,
@@ -270,10 +309,21 @@ pub enum Gap {
     Rewound,
 }
 
-/// Where a taken message goes: `true` when the caller has it durably, `false` when it could not
-/// take it and the crate offers it again. It runs with no lock held, so it may be slow.
+/// What the receiving product decided about one offered message.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acceptance {
+    /// The caller has it durably; the identifier is remembered and the sender is told `taken`.
+    Taken,
+    /// The caller could not take it now; nothing is recorded and the crate offers it again.
+    NotNow,
+    /// The caller's product refuses this message; the sender drops it and never offers it again.
+    Refused,
+}
+
+/// Where a taken message goes. It runs with no lock held, so it may be slow.
 pub trait Deliveries: Send + Sync {
-    fn deliver(&self, delivery: Delivery) -> bool;
+    fn deliver(&self, delivery: Delivery) -> Acceptance;
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -365,7 +415,7 @@ impl Messages {
     }
 
     /// Compose a message for `peer` and queue it. The record is re-read first, so a forgotten,
-    /// untrusted or closed peer is refused before anything is written; the queue is published.
+    /// untrusted or closed peer is refused before anything is written; the queue appends it.
     pub(crate) fn send(&self, peer: &Fingerprint, body: &[u8]) -> Result<Envelope, MessageError> {
         if let Some(why) = self.rights.records().untrusted(peer)? {
             return Err(why.into());
@@ -384,9 +434,40 @@ impl Messages {
         self.store.pending(peer)
     }
 
+    /// Rewrite the queue under the next generation, as a write at the ceiling does.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn compact(&self, peer: &Fingerprint) -> Result<(), MessageError> {
+        self.store.compact(peer)
+    }
+    /// Lower the live and file ceilings and the tombstone-record threshold for the workspace rig's
+    /// cheap compaction witnesses; production keeps the derived constants.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn set_limits(&self, live_ceiling: u64, file_ceiling: u64, tombstone_records: u64) {
+        self.store
+            .set_limits(live_ceiling, file_ceiling, tombstone_records);
+    }
+
     /// The receipts for `peer`: what this machine sent that the far side took, newest last.
     pub fn receipts(&self, peer: &Fingerprint) -> Result<Vec<Receipt>, MessageError> {
         self.store.receipts(peer)
+    }
+
+    /// The identifiers this machine remembers taking from `peer`, oldest first.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn taken(&self, peer: &Fingerprint) -> Result<Vec<EnvelopeId>, MessageError> {
+        self.store.taken(peer)
+    }
+
+    /// The next queued message for `peer`, body included.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn head(&self, peer: &Fingerprint) -> Result<Option<Message>, MessageError> {
+        self.store.head(peer)
+    }
+
+    /// Remove one queued message without a receipt, as a refused offer does.
+    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
+    pub(crate) fn remove(&self, peer: &Fingerprint, id: &EnvelopeId) -> Result<(), MessageError> {
+        self.store.remove(peer, id)
     }
 
     pub fn state(&self, peer: &Fingerprint) -> Result<QueueState, MessageError> {
@@ -455,8 +536,9 @@ impl Messages {
             let Some(traffic) = connections.traffic(&peer) else {
                 // A waiting message is a reason to dial, paced by the pair's retry policy.
                 let mut wait = MESSAGE_POLL;
-                match self.store.head(&peer) {
-                    Ok(Some(_)) => {
+                match self.store.depth(&peer) {
+                    Ok(0) => kept.asked = false,
+                    Ok(_) => {
                         if !kept.asked {
                             connections.hurry(&peer);
                             kept.asked = true;
@@ -467,7 +549,6 @@ impl Messages {
                             wait = TRUST_POLL;
                         }
                     }
-                    Ok(None) => kept.asked = false,
                     Err(error) => return Err(error),
                 }
                 sleep(&*self.runtime, wait).await;
@@ -486,7 +567,8 @@ impl Messages {
                 sleep(&*self.runtime, MESSAGE_POLL).await;
                 continue;
             }
-            // A read takes no lock, the queue is published by one rename, so this is its state.
+            // A read takes no lock; `head` refreshes from the append-only journal, so this is its
+            // state at the moment the offer starts.
             let message = match self.store.head(&peer) {
                 Ok(Some(message)) => message,
                 Ok(None) => {
@@ -556,14 +638,15 @@ impl Messages {
         Ok(sweep)
     }
 
-    /// Write down a dropped or refused message; best effort, and never a reason to keep bodies.
+    /// Write down a dropped message; best effort, and never a reason to keep bodies.
     fn note(&self, at: Timestamp, act: Act) {
         let _ = self.rights.audit().append(&Entry { at, act });
     }
 
     /// Apply one offer's answer to the queue, answering whether the head left it. A queue that
     /// be written is not a queue that lost the message, so that refusal goes to whoever started the
-    /// service; a refusal's entry is written before the message leaves, so a crash repeats it.
+    /// service; a refusal's entry is written before the message leaves, so a crash repeats it and a
+    /// log that will not take it keeps the message.
     fn settle(
         &self,
         peer: &Fingerprint,
@@ -574,20 +657,15 @@ impl Messages {
         let now = self.moment.now();
         let id = message.envelope().id();
         let count = message.envelope().count();
-        let left = match answer {
+        let refusal = match answer {
             // The peer took it: the pair's use, and `AlreadyTaken` counts the same.
             Some(Answer::Taken | Answer::AlreadyTaken) => {
                 traffic.took();
-                self.store.take(peer, &id, now)
+                None
             }
-            Some(Answer::Refused) => {
-                self.note(now, refused_act(peer, id, count, RefusedReason::Rights));
-                self.store.remove(peer, &id)
-            }
-            Some(Answer::Unreadable) => {
-                self.note(now, refused_act(peer, id, count, RefusedReason::Unreadable));
-                self.store.remove(peer, &id)
-            }
+            Some(Answer::Refused) => Some(RefusedReason::Rights),
+            Some(Answer::RefusedByProduct) => Some(RefusedReason::Product),
+            Some(Answer::Unreadable) => Some(RefusedReason::Unreadable),
             // Nothing left the queue: the peer asked this machine to wait, or no answer came.
             Some(Answer::Throttled { retry_after }) => {
                 let until = now.plus(retry_after);
@@ -595,6 +673,15 @@ impl Messages {
                 return Ok(false);
             }
             None => return Ok(false),
+        };
+        let left = if let Some(reason) = refusal {
+            self.rights.audit().append(&Entry {
+                at: now,
+                act: refused_act(peer, id, count, reason),
+            })?;
+            self.store.remove(peer, &id)
+        } else {
+            self.store.take(peer, &id, now)
         };
         match left {
             Ok(()) => Ok(true),
@@ -610,7 +697,7 @@ impl Messages {
             return Ok(Some(Answer::Unreadable));
         };
         match self.rights.may_take_message(peer, &*self.floor, now) {
-            Ok(Admission::Allowed { .. }) => {
+            Ok(Admission::Allowed { pair, right, .. }) => {
                 // A sink is here exactly when a take is allowed, and never otherwise.
                 let deliveries = self
                     .deliveries
@@ -619,11 +706,11 @@ impl Messages {
                 // A caller's panic is caught here, never left to unwind through the task.
                 let panicked = Cell::new(false);
                 let accepted = self.store.accept(peer, &message, now, |delivery| {
-                    let kept =
+                    let answer =
                         panic::catch_unwind(AssertUnwindSafe(|| deliveries.deliver(delivery)));
-                    kept.unwrap_or_else(|_| {
+                    answer.unwrap_or_else(|_| {
                         panicked.set(true);
-                        false
+                        Acceptance::NotNow
                     })
                 });
                 if panicked.get() {
@@ -632,6 +719,19 @@ impl Messages {
                 match accepted {
                     Ok(Outcome::Accepted) => Ok(Some(Answer::Taken)),
                     Ok(Outcome::AlreadyTaken) => Ok(Some(Answer::AlreadyTaken)),
+                    Ok(Outcome::Refused) => {
+                        self.rights.audit_refusal(
+                            now,
+                            Act::Refused {
+                                pair: pair.clone(),
+                                capability: right.capability(),
+                                refusal: Refusal::Product,
+                                folder: None,
+                            },
+                        )?;
+                        self.store.note_refused(peer, message.envelope().count())?;
+                        Ok(Some(Answer::RefusedByProduct))
+                    }
                     // The caller could not keep it, or the queue is busy: no answer.
                     Ok(Outcome::Declined | Outcome::Busy) | Err(MessageError::Busy { .. }) => {
                         Ok(None)
@@ -778,7 +878,7 @@ pub enum MessageError {
         path: PathBuf,
         reason: MessageMalformed,
     },
-    /// The queue would be larger than `MAX_MESSAGES_BYTES` even after the oldest receipts went.
+    /// The queue would be larger than its bound.
     TooLarge {
         path: PathBuf,
         bytes: u64,
@@ -876,7 +976,7 @@ impl fmt::Display for MessageError {
             }
             Self::TooLarge { path, bytes } => write!(
                 f,
-                "{}: the queue would be {bytes} bytes, more than {MAX_MESSAGES_BYTES}; it was not written",
+                "{}: the queue would be {bytes} bytes, more than the queue allows; it was not written",
                 path.display()
             ),
             Self::Full { peer, limit } => {
@@ -933,7 +1033,7 @@ impl fmt::Display for MessageMalformed {
             Self::Empty => f.write_str("the file is empty"),
             Self::TooLarge { bytes } => write!(
                 f,
-                "the file is {bytes} bytes, more than {MAX_MESSAGES_BYTES}"
+                "the file is {bytes} bytes, more than {MAX_QUEUE_FILE_BYTES}"
             ),
             Self::Name { name } => write!(
                 f,

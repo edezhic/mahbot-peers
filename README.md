@@ -22,9 +22,9 @@ included. Every public name has exactly one public path — there are no root re
 `MachineConfig::new(root, socket, runtime, moment, floor)` takes the five supplies a machine cannot
 run without — the storage root, the `peer::AsyncUdpSocket` and `peer::Runtime` the endpoint runs
 over, the `Moment` every layer records from and the host's `Floor` — and a named method adds each
-capability the product may add: `.beacon`, `.deliveries`, `.executor`, `.tools`, `.source`, `.sink`,
-`.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.capture`, `.frames`, `.watcher`,
-`.declared`, `.limits`, `.transport` and `.binding`. Folders and fetch destinations are fixed at
+capability the product may add: `.beacon`, `.deliveries`, `.executor`, `.tools`, `.listings`,
+`.source`, `.sink`, `.folder(name, folder)`, `.fetch_sink(name, sink)`, `.streams`, `.capture`,
+`.frames`, `.watcher`, `.declared`, `.limits`, `.transport` and `.binding`. Folders and fetch destinations are fixed at
 open, each under a short printable ASCII label unique per machine, at most 1024 of each; a
 duplicate name or more than the ceiling is a `MachineError::Folders` the open call refuses. The
 fields are
@@ -101,29 +101,36 @@ nothing but a bare file name; apart from that sink the crate reads and writes no
 and it never hashes a transferred file except there, because the receiving machine is what verifies the
 digest. Do not name the storage root as a sink's directory.
 
-The library's limits are technical safety ceilings, not a product's policy: the product sets its own
-limits by what it calls, its floor, its counters and its folder, executor, capture and sink
-implementations. Per peer and per direction the ceilings are 1024 concurrent transfers and screen
-views, 1024 queued messages, and 1024 starts or offers a minute for transfers (and 1024 resumes),
-streams, views, messages and tool listings; a peer may hold one watch per folder, with 1024 watches
-machine-wide and 1024 queued changes per watch; raw byte streams are bounded only by the transport;
-folder-operation starts stay 8192 a minute. The connection admits 8192 concurrent streams over a
-64 MiB connection window with an 8 MiB stream window. The shipped sink holds 1024 maximum-size files
-unfinished and remembers the last 1024 published names. `.limits` is not a ceiling surface: it sets
-the record failure and attempt limits only. The action layer keeps its own ceilings: one peer's
-at-most-once memory holds at most 65,536 executed identifiers and 65,536 unknown marks, in memory and
-on disk, for the seven-day retention measured from the action's start, and its per-peer file is
-capped at 8 MiB; the memory is
-an append-only journal, rewritten to its live entries only at that ceiling, and at most four peers'
-memories are kept decoded in process. A full executed memory refuses a new identifier with
-`ActionAnswer::MemoryFull` rather than forgetting one, while unknown marks drop the oldest at their
-cap and expired entries are trimmed whenever the memory is touched. The action window admits 4,096
-actions per peer per 60-second minute, in memory only, so a burst of an active agent's tool calls
-is not throttled while a flood is still answered `ActionAnswer::SlowDown`; every other service
-keeps its own window. Wire and format bounds (4 KiB message body, 4 MiB action body and result, 4
-MiB screen frame, 1 GiB file, folder path limits, retention times), liveness bounds (stall, silence,
-the waiting-transfer wait, the offer-silence threshold of six), pre-authentication flood bounds and
-the beacon's own limits stay technical.
+The library's 1024 ceilings are safety backstops, not product policy: they bound what a product
+that sets no limits can make the machine do, and the product's real limits are its refusals. Per
+peer and per direction the backstops are 1024 concurrent transfers and screen views, 1024 queued
+messages, and 1024 starts or offers a minute for transfers (and 1024 resumes), streams, views,
+messages and tool listings; a peer may hold one watch per folder, with 1024 watches machine-wide and
+1024 queued changes per watch; raw byte streams are bounded only by the transport; folder-operation
+starts stay 8192 a minute. The connection admits 8192 concurrent streams over a 64 MiB connection
+window with an 8 MiB stream window. The shipped sink holds 1024 maximum-size files unfinished and
+remembers the last 1024 published names. `.limits` is not a ceiling surface: it sets the record
+failure and attempt limits only. The action layer keeps its own ceilings: one peer's at-most-once
+memory holds at most 65,536 executed identifiers and 65,536 unknown marks, in memory and on disk,
+for the seven-day retention measured from the action's start, and its per-peer file is capped at
+8 MiB; the memory is an append-only journal, rewritten to its live entries only at that ceiling, and
+at most four peers' memories are kept decoded in process. A full executed memory refuses a new
+identifier with `ActionAnswer::MemoryFull` rather than forgetting one, while unknown marks drop the
+oldest at their cap and expired entries are trimmed whenever the memory is touched. The action
+window admits 4,096 actions per peer per 60-second minute, in memory only, so a burst of an active
+agent's tool calls is not throttled while a flood is still answered `ActionAnswer::SlowDown`; every
+other service keeps its own window. A peer's message queue keeps at most 65,536 taken identifiers
+and 65,536 receipts for the seven-day taken retention, oldest dropped at the cap, in an append-only
+journal whose derived ceiling is what the queue holds (1024 queued messages of 4 MiB each plus
+framing, both memories and one cut record); the file has room above that ceiling for the dead
+records a full queue's churn produces before compaction, and is rewritten to its live entries once
+its churn room or its dead-record threshold is crossed. The journal's header records its record
+count, and a file beyond the full queue plus churn room, or past the derived record bound, is
+refused from its header and length without being decoded. Wire and format bounds (4 MiB message body,
+4 MiB action body and result, 4 MiB screen frame, 1 GiB file, folder path limits, a 256 KiB folder
+read, a 4,096-entry / 1 MiB folder listing, a 32 KiB tool catalogue, retention times), liveness
+bounds (stall, silence, the waiting-transfer wait, the offer-silence threshold of six),
+pre-authentication flood bounds and the beacon's own limits stay technical.
 
 One root is one machine, and two roots are two peers even on one machine. The root must already exist
 and is never created. Everything the crate keeps durably is under it: `identity.key`
@@ -138,7 +145,9 @@ takes no pair away. Every file and directory is created with that protection rat
 after it, Windows included. A transfer, a view and a catalogue add no format: a view keeps nothing at
 all and the catalogue lives in memory. A received file is neither the crate's format nor under the
 root; the shipped sink keeps it in the directory you named, and what a crash left in `.unfinished`
-beside it.
+beside it. A message queue is one append-only journal per peer, rewritten when its churn room or
+dead-record threshold is crossed, so an enqueue or a take appends one record and updates the
+header's record count rather than rewriting the file.
 
 There is one version per protocol and one rule for all of them: the version this build speaks is read
 and anything else is refused, naming both, with no negotiation, no downgrade and no compatibility
@@ -154,8 +163,10 @@ file — each carry their own version, and the binding fact inside a record carr
 separate from the peer protocol; a file of another version is a person's to mend by
 running the build that wrote it, while a file at this version's number but in a shape this build does
 not write is damaged and the repair is deleting the file the refusal names. Raising a version is the
-owner's decision; no migration or rollback to an older build is offered. Three numbers stay retired
-and are never reused: the screen answer's statuses 3 and 7 and the audit's act code 8.
+owner's decision; no migration or rollback to an older build is offered. The messages queue and the
+audit log carry the bumped versions of this release, so a file written by an older build is refused
+by version and removed by the product or the person. Three numbers stay retired and are never
+reused: the screen answer's statuses 3 and 7 and the audit's act code 8.
 
 The beacon routes by pseudonymous handles, not fingerprints: a handle is the SHA-256 of a domain
 label, an epoch and the fingerprint — one-way, and different in every five-minute epoch. A
@@ -189,7 +200,51 @@ step: the coarsest answer that holds for every refusal the step carries. Every p
 transfer already under the same name is answered running. A view beyond the 1024 live-view ceiling
 is a typed refusal naming the ceiling, and a second view no longer has an already-running answer.
 `Refusal::Floor` prints "the
-floor refused: …" and `RefusedReason::Rights` prints "the receiver refused the message".
+floor refused: …", `Refusal::Product` prints "a product refused the request", and
+`RefusedReason::Rights` prints "the receiver refused the message" while
+`RefusedReason::Product` prints "the receiver's product refused the message".
+
+## Product refusals
+
+The product may refuse any incoming request, and the caller sees the refusal. The order is
+authenticate, right, the floor, then the product's supply decides per request; a product refusal is
+never a `Step::Floor` refusal, and the `Floor` stays the host's per-pair, per-capability policy. A
+product refusal is its own typed outcome — the sender's product learns a message was refused from
+`Act::MessageRefused { reason: RefusedReason::Product }`, `Listing::RefusedByProduct` for a tool
+catalogue listing (`Listing::Unauthorised` when the receiver could not record its decision),
+`StreamError::RefusedByProduct` for a raw byte stream open,
+`FolderError::RefusedByProduct` for a folder request, a local fetch sink or a source it reads,
+`ViewRefusal::RefusedByProduct` for a screen view start, and `TransferFailure::RefusedByProduct` for
+a whole-file transfer — distinct from a rights refusal, a floor refusal and a store failure; its
+`person_can_help` is false because the other machine's product decided. A product refusal is
+audited as a refusal row with `Refusal::Product` (a tool catalogue listing with
+`Act::ListingRefused`, everything else with `Act::Refused`, naming the folder when one is named).
+An accepted operation's effect row (`FileWritten`, `FileReplaced`, `FileDeleted`, `FileRenamed`,
+`FileFetched`) is written before the product is asked to do the effect — before the product call for
+delete and rename, before the first bytes for write, replace and fetch. If that append fails the
+request is refused with nothing done, so an effect is never unlogged and a watcher is never skipped
+after an effect. A product refusal before the effect leaves only `Refusal::Product`; a refusal
+mid-operation after the effect row leaves that row and adds `Refusal::Product`, because the row
+records the operation the library admitted and handed to the product and the refusal row records
+that the product then refused it. A local supply refusal — the requester's own fetch sink, or a
+source it reads — is audited on the machine where it happened with `Refusal::Product` too, wherever
+the product refused.
+
+The supplies decide: `Deliveries::deliver` answers `Acceptance::{Taken, NotNow, Refused}`, where
+`NotNow` keeps the offer coming and `Refused` makes the sender drop the message at once and record
+`Act::MessageRefused { reason: RefusedReason::Product }` in its own log so the sender's product can
+learn of it; `Listings::refuses_tools` and `Listings::refuses_folders` refuse the tool catalogue
+listing and the folder-name listing per peer; `Folder::refuses(peer, folder, FolderRequest)` refuses
+a folder listing, read, write, replace, delete, rename or watch per peer and folder, and a folder's
+`Read::Refused` or `FolderDone::Refused` and a sink's `Stored::Refused` carry the same class when
+decided during the operation; `Capture::refuses(peer, view)` is told the peer and the view id the
+library minted before the view is admitted; `StreamHandler::refuses(peer, capability)` refuses an
+incoming byte stream before it is allowed; `Sink::refuses(peer, name, length)` refuses a whole-file
+transfer offer. Fetch is covered too: the source folder may refuse the read, and the requester's
+own `FolderSink` may refuse locally with `Stored::Refused`. A store failure stays a store failure:
+`Stored::Failed`, `FolderDone::Failed`, a panicking supply, a `NotNow` that spends its bound, or a
+missing digest are still `StoreFailed`. A panic in a refusal supply is caught and treated as a
+refusal, never as a grant.
 
 A machine may host no assistant of its own: it calls no `.binding(...)`. A finished ceremony then
 leaves the pair unbound and invents no assistant, and the far side's claim is what names the pair,
@@ -236,7 +291,9 @@ given on the command line, both or neither; with neither, the client fetches
 `clear <fingerprint>`.
 Pairing grants `write` when the machine takes deliveries, has a binding, and has not already bound that peer, and grants nothing otherwise; a file offer is refused until the receiving machine grants `put-files`.
 Every word a far side can write — a message body, a refusal's wording, an audit row — is escaped before
-it is printed, so nothing a peer wrote can forge a line or move the cursor.
+it is printed, so nothing a peer wrote can forge a line or move the cursor. A message body may be up
+to 4 MiB, so the client prints a bounded escaped preview of its first bytes and the body's size
+rather than dumping the whole body to the terminal.
 
 ## Building and testing
 

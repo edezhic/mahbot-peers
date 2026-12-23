@@ -1,7 +1,7 @@
 //! A peer asks for one bidirectional stream under the capability its product names, and after the
 //! single answer frame both sides exchange raw bytes: no framing, no meaning and nothing durable.
-//! The granting machine checks the right, the floor and the audit once before the allowed answer
-//! leaves, then re-reads the right every `TRUST_POLL`; a withdrawal, an ending, a rebind or a lost
+//! The granting machine checks the right, the floor, the product's handler and the audit once
+//! before the allowed answer leaves, then re-reads the right every `TRUST_POLL`; a withdrawal, an ending, a rebind or a lost
 //! pair stops both halves, and a local stop resets the stream. Every read and write is sliced by
 //! `STREAM_POLL` so a stop or a withdrawal is noticed within it, and QUIC's flow-control window
 //! bounds what a fast writer can hold in memory.
@@ -70,10 +70,15 @@ pub(crate) const STREAM_STOP_CODE: u32 = 1;
 /// The most bytes one request frame may occupy.
 const REQUEST_CAP: usize = 64;
 
-/// The product's handler for a stream a peer opened on this machine. It is called once, after the
-/// right is checked, audited and the allowed answer is written; the handler owns the handle and
-/// dropping the handle resets the stream. A panic in `opened` is caught and stops the stream.
+/// The product's handler for a stream a peer opened on this machine. `refuses` is asked per peer
+/// and capability after the right and the floor and before the stream is allowed; `opened` is
+/// called once, after the allowed answer is written, and owns the handle. A panic in either is
+/// caught: in `refuses` it refuses the stream, and in `opened` it stops it.
 pub trait StreamHandler: Send + Sync {
+    fn refuses(&self, _peer: &Fingerprint, _capability: Capability) -> bool {
+        false
+    }
+
     fn opened(&self, stream: Stream);
 }
 
@@ -134,17 +139,27 @@ impl Stream {
 #[non_exhaustive]
 pub enum StreamError {
     Refused(Refusal),
-    RefusedByPeer { step: Step },
+    RefusedByPeer {
+        step: Step,
+    },
+    /// The far machine's product refused the stream; a person cannot mend it.
+    RefusedByProduct,
     NotReached,
     Lost,
     Stopped,
-    RightWithdrawn { at: Timestamp },
-    RightEnded { at: Timestamp },
+    RightWithdrawn {
+        at: Timestamp,
+    },
+    RightEnded {
+        at: Timestamp,
+    },
     Rebound,
     PairGone,
     Closed,
     Busy,
-    TooManyStarts { retry_after: Duration },
+    TooManyStarts {
+        retry_after: Duration,
+    },
     Unauthorised,
     Malformed,
     Record(RecordError),
@@ -185,7 +200,8 @@ impl StreamError {
             | Self::Busy
             | Self::TooManyStarts { .. }
             | Self::Unauthorised
-            | Self::Malformed => false,
+            | Self::Malformed
+            | Self::RefusedByProduct => false,
         }
     }
 }
@@ -195,6 +211,7 @@ impl fmt::Display for StreamError {
         match self {
             Self::Refused(refusal) => refusal.fmt(f),
             Self::RefusedByPeer { step } => write!(f, "the peer refused the stream at {step}"),
+            Self::RefusedByProduct => f.write_str("the other machine's product refused the stream"),
             Self::NotReached => f.write_str("the stream could not reach the peer"),
             Self::Lost => f.write_str("the stream's connection was lost"),
             Self::Stopped => f.write_str("the stream was stopped"),
@@ -260,6 +277,7 @@ fn repeated(error: &StreamError) -> StreamError {
     match error {
         StreamError::Refused(refusal) => StreamError::Refused(refusal.clone()),
         StreamError::RefusedByPeer { step } => StreamError::RefusedByPeer { step: *step },
+        StreamError::RefusedByProduct => StreamError::RefusedByProduct,
         StreamError::NotReached => StreamError::NotReached,
         StreamError::Lost => StreamError::Lost,
         StreamError::Stopped => StreamError::Stopped,
@@ -410,6 +428,10 @@ impl Streams {
                 stream::abandon(send, recv, STREAM_STOP_CODE);
                 Err(StreamError::RefusedByPeer { step: *step })
             }
+            Answer::RefusedByProduct => {
+                stream::abandon(send, recv, STREAM_STOP_CODE);
+                Err(StreamError::RefusedByProduct)
+            }
             Answer::SlowDown { retry_after } => {
                 stream::abandon(send, recv, STREAM_STOP_CODE);
                 Err(StreamError::TooManyStarts {
@@ -543,6 +565,20 @@ impl Streams {
             }
             Err(error) => return Opened::Failed(StreamError::Rights(error)),
         };
+        if self.refuses(peer, capability) {
+            if let Err(error) = self.rights.audit_refusal(
+                now,
+                Act::Refused {
+                    pair: pair.clone(),
+                    capability: right.capability(),
+                    refusal: Refusal::Product,
+                    folder: None,
+                },
+            ) {
+                return Opened::Failed(StreamError::Rights(error));
+            }
+            return Opened::Answer(Answer::RefusedByProduct);
+        }
         if let Err(error) = self.rights.audit().append(&Entry {
             at: now,
             act: Act::StreamOpened {
@@ -588,6 +624,15 @@ enum Opened {
     Allowed { pair: Pair },
     Answer(Answer),
     Failed(StreamError),
+}
+
+impl Streams {
+    fn refuses(&self, peer: &Fingerprint, capability: Capability) -> bool {
+        let Some(handler) = &self.handler else {
+            return false;
+        };
+        stream::caught(|| handler.refuses(peer, capability), true)
+    }
 }
 
 /// The far side's right, re-read while its stream is live.

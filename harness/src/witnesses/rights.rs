@@ -1798,7 +1798,7 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
                         path.display()
                     ));
                 }
-                if !detail.contains("the version byte is 3; this build writes 2") {
+                if !detail.contains("the version byte is 4; this build writes 3") {
                     return Err(format!(
                         "a log of another version was refused as `{detail}`, not as that version"
                     ));
@@ -1819,7 +1819,7 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
         storage.write_audit(&short).map_err(io_error)?;
         match storage.audit() {
             Err(AuditError::Malformed { detail, .. }) => {
-                if !detail.contains("the version byte is 3; this build writes 2") {
+                if !detail.contains("the version byte is 4; this build writes 3") {
                     return Err(format!(
                         "a short header of another version was refused as `{detail}`, not as that \
                          version"

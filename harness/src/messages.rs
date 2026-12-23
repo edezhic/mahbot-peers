@@ -4,13 +4,14 @@
 //! The layers have no clock and no runtime of their own — both are injected — so only the case
 //! moves time.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use mahbot_peers::internals::peer::{Connections, Inbox, InboxError};
 use mahbot_peers::peer::{
-    Actions, Catalogue, Deliveries, Delivery, Executor, Floor, Messages, Moment, QueueState,
-    Timestamp,
+    Acceptance, Actions, Catalogue, Deliveries, Delivery, Executor, Floor, Messages, Moment,
+    QueueState, Timestamp,
 };
 
 use crate::actions::Executions;
@@ -80,12 +81,16 @@ pub fn layer_moment(clock: crate::clock::MockClock) -> Arc<SimMoment> {
 
 pub struct Collected {
     delivered: Mutex<Vec<Delivery>>,
+    refused: Mutex<Vec<Delivery>>,
+    refusing: AtomicBool,
 }
 
 impl Default for Collected {
     fn default() -> Self {
         Self {
             delivered: Mutex::new(Vec::new()),
+            refused: Mutex::new(Vec::new()),
+            refusing: AtomicBool::new(false),
         }
     }
 }
@@ -107,6 +112,22 @@ impl Collected {
     }
 
     #[must_use]
+    pub fn refused_deliveries(&self) -> Vec<Delivery> {
+        self.refused
+            .lock()
+            .expect("the refusal sink is not poisoned")
+            .clone()
+    }
+
+    #[must_use]
+    pub fn refused_len(&self) -> usize {
+        self.refused
+            .lock()
+            .expect("the refusal sink is not poisoned")
+            .len()
+    }
+
+    #[must_use]
     pub fn len(&self) -> usize {
         self.lock().len()
     }
@@ -114,6 +135,14 @@ impl Collected {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.lock().is_empty()
+    }
+
+    pub fn refuse(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    pub fn allow(&self) {
+        self.refusing.store(false, Ordering::SeqCst);
     }
 
     fn lock(&self) -> MutexGuard<'_, Vec<Delivery>> {
@@ -124,9 +153,16 @@ impl Collected {
 }
 
 impl Deliveries for Collected {
-    fn deliver(&self, delivery: Delivery) -> bool {
+    fn deliver(&self, delivery: Delivery) -> Acceptance {
+        if self.refusing.load(Ordering::SeqCst) {
+            self.refused
+                .lock()
+                .expect("the refusal sink is not poisoned")
+                .push(delivery);
+            return Acceptance::Refused;
+        }
         self.lock().push(delivery);
-        true
+        Acceptance::Taken
     }
 }
 
@@ -252,18 +288,44 @@ pub async fn wait_for(
     count: usize,
     budget: Duration,
 ) -> Result<Vec<Delivery>, String> {
+    wait_until(sim, count, budget, "delivered", || {
+        (collected.len(), collected.deliveries())
+    })
+    .await
+}
+
+pub async fn wait_for_refused(
+    sim: &Sim,
+    collected: &Collected,
+    count: usize,
+    budget: Duration,
+) -> Result<Vec<Delivery>, String> {
+    wait_until(sim, count, budget, "refused", || {
+        (collected.refused_len(), collected.refused_deliveries())
+    })
+    .await
+}
+
+async fn wait_until(
+    sim: &Sim,
+    count: usize,
+    budget: Duration,
+    what: &str,
+    poll: impl Fn() -> (usize, Vec<Delivery>),
+) -> Result<Vec<Delivery>, String> {
     let mut spent = Duration::ZERO;
     loop {
         for _ in 0..WAIT_YIELDS {
-            if collected.len() >= count {
-                return Ok(collected.deliveries());
+            let (seen, deliveries) = poll();
+            if seen >= count {
+                return Ok(deliveries);
             }
             tokio::task::yield_now().await;
         }
         if spent >= budget {
+            let (seen, _) = poll();
             return Err(format!(
-                "{} of {count} messages were delivered within {budget:?} of virtual time",
-                collected.len()
+                "{seen} of {count} messages were {what} within {budget:?} of virtual time"
             ));
         }
         let step = WAIT_STEP.min(budget - spent);

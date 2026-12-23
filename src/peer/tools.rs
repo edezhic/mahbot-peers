@@ -16,8 +16,9 @@ use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 
 use crate::identity::Fingerprint;
 use crate::peer::access::breaks_a_line;
-use crate::peer::audit::AuditLog;
+use crate::peer::audit::{Act, AuditLog};
 use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Unvouched};
+use crate::peer::listings::Listings;
 use crate::peer::moment::Moment;
 use crate::peer::record::RecordStore;
 use crate::peer::refusal::{Refusal, Step};
@@ -332,6 +333,10 @@ pub enum Listing {
     Refused {
         step: Step,
     },
+    /// The receiving machine's product refused the listing; a person cannot mend it.
+    RefusedByProduct,
+    /// The receiving machine could not record its decision; a person cannot mend it.
+    Unauthorised,
 }
 
 impl Listing {
@@ -351,7 +356,10 @@ impl Listing {
             Self::Catalogue(_) => None,
             Self::Refused { step } => Some(step.person_can_help()),
             Self::NotReady => Some(true),
-            Self::NotReached | Self::SlowDown { .. } => Some(false),
+            Self::RefusedByProduct
+            | Self::Unauthorised
+            | Self::NotReached
+            | Self::SlowDown { .. } => Some(false),
         }
     }
 }
@@ -363,6 +371,7 @@ pub(crate) struct Tools {
     floor: Arc<dyn Floor>,
     moment: Arc<dyn Moment>,
     runtime: Arc<dyn Runtime>,
+    listings: Option<Arc<dyn Listings>>,
     /// The receiver's token buckets, one per peer, in memory only.
     windows: Windows,
 }
@@ -378,6 +387,10 @@ impl fmt::Debug for Tools {
 impl Tools {
     /// Build the layer over a catalogue, the records and the log, and the runtime it answers on.
     /// The catalogue is validated here and again by `Machine::open`, deliberately.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one supply per product surface, named at the one call site that wires them"
+    )]
     pub(crate) fn open(
         records: RecordStore,
         audit: AuditLog,
@@ -385,6 +398,7 @@ impl Tools {
         moment: Arc<dyn Moment>,
         work: bool,
         catalogue: Arc<Catalogue>,
+        listings: Option<Arc<dyn Listings>>,
         runtime: Arc<dyn Runtime>,
     ) -> Result<Self, ToolError> {
         catalogue.validate()?;
@@ -398,6 +412,7 @@ impl Tools {
             floor,
             moment,
             runtime,
+            listings,
             windows: Windows::new(),
         })
     }
@@ -479,12 +494,41 @@ impl Tools {
         }
         let answer = match self.rights.may_list_tools(&peer, &*self.floor, now)? {
             // The catalogue is this machine's, whole and in declaration order.
-            Admission::Allowed { .. } => wire::catalogue(&self.catalogue),
+            Admission::Allowed { pair, right, .. } => {
+                if self.refuses(&peer) {
+                    if let Err(error) = self.rights.audit_refusal(
+                        now,
+                        Act::ListingRefused {
+                            pair: pair.clone(),
+                            capability: right.capability(),
+                            refusal: Refusal::Product,
+                        },
+                    ) {
+                        stream::write_reply(
+                            &*self.runtime,
+                            send,
+                            &wire::unauthorised(),
+                            stream::REQUEST_BUDGET,
+                        )
+                        .await;
+                        return Err(error);
+                    }
+                    wire::product_refused()
+                } else {
+                    wire::catalogue(&self.catalogue)
+                }
+            }
             Admission::Unbound => wire::not_ready(),
             Admission::Refused(refusal) => wire::refused(refusal.wire_step()),
         };
         stream::write_reply(&*self.runtime, send, &answer, stream::REQUEST_BUDGET).await;
         Ok(())
+    }
+
+    fn refuses(&self, peer: &Fingerprint) -> bool {
+        crate::peer::listings::refuses(self.listings.as_ref(), |listings| {
+            listings.refuses_tools(peer)
+        })
     }
 }
 

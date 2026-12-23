@@ -15,7 +15,6 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
-use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -434,7 +433,9 @@ impl ActionStore {
         let generation = header(&head).map_err(|reason| malformed_at(&path, reason))?;
         if cached.generation == Some(generation)
             && cached.offset <= len
-            && boundary(&mut file, &path, cached.offset)? == cached.boundary
+            && store::boundary(&mut file, cached.offset)
+                .map_err(|source| io_fault(&path, source))?
+                == cached.boundary
         {
             let remaining = MAX_ACTIONS_BYTES - cached.offset;
             file.seek(SeekFrom::Start(cached.offset))
@@ -462,7 +463,8 @@ impl ActionStore {
             };
             cached.offset += consumed as u64;
             cached.cutoff = cutoff;
-            cached.boundary = boundary(&mut file, &path, cached.offset)?;
+            cached.boundary = store::boundary(&mut file, cached.offset)
+                .map_err(|source| io_fault(&path, source))?;
             return Ok(());
         }
         let remaining = MAX_ACTIONS_BYTES - HEADER_LEN as u64;
@@ -491,7 +493,8 @@ impl ActionStore {
             memory,
             generation: Some(generation),
             offset,
-            boundary: boundary(&mut file, &path, offset)?,
+            boundary: store::boundary(&mut file, offset)
+                .map_err(|source| io_fault(&path, source))?,
             cutoff,
             trimmed: false,
             seen,
@@ -562,7 +565,7 @@ impl ActionStore {
             .map_err(|source| io_fault(&path, source))?;
         file.sync_all().map_err(|source| io_fault(&path, source))?;
         cached.offset += records.len() as u64;
-        cached.boundary = last_eight(records);
+        cached.boundary = store::last_eight(records);
         Ok(())
     }
 
@@ -577,7 +580,7 @@ impl ActionStore {
         self.files.publish(peer, &snapshot).map_err(fault)?;
         cached.generation = Some(generation);
         cached.offset = snapshot.len() as u64;
-        cached.boundary = last_eight(&snapshot);
+        cached.boundary = store::last_eight(&snapshot);
         Ok(())
     }
 }
@@ -599,24 +602,6 @@ fn slot<'a>(memories: &'a mut Memories, peer: &PeerId) -> &'a mut Cached {
     let cached = memories.by_peer.entry(*peer).or_default();
     cached.seen = seen;
     cached
-}
-
-/// The eight bytes before `at`, or zeros when the file is shorter than that.
-fn boundary(file: &mut File, path: &Path, at: u64) -> Result<[u8; 8], ActionError> {
-    let mut bytes = [0u8; 8];
-    if at >= 8 {
-        file.seek(SeekFrom::Start(at - 8))
-            .map_err(|source| io_fault(path, source))?;
-        file.read_exact(&mut bytes)
-            .map_err(|source| io_fault(path, source))?;
-    }
-    Ok(bytes)
-}
-
-fn last_eight(bytes: &[u8]) -> [u8; 8] {
-    bytes[bytes.len() - 8..]
-        .try_into()
-        .expect("a record or snapshot is at least eight bytes")
 }
 
 fn header(bytes: &[u8]) -> Result<u64, ActionMalformed> {

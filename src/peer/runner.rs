@@ -25,6 +25,7 @@ use crate::peer::folder::{
     MAX_FOLDERS, OnStale,
 };
 use crate::peer::inbox::Inbox;
+use crate::peer::listings::Listings;
 use crate::peer::messages::{Deliveries, Envelope, MessageError, Messages};
 use crate::peer::moment::Moment;
 use crate::peer::pair::{Opening, Outcome, PairError, Person};
@@ -86,6 +87,7 @@ pub struct MachineConfig {
     capture: Option<Arc<dyn Capture>>,
     frames: Option<Arc<dyn Frames>>,
     watcher: Option<Arc<dyn Watcher>>,
+    listings: Option<Arc<dyn Listings>>,
     floor: Arc<dyn Floor>,
     declared: Vec<SocketAddr>,
     limits: Limits,
@@ -122,6 +124,7 @@ impl MachineConfig {
             capture: None,
             frames: None,
             watcher: None,
+            listings: None,
             floor,
             declared: Vec::new(),
             limits: Limits::default(),
@@ -189,6 +192,14 @@ impl MachineConfig {
     #[must_use]
     pub fn streams(mut self, handler: Arc<dyn StreamHandler>) -> Self {
         self.streams = Some(handler);
+        self
+    }
+
+    /// The product's refusal of a tool catalogue listing and a folder-name listing, asked per peer
+    /// after the right and the floor; without one both are accepted.
+    #[must_use]
+    pub fn listings(mut self, listings: Arc<dyn Listings>) -> Self {
+        self.listings = Some(listings);
         self
     }
 
@@ -559,6 +570,7 @@ fn open_layers(
         Arc::clone(&config.moment) as Arc<dyn Moment>,
         actions.serves_work(),
         catalogue,
+        config.listings.clone(),
         Arc::clone(&config.runtime),
     )?);
     let transfers = Arc::new(Transfers::open(
@@ -598,6 +610,7 @@ fn open_layers(
         Arc::clone(&config.moment) as Arc<dyn Moment>,
         config.folders.clone(),
         config.fetch_sinks.clone(),
+        config.listings.clone(),
         Arc::clone(&config.runtime),
     ));
     let streams = Arc::new(Streams::open(

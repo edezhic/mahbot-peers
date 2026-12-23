@@ -385,8 +385,10 @@ pub mod peer {
                 catalogue: Arc<Catalogue>,
                 runtime: Arc<dyn Runtime>,
             ) -> Result<Self, ToolError> {
-                Tools::open(records, audit, floor, moment, work, catalogue, runtime)
-                    .map(|tools| Self(Arc::new(tools)))
+                Tools::open(
+                    records, audit, floor, moment, work, catalogue, None, runtime,
+                )
+                .map(|tools| Self(Arc::new(tools)))
             }
 
             #[must_use]
@@ -471,6 +473,44 @@ pub mod peer {
             body: &[u8],
         ) -> Result<crate::peer::messages::Envelope, MessageError> {
             messages.send(peer, body)
+        }
+
+        pub fn compact(
+            messages: &Messages,
+            peer: &crate::identity::Fingerprint,
+        ) -> Result<(), MessageError> {
+            messages.compact(peer)
+        }
+
+        pub fn set_limits(
+            messages: &Messages,
+            live_ceiling: u64,
+            file_ceiling: u64,
+            tombstone_records: u64,
+        ) {
+            messages.set_limits(live_ceiling, file_ceiling, tombstone_records);
+        }
+
+        pub fn taken(
+            messages: &Messages,
+            peer: &crate::identity::Fingerprint,
+        ) -> Result<Vec<crate::peer::messages::EnvelopeId>, MessageError> {
+            messages.taken(peer)
+        }
+
+        pub fn head(
+            messages: &Messages,
+            peer: &crate::identity::Fingerprint,
+        ) -> Result<Option<crate::peer::messages::Message>, MessageError> {
+            messages.head(peer)
+        }
+
+        pub fn remove(
+            messages: &Messages,
+            peer: &crate::identity::Fingerprint,
+            id: &crate::peer::messages::EnvelopeId,
+        ) -> Result<(), MessageError> {
+            messages.remove(peer, id)
         }
 
         pub fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {

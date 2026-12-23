@@ -1,6 +1,7 @@
 //! A viewer asks, the watched machine clamps, and whole frames travel until one side ends the view.
 //! The right "see the screen" is decided on the watched machine, in one order: authenticate,
-//! right, the floor. Each view is its own handle with a library-minted [`ViewId`], up to 1024 live
+//! right, the floor, then the capture supply's per-peer and per-view decision. Each view is its own
+//! handle with a library-minted [`ViewId`], up to 1024 live
 //! views per peer per direction. Nothing is stored: a frame exists from the capture to the sink
 //! and nowhere else.
 //! At most one frame is outstanding per view — the viewer's acknowledgement lets the next be
@@ -30,7 +31,7 @@ use crate::peer::audit::{Act, AuditLog, Entry};
 use crate::peer::connect::{Connections, TRUST_POLL, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordStore, Timestamp};
-use crate::peer::refusal::Step;
+use crate::peer::refusal::{Refusal, Step};
 use crate::peer::rights::{
     Admission, Floor, Recheck, RecheckOutcome, Rights, RightsError, StandingCache, Supplies,
 };
@@ -197,6 +198,13 @@ pub enum Captured {
 pub trait Capture: Send + Sync {
     fn available(&self) -> Available;
 
+    /// The product's decision on a view start, asked with the peer asking and the view id the
+    /// library minted, after the right and the floor and before the view is admitted. `false`
+    /// accepts; a panic is caught and treated as a refusal.
+    fn refuses(&self, _peer: &Fingerprint, _view: ViewId) -> bool {
+        false
+    }
+
     fn capture(&self, peer: &Fingerprint, view: ViewId, want: Want) -> Captured;
 }
 
@@ -333,6 +341,8 @@ pub enum ViewRefusal {
     Refused {
         step: Step,
     },
+    /// The watched machine's product refused the view start; a person cannot mend it.
+    RefusedByProduct,
     NoScreen,
     Locked,
     NotPermitted,
@@ -359,6 +369,7 @@ impl fmt::Display for ViewRefusal {
             Self::NotConnected => f.write_str("the pair has no live connection"),
             Self::NoSink => f.write_str("this machine has nowhere to put a frame"),
             Self::Refused { step } => write!(f, "the watched machine refused at {step}"),
+            Self::RefusedByProduct => f.write_str("the watched machine's product refused the view"),
             Self::NoScreen => f.write_str("the watched machine has no screen"),
             Self::Locked => f.write_str("the watched machine's screen is locked"),
             Self::NotPermitted => f.write_str("the watched machine may not capture"),
@@ -977,6 +988,7 @@ impl Views {
                 recv,
             ),
             Answer::Refused { step } => return Err(ViewRefusal::Refused { step }),
+            Answer::RefusedByProduct => return Err(ViewRefusal::RefusedByProduct),
             Answer::NoScreen => return Err(ViewRefusal::NoScreen),
             Answer::Locked => return Err(ViewRefusal::Locked),
             Answer::NotPermitted => return Err(ViewRefusal::NotPermitted),
@@ -1142,7 +1154,9 @@ impl Views {
             Ok(Available::Ready) => {}
             Ok(Available::NoScreen) => return Ok(Claimed::refused(Answer::NoScreen)),
             Ok(Available::Locked) => return Ok(Claimed::refused(Answer::Locked)),
-            Ok(Available::NotPermitted) => return Ok(Claimed::refused(Answer::NotPermitted)),
+            Ok(Available::NotPermitted) => {
+                return Ok(Claimed::refused(Answer::NotPermitted));
+            }
             Err(_) => return Ok(Claimed::refused(Answer::Failed)),
         }
         let key = (peer, Direction::Watched);
@@ -1156,6 +1170,27 @@ impl Views {
         if !self.table().hold_id(id) {
             self.release_pending(key);
             return Ok(Claimed::refused(Answer::Failed));
+        }
+        // The product's decision sees the peer and the view it is being asked about, before the
+        // view is admitted; a panic in the supply refuses rather than grants.
+        if stream::caught(|| capture.refuses(&peer, id), true) {
+            self.table().release_id(id);
+            self.release_pending(key);
+            if let Err(error) = self.rights.audit_refusal(
+                now,
+                Act::Refused {
+                    pair: pair.clone(),
+                    capability: right.capability(),
+                    refusal: Refusal::Product,
+                    folder: None,
+                },
+            ) {
+                if error.deferrable() {
+                    return Err(error);
+                }
+                return Ok(Claimed::refused(Answer::Unauthorised));
+            }
+            return Ok(Claimed::refused(Answer::RefusedByProduct));
         }
         let applied = want.clamped();
         let shared = Arc::new(Shared {
@@ -1823,7 +1858,8 @@ impl ViewRefusal {
         match self {
             Self::Refused { step } => step.person_can_help(),
             Self::Unauthorised | Self::Locked | Self::NotPermitted => true,
-            Self::NotConnected
+            Self::RefusedByProduct
+            | Self::NotConnected
             | Self::NoSink
             | Self::NoScreen
             | Self::TooManyStarts { .. }

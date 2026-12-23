@@ -10,8 +10,8 @@ use crate::peer::access::Capability;
 use crate::peer::binding::version_disagreement;
 use crate::peer::record::Timestamp;
 
-/// A refusal is a fact about this machine or about what a connection or an address answered, never
-/// a claim about the peer itself.
+/// A refusal is a fact about this machine, about what a connection or an address answered, or about
+/// the far product's decision, never a claim about the peer itself.
 #[non_exhaustive]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Refusal {
@@ -93,6 +93,9 @@ pub enum Refusal {
     Nowhere,
     /// The other machine's product chose a folder name this machine does not expose.
     UnknownFolder,
+    /// A product refused the request: this machine's own supply on the receiving side, or the far
+    /// side's product as a caller learns it. A person cannot mend another product's decision.
+    Product,
 }
 
 #[non_exhaustive]
@@ -131,6 +134,8 @@ pub enum Step {
     Right,
     Floor,
     Folder,
+    /// The far machine's product decided against the request; it is not the host's floor.
+    Product,
 }
 
 impl Step {
@@ -140,6 +145,7 @@ impl Step {
             Self::Right => 2,
             Self::Floor => 3,
             Self::Folder => 4,
+            Self::Product => 5,
         }
     }
 
@@ -149,6 +155,7 @@ impl Step {
             2 => Some(Self::Right),
             3 => Some(Self::Floor),
             4 => Some(Self::Folder),
+            5 => Some(Self::Product),
             _ => None,
         }
     }
@@ -170,6 +177,7 @@ impl fmt::Display for Step {
             Self::Right => f.write_str("right"),
             Self::Floor => f.write_str("the floor"),
             Self::Folder => f.write_str("the folder"),
+            Self::Product => f.write_str("the product"),
         }
     }
 }
@@ -185,6 +193,7 @@ impl Refusal {
             }
             Self::Floor { .. } | Self::NotSupplied { .. } | Self::FloorBroken => Step::Floor,
             Self::UnknownFolder => Step::Folder,
+            Self::Product => Step::Product,
             _ => Step::Authenticate,
         }
     }
@@ -220,7 +229,8 @@ impl Refusal {
             | Self::FloorBroken
             | Self::Failed { .. }
             | Self::Nowhere
-            | Self::UnknownFolder => false,
+            | Self::UnknownFolder
+            | Self::Product => false,
         }
     }
 }
@@ -316,6 +326,7 @@ impl fmt::Display for Refusal {
             Self::Failed { detail } => write!(f, "a fault no person's act changes: {detail}"),
             Self::Nowhere => f.write_str("no beacon is configured and no address is remembered"),
             Self::UnknownFolder => f.write_str("this machine exposes no folder by that name"),
+            Self::Product => f.write_str("a product refused the request"),
         }
     }
 }
@@ -465,6 +476,7 @@ impl From<crate::peer::folder::FolderError> for Refusal {
             FolderError::Refused(refusal) => refusal,
             FolderError::Record(error) => error.into(),
             FolderError::Rights(error) => error.into(),
+            FolderError::RefusedByProduct => Self::Product,
             other => split(other.deferrable(), other.person_can_help(), &other),
         }
     }
@@ -477,6 +489,7 @@ impl From<crate::peer::streams::StreamError> for Refusal {
             StreamError::Refused(refusal) => refusal,
             StreamError::Record(error) => error.into(),
             StreamError::Rights(error) => error.into(),
+            StreamError::RefusedByProduct => Self::Product,
             other => split(other.deferrable(), other.person_can_help(), &other),
         }
     }

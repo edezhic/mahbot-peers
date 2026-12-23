@@ -9,15 +9,15 @@ use mahbot_peers::internals::net::MAX_STREAM_BYTES;
 use mahbot_peers::internals::peer::folder::seed_live_watch;
 use mahbot_peers::peer::{
     Act, Capability, ChangeKind, Folder, FolderChange, FolderConfigError, FolderError, FolderName,
-    FolderNameError, FolderPath, FolderPathError, FolderSink, Limits, MAX_FETCH_DESTINATIONS,
-    MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDERS, MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE,
-    MAX_WATCHES, MachineError, OnStale, Pair, PersonName, Refusal, Step, StreamError,
-    StreamHandler, TransferOutcome, Transport,
+    FolderNameError, FolderPath, FolderPathError, FolderRequest, FolderSink, FolderSource, Limits,
+    Listings, MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDERS,
+    MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE, MAX_WATCHES, MachineError, OnStale, Pair, PersonName,
+    Read, Refusal, Step, StreamError, StreamHandler, TransferOutcome, Transport,
 };
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
-use crate::folders::{BytesSource, MemoryFolder, MemorySink, digest_of, generated};
+use crate::folders::{BytesSource, ListingsGate, MemoryFolder, MemorySink, digest_of, generated};
 use crate::machine::Machine;
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
 use crate::runner::{Runner, Supplies};
@@ -27,6 +27,14 @@ use crate::streams::Accepted;
 use super::peer::Shown;
 
 const BUDGET: Duration = Duration::from_secs(120);
+
+struct RefusingSource;
+
+impl FolderSource for RefusingSource {
+    fn read(&self, _name: &FolderPath, _offset: u64, _into: &mut [u8]) -> Read {
+        Read::Refused
+    }
+}
 
 struct Duo {
     sim: Sim,
@@ -50,6 +58,19 @@ impl Duo {
         serve_streams: bool,
         left_sink_supplied: bool,
     ) -> Result<Self, String> {
+        Self::start_configured(expose_folder, serve_streams, left_sink_supplied, None).await
+    }
+
+    async fn start_listings(listings: Arc<dyn Listings>) -> Result<Self, String> {
+        Self::start_configured(true, true, true, Some(listings)).await
+    }
+
+    async fn start_configured(
+        expose_folder: bool,
+        serve_streams: bool,
+        left_sink_supplied: bool,
+        right_listings: Option<Arc<dyn Listings>>,
+    ) -> Result<Self, String> {
         let left_folder = MemoryFolder::new();
         let right_folder = MemoryFolder::new();
         let left_sink = MemorySink::new();
@@ -72,6 +93,7 @@ impl Duo {
                 .collect(),
             fetch_sinks: vec![(landing(), Arc::clone(&right_sink) as Arc<dyn FolderSink>)],
             streams: serve_streams.then(|| Arc::clone(&right_streams) as Arc<dyn StreamHandler>),
+            listings: right_listings,
             ..Supplies::default()
         };
         Self::start_supplies(
@@ -2163,4 +2185,663 @@ fn open_with_config(sim: &Sim, machine: &Machine, supplies: Supplies) -> Result<
         sim.clock().runtime(),
     );
     mahbot_peers::peer::Machine::open(config).map(|_| ())
+}
+
+pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), String> {
+    block_on(async {
+        let gate = ListingsGate::new();
+        let duo = Duo::start_listings(Arc::clone(&gate) as Arc<dyn Listings>).await?;
+        duo.grant(Capability::TAKE_FILES)?;
+        duo.grant(Capability::PUT_FILES)?;
+        duo.right_folder.put("a.txt", b"hello")?;
+        let name = path("a.txt")?;
+        let left = duo.left.fingerprint();
+        let refused_audit = |folder: Option<FolderName>| -> Result<bool, String> {
+            let acts = duo.acts()?;
+            Ok(acts.iter().any(|act| {
+                matches!(
+                    act,
+                    Act::Refused {
+                        refusal: Refusal::Product,
+                        folder: named,
+                        ..
+                    } if *named == folder
+                )
+            }))
+        };
+        let effect_rows = |acts: &[Act]| -> usize {
+            acts.iter()
+                .filter(|act| {
+                    matches!(
+                        act,
+                        Act::FileWritten { .. }
+                            | Act::FileReplaced { .. }
+                            | Act::FileDeleted { .. }
+                            | Act::FileRenamed { .. }
+                            | Act::FileFetched { .. }
+                    )
+                })
+                .count()
+        };
+        let before_pre = effect_rows(&duo.acts()?);
+        if FolderError::RefusedByProduct.person_can_help() {
+            return Err("a product refusal claims a person can mend it".to_owned());
+        }
+        if StreamError::RefusedByProduct.person_can_help() {
+            return Err("a stream product refusal claims a person can mend it".to_owned());
+        }
+
+        duo.right_folder.refuse(left, FolderRequest::Listing);
+        let listed = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folder(&duo.right.fingerprint(), &folder_name())
+                .await
+        })
+        .await?;
+        if !matches!(listed, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused folder listing answered {listed:?}"));
+        }
+        if !duo
+            .right_folder
+            .refusals()
+            .contains(&(left, FolderRequest::Listing))
+        {
+            return Err("the folder was not asked about the listing with the peer".to_owned());
+        }
+        if !refused_audit(Some(folder_name()))? {
+            return Err(
+                "the refused listing left no product refusal row naming the folder".to_owned(),
+            );
+        }
+        duo.right_folder.accept();
+
+        gate.refuse_folders(left);
+        let names = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folders(&duo.right.fingerprint())
+                .await
+        })
+        .await?;
+        if !matches!(names, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused folder-name listing answered {names:?}"));
+        }
+        if gate.seen_folders() != vec![left] {
+            return Err("the folder-name listing was not asked with the peer".to_owned());
+        }
+        if !refused_audit(None)? {
+            return Err("the refused folder-name listing left no product refusal row".to_owned());
+        }
+        gate.allow();
+
+        duo.right_folder.refuse(left, FolderRequest::Read);
+        let read = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .read_file(&duo.right.fingerprint(), &folder_name(), &name, 0, 5)
+                .await
+        })
+        .await?;
+        if !matches!(read, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused read answered {read:?}"));
+        }
+        duo.right_folder.accept();
+
+        let pushed_name = path("pushed.txt")?;
+        duo.right_folder.refuse(left, FolderRequest::Write);
+        let write = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .write_file(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    pushed_name,
+                    BytesSource::new(b"bytes".to_vec()),
+                    5,
+                    digest_of(b"bytes"),
+                )
+                .await
+        })
+        .await?;
+        if !matches!(write, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused write answered {write:?}"));
+        }
+        duo.right_folder.accept();
+
+        duo.right_folder.refuse(left, FolderRequest::Replace);
+        let replace = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .replace_file(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    name.clone(),
+                    BytesSource::new(b"new".to_vec()),
+                    3,
+                    digest_of(b"new"),
+                )
+                .await
+        })
+        .await?;
+        if !matches!(replace, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused replace answered {replace:?}"));
+        }
+        duo.right_folder.accept();
+
+        duo.right_folder.refuse(left, FolderRequest::Delete);
+        let delete = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .delete_file(&duo.right.fingerprint(), &folder_name(), &name)
+                .await
+        })
+        .await?;
+        if !matches!(delete, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused delete answered {delete:?}"));
+        }
+        duo.right_folder.accept();
+
+        let renamed = path("b.txt")?;
+        duo.right_folder.refuse(left, FolderRequest::Rename);
+        let rename = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .rename_file(&duo.right.fingerprint(), &folder_name(), &name, &renamed)
+                .await
+        })
+        .await?;
+        if !matches!(rename, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused rename answered {rename:?}"));
+        }
+        duo.right_folder.accept();
+
+        duo.right_folder.refuse(left, FolderRequest::Watch);
+        let watch = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .watch_folder(&duo.right.fingerprint(), &folder_name())
+                .await
+        })
+        .await?;
+        if !matches!(watch, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused watch answered {watch:?}"));
+        }
+        duo.right_folder.accept();
+        if effect_rows(&duo.acts()?) != before_pre {
+            return Err("a pre-effect product refusal left an effect row".to_owned());
+        }
+
+        // The operation's own answer can refuse too, not only the decision before it.
+        let before_ops = duo.acts()?.len();
+        duo.right_folder.refuse_operations(true, false, false);
+        let read = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .read_file(&duo.right.fingerprint(), &folder_name(), &name, 0, 5)
+                .await
+        })
+        .await?;
+        if !matches!(read, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("an operation-refused read answered {read:?}"));
+        }
+        duo.right_folder.refuse_operations(false, true, false);
+        let refused_write = path("refused-write.txt")?;
+        let write = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .write_file(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    refused_write,
+                    BytesSource::new(b"bytes".to_vec()),
+                    5,
+                    digest_of(b"bytes"),
+                )
+                .await
+        })
+        .await?;
+        if !matches!(write, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("an operation-refused write answered {write:?}"));
+        }
+        duo.right_folder.refuse_operations(false, false, true);
+        let delete = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .delete_file(&duo.right.fingerprint(), &folder_name(), &name)
+                .await
+        })
+        .await?;
+        if !matches!(delete, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("an operation-refused delete answered {delete:?}"));
+        }
+        let refused_rename = path("refused-rename.txt")?;
+        let rename = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .rename_file(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &refused_rename,
+                )
+                .await
+        })
+        .await?;
+        if !matches!(rename, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("an operation-refused rename answered {rename:?}"));
+        }
+        duo.right_folder.refuse_operations(false, false, false);
+        let acts = duo.acts()?;
+        let added = &acts[before_ops..];
+        let written = added
+            .iter()
+            .filter(|act| matches!(act, Act::FileWritten { .. }))
+            .count();
+        let deleted = added
+            .iter()
+            .filter(|act| matches!(act, Act::FileDeleted { .. }))
+            .count();
+        let renamed = added
+            .iter()
+            .filter(|act| matches!(act, Act::FileRenamed { .. }))
+            .count();
+        let refused = added
+            .iter()
+            .filter(|act| {
+                matches!(
+                    act,
+                    Act::Refused {
+                        refusal: Refusal::Product,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if written != 1 || deleted != 1 || renamed != 1 || refused != 4 {
+            return Err(format!(
+                "the operation-refused folder requests left {written} write, {deleted} delete, \
+                 {renamed} rename and {refused} refusal rows, not one admitted effect and one \
+                 refusal row per request"
+            ));
+        }
+
+        duo.right_folder.refuse(left, FolderRequest::Read);
+        let fetched = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
+                .await
+        })
+        .await?;
+        if !matches!(fetched, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refused fetch source answered {fetched:?}"));
+        }
+        duo.right_folder.accept();
+
+        duo.left_sink.refuse();
+        let local = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &name,
+                    &landing(),
+                    OnStale::Refuse,
+                )
+                .await
+        })
+        .await?;
+        if !matches!(local, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refusing fetch sink answered {local:?}"));
+        }
+        let left_acts: Vec<Act> = duo
+            .left_runner
+            .machine
+            .audit()
+            .entries()
+            .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
+            .map_err(|error| error.to_string())?;
+        if !left_acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    ..
+                }
+            )
+        }) {
+            return Err("the local fetch sink refusal left no product refusal row".to_owned());
+        }
+        duo.left_sink.accept();
+
+        let source_refused = path("source-refused.txt")?;
+        let before_source = left_acts.len();
+        let write = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .write_file(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    source_refused,
+                    Arc::new(RefusingSource),
+                    5,
+                    digest_of(b"bytes"),
+                )
+                .await
+        })
+        .await?;
+        if !matches!(write, Err(FolderError::RefusedByProduct)) {
+            return Err(format!("a refusing write source answered {write:?}"));
+        }
+        let left_acts: Vec<Act> = duo
+            .left_runner
+            .machine
+            .audit()
+            .entries()
+            .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
+            .map_err(|error| error.to_string())?;
+        if !left_acts[before_source..].iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    ..
+                }
+            )
+        }) {
+            return Err("the local write source refusal left no product refusal row".to_owned());
+        }
+
+        let big = path("big.bin")?;
+        let bytes = generated(2 * 64 * 1024);
+        duo.right_folder.put("big.bin", &bytes)?;
+        let before_mid_fetch = duo.acts()?.len();
+        duo.right_folder.refuse_read_from(64 * 1024);
+        let mid_fetch = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .fetch(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    &big,
+                    &landing(),
+                    OnStale::Refuse,
+                )
+                .await
+        })
+        .await?;
+        if !matches!(mid_fetch, Err(FolderError::RefusedByProduct)) {
+            return Err(format!(
+                "a fetch refused after its first bytes answered {mid_fetch:?}"
+            ));
+        }
+        duo.right_folder.allow_reads();
+        let acts = duo.acts()?;
+        let added = &acts[before_mid_fetch..];
+        let fetched_rows = added
+            .iter()
+            .filter(|act| matches!(act, Act::FileFetched { .. }))
+            .count();
+        let refusal_rows = added
+            .iter()
+            .filter(|act| {
+                matches!(
+                    act,
+                    Act::Refused {
+                        refusal: Refusal::Product,
+                        ..
+                    }
+                )
+            })
+            .count();
+        if fetched_rows != 1 || refusal_rows != 1 {
+            return Err(format!(
+                "a fetch refused mid-stream left {fetched_rows} fetch rows and {refusal_rows} \
+                 refusal rows, not one fetch row and one refusal row"
+            ));
+        }
+
+        duo.right_folder.panic_refuses(true);
+        let panicked_listing = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folder(&duo.right.fingerprint(), &folder_name())
+                .await
+        })
+        .await?;
+        if !matches!(panicked_listing, Err(FolderError::RefusedByProduct)) {
+            return Err(format!(
+                "a panicking folder refusal answered {panicked_listing:?}"
+            ));
+        }
+        duo.right_folder.panic_refuses(false);
+
+        gate.panic_refuses(true);
+        let panicked_names = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .list_folders(&duo.right.fingerprint())
+                .await
+        })
+        .await?;
+        if !matches!(panicked_names, Err(FolderError::RefusedByProduct)) {
+            return Err(format!(
+                "a panicking listings refusal answered {panicked_names:?}"
+            ));
+        }
+        gate.panic_refuses(false);
+
+        duo.right_streams.panic_refuses(true);
+        let panicked_stream = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .stream(&duo.right.fingerprint(), Capability::TAKE_FILES)
+                .await
+        })
+        .await?;
+        if !matches!(panicked_stream, Err(StreamError::RefusedByProduct)) {
+            return Err(format!(
+                "a panicking stream refusal answered {panicked_stream:?}"
+            ));
+        }
+        duo.right_streams.panic_refuses(false);
+
+        duo.right_streams.refuse(left);
+        let stream = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .stream(&duo.right.fingerprint(), Capability::TAKE_FILES)
+                .await
+        })
+        .await?;
+        if !matches!(stream, Err(StreamError::RefusedByProduct)) {
+            return Err(format!("a refused stream open answered {stream:?}"));
+        }
+        if !duo
+            .right_streams
+            .seen()
+            .contains(&(left, Capability::TAKE_FILES))
+        {
+            return Err("the stream handler was not asked with the peer and capability".to_owned());
+        }
+        if !duo.acts()?.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    capability: Capability::TAKE_FILES,
+                    ..
+                }
+            )
+        }) {
+            return Err("the refused stream open left no product refusal row".to_owned());
+        }
+        duo.right_streams.accept();
+        let opened = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .stream(&duo.right.fingerprint(), Capability::TAKE_FILES)
+                .await
+        })
+        .await?;
+        if opened.is_err() {
+            return Err(format!(
+                "a stream the product accepts was refused: {opened:?}"
+            ));
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn a_panicking_folder_is_a_store_failure() -> Result<(), String> {
+    block_on(async {
+        let duo = Duo::start(true, true).await?;
+        duo.grant(Capability::PUT_FILES)?;
+        duo.grant(Capability::TAKE_FILES)?;
+        duo.right_folder.put("a.txt", b"hello")?;
+        let name = path("a.txt")?;
+        let target = path("b.txt")?;
+        let pushed = path("pushed.txt")?;
+
+        duo.right_folder.panic_operations(false, true, false);
+        let write = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .write_file(
+                    &duo.right.fingerprint(),
+                    &folder_name(),
+                    pushed,
+                    BytesSource::new(b"bytes".to_vec()),
+                    5,
+                    digest_of(b"bytes"),
+                )
+                .await
+        })
+        .await?;
+        if !matches!(write, Err(FolderError::StoreFailed)) {
+            return Err(format!("a panicking write answered {write:?}"));
+        }
+
+        duo.right_folder.panic_operations(true, false, false);
+        let read = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .read_file(&duo.right.fingerprint(), &folder_name(), &name, 0, 5)
+                .await
+        })
+        .await?;
+        if !matches!(read, Err(FolderError::StoreFailed)) {
+            return Err(format!("a panicking read answered {read:?}"));
+        }
+
+        duo.right_folder.panic_operations(false, false, true);
+        let delete = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .delete_file(&duo.right.fingerprint(), &folder_name(), &name)
+                .await
+        })
+        .await?;
+        if !matches!(delete, Err(FolderError::StoreFailed)) {
+            return Err(format!("a panicking delete answered {delete:?}"));
+        }
+        let rename = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .rename_file(&duo.right.fingerprint(), &folder_name(), &name, &target)
+                .await
+        })
+        .await?;
+        if !matches!(rename, Err(FolderError::StoreFailed)) {
+            return Err(format!("a panicking rename answered {rename:?}"));
+        }
+        duo.right_folder.panic_operations(false, false, false);
+
+        let acts = duo.acts()?;
+        if acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    ..
+                }
+            )
+        }) {
+            return Err("a panicking folder left a product refusal row".to_owned());
+        }
+        let written = acts
+            .iter()
+            .filter(|act| matches!(act, Act::FileWritten { .. }))
+            .count();
+        let deleted = acts
+            .iter()
+            .filter(|act| matches!(act, Act::FileDeleted { .. }))
+            .count();
+        let renamed = acts
+            .iter()
+            .filter(|act| matches!(act, Act::FileRenamed { .. }))
+            .count();
+        if written != 1 || deleted != 1 || renamed != 1 {
+            return Err(format!(
+                "a panicking folder left {written} write, {deleted} delete and {renamed} rename \
+                 rows, not the one admitted effect row for each"
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A folder answering `FolderDone::Failed` is a store failure, not a product refusal.
+pub(crate) fn a_failing_folder_is_a_store_failure() -> Result<(), String> {
+    block_on(async {
+        let duo = Duo::start(true, true).await?;
+        duo.grant(Capability::PUT_FILES)?;
+        duo.right_folder.put("a.txt", b"hello")?;
+        let name = path("a.txt")?;
+        let target = path("b.txt")?;
+
+        duo.right_folder.fail_done(true);
+        let delete = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .delete_file(&duo.right.fingerprint(), &folder_name(), &name)
+                .await
+        })
+        .await?;
+        if !matches!(delete, Err(FolderError::StoreFailed)) {
+            return Err(format!("a failing delete answered {delete:?}"));
+        }
+        let rename = within(&duo.sim, BUDGET, async {
+            duo.left_runner
+                .machine
+                .rename_file(&duo.right.fingerprint(), &folder_name(), &name, &target)
+                .await
+        })
+        .await?;
+        if !matches!(rename, Err(FolderError::StoreFailed)) {
+            return Err(format!("a failing rename answered {rename:?}"));
+        }
+        duo.right_folder.fail_done(false);
+
+        if duo.acts()?.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    ..
+                }
+            )
+        }) {
+            return Err("a failing folder left a product refusal row".to_owned());
+        }
+        Ok(())
+    })
 }

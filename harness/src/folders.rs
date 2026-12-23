@@ -2,14 +2,14 @@
 //! it is handed, and a source generated from the absolute offset.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::digest::{Context, SHA256};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Digest, Folder, FolderDone, FolderEntry, FolderPath, FolderSink, FolderSource, Held, Read,
-    Settled, Stored, TransferOutcome,
+    Digest, Folder, FolderDone, FolderEntry, FolderName, FolderPath, FolderRequest, FolderSink,
+    FolderSource, Held, Listings, Read, Settled, Stored, TransferOutcome,
 };
 
 const STEP: u64 = 64 * 1024;
@@ -67,6 +67,18 @@ pub struct MemoryFolder {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     partials: Mutex<BTreeMap<String, Partial>>,
     pub wrong_digest: AtomicUsize,
+    refusals: Mutex<Vec<(Fingerprint, FolderRequest)>>,
+    refuse_peer: Mutex<Option<Fingerprint>>,
+    refuse_request: Mutex<Option<FolderRequest>>,
+    refuse_read: AtomicBool,
+    refuse_read_after: AtomicU64,
+    refuse_write: AtomicBool,
+    refuse_done: AtomicBool,
+    fail_done: AtomicBool,
+    panic_read: AtomicBool,
+    panic_write: AtomicBool,
+    panic_done: AtomicBool,
+    panic_refuses: AtomicBool,
 }
 
 impl MemoryFolder {
@@ -75,7 +87,76 @@ impl MemoryFolder {
             files: Mutex::new(BTreeMap::new()),
             partials: Mutex::new(BTreeMap::new()),
             wrong_digest: AtomicUsize::new(0),
+            refusals: Mutex::new(Vec::new()),
+            refuse_peer: Mutex::new(None),
+            refuse_request: Mutex::new(None),
+            refuse_read: AtomicBool::new(false),
+            refuse_read_after: AtomicU64::new(u64::MAX),
+            refuse_write: AtomicBool::new(false),
+            refuse_done: AtomicBool::new(false),
+            fail_done: AtomicBool::new(false),
+            panic_read: AtomicBool::new(false),
+            panic_write: AtomicBool::new(false),
+            panic_done: AtomicBool::new(false),
+            panic_refuses: AtomicBool::new(false),
         })
+    }
+
+    pub fn panic_refuses(&self, panic: bool) {
+        self.panic_refuses.store(panic, Ordering::SeqCst);
+    }
+
+    pub fn refuse(&self, peer: Fingerprint, request: FolderRequest) {
+        *self
+            .refuse_peer
+            .lock()
+            .expect("the fixture folder is not poisoned") = Some(peer);
+        *self
+            .refuse_request
+            .lock()
+            .expect("the fixture folder is not poisoned") = Some(request);
+    }
+
+    pub fn accept(&self) {
+        *self
+            .refuse_peer
+            .lock()
+            .expect("the fixture folder is not poisoned") = None;
+        *self
+            .refuse_request
+            .lock()
+            .expect("the fixture folder is not poisoned") = None;
+    }
+
+    pub fn refuse_operations(&self, read: bool, write: bool, done: bool) {
+        self.refuse_read.store(read, Ordering::SeqCst);
+        self.refuse_write.store(write, Ordering::SeqCst);
+        self.refuse_done.store(done, Ordering::SeqCst);
+    }
+
+    pub fn refuse_read_from(&self, offset: u64) {
+        self.refuse_read_after.store(offset, Ordering::SeqCst);
+    }
+
+    pub fn allow_reads(&self) {
+        self.refuse_read_after.store(u64::MAX, Ordering::SeqCst);
+    }
+
+    pub fn panic_operations(&self, read: bool, write: bool, done: bool) {
+        self.panic_read.store(read, Ordering::SeqCst);
+        self.panic_write.store(write, Ordering::SeqCst);
+        self.panic_done.store(done, Ordering::SeqCst);
+    }
+
+    pub fn fail_done(&self, fail: bool) {
+        self.fail_done.store(fail, Ordering::SeqCst);
+    }
+
+    pub fn refusals(&self) -> Vec<(Fingerprint, FolderRequest)> {
+        self.refusals
+            .lock()
+            .expect("the fixture folder is not poisoned")
+            .clone()
     }
 
     pub fn put(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
@@ -131,6 +212,27 @@ impl MemoryFolder {
 }
 
 impl Folder for MemoryFolder {
+    fn refuses(&self, peer: &Fingerprint, _folder: &FolderName, request: FolderRequest) -> bool {
+        if self.panic_refuses.load(Ordering::SeqCst) {
+            panic!("the fixture folder was told to panic in refuses");
+        }
+        self.refusals
+            .lock()
+            .expect("the fixture folder is not poisoned")
+            .push((*peer, request));
+        let peer_refused = *self
+            .refuse_peer
+            .lock()
+            .expect("the fixture folder is not poisoned")
+            == Some(*peer);
+        let request_refused = *self
+            .refuse_request
+            .lock()
+            .expect("the fixture folder is not poisoned")
+            == Some(request);
+        peer_refused && request_refused
+    }
+
     fn listing(&self) -> Vec<FolderEntry> {
         let files = self.files();
         files
@@ -148,6 +250,14 @@ impl Folder for MemoryFolder {
     }
 
     fn read(&self, name: &FolderPath, offset: u64, into: &mut [u8]) -> Read {
+        if self.panic_read.load(Ordering::SeqCst) {
+            panic!("the fixture folder was told to panic");
+        }
+        if self.refuse_read.load(Ordering::SeqCst)
+            || offset >= self.refuse_read_after.load(Ordering::SeqCst)
+        {
+            return Read::Refused;
+        }
         let files = self.files();
         let Some(bytes) = files.get(name.as_str()) else {
             return Read::Missing;
@@ -196,9 +306,15 @@ impl Folder for MemoryFolder {
         offset: u64,
         bytes: &[u8],
     ) -> Stored {
+        if self.panic_write.load(Ordering::SeqCst) {
+            panic!("the fixture folder was told to panic");
+        }
+        if self.refuse_write.load(Ordering::SeqCst) {
+            return Stored::Refused;
+        }
         let mut partials = self.partials();
         let Ok(offset) = usize::try_from(offset) else {
-            return Stored::Refused;
+            return Stored::Failed;
         };
         let partial = partials
             .entry(name.as_str().to_owned())
@@ -207,7 +323,7 @@ impl Folder for MemoryFolder {
                 bytes: Vec::new(),
             });
         if partial.toward != *toward || partial.bytes.len() != offset {
-            return Stored::Refused;
+            return Stored::Failed;
         }
         partial.bytes.extend_from_slice(bytes);
         Stored::Accepted
@@ -235,6 +351,15 @@ impl Folder for MemoryFolder {
     }
 
     fn remove(&self, name: &FolderPath) -> FolderDone {
+        if self.panic_done.load(Ordering::SeqCst) {
+            panic!("the fixture folder was told to panic");
+        }
+        if self.refuse_done.load(Ordering::SeqCst) {
+            return FolderDone::Refused;
+        }
+        if self.fail_done.load(Ordering::SeqCst) {
+            return FolderDone::Failed;
+        }
         if self.files().remove(name.as_str()).is_some() {
             FolderDone::Done
         } else {
@@ -243,6 +368,15 @@ impl Folder for MemoryFolder {
     }
 
     fn rename(&self, from: &FolderPath, to: &FolderPath) -> FolderDone {
+        if self.panic_done.load(Ordering::SeqCst) {
+            panic!("the fixture folder was told to panic");
+        }
+        if self.refuse_done.load(Ordering::SeqCst) {
+            return FolderDone::Refused;
+        }
+        if self.fail_done.load(Ordering::SeqCst) {
+            return FolderDone::Failed;
+        }
         let mut files = self.files();
         if from != to && files.contains_key(to.as_str()) {
             return FolderDone::Conflict;
@@ -292,6 +426,7 @@ pub struct MemorySink {
     pub assembled_calls: AtomicUsize,
     pub ended: Mutex<Vec<(String, TransferOutcome)>>,
     pub wrong_digest: AtomicUsize,
+    refusing: AtomicBool,
 }
 
 impl MemorySink {
@@ -303,7 +438,16 @@ impl MemorySink {
             assembled_calls: AtomicUsize::new(0),
             ended: Mutex::new(Vec::new()),
             wrong_digest: AtomicUsize::new(0),
+            refusing: AtomicBool::new(false),
         })
+    }
+
+    pub fn refuse(&self) {
+        self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    pub fn accept(&self) {
+        self.refusing.store(false, Ordering::SeqCst);
     }
 
     pub fn seed_partial(&self, name: &str, toward: Digest, bytes: &[u8]) -> Result<(), String> {
@@ -376,10 +520,13 @@ impl FolderSink for MemorySink {
         offset: u64,
         bytes: &[u8],
     ) -> Stored {
+        if self.refusing.load(Ordering::SeqCst) {
+            return Stored::Refused;
+        }
         self.writes.fetch_add(1, Ordering::SeqCst);
         let mut partials = self.partials();
         let Ok(offset) = usize::try_from(offset) else {
-            return Stored::Refused;
+            return Stored::Failed;
         };
         let partial = partials
             .entry(name.as_str().to_owned())
@@ -388,7 +535,7 @@ impl FolderSink for MemorySink {
                 bytes: Vec::new(),
             });
         if partial.toward != *toward || partial.bytes.len() != offset {
-            return Stored::Refused;
+            return Stored::Failed;
         }
         partial.bytes.extend_from_slice(bytes);
         Stored::Accepted
@@ -415,5 +562,95 @@ impl FolderSink for MemorySink {
             self.partials().remove(name.as_str());
         }
         Settled::Done
+    }
+}
+
+#[derive(Default)]
+pub struct ListingsGate {
+    tools: Mutex<Option<Fingerprint>>,
+    folders: Mutex<Option<Fingerprint>>,
+    seen_tools: Mutex<Vec<Fingerprint>>,
+    seen_folders: Mutex<Vec<Fingerprint>>,
+    panic_refuses: AtomicBool,
+}
+
+impl ListingsGate {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self::default())
+    }
+
+    pub fn refuse_tools(&self, peer: Fingerprint) {
+        *self
+            .tools
+            .lock()
+            .expect("the listings gate is not poisoned") = Some(peer);
+    }
+
+    pub fn refuse_folders(&self, peer: Fingerprint) {
+        *self
+            .folders
+            .lock()
+            .expect("the listings gate is not poisoned") = Some(peer);
+    }
+
+    pub fn allow(&self) {
+        *self
+            .tools
+            .lock()
+            .expect("the listings gate is not poisoned") = None;
+        *self
+            .folders
+            .lock()
+            .expect("the listings gate is not poisoned") = None;
+    }
+
+    pub fn panic_refuses(&self, panic: bool) {
+        self.panic_refuses.store(panic, Ordering::SeqCst);
+    }
+
+    pub fn seen_tools(&self) -> Vec<Fingerprint> {
+        self.seen_tools
+            .lock()
+            .expect("the listings gate is not poisoned")
+            .clone()
+    }
+
+    pub fn seen_folders(&self) -> Vec<Fingerprint> {
+        self.seen_folders
+            .lock()
+            .expect("the listings gate is not poisoned")
+            .clone()
+    }
+}
+
+impl Listings for ListingsGate {
+    fn refuses_tools(&self, peer: &Fingerprint) -> bool {
+        if self.panic_refuses.load(Ordering::SeqCst) {
+            panic!("the listings gate was told to panic in refuses_tools");
+        }
+        self.seen_tools
+            .lock()
+            .expect("the listings gate is not poisoned")
+            .push(*peer);
+        *self
+            .tools
+            .lock()
+            .expect("the listings gate is not poisoned")
+            == Some(*peer)
+    }
+
+    fn refuses_folders(&self, peer: &Fingerprint) -> bool {
+        if self.panic_refuses.load(Ordering::SeqCst) {
+            panic!("the listings gate was told to panic in refuses_folders");
+        }
+        self.seen_folders
+            .lock()
+            .expect("the listings gate is not poisoned")
+            .push(*peer);
+        *self
+            .folders
+            .lock()
+            .expect("the listings gate is not poisoned")
+            == Some(*peer)
     }
 }

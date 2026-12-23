@@ -9,7 +9,6 @@
 
 use std::time::Duration;
 
-use crate::peer::FORM;
 use crate::peer::FramingFault;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::actions::{
@@ -42,13 +41,6 @@ mod answer_tag {
     pub const RETRY_AFTER: u8 = 0x04;
 }
 
-fn put_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
-    let length = u32::try_from(body.len()).expect("an action field fits a u32");
-    bytes.push(tag);
-    bytes.extend_from_slice(&length.to_be_bytes());
-    bytes.extend_from_slice(body);
-}
-
 // The magic, the form and every field around a full body or result fit the margin over the cap.
 const _: () = assert!(
     ACTION_MAGIC.len()
@@ -64,42 +56,6 @@ const _: () = assert!(
         <= super::ACTION_ANSWER_BYTES - super::MAX_RESULT_BYTES
 );
 
-/// Begin a frame with its magic, form and a placeholder body length.
-fn open_frame(bytes: &mut Vec<u8>, magic: &[u8]) {
-    bytes.extend_from_slice(magic);
-    bytes.push(FORM);
-    bytes.extend_from_slice(&[0u8; 4]);
-}
-
-/// Fill in the body length once the fields are written.
-fn close_frame(bytes: &mut [u8], magic: &[u8]) {
-    let body = bytes.len() - (magic.len() + FRAME_HEADER_BYTES);
-    let length = u32::try_from(body).expect("an action frame fits a u32");
-    let at = magic.len() + 1;
-    bytes[at..at + 4].copy_from_slice(&length.to_be_bytes());
-}
-
-/// The frame's fields after its magic, form and body length, which must name exactly the rest.
-fn open_fields<'a>(bytes: &'a [u8], magic: &[u8]) -> Result<&'a [u8], ActionError> {
-    let rest = bytes
-        .strip_prefix(magic)
-        .ok_or_else(|| frame(FramingFault::Magic))?;
-    let (&form, rest) = rest
-        .split_first()
-        .ok_or_else(|| frame(FramingFault::Truncated))?;
-    if form != FORM {
-        return Err(frame(FramingFault::Magic));
-    }
-    let Some((length, rest)) = rest.split_first_chunk::<4>() else {
-        return Err(frame(FramingFault::Truncated));
-    };
-    let length = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX);
-    if rest.len() != length {
-        return Err(frame(FramingFault::Truncated));
-    }
-    Ok(rest)
-}
-
 pub(super) fn encode_action(action: &Action) -> Vec<u8> {
     let body = action.body();
     let tool = action.tool_name();
@@ -111,19 +67,19 @@ pub(super) fn encode_action(action: &Action) -> Vec<u8> {
         + body.len()
         + tool.map_or(0, |name| FIELD_HEADER_BYTES + name.len());
     let mut bytes = Vec::with_capacity(capacity);
-    open_frame(&mut bytes, ACTION_MAGIC);
-    put_field(&mut bytes, action_tag::ID, action.id().as_bytes());
-    put_field(&mut bytes, action_tag::KIND, &[action.kind().as_byte()]);
-    put_field(&mut bytes, action_tag::BODY, body);
+    tlv::open_frame(&mut bytes, ACTION_MAGIC);
+    tlv::put_wide(&mut bytes, action_tag::ID, action.id().as_bytes());
+    tlv::put_wide(&mut bytes, action_tag::KIND, &[action.kind().as_byte()]);
+    tlv::put_wide(&mut bytes, action_tag::BODY, body);
     if let Some(name) = tool {
-        put_field(&mut bytes, action_tag::TOOL, name.as_bytes());
+        tlv::put_wide(&mut bytes, action_tag::TOOL, name.as_bytes());
     }
-    close_frame(&mut bytes, ACTION_MAGIC);
+    tlv::close_frame(&mut bytes, ACTION_MAGIC);
     bytes
 }
 
 pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
-    let rest = open_fields(bytes, ACTION_MAGIC)?;
+    let rest = tlv::open_fields(bytes, ACTION_MAGIC).map_err(frame)?;
     let mut id = None;
     let mut kind = None;
     let mut body = None;
@@ -213,23 +169,23 @@ pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
             + 1
             + 4,
     );
-    open_frame(&mut bytes, ANSWER_MAGIC);
-    put_field(&mut bytes, answer_tag::STATUS, &[status]);
+    tlv::open_frame(&mut bytes, ANSWER_MAGIC);
+    tlv::put_wide(&mut bytes, answer_tag::STATUS, &[status]);
     if let Some(step) = step {
-        put_field(&mut bytes, answer_tag::STEP, &[step]);
+        tlv::put_wide(&mut bytes, answer_tag::STEP, &[step]);
     }
     if let Some(result) = result {
-        put_field(&mut bytes, answer_tag::RESULT, result);
+        tlv::put_wide(&mut bytes, answer_tag::RESULT, result);
     }
     if let Some(delay) = delay {
-        put_field(&mut bytes, answer_tag::RETRY_AFTER, &delay);
+        tlv::put_wide(&mut bytes, answer_tag::RETRY_AFTER, &delay);
     }
-    close_frame(&mut bytes, ANSWER_MAGIC);
+    tlv::close_frame(&mut bytes, ANSWER_MAGIC);
     bytes
 }
 
 pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
-    let rest = open_fields(bytes, ANSWER_MAGIC)?;
+    let rest = tlv::open_fields(bytes, ANSWER_MAGIC).map_err(frame)?;
     let mut status = None;
     let mut step = None;
     let mut result = None;

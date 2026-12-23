@@ -220,6 +220,8 @@ pub enum Read {
     Ended,
     /// The folder holds no file under this name; only [`crate::peer::Folder`] answers it.
     Missing,
+    /// The product refuses this read; the caller sees a product refusal, not a store failure.
+    Refused,
     /// The crate carries the class; the product's own reason stays its own.
     Failed,
 }
@@ -251,8 +253,10 @@ pub enum Stored {
     /// A sink that answers this stops this machine reading, which stops the sender through QUIC's
     /// flow control instead of growing memory or stalling the pair's other services.
     NotNow,
-    /// The class travels; the product's own reason stays where it is known.
+    /// The product refused this write; the far side sees a typed product refusal.
     Refused,
+    /// The store could not keep the bytes; the far side sees a store failure.
+    Failed,
 }
 
 /// A stop, a failure and a pair that went away are all [`Self::Unfinished`] to a sink.
@@ -276,9 +280,15 @@ pub enum Settled {
 /// Where a transfer's bytes land; the crate's transfer logic never writes a file.
 /// Every name handed here is the peer's word: one path component, proved by
 /// [`TransferName::new`], and still untrusted input for the reasons a filesystem adds.
-/// A sink is a product's code and can panic; every call is caught and answered as this machine's
-/// store failing.
+/// A sink is a product's code and can panic; every call except [`Sink::refuses`] is caught and
+/// answered as this machine's store failing, while a panic in `refuses` is caught and refuses.
 pub trait Sink: Send + Sync {
+    /// The product's decision on an offered transfer, asked per peer after the right and the
+    /// floor and before any bytes move. `false` accepts; a panic is caught and refuses.
+    fn refuses(&self, _peer: &Fingerprint, _name: &TransferName, _length: u64) -> bool {
+        false
+    }
+
     /// `length` is the offered file's length, because a bound on the place is a bound on what an
     /// offer would add; bytes the sink already holds count once.
     fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64) -> Held;
@@ -412,6 +422,8 @@ pub enum TransferFailure {
     Refused {
         step: Step,
     },
+    /// The receiving machine's product refused the offer; a person cannot mend it.
+    RefusedByProduct,
     NotRecorded,
     Limit {
         which: TransferLimit,
@@ -444,6 +456,7 @@ impl fmt::Display for TransferFailure {
             Self::NotUnderstood => f.write_str("the peer answered nothing this build understands"),
             Self::Malformed => f.write_str("the receiving machine could not understand the offer"),
             Self::Refused { step } => write!(f, "refused at {step}"),
+            Self::RefusedByProduct => f.write_str("a product refused the transfer"),
             Self::NotRecorded => f.write_str("the receiving machine could not record the act"),
             Self::Limit { which, retry_after } => {
                 write!(f, "{which} was reached")?;
@@ -482,6 +495,8 @@ pub(crate) enum TransferAnswer {
     Refused {
         step: Step,
     },
+    /// The receiving machine's product refused the offer; a person cannot mend it.
+    RefusedByProduct,
     NotRecorded,
     Limit {
         which: TransferLimit,
@@ -731,6 +746,12 @@ enum Decided {
     Answered {
         under: Option<(Pair, Right)>,
         answer: TransferAnswer,
+    },
+    /// Like [`Decided::Answered`], and then the service stops with `error` after the answer.
+    AnsweredThen {
+        under: Option<(Pair, Right)>,
+        answer: TransferAnswer,
+        error: TransferError,
     },
     /// Nothing is answered at all: the sender asks again.
     Nothing,
@@ -1239,7 +1260,9 @@ impl Transfers {
                     failure: TransferFailure::NoProgress,
                 };
             }
-            let attempt = self.attempt(&traffic, offering, shared, offered).await;
+            let attempt = self
+                .attempt(&peer, &traffic, offering, shared, offered)
+                .await;
             match attempt {
                 Attempt::Done(state) => return state,
                 Attempt::Wait {
@@ -1355,6 +1378,7 @@ impl Transfers {
 
     async fn attempt(
         &self,
+        peer: &Fingerprint,
         traffic: &Traffic,
         offering: &Offering,
         shared: &Shared,
@@ -1400,7 +1424,7 @@ impl Transfers {
                     of: offering.length,
                 });
                 let pass = self
-                    .send_bytes(&mut send, &mut words, offering, shared, have, traffic)
+                    .send_bytes(peer, &mut send, &mut words, offering, shared, have, traffic)
                     .await;
                 match pass {
                     Sent::Moved { have } => {
@@ -1521,8 +1545,13 @@ impl Transfers {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the peer, the stream halves, the offer, the shared state, the offset and the traffic are each the caller's own"
+    )]
     async fn send_bytes(
         &self,
+        peer: &Fingerprint,
         send: &mut SendStream,
         words: &mut Words<'_>,
         offering: &Offering,
@@ -1602,6 +1631,13 @@ impl Transfers {
                 }
                 // The stream is dropped, not reset with the stop code, so the receiver does
                 // not read this machine's own source failing as a person's stop.
+                Read::Refused => {
+                    let failure = match self.rights.audit_local_put_refusal(peer, None) {
+                        Ok(()) => TransferFailure::RefusedByProduct,
+                        Err(_) => TransferFailure::NotRecorded,
+                    };
+                    return Sent::Over(TransferState::Failed { failure });
+                }
                 Read::Bytes(_) | Read::Ended | Read::Missing | Read::Failed => {
                     return Sent::Over(TransferState::Failed {
                         failure: TransferFailure::SourceUnreadable,
@@ -1649,6 +1685,10 @@ impl Transfers {
 
     /// Answer one offer on `send`/`recv`, whose first bytes are `prefix`. The connection's
     /// presented key was checked by the inbox that called this.
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one offer is parsed, judged, remembered and answered in one place"
+    )]
     pub(crate) async fn receive(
         &self,
         peer: Fingerprint,
@@ -1744,7 +1784,7 @@ impl Transfers {
                     .clone()
                     .expect("the floor refuses file ingress when the product has no sink");
                 if let Some(verdict) = self
-                    .read_bytes(&offer, &*sink, &mut send, &mut recv, have, &key)
+                    .read_bytes(&offer, &*sink, &mut send, &mut recv, &key, &run, now)
                     .await
                 {
                     answer(&*self.runtime, send, &verdict).await;
@@ -1755,21 +1795,42 @@ impl Transfers {
                 under,
                 answer: owed,
             } => {
-                // Recorded, and any transfer this offer replaced is told, before the answer.
-                if let Some((pair, right)) = under {
-                    let state = state_of(&owed, offer.length);
-                    self.remember(&key, pair, right, &offer, state, now);
-                }
-                answer(&*self.runtime, send, &owed).await;
+                self.respond(&key, &offer, now, send, under, owed).await;
                 Ok(())
+            }
+            Decided::AnsweredThen {
+                under,
+                answer: owed,
+                error,
+            } => {
+                self.respond(&key, &offer, now, send, under, owed).await;
+                Err(error)
             }
             Decided::Nothing => Ok(()),
         }
     }
 
+    /// Remember an answered decision and send its answer; [`Decided::AnsweredThen`] carries any
+    /// error the caller returns after the answer.
+    async fn respond(
+        &self,
+        key: &(Fingerprint, TransferName),
+        offer: &wire::Offer,
+        now: Timestamp,
+        send: SendStream,
+        under: Option<(Pair, Right)>,
+        owed: TransferAnswer,
+    ) {
+        if let Some((pair, right)) = under {
+            let state = state_of(&owed, offer.length);
+            self.remember(key, pair, right, offer, state, now);
+        }
+        answer(&*self.runtime, send, &owed).await;
+    }
+
     #[expect(
         clippy::too_many_lines,
-        reason = "one offer's judgement is the order of its answers: the resume rate or the start limit, the running limit, the right, the floor, then what the sink holds"
+        reason = "one offer's judgement is the order of its answers: the resume rate or the start limit, the running limit, the right, the floor, the product's refusal, then what the sink holds"
     )]
     fn judge(
         &self,
@@ -1779,8 +1840,9 @@ impl Transfers {
         key: &(Fingerprint, TransferName),
     ) -> Result<Decided, TransferError> {
         // The order is the start limit (or, for a resume, the resume rate), the running limit,
-        // the right, the floor (also where a product with no sink is refused), then what the
-        // sink already holds — stated only after the transfer is authorised.
+        // the right, the floor (also where a product with no sink is refused), the product's
+        // refusal, then what the sink already holds — stated only after the transfer is
+        // authorised.
         // The running limit is counted again under the record's own lock, which makes it hold
         // when two offers arrive together.
         let remembered = self.remembered().get(key).cloned().filter(|authorised| {
@@ -1859,6 +1921,27 @@ impl Transfers {
             .sink
             .clone()
             .expect("the decision refuses file ingress when the product has no sink");
+        if stream::caught(|| sink.refuses(peer, &offer.name, offer.length), true) {
+            if let Err(error) = self.rights.audit_refusal(
+                now,
+                Act::Refused {
+                    pair: pair.clone(),
+                    capability: right.capability(),
+                    refusal: Refusal::Product,
+                    folder: None,
+                },
+            ) {
+                return Ok(Decided::AnsweredThen {
+                    under: None,
+                    answer: TransferAnswer::NotRecorded,
+                    error: TransferError::Rights(error),
+                });
+            }
+            return Ok(Decided::Answered {
+                under: Some((pair, right)),
+                answer: TransferAnswer::RefusedByProduct,
+            });
+        }
         let Some(held) = stream::held_of(|| sink.held(peer, &offer.name, offer.length)) else {
             return Ok(Decided::Answered {
                 under: Some((pair, right)),
@@ -2038,16 +2121,21 @@ impl Transfers {
         clippy::too_many_lines,
         reason = "one chunk's life is the order: the stop, the read, the sink's three answers, the progress word and the one last look at the stream, each with the bound that ends it"
     )]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the offer, sink, both stream halves, key, run and request moment are each the caller's own"
+    )]
     async fn read_bytes(
         &self,
         offer: &wire::Offer,
         sink: &dyn Sink,
         send: &mut SendStream,
         recv: &mut RecvStream,
-        have: u64,
         key: &(Fingerprint, TransferName),
+        run: &Run,
+        now: Timestamp,
     ) -> Option<TransferAnswer> {
-        let mut offset = have;
+        let mut offset = run.have;
         let mut buffer = vec![0u8; TRANSFER_CHUNK];
         let mut last = self.runtime.now();
         // Read the file's bytes into the sink, and answer the verdict the sender is owed.
@@ -2108,6 +2196,9 @@ impl Transfers {
                 }) {
                     Stored::Accepted => break,
                     Stored::NotNow => {
+                        // The sink has answered "not now" for the whole stall bound. Before
+                        // calling that a store failure, look at the stream once more: a stop from
+                        // the sending side is a reset, and a reset is only visible by reading.
                         waited = true;
                         if self.runtime.now().duration_since(last) >= TRANSFER_STALL {
                             if let Some(state) =
@@ -2126,10 +2217,37 @@ impl Transfers {
                         }
                         sleep(&*self.runtime, TRANSFER_POLL).await;
                     }
-                    // The sink has answered "not now" for the whole stall bound. Before
-                    // calling that a store failure, look at the stream once more: a stop from
-                    // the sending side is a reset, and a reset is only visible by reading.
                     Stored::Refused => {
+                        if self
+                            .rights
+                            .audit_refusal(
+                                now,
+                                Act::Refused {
+                                    pair: run.pair.clone(),
+                                    capability: run.right.capability(),
+                                    refusal: Refusal::Product,
+                                    folder: None,
+                                },
+                            )
+                            .is_err()
+                        {
+                            self.settle(
+                                key,
+                                TransferState::Failed {
+                                    failure: TransferFailure::NotRecorded,
+                                },
+                            );
+                            return Some(TransferAnswer::NotRecorded);
+                        }
+                        self.settle(
+                            key,
+                            TransferState::Failed {
+                                failure: TransferFailure::RefusedByProduct,
+                            },
+                        );
+                        return Some(TransferAnswer::RefusedByProduct);
+                    }
+                    Stored::Failed => {
                         self.settle(
                             key,
                             TransferState::Failed {
@@ -2240,6 +2358,9 @@ fn state_of(answer: &TransferAnswer, length: u64) -> TransferState {
         TransferAnswer::Running { .. } => TransferState::AlreadyRunning,
         TransferAnswer::Refused { step } => TransferState::Failed {
             failure: TransferFailure::Refused { step: *step },
+        },
+        TransferAnswer::RefusedByProduct => TransferState::Failed {
+            failure: TransferFailure::RefusedByProduct,
         },
         TransferAnswer::NotRecorded => TransferState::Failed {
             failure: TransferFailure::NotRecorded,
@@ -2372,6 +2493,7 @@ impl TransferFailure {
             | Self::StoppedByReceiver => true,
             Self::NotUnderstood
             | Self::Malformed
+            | Self::RefusedByProduct
             | Self::NotRecorded
             | Self::DigestMismatch
             | Self::StoreFailed

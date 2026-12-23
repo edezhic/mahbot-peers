@@ -11,7 +11,7 @@ use mahbot_peers::peer::{
     ActionError, ActionMalformed, AuditError, Capability, FactError, FolderError, FramingFault,
     Label, LabelError, MessageError, MessageMalformed, Pair, RecordError, RecordMalformed, Refusal,
     RefusedReason, RightsError, SinkError, Step, StreamError, Timestamp, ToolNameError,
-    TransferError, TransferNameError, ViewOutcome,
+    TransferError, TransferFailure, TransferNameError, ViewOutcome, ViewRefusal,
 };
 
 const NOW: Timestamp = Timestamp::from_unix_seconds(1_700_000_000);
@@ -212,6 +212,7 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
             FolderError::Audit(audit()),
             FolderError::Rights(rights()),
             FolderError::RefusedByPeer { step: Step::Right },
+            FolderError::RefusedByProduct,
             FolderError::NotReached,
             FolderError::NoFetchSink,
             FolderError::UnknownFolder,
@@ -255,6 +256,7 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         vec![
             StreamError::Refused(refused()),
             StreamError::RefusedByPeer { step: Step::Right },
+            StreamError::RefusedByProduct,
             StreamError::NotReached,
             StreamError::Lost,
             StreamError::Stopped,
@@ -299,8 +301,8 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         (
             "a body past the cap",
             MessageError::Body {
-                bytes: 5_000,
-                limit: 4_096,
+                bytes: 5 * 1024 * 1024,
+                limit: 4 * 1024 * 1024,
             }
             .person_can_help(),
         ),
@@ -339,6 +341,28 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         (
             "a message the receiver refused",
             RefusedReason::Rights.person_can_help(),
+        ),
+        ("a product's refusal", Refusal::Product.person_can_help()),
+        ("the product step", Step::Product.person_can_help()),
+        (
+            "a product's message refusal",
+            RefusedReason::Product.person_can_help(),
+        ),
+        (
+            "a product-refused folder operation",
+            FolderError::RefusedByProduct.person_can_help(),
+        ),
+        (
+            "a product-refused stream",
+            StreamError::RefusedByProduct.person_can_help(),
+        ),
+        (
+            "a product-refused transfer",
+            TransferFailure::RefusedByProduct.person_can_help(),
+        ),
+        (
+            "a product-refused view",
+            ViewRefusal::RefusedByProduct.person_can_help(),
         ),
     ] {
         if answer {

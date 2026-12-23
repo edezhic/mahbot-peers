@@ -339,21 +339,21 @@ impl Sink for Directory {
         bytes: &[u8],
     ) -> Stored {
         let Some(name) = bare(name) else {
-            return Stored::Refused;
+            return Stored::Failed;
         };
         // From the handle, not the path: a partial discarded between check and open would land at
         // offset 0 of a fresh file.
         let Ok(mut file) =
             private::open_or_create_private(&self.partial_path(peer, name.transfer(), toward))
         else {
-            return Stored::Refused;
+            return Stored::Failed;
         };
         if file.metadata().map(|metadata| metadata.len()).ok() != Some(offset) {
-            return Stored::Refused;
+            return Stored::Failed;
         }
         match file.write_all(bytes) {
             Ok(()) => Stored::Accepted,
-            Err(_) => Stored::Refused,
+            Err(_) => Stored::Failed,
         }
     }
 

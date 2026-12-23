@@ -13,15 +13,16 @@ use mahbot_peers::internals::peer::{
     Act, Answer, Capability, Decision, DropReason, Dropped, Envelope, Floor, Gap, MAX_BODY_BYTES,
     MAX_EXCHANGE_BYTES, MAX_OFFERS_PER_WINDOW, MAX_QUEUE, MAX_RECEIPTS, MESSAGE_RETENTION,
     MESSAGE_WINDOW, Message, MessageError, MessageMalformed, NoFloor, Pair, Question, QueueState,
-    RECOVERY_DIALS, Refusal, Speaker, TAKEN_RETENTION, Timestamp,
+    RECOVERY_DIALS, Refusal, RefusedReason, Speaker, TAKEN_RETENTION, Timestamp,
 };
+use mahbot_peers::peer::MAX_TAKEN;
 use quinn::Connection;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::connect::TrustSet;
 use crate::machine::Machine;
-use crate::messages::{Messaging, NOW, wait_for, wait_for_state};
+use crate::messages::{Messaging, NOW, wait_for, wait_for_refused, wait_for_state};
 use crate::sim::{Sim, within};
 
 use super::connection::Managed;
@@ -59,12 +60,64 @@ const QUEUE_MAGIC: &[u8] = b"mahbot-peer-messages";
 
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
 
-fn queue_head(next: u64, last: u64) -> Vec<u8> {
+fn queue_head(next: u64, last: u64, records: u64) -> Vec<u8> {
     let mut bytes = QUEUE_MAGIC.to_vec();
-    bytes.push(2);
-    bytes.extend_from_slice(&field(0x01, &next.to_be_bytes()));
-    bytes.extend_from_slice(&field(0x02, &last.to_be_bytes()));
+    bytes.push(3);
+    bytes.extend_from_slice(&1u64.to_be_bytes());
+    bytes.extend_from_slice(&next.to_be_bytes());
+    bytes.extend_from_slice(&last.to_be_bytes());
+    bytes.extend_from_slice(&records.to_be_bytes());
     bytes
+}
+
+const QUEUE_RECORDS_AT: usize = QUEUE_MAGIC.len() + 1 + 3 * 8;
+
+fn queue_records(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(
+        bytes[QUEUE_RECORDS_AT..QUEUE_RECORDS_AT + 8]
+            .try_into()
+            .expect("a record count is eight bytes"),
+    )
+}
+
+fn set_queue_records(bytes: &mut [u8], records: u64) {
+    bytes[QUEUE_RECORDS_AT..QUEUE_RECORDS_AT + 8].copy_from_slice(&records.to_be_bytes());
+}
+
+fn queue_record(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut bytes = vec![tag];
+    bytes.extend_from_slice(
+        &u32::try_from(body.len())
+            .expect("a record this case writes fits a u32")
+            .to_be_bytes(),
+    );
+    bytes.extend_from_slice(body);
+    bytes
+}
+
+fn queued_record(id: &[u8; 16], count: u64, at: Timestamp, body: &[u8]) -> Vec<u8> {
+    let mut queued = Vec::with_capacity(40 + body.len());
+    queued.extend_from_slice(id);
+    queued.extend_from_slice(&count.to_be_bytes());
+    queued.extend_from_slice(&at.unix_seconds().to_be_bytes());
+    queued.extend_from_slice(&at.unix_seconds().to_be_bytes());
+    queued.extend_from_slice(body);
+    queue_record(0x01, &queued)
+}
+
+fn receipt_record(id: &[u8; 16], at: Timestamp) -> Vec<u8> {
+    let mut body = Vec::with_capacity(24);
+    body.extend_from_slice(id);
+    body.extend_from_slice(&at.unix_seconds().to_be_bytes());
+    queue_record(0x03, &body)
+}
+
+fn taken_record(id: &[u8; 16], count: u64, at: Timestamp) -> Vec<u8> {
+    let mut body = Vec::with_capacity(32);
+    body.extend_from_slice(id);
+    body.extend_from_slice(&count.to_be_bytes());
+    body.extend_from_slice(&at.unix_seconds().to_be_bytes());
+    queue_record(0x02, &body)
 }
 
 fn rewrite(
@@ -82,20 +135,28 @@ fn rewrite(
     while !rest.is_empty() {
         let (&each, after_tag) = rest.split_first().ok_or("a field has no tag")?;
         let (length, after_length) = after_tag
-            .split_first_chunk::<2>()
+            .split_first_chunk::<4>()
             .ok_or("a field has no length")?;
-        let length = usize::from(u16::from_be_bytes(*length));
+        let length = usize::try_from(u32::from_be_bytes(*length))
+            .map_err(|_| "a field is longer than this host can hold".to_owned())?;
         let (body, after_body) = after_length
             .split_at_checked(length)
             .ok_or("a field runs past the end")?;
         if each == tag && !replaced {
             replaced = true;
-            out.extend_from_slice(&field(each, &with(body)));
+            let body = with(body);
+            out.push(each);
+            out.extend_from_slice(
+                &u32::try_from(body.len())
+                    .map_err(|_| "a rewritten field is longer than a u32".to_owned())?
+                    .to_be_bytes(),
+            );
+            out.extend_from_slice(&body);
         } else {
             out.push(each);
             out.extend_from_slice(
-                &u16::try_from(length)
-                    .expect("a field read from a frame is short")
+                &u32::try_from(length)
+                    .expect("a field read from a frame fits a u32")
                     .to_be_bytes(),
             );
             out.extend_from_slice(body);
@@ -226,6 +287,35 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
         if after != before {
             return Err("a refused body changed the queue file".to_owned());
         }
+        let sim2 = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim2).map_err(io_error)?;
+        let connected = ready(&sim2, &beacon, false, Arc::new(NoFloor)).await?;
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        let full = vec![b'z'; MAX_BODY_BYTES];
+        messages::send(
+            &connected.laptop_messages.messages,
+            &connected.main.fingerprint(),
+            &full,
+        )
+        .map_err(|error| error.to_string())?;
+        let delivered = wait_for(
+            &sim2,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if delivered.len() != 1 || delivered[0].body != full {
+            return Err(format!(
+                "the {MAX_BODY_BYTES}-byte body arrived as {} bytes, not byte-exact",
+                delivered.first().map_or(0, |delivery| delivery.body.len())
+            ));
+        }
         Ok(())
     })
 }
@@ -235,18 +325,27 @@ pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0);
-        let body = vec![b'x'; MAX_BODY_BYTES];
+        let header = queue_head(1, 0, 0).len() as u64;
+        let queued = queued_record(&[0u8; 16], 1, NOW, b"").len() as u64 + MAX_BODY_BYTES as u64;
+        let taken = queue_record(0x02, &[0u8; 32]).len() as u64;
+        let receipt = receipt_record(&[0u8; 16], NOW).len() as u64;
+        let cut = queue_record(0x05, &[0u8; 8]).len() as u64;
+        let full_of_largest = header
+            + MAX_QUEUE as u64 * queued
+            + MAX_TAKEN as u64 * taken
+            + MAX_RECEIPTS as u64 * receipt
+            + cut;
+        if full_of_largest != MAX_MESSAGES_BYTES {
+            return Err(format!(
+                "a full queue of largest bodies needs {full_of_largest} bytes, not the \
+                 {MAX_MESSAGES_BYTES} cap"
+            ));
+        }
+        let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0, MAX_QUEUE as u64);
         for index in 0..MAX_QUEUE {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&(index as u64).to_be_bytes());
-            planted.extend_from_slice(&queued_field(&id, index as u64 + 1, NOW, &body));
-        }
-        if u64::try_from(planted.len()).unwrap_or(u64::MAX) > MAX_MESSAGES_BYTES {
-            return Err(format!(
-                "a full queue of largest bodies is {} bytes, past the {MAX_MESSAGES_BYTES} cap",
-                planted.len()
-            ));
+            planted.extend_from_slice(&queued_record(&id, index as u64 + 1, NOW, b"x"));
         }
         laptop
             .storage()
@@ -329,56 +428,50 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
     })
 }
 
-/// The cap is the module's own `MAX_MESSAGES_BYTES`, and the planted file stops just under it.
+/// The ceiling is derived from the body cap, and a file over it is refused from its length
+/// without being read whole or rewritten.
 pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        const CAP: usize = MAX_MESSAGES_BYTES as usize;
-        const ROOM: usize = CAP - 32;
-        let mut planted = queue_head(1, 0);
-        let mut index = 0u64;
-        while planted.len() + 33 <= ROOM {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&index.to_be_bytes());
-            planted.extend_from_slice(&entry_field(0x04, &id, NOW, &[]));
-            index += 1;
-        }
-        if planted.len() + 66 <= CAP {
-            return Err(format!(
-                "the planted queue is {} bytes, which leaves room for one more message",
-                planted.len()
-            ));
-        }
+        let peer = main.fingerprint();
+        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
+        let ceiling = 200u64;
+        messages::set_limits(&messaging.messages, ceiling, ceiling, u64::MAX);
+        let oversized = ceiling + 1;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(true)
+            .write(true)
+            .open(&path)
+            .map_err(io_error)?;
+        file.set_len(oversized).map_err(io_error)?;
+        drop(file);
         laptop
             .storage()
-            .write_message(&main.fingerprint(), &planted)
+            .set_message_mode(&peer, 0o600)
             .map_err(io_error)?;
-        match messages::send(&messaging.messages, &main.fingerprint(), b"one more") {
-            Err(MessageError::TooLarge { .. }) => {}
+        match messaging.messages.pending(&peer) {
+            Err(MessageError::Malformed {
+                reason: MessageMalformed::TooLarge { bytes },
+                ..
+            }) if bytes == oversized => {}
             Err(error) => {
                 return Err(format!(
-                    "a queue that cannot grow refused with `{error}`, not `too large`"
+                    "a queue past the ceiling refused with `{error}`, not `too large` at \
+                     {oversized}"
                 ));
             }
-            Ok(envelope) => {
+            Ok(pending) => {
                 return Err(format!(
-                    "a queue that cannot grow accepted count {} as well",
-                    envelope.count()
+                    "a queue past the ceiling was read as {} envelopes",
+                    pending.len()
                 ));
             }
         }
-        let stored = laptop
-            .storage()
-            .read_message(&main.fingerprint())
-            .map_err(io_error)?;
-        if stored != planted {
-            return Err(format!(
-                "the refused message rewrote the queue: {} bytes, not the {} planted",
-                stored.len(),
-                planted.len()
-            ));
+        if std::fs::metadata(&path).map_err(io_error)?.len() != oversized {
+            return Err("the refusal rewrote the oversized queue".to_owned());
         }
         Ok(())
     })
@@ -716,7 +809,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         }
         let bumped = rewrite(
             &message.encode().map_err(|error| error.to_string())?,
-            MESSAGE_MAGIC.len() + 1,
+            MESSAGE_MAGIC.len() + 5,
             0x02,
             |_| 2u64.to_be_bytes().to_vec(),
         )?;
@@ -734,7 +827,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         }
         let rewound = rewrite(
             &message.encode().map_err(|error| error.to_string())?,
-            MESSAGE_MAGIC.len() + 1,
+            MESSAGE_MAGIC.len() + 5,
             0x01,
             |_| vec![0xab; 16],
         )?;
@@ -860,7 +953,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
         }
         let bumped = rewrite(
             &message.encode().map_err(|error| error.to_string())?,
-            MESSAGE_MAGIC.len() + 1,
+            MESSAGE_MAGIC.len() + 5,
             0x02,
             |_| 2u64.to_be_bytes().to_vec(),
         )?;
@@ -878,7 +971,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
         }
         let rewound = rewrite(
             &message.encode().map_err(|error| error.to_string())?,
-            MESSAGE_MAGIC.len() + 1,
+            MESSAGE_MAGIC.len() + 5,
             0x01,
             |_| vec![0xcd; 16],
         )?;
@@ -1662,12 +1755,12 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             b"taken into a queue that cannot shrink",
         )
         .map_err(|error| error.to_string())?;
-        // The queue is published by a rename inside `messages/`, so a directory without write
-        // permission cannot lose a message it has taken.
+        // An append needs a writable queue file, so a read-only queue cannot lose a message it
+        // has taken.
         connected
             .laptop
             .storage()
-            .set_message_dir_mode(0o500)
+            .set_message_mode(&connected.main.fingerprint(), 0o400)
             .map_err(io_error)?;
         connected
             .laptop_messages
@@ -1704,7 +1797,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
         connected
             .laptop
             .storage()
-            .set_message_dir_mode(0o700)
+            .set_message_mode(&connected.main.fingerprint(), 0o600)
             .map_err(io_error)?;
         wait_for_state(
             &sim,
@@ -2206,91 +2299,94 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
         let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         let mut newer = bytes.clone();
-        newer[QUEUE_MAGIC.len()] = 3;
+        newer[QUEUE_MAGIC.len()] = 4;
         let refused = refused_and_kept(
             &laptop,
             &messaging,
             &peer,
             &newer,
-            "the version byte is 3; this build writes 2",
+            "the version byte is 4; this build writes 3",
             &path,
         )?;
         if !refused.person_can_help() {
             return Err("a queue of another version is not a person's to mend".to_owned());
         }
-        let top = field(0x7f, b"written-by-another-build");
+        let top = queue_record(0x7f, b"written-by-another-build");
         let mut with_top = bytes.clone();
         with_top.extend_from_slice(&top);
+        set_queue_records(&mut with_top, queue_records(&bytes) + 1);
         refused_and_kept(
             &laptop,
             &messaging,
             &peer,
             &with_top,
-            "its field 0x7f is not a field this build reads",
+            "its field 0x7f is not a record this build reads",
             &path,
         )?;
-        let inner = field(0x7e, b"nested-in-a-queued-message");
-        let grown = rewrite(&bytes, QUEUE_MAGIC.len() + 1, 0x03, |body| {
-            let mut grown = body.to_vec();
-            grown.extend_from_slice(&inner);
-            grown
-        })?;
+        let mut wrong_length = bytes.clone();
+        wrong_length.extend_from_slice(&queue_record(0x02, &[0u8; 31]));
+        set_queue_records(&mut wrong_length, queue_records(&bytes) + 1);
         refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &grown,
-            "its field 0x7e is not a field this build reads",
+            &wrong_length,
+            "its field 0x02 is not 32 bytes",
             &path,
         )?;
-        for (tag, nested, what) in [
-            (0x04u8, field(0x7d, b"nested-in-a-taken-identifier"), 0x7du8),
-            (0x05u8, field(0x7c, b"nested-in-a-receipt"), 0x7cu8),
-        ] {
-            let mut planted = bytes.clone();
-            planted.extend_from_slice(&entry_field(tag, &[tag; 16], NOW, &nested));
-            refused_and_kept(
-                &laptop,
-                &messaging,
-                &peer,
-                &planted,
-                &format!("its field {what:#04x} is not a field this build reads"),
-                &path,
-            )?;
+        let mut too_many = queue_head(MAX_QUEUE as u64 + 2, 0, MAX_QUEUE as u64 + 1);
+        for index in 0..=MAX_QUEUE {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            too_many.extend_from_slice(&queued_record(&id, index as u64 + 1, NOW, b"x"));
         }
-        // A queue missing the field this build always writes: the high-water mark.
-        let mut no_high_water = QUEUE_MAGIC.to_vec();
-        no_high_water.push(2);
-        no_high_water.extend_from_slice(&field(0x01, &1u64.to_be_bytes()));
         refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &no_high_water,
-            "its field 0x02 is missing",
+            &too_many,
+            "its field 0x01 the queue is longer than its cap",
             &path,
         )?;
-        let mut twice = bytes.clone();
-        twice.extend_from_slice(&field(0x01, &1u64.to_be_bytes()));
+        // A queue missing the header's next count.
+        let mut short_header = QUEUE_MAGIC.to_vec();
+        short_header.push(3);
+        short_header.extend_from_slice(&1u64.to_be_bytes());
         refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &twice,
-            "its field 0x01 appears twice",
+            &short_header,
+            "it stops before the byte that follows the magic",
             &path,
         )?;
-        let doubled = rewrite(&bytes, QUEUE_MAGIC.len() + 1, 0x03, |body| {
-            let mut doubled = body.to_vec();
-            doubled.extend_from_slice(&field(0x02, &1u64.to_be_bytes()));
-            doubled
-        })?;
+        let zero_next = queue_head(0, 0, 0);
         refused_and_kept(
             &laptop,
             &messaging,
             &peer,
-            &doubled,
-            "its field 0x02 appears twice",
+            &zero_next,
+            "its field 0x00 the next count is zero",
+            &path,
+        )?;
+        let huge_records = queue_head(1, 0, u64::MAX);
+        refused_and_kept(
+            &laptop,
+            &messaging,
+            &peer,
+            &huge_records,
+            "its field 0x00 the record count is larger than the queue allows",
+            &path,
+        )?;
+        let empty = queued_record(&[0u8; 16], 1, NOW, b"").len();
+        let mut too_long = queue_head(1, 0, 0);
+        too_long.resize(too_long.len() + empty + MAX_BODY_BYTES + 1, 0);
+        refused_and_kept(
+            &laptop,
+            &messaging,
+            &peer,
+            &too_long,
+            "the file is longer than its record count allows",
             &path,
         )?;
         laptop
@@ -2307,6 +2403,42 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
                 pending.len()
             )),
         }
+    })
+}
+
+/// A crafted journal within the record bound alternating enqueued and removed records keeps only
+/// the messages still live after its removals.
+pub(crate) fn an_alternating_journal_keeps_only_live_messages() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.fingerprint();
+        let pairs = 2048u64;
+        let mut alternating = queue_head(pairs + 2, 0, pairs * 2);
+        for index in 0..pairs {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(index + 1).to_be_bytes());
+            alternating.extend_from_slice(&queued_record(&id, index + 1, NOW, b"x"));
+            alternating.extend_from_slice(&queue_record(0x04, &id));
+        }
+        laptop
+            .storage()
+            .write_message(&peer, &alternating)
+            .map_err(io_error)?;
+        let after = messages::send(&messaging.messages, &peer, b"after alternating")
+            .map_err(|error| error.to_string())?;
+        let pending = messaging
+            .messages
+            .pending(&peer)
+            .map_err(|error| error.to_string())?;
+        if pending.len() != 1 || pending[0].id() != after.id() {
+            return Err(format!(
+                "an alternating enqueued/removed journal left {} live messages, not the one enqueued after it",
+                pending.len()
+            ));
+        }
+        Ok(())
     })
 }
 
@@ -2392,22 +2524,6 @@ async fn send_and_settle(
     )
     .await?;
     Ok(envelope)
-}
-
-fn entry_field(tag: u8, id: &[u8; 16], at: Timestamp, unknown: &[u8]) -> Vec<u8> {
-    let mut entry = field(0x01, id);
-    entry.extend_from_slice(&field(0x02, &at.unix_seconds().to_be_bytes()));
-    entry.extend_from_slice(unknown);
-    field(tag, &entry)
-}
-
-fn queued_field(id: &[u8; 16], count: u64, at: Timestamp, body: &[u8]) -> Vec<u8> {
-    let mut queued = field(0x01, id);
-    queued.extend_from_slice(&field(0x02, &count.to_be_bytes()));
-    queued.extend_from_slice(&field(0x03, &at.unix_seconds().to_be_bytes()));
-    queued.extend_from_slice(&field(0x04, &at.unix_seconds().to_be_bytes()));
-    queued.extend_from_slice(&field(0x05, body));
-    field(0x03, &queued)
 }
 
 pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
@@ -2556,7 +2672,10 @@ pub(crate) fn a_take_for_a_message_already_gone_leaves_no_receipt() -> Result<()
         sending
             .laptop
             .storage()
-            .write_message(&sending.peer, &queue_head(sending.envelope.count() + 1, 0))
+            .write_message(
+                &sending.peer,
+                &queue_head(sending.envelope.count() + 1, 0, 0),
+            )
             .map_err(io_error)?;
         sending.answer(ANSWER_TAKEN).await?;
         let applied = sim
@@ -2674,17 +2793,17 @@ pub(crate) fn a_receipt_ages_out_after_the_taken_week_even_when_withdrawn() -> R
     })
 }
 
-pub(crate) fn a_receipt_list_keeps_the_newest_2048() -> Result<(), String> {
+pub(crate) fn a_receipt_list_keeps_the_newest_65536() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let peer = main.fingerprint();
-        let mut bytes = queue_head(1, 0);
+        let mut bytes = queue_head(1, 0, MAX_RECEIPTS as u64 + 1);
         for index in 0..MAX_RECEIPTS as u64 + 1 {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&index.to_be_bytes());
-            bytes.extend_from_slice(&entry_field(0x05, &id, NOW, &[]));
+            bytes.extend_from_slice(&receipt_record(&id, NOW));
         }
         laptop
             .storage()
@@ -2714,6 +2833,737 @@ pub(crate) fn a_receipt_list_keeps_the_newest_2048() -> Result<(), String> {
         newest[..8].copy_from_slice(&(MAX_RECEIPTS as u64).to_be_bytes());
         if receipts.last().map(|receipt| *receipt.id().as_bytes()) != Some(newest) {
             return Err("the count bound did not keep the newest receipt".to_owned());
+        }
+        Ok(())
+    })
+}
+
+pub(crate) fn a_taken_list_keeps_the_newest_65536() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.fingerprint();
+        let mut bytes = queue_head(1, 0, MAX_TAKEN as u64 + 1);
+        for index in 0..MAX_TAKEN as u64 + 1 {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&index.to_be_bytes());
+            bytes.extend_from_slice(&taken_record(&id, index + 1, NOW));
+        }
+        laptop
+            .storage()
+            .write_message(&peer, &bytes)
+            .map_err(io_error)?;
+        let taken =
+            messages::taken(&messaging.messages, &peer).map_err(|error| error.to_string())?;
+        if taken.len() != MAX_TAKEN {
+            return Err(format!(
+                "a queue holding {} taken identifiers kept {} of them, not the newest \
+                 {MAX_TAKEN}",
+                MAX_TAKEN + 1,
+                taken.len()
+            ));
+        }
+        let mut oldest = [0u8; 16];
+        oldest[..8].copy_from_slice(&1u64.to_be_bytes());
+        if taken.first().map(|id| *id.as_bytes()) != Some(oldest) {
+            return Err(
+                "the count bound did not forget the oldest taken identifier first".to_owned(),
+            );
+        }
+        let mut newest = [0u8; 16];
+        newest[..8].copy_from_slice(&(MAX_TAKEN as u64).to_be_bytes());
+        if taken.last().map(|id| *id.as_bytes()) != Some(newest) {
+            return Err("the count bound did not keep the newest taken identifier".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A receiving product's refusal is its own typed answer; the sender drops the message at once and
+/// records the reason in its own log, so its product can learn of it.
+pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim).map_err(io_error)?;
+        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        let peer = connected.main.fingerprint();
+        let connection = wait_live(&sim, &connected.laptop_managed.connections, &peer).await?;
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        connected.main_messages.collected.refuse();
+        let envelope = messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            b"the product will not take this",
+        )
+        .map_err(|error| error.to_string())?;
+        let message = Message::new(envelope, b"the product will not take this".to_vec())
+            .map_err(|error| error.to_string())?;
+        let answer = within(
+            &sim,
+            Duration::from_secs(60),
+            offer_raw(&connection, &message),
+        )
+        .await??;
+        if answer != Answer::RefusedByProduct {
+            return Err(format!(
+                "a refusing product answered `{answer:?}`, not the typed product refusal"
+            ));
+        }
+        if !connected.main_messages.collected.is_empty() {
+            return Err("a refusing product still handed the message to its caller".to_owned());
+        }
+        let receiver_acts = connected
+            .main
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|entry| entry.act)
+            .collect::<Vec<_>>();
+        if !receiver_acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::Refused {
+                    refusal: Refusal::Product,
+                    capability: Capability::WRITE,
+                    ..
+                }
+            )
+        }) {
+            return Err("the receiving product's refusal left no refusal row".to_owned());
+        }
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        wait_for_state(
+            &sim,
+            &connected.laptop_messages.messages,
+            &peer,
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if !connected
+            .laptop_messages
+            .messages
+            .receipts(&peer)
+            .map_err(|error| error.to_string())?
+            .is_empty()
+        {
+            return Err("a product-refused message left a receipt".to_owned());
+        }
+        let sender_acts = connected
+            .laptop
+            .audit()?
+            .entries()
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|entry| entry.act)
+            .collect::<Vec<_>>();
+        if !sender_acts.iter().any(|act| {
+            matches!(
+                act,
+                Act::MessageRefused {
+                    peer: named,
+                    id,
+                    count,
+                    reason: RefusedReason::Product,
+                } if *named == peer
+                    && *id == *envelope.id().as_bytes()
+                    && *count == envelope.count()
+            )
+        }) {
+            return Err(
+                "the sender's log does not name the product's refusal for the message".to_owned(),
+            );
+        }
+        if !connected.main_messages.collected.is_empty() {
+            return Err("a refused message reached the receiving product".to_owned());
+        }
+        connected.main_messages.collected.allow();
+        messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            b"the product will take this one",
+        )
+        .map_err(|error| error.to_string())?;
+        let delivered = wait_for(
+            &sim,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if delivered[0].gap.is_some() {
+            return Err(format!(
+                "the message after a refused one reported a gap: {:?}",
+                delivered[0].gap
+            ));
+        }
+        connected.main_messages.collected.refuse();
+        let laptop_audit = connected.laptop.storage().read_audit().map_err(io_error)?;
+        connected
+            .laptop
+            .storage()
+            .write_audit(b"not an audit")
+            .map_err(io_error)?;
+        messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            b"the sender cannot record the refusal",
+        )
+        .map_err(|error| error.to_string())?;
+        let endings = within(
+            &sim,
+            Duration::from_secs(60),
+            connected.laptop_messages.endings(),
+        )
+        .await?;
+        if !endings
+            .iter()
+            .any(|ending| matches!(ending, Err(text) if text.contains("audit")))
+        {
+            return Err(format!(
+                "a refusal the sender could not audit ended the service as `{endings:?}`, not an audit fault"
+            ));
+        }
+        let kept = connected
+            .laptop_messages
+            .messages
+            .pending(&peer)
+            .map_err(|error| error.to_string())?;
+        if kept.len() != 1 {
+            return Err(format!(
+                "a message whose refusal could not be audited left {} queued messages, not one",
+                kept.len()
+            ));
+        }
+        connected
+            .laptop
+            .storage()
+            .write_audit(&laptop_audit)
+            .map_err(io_error)?;
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        wait_for_state(
+            &sim,
+            &connected.laptop_messages.messages,
+            &peer,
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(60),
+        )
+        .await?;
+        let main_audit = connected.main.storage().read_audit().map_err(io_error)?;
+        connected
+            .main
+            .storage()
+            .write_audit(b"not an audit")
+            .map_err(io_error)?;
+        messages::send(
+            &connected.laptop_messages.messages,
+            &peer,
+            b"the receiver cannot record the refusal",
+        )
+        .map_err(|error| error.to_string())?;
+        let receiver_endings = within(
+            &sim,
+            Duration::from_secs(60),
+            connected.main_messages.endings(),
+        )
+        .await?;
+        if !receiver_endings
+            .iter()
+            .any(|ending| matches!(ending, Err(text) if text.contains("audit")))
+        {
+            return Err(format!(
+                "a receiver refusal the receiver could not audit ended the service as `{receiver_endings:?}`, not an audit fault"
+            ));
+        }
+        let before_retry = connected.main_messages.collected.refused_len();
+        connected
+            .main
+            .storage()
+            .write_audit(&main_audit)
+            .map_err(io_error)?;
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        let refused = wait_for_refused(
+            &sim,
+            &connected.main_messages.collected,
+            before_retry + 1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        if let Some(delivery) = refused.last()
+            && delivery.gap.is_some()
+        {
+            return Err(format!(
+                "a refusal the receiver could not audit made the retry report a gap: {:?}",
+                delivery.gap
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// One enqueue or take appends one record; it does not rewrite the file, and a torn tail is cut by
+/// the next write.
+pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.fingerprint();
+        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
+        messages::send(&messaging.messages, &peer, b"first").map_err(|error| error.to_string())?;
+        let before = std::fs::read(&path).map_err(io_error)?;
+        #[cfg(unix)]
+        let before_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&path).map_err(io_error)?.ino()
+        };
+        messages::send(&messaging.messages, &peer, b"second").map_err(|error| error.to_string())?;
+        let after = std::fs::read(&path).map_err(io_error)?;
+        let header = queue_head(1, 0, 0).len();
+        if !after[header..].starts_with(&before[header..]) || after.len() <= before.len() {
+            return Err("a second enqueue rewrote the queue instead of appending to it".to_owned());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&path).map_err(io_error)?.ino() != before_ino {
+                return Err("a second enqueue replaced the queue file".to_owned());
+            }
+        }
+        let torn = [0x01u8, 0, 0];
+        {
+            use std::io::Write;
+            let mut file = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&path)
+                .map_err(io_error)?;
+            file.write_all(&torn).map_err(io_error)?;
+        }
+        let third = messages::send(&messaging.messages, &peer, b"third")
+            .map_err(|error| error.to_string())?;
+        let pending = messaging
+            .messages
+            .pending(&peer)
+            .map_err(|error| error.to_string())?;
+        if pending.len() != 3 || pending.last().map(Envelope::id) != Some(third.id()) {
+            return Err(format!(
+                "a queue with a torn tail recovered {} messages, not the three enqueued",
+                pending.len()
+            ));
+        }
+        let cut = std::fs::read(&path).map_err(io_error)?;
+        let expected = after.len()
+            + queued_record(
+                third.id().as_bytes(),
+                third.count(),
+                third.composed_at(),
+                b"third",
+            )
+            .len();
+        if cut.len() != expected {
+            return Err(format!(
+                "the next enqueue left the queue {} bytes, not the {expected} that cut the torn tail",
+                cut.len()
+            ));
+        }
+
+        let sim2 = Sim::new().map_err(io_error)?;
+        let beacon = TestBeacon::start(&sim2).map_err(io_error)?;
+        let connected = ready(&sim2, &beacon, false, Arc::new(NoFloor)).await?;
+        let taken_peer = connected.main.fingerprint();
+        let taken_path =
+            mahbot_peers::peer::paths::message_queue(connected.laptop.root.path(), &taken_peer);
+        messages::send(&connected.laptop_messages.messages, &taken_peer, b"taken")
+            .map_err(|error| error.to_string())?;
+        let before_take = std::fs::read(&taken_path).map_err(io_error)?;
+        #[cfg(unix)]
+        let take_ino = {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(&taken_path).map_err(io_error)?.ino()
+        };
+        connected
+            .laptop_messages
+            .serve(&connected.laptop_managed.connections, &connected.main);
+        connected
+            .main_messages
+            .serve(&connected.main_managed.connections, &connected.laptop);
+        wait_for(
+            &sim2,
+            &connected.main_messages.collected,
+            1,
+            Duration::from_secs(60),
+        )
+        .await?;
+        wait_for_state(
+            &sim2,
+            &connected.laptop_messages.messages,
+            &taken_peer,
+            |state| *state == QueueState::Empty,
+            Duration::from_secs(60),
+        )
+        .await?;
+        let after_take = std::fs::read(&taken_path).map_err(io_error)?;
+        if !after_take[header..].starts_with(&before_take[header..])
+            || after_take.len() <= before_take.len()
+        {
+            return Err("a take rewrote the queue instead of appending its receipt".to_owned());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if std::fs::metadata(&taken_path).map_err(io_error)?.ino() != take_ino {
+                return Err("a take replaced the queue file".to_owned());
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Compaction rewrites the live entries under the next generation, re-basing every body offset so
+/// the queue reads the same and later appends continue at the new end.
+pub(crate) fn the_queue_compacts_under_the_next_generation() -> Result<(), String> {
+    block_on(async {
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.fingerprint();
+        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
+        for body in [
+            b"first".as_slice(),
+            b"second".as_slice(),
+            b"third".as_slice(),
+        ] {
+            messages::send(&messaging.messages, &peer, body).map_err(|error| error.to_string())?;
+        }
+        let before = std::fs::read(&path).map_err(io_error)?;
+        let at = QUEUE_MAGIC.len() + 1;
+        let generation = u64::from_be_bytes(
+            before
+                .get(at..at + 8)
+                .ok_or("the queue header is shorter than its generation")?
+                .try_into()
+                .expect("a generation is eight bytes"),
+        );
+        messages::compact(&messaging.messages, &peer).map_err(|error| error.to_string())?;
+        let after = std::fs::read(&path).map_err(io_error)?;
+        let found = u64::from_be_bytes(
+            after
+                .get(at..at + 8)
+                .ok_or("the rewritten queue has no generation")?
+                .try_into()
+                .expect("a generation is eight bytes"),
+        );
+        if found != generation.wrapping_add(1) {
+            return Err(format!(
+                "compaction left generation {found}, not {}",
+                generation.wrapping_add(1)
+            ));
+        }
+        if !after.starts_with(QUEUE_MAGIC) || after.len() != before.len() {
+            return Err(format!(
+                "compaction rewrote {} bytes over {}, not the same live entries",
+                after.len(),
+                before.len()
+            ));
+        }
+        let pending = messaging
+            .messages
+            .pending(&peer)
+            .map_err(|error| error.to_string())?;
+        if pending.len() != 3 {
+            return Err(format!(
+                "compaction left {} queued messages, not three",
+                pending.len()
+            ));
+        }
+        for body in [
+            b"first".as_slice(),
+            b"second".as_slice(),
+            b"third".as_slice(),
+        ] {
+            if !after.windows(body.len()).any(|window| window == body) {
+                return Err(format!(
+                    "compaction did not copy the body {:?}",
+                    String::from_utf8_lossy(body)
+                ));
+            }
+        }
+        let head = messages::head(&messaging.messages, &peer)
+            .map_err(|error| error.to_string())?
+            .ok_or("compaction left the queue without its head")?;
+        if head.body() != b"first" {
+            return Err(format!(
+                "compaction re-based the head body to {:?}, not \"first\"",
+                String::from_utf8_lossy(head.body())
+            ));
+        }
+        messages::send(&messaging.messages, &peer, b"fourth").map_err(|error| error.to_string())?;
+        let appended = std::fs::read(&path).map_err(io_error)?;
+        let header = queue_head(1, 0, 0).len();
+        if !appended[header..].starts_with(&after[header..]) || appended.len() <= after.len() {
+            return Err("an append after compaction did not continue at its new end".to_owned());
+        }
+        Ok(())
+    })
+}
+
+/// A record that would cross the queue ceiling compacts the live entries under the next
+/// generation, from either enqueue or a journal commit, without materialising a multi-gigabyte
+/// file.
+pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
+    block_on(async {
+        let ceiling = 150u64;
+        let header = queue_head(1, 0, 0).len() as u64;
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.fingerprint();
+        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
+        messages::set_limits(&messaging.messages, ceiling, ceiling, u64::MAX);
+        let first = messages::send(&messaging.messages, &peer, b"one")
+            .map_err(|error| error.to_string())?;
+        messages::remove(&messaging.messages, &peer, &first.id())
+            .map_err(|error| error.to_string())?;
+        let second = messages::send(&messaging.messages, &peer, b"two")
+            .map_err(|error| error.to_string())?;
+        let after = std::fs::read(&path).map_err(io_error)?;
+        let at = QUEUE_MAGIC.len() + 1;
+        let generation = u64::from_be_bytes(
+            after
+                .get(at..at + 8)
+                .ok_or("the compacted queue has no generation")?
+                .try_into()
+                .expect("a generation is eight bytes"),
+        );
+        let expected = header
+            + queued_record(
+                second.id().as_bytes(),
+                second.count(),
+                second.composed_at(),
+                b"two",
+            )
+            .len() as u64;
+        if generation != 2 || after.len() as u64 != expected {
+            return Err(format!(
+                "the ceiling enqueue left generation {generation} and {} bytes, not generation 2 and the one compacted record ({expected} bytes)",
+                after.len()
+            ));
+        }
+        let head = messages::head(&messaging.messages, &peer)
+            .map_err(|error| error.to_string())?
+            .ok_or("the ceiling enqueue left no head")?;
+        if head.body() != b"two" {
+            return Err("the ceiling enqueue did not keep the new body".to_owned());
+        }
+
+        let sim2 = Sim::new().map_err(io_error)?;
+        let (main2, laptop2) = paired_machines(&sim2)?;
+        let messaging2 = Messaging::open(&sim2, &laptop2, Arc::new(NoFloor))?;
+        let peer2 = main2.fingerprint();
+        let path2 = mahbot_peers::peer::paths::message_queue(laptop2.root.path(), &peer2);
+        messages::set_limits(&messaging2.messages, ceiling, ceiling, u64::MAX);
+        let first2 = messages::send(&messaging2.messages, &peer2, b"one")
+            .map_err(|error| error.to_string())?;
+        let second2 = messages::send(&messaging2.messages, &peer2, b"two")
+            .map_err(|error| error.to_string())?;
+        messages::remove(&messaging2.messages, &peer2, &first2.id())
+            .map_err(|error| error.to_string())?;
+        let after2 = std::fs::read(&path2).map_err(io_error)?;
+        let generation2 = u64::from_be_bytes(
+            after2
+                .get(at..at + 8)
+                .ok_or("the compacted queue has no generation")?
+                .try_into()
+                .expect("a generation is eight bytes"),
+        );
+        let expected2 = header
+            + queued_record(
+                second2.id().as_bytes(),
+                second2.count(),
+                second2.composed_at(),
+                b"two",
+            )
+            .len() as u64;
+        if generation2 != 2 || after2.len() as u64 != expected2 {
+            return Err(format!(
+                "the ceiling commit left generation {generation2} and {} bytes, not generation 2 and the one compacted record ({expected2} bytes)",
+                after2.len()
+            ));
+        }
+        let pending = messaging2
+            .messages
+            .pending(&peer2)
+            .map_err(|error| error.to_string())?;
+        if pending.len() != 1 || pending[0].id() != second2.id() {
+            return Err(format!(
+                "the ceiling commit left {} messages, not the one that survived",
+                pending.len()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A full queue churns above its live ceiling within the file's churn room without rewriting on
+/// every take and enqueue, and compacts once the file bound is crossed.
+pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<(), String> {
+    block_on(async {
+        let header = queue_head(1, 0, 0).len() as u64;
+        let queued = queued_record(&[0u8; 16], 1, NOW, b"x").len() as u64;
+        let removed = queue_record(0x04, &[0u8; 16]).len() as u64;
+        let live_ceiling = header + MAX_QUEUE as u64 * queued;
+        let cycles = 5u64;
+        let file_ceiling = live_ceiling + cycles * (queued + removed);
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.fingerprint();
+        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
+        messages::set_limits(&messaging.messages, live_ceiling, file_ceiling, u64::MAX);
+        let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0, MAX_QUEUE as u64);
+        for index in 0..MAX_QUEUE {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(index as u64 + 1).to_be_bytes());
+            planted.extend_from_slice(&queued_record(&id, index as u64 + 1, NOW, b"x"));
+        }
+        laptop
+            .storage()
+            .write_message(&peer, &planted)
+            .map_err(io_error)?;
+        for _ in 0..cycles {
+            let pending = messaging
+                .messages
+                .pending(&peer)
+                .map_err(|error| error.to_string())?;
+            let id = pending
+                .first()
+                .ok_or("the planted full queue holds no message")?
+                .id();
+            messages::remove(&messaging.messages, &peer, &id).map_err(|error| error.to_string())?;
+            messages::send(&messaging.messages, &peer, b"x").map_err(|error| error.to_string())?;
+        }
+        let at = QUEUE_MAGIC.len() + 1;
+        let after = std::fs::read(&path).map_err(io_error)?;
+        let generation = u64::from_be_bytes(
+            after
+                .get(at..at + 8)
+                .ok_or("the churned queue has no generation")?
+                .try_into()
+                .expect("a generation is eight bytes"),
+        );
+        if generation != 1 || after.len() as u64 != file_ceiling {
+            return Err(format!(
+                "full-queue churn left generation {generation} and {} bytes, not generation 1 \
+                 and the {file_ceiling}-byte file bound",
+                after.len()
+            ));
+        }
+        let pending = messaging
+            .messages
+            .pending(&peer)
+            .map_err(|error| error.to_string())?;
+        let id = pending
+            .first()
+            .ok_or("the churned full queue holds no message")?
+            .id();
+        messages::remove(&messaging.messages, &peer, &id).map_err(|error| error.to_string())?;
+        let after = std::fs::read(&path).map_err(io_error)?;
+        let generation = u64::from_be_bytes(
+            after
+                .get(at..at + 8)
+                .ok_or("the compacted churn queue has no generation")?
+                .try_into()
+                .expect("a generation is eight bytes"),
+        );
+        let expected = live_ceiling - queued;
+        if generation != 2 || after.len() as u64 != expected {
+            return Err(format!(
+                "churn past the file bound left generation {generation} and {} bytes, not \
+                 generation 2 and the {expected} live bytes",
+                after.len()
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// A tombstone tail past the compaction threshold is compacted on the next write, from either
+/// enqueue or a journal commit.
+pub(crate) fn the_queue_compacts_its_tombstones() -> Result<(), String> {
+    block_on(async {
+        let header = queue_head(1, 0, 0).len() as u64;
+        let sim = Sim::new().map_err(io_error)?;
+        let (main, laptop) = paired_machines(&sim)?;
+        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let peer = main.fingerprint();
+        let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
+        messages::set_limits(
+            &messaging.messages,
+            MAX_MESSAGES_BYTES,
+            MAX_MESSAGES_BYTES,
+            1,
+        );
+        let first = messages::send(&messaging.messages, &peer, b"one")
+            .map_err(|error| error.to_string())?;
+        messages::remove(&messaging.messages, &peer, &first.id())
+            .map_err(|error| error.to_string())?;
+        messages::send(&messaging.messages, &peer, b"two").map_err(|error| error.to_string())?;
+        let after = std::fs::read(&path).map_err(io_error)?;
+        let at = QUEUE_MAGIC.len() + 1;
+        let generation = u64::from_be_bytes(
+            after
+                .get(at..at + 8)
+                .ok_or("the compacted queue has no generation")?
+                .try_into()
+                .expect("a generation is eight bytes"),
+        );
+        if generation != 2 || after.len() as u64 <= header {
+            return Err(format!(
+                "the tombstone enqueue left generation {generation} and {} bytes, not a compacted \
+                 journal with the new message",
+                after.len()
+            ));
+        }
+
+        let sim2 = Sim::new().map_err(io_error)?;
+        let (main2, laptop2) = paired_machines(&sim2)?;
+        let messaging2 = Messaging::open(&sim2, &laptop2, Arc::new(NoFloor))?;
+        let peer2 = main2.fingerprint();
+        let path2 = mahbot_peers::peer::paths::message_queue(laptop2.root.path(), &peer2);
+        messages::set_limits(
+            &messaging2.messages,
+            MAX_MESSAGES_BYTES,
+            MAX_MESSAGES_BYTES,
+            0,
+        );
+        let first2 = messages::send(&messaging2.messages, &peer2, b"one")
+            .map_err(|error| error.to_string())?;
+        messages::remove(&messaging2.messages, &peer2, &first2.id())
+            .map_err(|error| error.to_string())?;
+        let after2 = std::fs::read(&path2).map_err(io_error)?;
+        let generation2 = u64::from_be_bytes(
+            after2
+                .get(at..at + 8)
+                .ok_or("the compacted queue has no generation")?
+                .try_into()
+                .expect("a generation is eight bytes"),
+        );
+        if generation2 != 2 || after2.len() as u64 != header {
+            return Err(format!(
+                "the tombstone commit left generation {generation2} and {} bytes, not generation \
+                 2 and the bare header ({header} bytes)",
+                after2.len()
+            ));
         }
         Ok(())
     })

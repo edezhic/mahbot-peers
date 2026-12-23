@@ -1,7 +1,8 @@
 //! Offer `mahbot-peer-transfer`, answer `mahbot-peer-transfer-answer`.
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]` fields.
 //! Offer tags: `0x01` name, `0x02` length, `0x03` SHA-256 digest, all three required.
-//! Answer tags: `0x01` status, `0x02` offset, `0x03` delay in whole seconds, `0x04` which limit.
+//! Answer tags: `0x01` status, `0x02` offset, `0x03` delay in whole seconds, `0x04` which limit;
+//! status 14 is refused by the product.
 //! A status or tag this build does not write is refused, never guessed.
 //! A `running` answer is the first frame on a stream, or one that follows a `resume`.
 
@@ -56,6 +57,7 @@ mod status {
     pub const COMPLETE: u8 = 11;
     pub const MALFORMED: u8 = 12;
     pub const TOO_LARGE: u8 = 13;
+    pub const PRODUCT_REFUSED: u8 = 14;
 }
 
 pub(super) struct Offer {
@@ -118,6 +120,7 @@ pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
         TransferAnswer::Complete => (status::COMPLETE, None, None, None),
         TransferAnswer::Malformed => (status::MALFORMED, None, None, None),
         TransferAnswer::TooLarge => (status::TOO_LARGE, None, None, None),
+        TransferAnswer::RefusedByProduct => (status::PRODUCT_REFUSED, None, None, None),
     };
     tlv::put_short(&mut body, answer_tag::STATUS, &[status]);
     if let Some(offset) = offset {
@@ -180,6 +183,7 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Option<TransferAnswer> {
         status::COMPLETE => TransferAnswer::Complete,
         status::MALFORMED => TransferAnswer::Malformed,
         status::TOO_LARGE => TransferAnswer::TooLarge,
+        status::PRODUCT_REFUSED => TransferAnswer::RefusedByProduct,
         _ => return None,
     })
 }

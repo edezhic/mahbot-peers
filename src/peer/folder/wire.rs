@@ -6,7 +6,7 @@
 //! Answer tags `0x01` status, `0x02` step, `0x03` retry seconds, `0x04` one listing entry
 //! (`0x01` name, `0x02` size, `0x03` digest), `0x05` raw bytes, `0x06` eof, `0x07` offset,
 //! `0x08` length, `0x09` digest, `0x0a` one folder name; statuses are a closed set from `1`
-//! allowed to `19` unknown-folder.
+//! allowed to `20` refused-by-product.
 //! Event tags `0x01` kind (`1` change, `2` end), `0x02` name, `0x03` change (`1` changed,
 //! `2` removed, `3` renamed), `0x04` to, `0x05` reason, `0x06` moment in whole seconds.
 //! A tag, op, status or reason this build does not write is refused, never guessed.
@@ -151,6 +151,7 @@ mod status {
     pub const TOO_MANY_ENTRIES: u8 = 17;
     pub const FOLDERS: u8 = 18;
     pub const UNKNOWN_FOLDER: u8 = 19;
+    pub const PRODUCT_REFUSED: u8 = 20;
 }
 
 mod event_tag {
@@ -227,6 +228,7 @@ pub(super) enum Request {
 pub(super) enum Answer {
     Allowed,
     Refused { step: Step },
+    RefusedByProduct,
     Read { bytes: Vec<u8>, eof: bool },
     Resume { have: u64 },
     Complete,
@@ -499,6 +501,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
             tlv::put_short(&mut body, answer_tag::STEP, &[step.as_byte()]);
             status::REFUSED
         }
+        Answer::RefusedByProduct => status::PRODUCT_REFUSED,
         Answer::Read { bytes, eof } => {
             for chunk in bytes.chunks(usize::from(u16::MAX)) {
                 tlv::put_short(&mut body, answer_tag::BYTES, chunk);
@@ -652,6 +655,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
         status::LIMIT => Reply::Answer(Answer::Limit {
             retry_after: retry_after.map(bounded),
         }),
+        status::PRODUCT_REFUSED => Reply::Answer(Answer::RefusedByProduct),
         status::UNAUTHORISED => Reply::Answer(Answer::Unauthorised),
         _ => return None,
     })

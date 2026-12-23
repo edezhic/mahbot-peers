@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use aws_lc_rs::digest::{Context, SHA256};
-use mahbot_peers::identity::PeerId;
+use mahbot_peers::identity::{Fingerprint, PeerId};
 use mahbot_peers::internals::peer::{Offering, UNFINISHED_DIR};
 use mahbot_peers::peer::{
     Digest, Directory, Held, Read, Settled, Sink, Source, Stored, Transfer, TransferName,
@@ -49,6 +49,7 @@ pub struct Generated {
     waited: AtomicUsize,
     end_at: AtomicU64,
     fail_at: AtomicU64,
+    refuse_at: AtomicU64,
     panic_at: AtomicU64,
 }
 
@@ -72,6 +73,7 @@ impl Generated {
             waited: AtomicUsize::new(0),
             end_at: AtomicU64::new(u64::MAX),
             fail_at: AtomicU64::new(u64::MAX),
+            refuse_at: AtomicU64::new(u64::MAX),
             panic_at: AtomicU64::new(u64::MAX),
         })
     }
@@ -132,6 +134,10 @@ impl Generated {
         self.fail_at.store(offset, Ordering::SeqCst);
     }
 
+    pub fn refuse_at(&self, offset: u64) {
+        self.refuse_at.store(offset, Ordering::SeqCst);
+    }
+
     /// The crate catches it and answers the transfer rather than the task taking the service.
     pub fn panic_at(&self, offset: u64) {
         self.panic_at.store(offset, Ordering::SeqCst);
@@ -159,6 +165,9 @@ impl Source for Generated {
         }
         if offset >= self.fail_at.load(Ordering::SeqCst) {
             return Read::Failed;
+        }
+        if offset >= self.refuse_at.load(Ordering::SeqCst) {
+            return Read::Refused;
         }
         if offset >= self.end_at.load(Ordering::SeqCst) || offset >= self.length {
             return Read::Ended;
@@ -195,6 +204,7 @@ pub struct Store {
     keep: bool,
     accepting: AtomicBool,
     refusing: AtomicBool,
+    refusing_offer: AtomicBool,
     writes: AtomicUsize,
     burst: AtomicUsize,
     calls: AtomicUsize,
@@ -205,6 +215,7 @@ pub struct Store {
     forgotten: AtomicBool,
     silent: AtomicBool,
     panics: AtomicBool,
+    panic_refuses: AtomicBool,
     files: Mutex<BTreeMap<(PeerId, TransferName), Assembled>>,
     outcomes: Mutex<Vec<(PeerId, TransferName, TransferOutcome)>>,
     unpublishable: AtomicBool,
@@ -226,6 +237,7 @@ impl Store {
             keep,
             accepting: AtomicBool::new(true),
             refusing: AtomicBool::new(false),
+            refusing_offer: AtomicBool::new(false),
             writes: AtomicUsize::new(0),
             burst: AtomicUsize::new(usize::MAX),
             calls: AtomicUsize::new(0),
@@ -236,6 +248,7 @@ impl Store {
             forgotten: AtomicBool::new(false),
             silent: AtomicBool::new(false),
             panics: AtomicBool::new(false),
+            panic_refuses: AtomicBool::new(false),
             files: Mutex::new(BTreeMap::new()),
             outcomes: Mutex::new(Vec::new()),
             unpublishable: AtomicBool::new(false),
@@ -274,6 +287,18 @@ impl Store {
 
     pub fn refuse(&self) {
         self.refusing.store(true, Ordering::SeqCst);
+    }
+
+    pub fn refuse_offer(&self) {
+        self.refusing_offer.store(true, Ordering::SeqCst);
+    }
+
+    pub fn allow_offer(&self) {
+        self.refusing_offer.store(false, Ordering::SeqCst);
+    }
+
+    pub fn panic_refuses(&self, panic: bool) {
+        self.panic_refuses.store(panic, Ordering::SeqCst);
     }
 
     #[must_use]
@@ -356,6 +381,13 @@ impl Store {
 }
 
 impl Sink for Store {
+    fn refuses(&self, _peer: &Fingerprint, _name: &TransferName, _length: u64) -> bool {
+        if self.panic_refuses.load(Ordering::SeqCst) {
+            panic!("the transfer sink was told to panic in refuses");
+        }
+        self.refusing_offer.load(Ordering::SeqCst)
+    }
+
     fn held(&self, peer: &PeerId, name: &TransferName, _length: u64) -> Held {
         if self.panics.swap(false, Ordering::SeqCst) {
             panic!("the case's sink was told to panic");

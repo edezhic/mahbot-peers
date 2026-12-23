@@ -38,7 +38,7 @@ const MAGIC: &[u8] = b"mahbot-peer-audit";
 
 /// The header's fields are read at the offsets this build chose, so another version is not a
 /// prefix to guess at.
-const VERSION: u8 = 2;
+const VERSION: u8 = 3;
 
 /// The bytes the header takes, and where the frames start.
 pub(crate) const HEADER_LEN: usize = 64;
@@ -121,6 +121,7 @@ mod refusal_code {
     pub const NOT_SUPPLIED: u8 = 10;
     pub const FLOOR_BROKEN: u8 = 11;
     pub const UNKNOWN_FOLDER: u8 = 12;
+    pub const PRODUCT: u8 = 13;
 }
 
 mod field_tag {
@@ -359,12 +360,15 @@ pub enum Act {
     },
 }
 
+/// Why a message left the sender's queue: the receiver's answer or its own reading of the body.
 /// A closed set: the log writes one byte, and a byte it does not know is not guessed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum RefusedReason {
     Rights,
     Unreadable,
+    /// The receiving machine's product refused the message.
+    Product,
 }
 
 impl fmt::Display for RefusedReason {
@@ -372,11 +376,12 @@ impl fmt::Display for RefusedReason {
         f.write_str(match self {
             Self::Rights => "the receiver refused the message",
             Self::Unreadable => "the receiver could not read the message",
+            Self::Product => "the receiver's product refused the message",
         })
     }
 }
 
-/// A closed set; every reason here is this machine's own doing, never a peer's answer.
+/// A closed set for the sender's own drops: expiry or withdrawn trust, never the receiver's answer.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DropReason {
@@ -2087,6 +2092,7 @@ fn put_refusal(
         Refusal::NotSupplied { .. } => refusal_code::NOT_SUPPLIED,
         Refusal::FloorBroken => refusal_code::FLOOR_BROKEN,
         Refusal::UnknownFolder => refusal_code::UNKNOWN_FOLDER,
+        Refusal::Product => refusal_code::PRODUCT,
         _ => return Err("a connection reason is not a rights refusal".to_owned()),
     };
     put_field(act, field_tag::REASON, &[reason])?;
@@ -2163,6 +2169,7 @@ const fn refused_reason_byte(reason: RefusedReason) -> u8 {
     match reason {
         RefusedReason::Rights => 1,
         RefusedReason::Unreadable => 2,
+        RefusedReason::Product => 3,
     }
 }
 
@@ -2253,6 +2260,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             reason: match fields.reason.ok_or("the act names no reason")? {
                 1 => RefusedReason::Rights,
                 2 => RefusedReason::Unreadable,
+                3 => RefusedReason::Product,
                 other => return Err(format!("a refused message has reason {other}")),
             },
         }),
@@ -2456,6 +2464,7 @@ fn refusal_of(fields: &Fields) -> Result<Refusal, String> {
         }),
         (Step::Floor, refusal_code::FLOOR_BROKEN) => Ok(Refusal::FloorBroken),
         (Step::Folder, refusal_code::UNKNOWN_FOLDER) => Ok(Refusal::UnknownFolder),
+        (Step::Product, refusal_code::PRODUCT) => Ok(Refusal::Product),
         (step, reason) => Err(format!(
             "the refusal's step {step:?} and reason {reason} do not go together"
         )),
