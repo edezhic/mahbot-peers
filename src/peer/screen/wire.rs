@@ -305,7 +305,7 @@ pub(super) fn body_length(header: &[u8], magic: &[u8]) -> Option<usize> {
 }
 
 fn put_u32(body: &mut Vec<u8>, tag: u8, value: u32) {
-    tlv::put_short(body, tag, &tlv::u32_bytes(value));
+    tlv::put_short(body, tag, &value.to_be_bytes());
 }
 
 fn size(bytes: usize) -> u32 {

@@ -23,7 +23,8 @@ const ANSWER_MAGIC: &[u8] = b"mahbot-peer-tools-answer";
 const _: () = assert!(LISTING_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
-const ANSWER_FRAMING_BYTES: usize = ANSWER_MAGIC.len() + 1 + 2 * tlv::HEADER_BYTES + 1;
+// The magic, the form, a one-byte status field and a four-byte retry_after field.
+const ANSWER_FRAMING_BYTES: usize = ANSWER_MAGIC.len() + 1 + 2 * tlv::HEADER_BYTES + 5;
 const _: () = assert!(
     ANSWER_FRAMING_BYTES
         <= crate::peer::tools::LISTING_ANSWER_BYTES - crate::peer::tools::MAX_CATALOGUE_BYTES
@@ -69,11 +70,7 @@ pub(super) fn not_ready() -> Vec<u8> {
 pub(super) fn slow_down(retry_after: Duration) -> Vec<u8> {
     let mut bytes = answer(status::SLOW_DOWN);
     let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
-    tlv::put_short(
-        &mut bytes,
-        answer_tag::RETRY_AFTER,
-        &tlv::u32_bytes(seconds),
-    );
+    tlv::put_short(&mut bytes, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
     bytes
 }
 
@@ -99,22 +96,12 @@ pub(super) fn decode_listing(bytes: &[u8]) -> Option<Listing> {
     for field in tlv::Fields::new(tlv::open_form(bytes, ANSWER_MAGIC).ok()?) {
         let (tag, body) = field.ok()?;
         match tag {
-            answer_tag::STATUS => {
-                let [byte] = body else {
-                    return None;
-                };
-                status = Some(*byte);
-            }
+            answer_tag::STATUS => status = tlv::one_byte(body),
             answer_tag::CATALOGUE => catalogue = Some(body),
             answer_tag::RETRY_AFTER => {
                 retry_after = Some(tlv::u32_of(tag, body).ok()?);
             }
-            answer_tag::STEP => {
-                let [byte] = body else {
-                    return None;
-                };
-                step = Some(Step::from_byte(*byte)?);
-            }
+            answer_tag::STEP => step = Some(Step::from_byte(tlv::one_byte(body)?)?),
             _ => return None,
         }
     }

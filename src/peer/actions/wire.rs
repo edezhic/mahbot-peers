@@ -93,10 +93,9 @@ pub(super) fn decode_action(bytes: &[u8]) -> Result<Action, ActionError> {
                 ));
             }
             action_tag::KIND => {
-                let [byte] = field else {
-                    return Err(field_fault(tag, "is not one byte"));
-                };
-                kind = Some(ActionKind::from_raw(*byte));
+                let byte =
+                    tlv::one_byte(field).ok_or_else(|| field_fault(tag, "is not one byte"))?;
+                kind = Some(ActionKind::from_raw(byte));
             }
             action_tag::BODY => {
                 if field.len() > MAX_ACTION_BODY_BYTES {
@@ -152,7 +151,7 @@ pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
         ActionAnswer::Unknown => (8, None, None, None),
         ActionAnswer::SlowDown { retry_after } => {
             let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
-            (9, None, None, Some(tlv::u32_bytes(seconds)))
+            (9, None, None, Some(seconds.to_be_bytes()))
         }
         ActionAnswer::MemoryFull => (10, None, None, None),
         ActionAnswer::NotRecorded => (11, None, None, None),
@@ -194,18 +193,15 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<ActionAnswer, ActionError> {
         let (tag, field) = field.map_err(field_error)?;
         match tag {
             answer_tag::STATUS => {
-                let [byte] = field else {
-                    return Err(field_fault(tag, "is not one byte"));
-                };
-                status = Some(*byte);
+                status =
+                    Some(tlv::one_byte(field).ok_or_else(|| field_fault(tag, "is not one byte"))?);
             }
             answer_tag::STEP => {
-                let [byte] = field else {
-                    return Err(field_fault(tag, "is not one byte"));
-                };
                 step = Some(
-                    Step::from_byte(*byte)
-                        .ok_or_else(|| field_fault(tag, "names no step this build knows"))?,
+                    Step::from_byte(
+                        tlv::one_byte(field).ok_or_else(|| field_fault(tag, "is not one byte"))?,
+                    )
+                    .ok_or_else(|| field_fault(tag, "names no step this build knows"))?,
                 );
             }
             answer_tag::RESULT => {

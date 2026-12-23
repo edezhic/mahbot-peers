@@ -297,7 +297,7 @@ pub(super) fn encode_request(request: &Request) -> Vec<u8> {
             tlv::put_short(&mut body, request_tag::FOLDER, folder.as_bytes());
             tlv::put_short(&mut body, request_tag::NAME, name.as_bytes());
             tlv::put_short(&mut body, request_tag::OFFSET, &offset.to_be_bytes());
-            tlv::put_short(&mut body, request_tag::WANT, &tlv::u32_bytes(*want));
+            tlv::put_short(&mut body, request_tag::WANT, &(*want).to_be_bytes());
         }
         Request::Write {
             folder,
@@ -545,7 +545,7 @@ pub(super) fn encode_folders_answer(names: &[FolderName]) -> Vec<u8> {
 fn put_retry_after(body: &mut Vec<u8>, after: Duration) {
     let after = after.clamp(MIN_THROTTLE_WAIT, FOLDER_THROTTLE_CAP);
     let seconds = u32::try_from(after.as_secs()).unwrap_or(u32::MAX);
-    tlv::put_short(body, answer_tag::RETRY_AFTER, &tlv::u32_bytes(seconds));
+    tlv::put_short(body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
 }
 
 pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {

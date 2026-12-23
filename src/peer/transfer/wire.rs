@@ -130,7 +130,7 @@ pub(super) fn encode_answer(answer: &TransferAnswer) -> Vec<u8> {
     }
     if let Some(after) = retry_after {
         let seconds = u32::try_from(after).unwrap_or(u32::MAX);
-        tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &tlv::u32_bytes(seconds));
+        tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
     }
     tlv::framed(ANSWER_MAGIC, &body)
 }

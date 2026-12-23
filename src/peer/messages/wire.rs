@@ -129,7 +129,7 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
         Answer::Refused => (2, None),
         Answer::Throttled { retry_after } => {
             let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
-            (3, Some(tlv::u32_bytes(seconds)))
+            (3, Some(seconds.to_be_bytes()))
         }
         Answer::Unreadable => (4, None),
         Answer::AlreadyTaken => (5, None),
@@ -150,10 +150,8 @@ pub(super) fn decode_answer(bytes: &[u8]) -> Result<Answer, MessageError> {
         let (tag, field) = field.map_err(field_error)?;
         match tag {
             answer_tag::STATUS => {
-                let [status_byte] = field else {
-                    return Err(field_fault(tag, "is not one byte"));
-                };
-                status = Some(*status_byte);
+                status =
+                    Some(tlv::one_byte(field).ok_or_else(|| field_fault(tag, "is not one byte"))?);
             }
             answer_tag::RETRY_AFTER => {
                 retry_after = Some(Duration::from_secs(u64::from(
