@@ -11,7 +11,7 @@
 //! each other's beacon registration, or that both accept at once.
 
 use std::fs::{File, TryLockError};
-use std::io::{self, Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
@@ -83,21 +83,7 @@ impl Files {
     pub(crate) fn publish(&self, peer: &PeerId, bytes: &[u8]) -> Result<(), Fault> {
         let path = self.path(peer);
         let prefix = format!(".{}.", self.name);
-        let mut temp =
-            private::private_temp(&path, &prefix).map_err(|error| mapped(error, &path))?;
-        temp.write_all(bytes).map_err(|source| Fault::Io {
-            path: path.clone(),
-            source,
-        })?;
-        temp.as_file().sync_all().map_err(|source| Fault::Io {
-            path: path.clone(),
-            source,
-        })?;
-        temp.persist(&path).map_err(|error| Fault::Io {
-            path,
-            source: error.error,
-        })?;
-        Ok(())
+        private::replace_private(&path, &prefix, bytes).map_err(|error| mapped(error, &path))
     }
 }
 

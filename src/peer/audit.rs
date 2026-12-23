@@ -1096,23 +1096,11 @@ impl AuditLog {
                 kept.extend_from_slice(&bytes[start..end]);
             }
         }
-        let mut temp = private::private_temp(&self.path, ".audit.")
-            .map_err(|error| created_error(&self.path, error))?;
-        temp.write_all(&kept).map_err(|source| AuditError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
-        temp.as_file().sync_all().map_err(|source| AuditError::Io {
-            path: self.path.clone(),
-            source,
-        })?;
         // A reader that could not take the lock may be inside the old file; the rename leaves
         // it reading the file it opened, whole.
         drop(file);
-        temp.persist(&self.path).map_err(|error| AuditError::Io {
-            path: self.path.clone(),
-            source: error.error,
-        })?;
+        private::replace_private(&self.path, ".audit.", &kept)
+            .map_err(|error| created_error(&self.path, error))?;
         self.forget();
         Ok(())
     }

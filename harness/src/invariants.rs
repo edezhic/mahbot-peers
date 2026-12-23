@@ -854,6 +854,7 @@ fn no_key_replacement(source: &Source) -> Vec<Finding> {
             "fs::write",
             "File::create",
             "persist(",
+            "replace_private",
             "truncate",
             "set_len",
             ".append(",

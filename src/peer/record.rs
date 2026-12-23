@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io::{self, Write};
+use std::io;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -623,16 +623,7 @@ impl RecordStore {
             });
         }
         let dir = Self::dir_in(root);
-        private::create_private_dir(&dir).map_err(|error| match error {
-            private::PrivateFileError::Io(source) => RecordError::Io {
-                path: dir.clone(),
-                source,
-            },
-            private::PrivateFileError::Insecure(reason) => RecordError::Insecure {
-                path: dir.clone(),
-                reason,
-            },
-        })?;
+        private::create_private_dir(&dir).map_err(|error| file_fault(&dir, error))?;
         let records = load(&dir)?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -1813,31 +1804,20 @@ fn publish(dir: &Path, record: &PeerRecord) -> Result<(), RecordError> {
             bytes: bytes.len() as u64,
         });
     }
-    let mut temp = private::private_temp(&path, ".peer.").map_err(|error| match error {
+    private::replace_private(&path, ".peer.", &bytes).map_err(|error| file_fault(&path, error))
+}
+
+fn file_fault(path: &Path, error: private::PrivateFileError) -> RecordError {
+    match error {
         private::PrivateFileError::Io(source) => RecordError::Io {
-            path: path.clone(),
+            path: path.to_owned(),
             source,
         },
         private::PrivateFileError::Insecure(reason) => RecordError::Insecure {
-            path: path.clone(),
+            path: path.to_owned(),
             reason,
         },
-    })?;
-    temp.write_all(&bytes).map_err(|source| RecordError::Io {
-        path: path.clone(),
-        source,
-    })?;
-    temp.as_file()
-        .sync_all()
-        .map_err(|source| RecordError::Io {
-            path: path.clone(),
-            source,
-        })?;
-    temp.persist(&path).map_err(|error| RecordError::Io {
-        path: path.clone(),
-        source: error.error,
-    })?;
-    Ok(())
+    }
 }
 
 /// The address list, the moment of every address it lists, and the disproved addresses.

@@ -112,18 +112,39 @@ pub(crate) fn read_capped(file: File, max: u64) -> io::Result<(Vec<u8>, Option<u
     Ok((bytes, length))
 }
 
+/// A private temporary beside the destination, filled and flushed, ready to be published.
+fn filled_temp(
+    path: &Path,
+    prefix: &str,
+    bytes: &[u8],
+) -> Result<tempfile::NamedTempFile, PrivateFileError> {
+    let mut temp = private_temp(path, prefix)?;
+    temp.write_all(bytes).map_err(PrivateFileError::Io)?;
+    temp.as_file().sync_all().map_err(PrivateFileError::Io)?;
+    Ok(temp)
+}
+
 /// The publish never replaces: a file another process created first is that process's.
 pub(crate) fn create_private(
     path: &Path,
     prefix: &str,
     bytes: &[u8],
 ) -> Result<(), PrivateFileError> {
-    let mut temp = private_temp(path, prefix)?;
-    temp.write_all(bytes).map_err(PrivateFileError::Io)?;
-    temp.as_file().sync_all().map_err(PrivateFileError::Io)?;
-    match temp.persist_noclobber(path) {
+    match filled_temp(path, prefix, bytes)?.persist_noclobber(path) {
         Ok(_) => Ok(()),
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(error) => Err(PrivateFileError::Io(error.error)),
     }
+}
+
+/// The publish replaces whatever is there: the rename is one step.
+pub(crate) fn replace_private(
+    path: &Path,
+    prefix: &str,
+    bytes: &[u8],
+) -> Result<(), PrivateFileError> {
+    filled_temp(path, prefix, bytes)?
+        .persist(path)
+        .map(drop)
+        .map_err(|error| PrivateFileError::Io(error.error))
 }
