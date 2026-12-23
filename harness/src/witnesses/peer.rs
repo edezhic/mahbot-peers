@@ -121,6 +121,27 @@ pub(super) struct Pairing<'a> {
     pub right_person: Shown,
 }
 
+impl<'a> Pairing<'a> {
+    /// The standard ceremony: left initiates, right responds, both persons accept.
+    pub(super) fn new(
+        left: &'a Machine,
+        right: &'a Machine,
+        left_presence: &'a Presence,
+        right_presence: &'a Presence,
+    ) -> Self {
+        Self {
+            left,
+            right,
+            left_presence,
+            right_presence,
+            left_opens: Opening::Initiate(right.fingerprint()),
+            right_opens: Opening::Respond,
+            left_person: Shown::accepting(),
+            right_person: Shown::accepting(),
+        }
+    }
+}
+
 pub(super) async fn pair_together(
     sim: &Sim,
     pairing: Pairing<'_>,
@@ -173,16 +194,7 @@ pub(super) async fn run_both(
 ) -> Result<(Result<Outcome, String>, Result<Outcome, String>), String> {
     pair_together(
         sim,
-        Pairing {
-            left,
-            right,
-            left_presence,
-            right_presence,
-            left_opens: Opening::Initiate(right.fingerprint()),
-            right_opens: Opening::Respond,
-            left_person: Shown::accepting(),
-            right_person: Shown::accepting(),
-        },
+        Pairing::new(left, right, left_presence, right_presence),
     )
     .await
 }
@@ -272,14 +284,9 @@ pub(super) async fn pair_with_delay(
     let (left_outcome, right_outcome) = pair_together(
         sim,
         Pairing {
-            left: &left,
-            right: &right,
-            left_presence: &left_presence,
-            right_presence: &right_presence,
-            left_opens: Opening::Initiate(right.fingerprint()),
-            right_opens: Opening::Respond,
             left_person: Shown::taking(sim.clock(), left_by),
             right_person: Shown::taking(sim.clock(), right_by),
+            ..Pairing::new(&left, &right, &left_presence, &right_presence)
         },
     )
     .await?;
@@ -1536,14 +1543,9 @@ pub(crate) fn pairing_computes_one_string() -> Result<(), String> {
         let (left_outcome, right_outcome) = pair_together(
             &sim,
             Pairing {
-                left: &left,
-                right: &right,
-                left_presence: &left_presence,
-                right_presence: &right_presence,
-                left_opens: Opening::Initiate(right.fingerprint()),
-                right_opens: Opening::Respond,
                 left_person: left_shown.clone(),
                 right_person: right_shown.clone(),
+                ..Pairing::new(&left, &right, &left_presence, &right_presence)
             },
         )
         .await?;
@@ -1608,14 +1610,9 @@ pub(crate) fn pairing_records_only_after_both_confirm() -> Result<(), String> {
         let (left_outcome, right_outcome) = pair_together(
             &sim,
             Pairing {
-                left: &left,
-                right: &right,
-                left_presence: &left_presence,
-                right_presence: &right_presence,
-                left_opens: Opening::Initiate(right.fingerprint()),
-                right_opens: Opening::Respond,
                 left_person: Shown::rejecting(),
                 right_person: Shown::accepting(),
+                ..Pairing::new(&left, &right, &left_presence, &right_presence)
             },
         )
         .await?;
@@ -1656,16 +1653,7 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         let (first_left, first_right) = pair_together(
             &sim,
-            Pairing {
-                left: &left,
-                right: &right,
-                left_presence: &left_presence,
-                right_presence: &right_presence,
-                left_opens: Opening::Initiate(right.fingerprint()),
-                right_opens: Opening::Respond,
-                left_person: Shown::accepting(),
-                right_person: Shown::accepting(),
-            },
+            Pairing::new(&left, &right, &left_presence, &right_presence),
         )
         .await?;
         if !paired(&first_left) || !paired(&first_right) {
@@ -1684,14 +1672,9 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
         let (second_left, second_right) = pair_together(
             &sim,
             Pairing {
-                left: &left,
-                right: &right,
-                left_presence: &left_presence,
-                right_presence: &right_presence,
-                left_opens: Opening::Initiate(right.fingerprint()),
-                right_opens: Opening::Respond,
                 left_person: left_shown.clone(),
                 right_person: right_shown.clone(),
+                ..Pairing::new(&left, &right, &left_presence, &right_presence)
             },
         )
         .await?;
@@ -1708,14 +1691,9 @@ pub(crate) fn pairing_is_repeatable_until_both_hold() -> Result<(), String> {
         let (third_left, third_right) = pair_together(
             &sim,
             Pairing {
-                left: &left,
-                right: &right,
-                left_presence: &left_presence,
-                right_presence: &right_presence,
-                left_opens: Opening::Initiate(right.fingerprint()),
-                right_opens: Opening::Respond,
                 left_person: left_shown.clone(),
                 right_person: right_shown.clone(),
+                ..Pairing::new(&left, &right, &left_presence, &right_presence)
             },
         )
         .await?;
@@ -1772,14 +1750,9 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
             let (left_outcome, _) = pair_together(
                 &sim,
                 Pairing {
-                    left: &left,
-                    right: &right,
-                    left_presence: &left_presence,
-                    right_presence: &right_presence,
-                    left_opens: Opening::Initiate(right.fingerprint()),
-                    right_opens: Opening::Respond,
                     left_person: Shown::rejecting(),
                     right_person: Shown::accepting(),
+                    ..Pairing::new(&left, &right, &left_presence, &right_presence)
                 },
             )
             .await?;
@@ -2060,14 +2033,9 @@ pub(crate) fn pairing_comparison_covers_the_keys() -> Result<(), String> {
             let (left_outcome, peer_outcome) = pair_together(
                 &sim,
                 Pairing {
-                    left: &left,
-                    right: peer,
-                    left_presence: &left_presence,
-                    right_presence: &peer_presence,
-                    left_opens: Opening::Initiate(peer.fingerprint()),
-                    right_opens: Opening::Respond,
                     left_person: left_shown.clone(),
                     right_person: peer_shown.clone(),
+                    ..Pairing::new(&left, peer, &left_presence, &peer_presence)
                 },
             )
             .await?;
@@ -2128,16 +2096,7 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
         let right_presence = keep_findable(&sim, &live, &right).await?;
         let (left_outcome, right_outcome) = pair_together(
             &sim,
-            Pairing {
-                left: &left,
-                right: &right,
-                left_presence: &left_presence,
-                right_presence: &right_presence,
-                left_opens: Opening::Initiate(right.fingerprint()),
-                right_opens: Opening::Respond,
-                left_person: Shown::accepting(),
-                right_person: Shown::accepting(),
-            },
+            Pairing::new(&left, &right, &left_presence, &right_presence),
         )
         .await?;
         if !paired(&left_outcome) || !paired(&right_outcome) {

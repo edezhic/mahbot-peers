@@ -128,14 +128,9 @@ pub(crate) fn beacon_cannot_compute_the_pairing_symbols() -> Result<(), String> 
         let (left_outcome, right_outcome) = pair_together(
             &sim,
             Pairing {
-                left: &left,
-                right: &right,
-                left_presence: &left_presence,
-                right_presence: &right_presence,
-                left_opens: mahbot_peers::peer::Opening::Initiate(right.fingerprint()),
-                right_opens: mahbot_peers::peer::Opening::Respond,
                 left_person: left_shown.clone(),
                 right_person: right_shown.clone(),
+                ..Pairing::new(&left, &right, &left_presence, &right_presence)
             },
         )
         .await?;
