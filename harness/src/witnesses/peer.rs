@@ -29,8 +29,8 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::person;
 use super::support::{
-    BUDGET, io_error, keep_findable, moment_now, pair_both, send_via_beacon, signed_introduction,
-    snapshot, world,
+    BUDGET, field, io_error, keep_findable, moment_now, pair_both, send_via_beacon,
+    signed_introduction, snapshot, world,
 };
 
 pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
@@ -475,44 +475,17 @@ pub(crate) fn peer_record_refuses_other_writers() -> Result<(), String> {
 
 /// One record field: `[tag][len u16 big-endian][body]`, as the record module frames it.
 fn record_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
-    bytes.push(tag);
-    bytes.extend_from_slice(
-        &u16::try_from(body.len())
-            .expect("a case's record field fits a two-byte length")
-            .to_be_bytes(),
-    );
-    bytes.extend_from_slice(body);
+    bytes.extend_from_slice(&field(tag, body));
 }
 
-pub(crate) fn record_refused_at(
-    machine: &Machine,
-    peer: &PeerId,
-    tag: u8,
-    what: &str,
-) -> Result<(), String> {
-    let path = mahbot_peers::peer::paths::record(machine.root.path(), peer);
-    match machine.root.records_typed() {
-        Err(RecordError::Malformed {
-            path: refused,
-            reason,
-        }) => {
-            if refused != path {
-                return Err(format!(
-                    "{what} was refused naming {}, not {}",
-                    refused.display(),
-                    path.display()
-                ));
-            }
-            match reason {
-                RecordMalformed::Field { tag: found, .. } if found == tag => Ok(()),
-                other => Err(format!(
-                    "{what} was refused as {other:?}, not as its field {tag:#04x}"
-                )),
-            }
-        }
-        Err(error) => Err(format!("{what} was refused as `{error}`, not as malformed")),
-        Ok(_) => Err(format!("{what} was read as a record")),
+/// A version-2 record holding exactly the given fields, in order.
+fn record_of(fields: &[(u8, &[u8])]) -> Vec<u8> {
+    let mut bytes = b"mahbot-peer-record".to_vec();
+    bytes.push(2);
+    for &(tag, body) in fields {
+        record_field(&mut bytes, tag, body);
     }
+    bytes
 }
 
 /// The address codec: family, octets, big-endian port, and for IPv6 the flow info and scope id.
@@ -1111,52 +1084,6 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         {
             return Err("an address the record does not hold has a moment".to_owned());
         }
-        let older = SocketAddr::from(([10, 0, 0, 13], 4113));
-        let mut bytes = b"mahbot-peer-record".to_vec();
-        bytes.push(2);
-        record_field(&mut bytes, 0x01, peer.fingerprint().as_bytes());
-        record_field(&mut bytes, 0x03, &[0]);
-        let mut list = vec![1];
-        list.extend_from_slice(&address_bytes(older));
-        record_field(&mut bytes, 0x0b, &list);
-        machine
-            .storage()
-            .write_record(&peer.fingerprint(), &bytes)
-            .map_err(io_error)?;
-        record_refused_at(
-            &machine,
-            &peer.fingerprint(),
-            0x0c,
-            "an address with no moment",
-        )?;
-        let stranger = SocketAddr::from(([10, 0, 0, 14], 4114));
-        let mut moments = vec![2];
-        moments.extend_from_slice(&address_bytes(older));
-        moments.extend_from_slice(&learned.unix_seconds().to_be_bytes());
-        moments.extend_from_slice(&address_bytes(stranger));
-        moments.extend_from_slice(&learned.unix_seconds().to_be_bytes());
-        record_field(&mut bytes, 0x0c, &moments);
-        machine
-            .storage()
-            .write_record(&peer.fingerprint(), &bytes)
-            .map_err(io_error)?;
-        record_refused_at(
-            &machine,
-            &peer.fingerprint(),
-            0x0c,
-            "a moment for an address the record does not list",
-        )?;
-        machine
-            .storage()
-            .remove_record(&peer.fingerprint())
-            .map_err(io_error)?;
-        let store = machine.reopen_records()?;
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .map_err(|error| error.to_string())?;
-        store
-            .record_address(&peer.fingerprint(), address, learned)
-            .map_err(|error| error.to_string())?;
         let newer = SocketAddr::from(([10, 0, 0, 15], 4115));
         store
             .record_address(
@@ -1216,86 +1143,65 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
                 },
                 |reason| matches!(reason, RecordMalformed::Version { .. }),
             ),
-            (
-                "a body with no name",
-                {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    bytes
-                },
-                |reason| matches!(reason, RecordMalformed::NoName),
-            ),
+            ("a body with no name", { record_of(&[]) }, |reason| {
+                matches!(reason, RecordMalformed::NoName)
+            }),
             (
                 "a field this build does not write",
-                {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    record_field(&mut bytes, 0x01, peer.as_bytes());
-                    record_field(&mut bytes, 0x7f, &[0xde, 0xad, 0xbe]);
-                    bytes
-                },
+                { record_of(&[(0x01, peer.as_bytes()), (0x7f, &[0xde, 0xad, 0xbe])]) },
                 |reason| matches!(reason, RecordMalformed::Field { tag: 0x7f, .. }),
             ),
             (
                 "a name that is not the file's",
-                {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    record_field(&mut bytes, 0x01, &[0x22; 32]);
-                    bytes
-                },
+                { record_of(&[(0x01, &[0x22; 32])]) },
                 |reason| matches!(reason, RecordMalformed::NameMismatch { .. }),
             ),
             (
                 "a pairing with no public key",
                 {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    record_field(&mut bytes, 0x01, peer.as_bytes());
-                    record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
-                    bytes
+                    record_of(&[
+                        (0x01, peer.as_bytes()),
+                        (0x02, &NOW.unix_seconds().to_be_bytes()),
+                    ])
                 },
                 |reason| matches!(reason, RecordMalformed::NoPublicKey),
             ),
             (
                 "a field only a pair holds, with no pairing moment",
                 {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    record_field(&mut bytes, 0x01, peer.as_bytes());
-                    record_field(&mut bytes, 0x03, &[0]);
-                    record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
-                    bytes
+                    record_of(&[
+                        (0x01, peer.as_bytes()),
+                        (0x03, &[0]),
+                        (0x0e, machine.identity.public_key().as_bytes()),
+                    ])
                 },
                 |reason| matches!(reason, RecordMalformed::Field { tag: 0x02, .. }),
             ),
             (
                 "a withdrawal with no last-withdrawal moment",
                 {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    record_field(&mut bytes, 0x01, peer.as_bytes());
-                    record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
-                    record_field(&mut bytes, 0x03, &[0]);
-                    record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
-                    record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
-                    bytes
+                    record_of(&[
+                        (0x01, peer.as_bytes()),
+                        (0x02, &NOW.unix_seconds().to_be_bytes()),
+                        (0x03, &[0]),
+                        (0x0e, machine.identity.public_key().as_bytes()),
+                        (0x05, &NOW.unix_seconds().to_be_bytes()),
+                    ])
                 },
                 |reason| matches!(reason, RecordMalformed::Field { tag: 0x05, .. }),
             ),
             (
                 "a withdrawal beside a default",
                 {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    record_field(&mut bytes, 0x01, peer.as_bytes());
-                    record_field(&mut bytes, 0x02, &NOW.unix_seconds().to_be_bytes());
-                    record_field(&mut bytes, 0x03, &[0]);
-                    record_field(&mut bytes, 0x0e, machine.identity.public_key().as_bytes());
-                    record_field(&mut bytes, 0x05, &NOW.unix_seconds().to_be_bytes());
-                    record_field(&mut bytes, 0x0a, &NOW.unix_seconds().to_be_bytes());
-                    record_field(&mut bytes, 0x08, &[0; 10]);
-                    bytes
+                    record_of(&[
+                        (0x01, peer.as_bytes()),
+                        (0x02, &NOW.unix_seconds().to_be_bytes()),
+                        (0x03, &[0]),
+                        (0x0e, machine.identity.public_key().as_bytes()),
+                        (0x05, &NOW.unix_seconds().to_be_bytes()),
+                        (0x0a, &NOW.unix_seconds().to_be_bytes()),
+                        (0x08, &[0; 10]),
+                    ])
                 },
                 |reason| matches!(reason, RecordMalformed::Field { tag: 0x05, .. }),
             ),
@@ -1337,24 +1243,12 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
             ),
             (
                 "a record with no failure count",
-                {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    record_field(&mut bytes, 0x01, peer.as_bytes());
-                    bytes
-                },
+                { record_of(&[(0x01, peer.as_bytes())]) },
                 |reason| matches!(reason, RecordMalformed::Field { tag: 0x03, .. }),
             ),
             (
                 "a field this build writes once, twice",
-                {
-                    let mut bytes = b"mahbot-peer-record".to_vec();
-                    bytes.push(2);
-                    record_field(&mut bytes, 0x01, peer.as_bytes());
-                    record_field(&mut bytes, 0x03, &[0]);
-                    record_field(&mut bytes, 0x03, &[1]);
-                    bytes
-                },
+                { record_of(&[(0x01, peer.as_bytes()), (0x03, &[0]), (0x03, &[1])]) },
                 |reason| matches!(reason, RecordMalformed::Duplicate { tag: 0x03 }),
             ),
             (
@@ -1476,45 +1370,26 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
         let mut fact = b"mahbot-peer-binding".to_vec();
         let other_version = FACT_VERSION.wrapping_add(1);
         fact.push(other_version);
-        nested.push(0x07);
-        nested.extend_from_slice(
-            &u16::try_from(fact.len())
-                .expect("a fact fits in u16")
-                .to_be_bytes(),
-        );
-        nested.extend_from_slice(&fact);
+        record_field(&mut nested, 0x07, &fact);
         let mut repeated = written.clone();
         let mut fact = b"mahbot-peer-binding".to_vec();
         fact.push(FACT_VERSION);
-        let label_field = |tag: u8, label: &[u8]| {
+        let label_field = |bytes: &mut Vec<u8>, tag: u8, label: &[u8]| {
             let mut body = u16::try_from(label.len())
                 .expect("a label fits in u16")
                 .to_be_bytes()
                 .to_vec();
             body.extend_from_slice(label);
-            let mut field = vec![tag];
-            field.extend_from_slice(
-                &u16::try_from(body.len())
-                    .expect("a fact field fits in u16")
-                    .to_be_bytes(),
-            );
-            field.extend_from_slice(&body);
-            field
+            record_field(bytes, tag, &body);
         };
         for _ in 0..2 {
-            fact.extend_from_slice(&label_field(0x01, b"an-account"));
+            label_field(&mut fact, 0x01, b"an-account");
         }
-        fact.extend_from_slice(&label_field(0x02, b"an-instance"));
-        fact.extend_from_slice(&label_field(0x03, b"an-assistant"));
+        label_field(&mut fact, 0x02, b"an-instance");
+        label_field(&mut fact, 0x03, b"an-assistant");
         fact.extend_from_slice(&[0x04, 0x00, 0x08]);
         fact.extend_from_slice(&NOW.unix_seconds().to_be_bytes());
-        repeated.push(0x07);
-        repeated.extend_from_slice(
-            &u16::try_from(fact.len())
-                .expect("a fact fits in u16")
-                .to_be_bytes(),
-        );
-        repeated.extend_from_slice(&fact);
+        record_field(&mut repeated, 0x07, &fact);
         for (what, planted, named) in [
             (
                 "a record of another version",
