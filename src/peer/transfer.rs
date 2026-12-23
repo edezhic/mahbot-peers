@@ -383,6 +383,10 @@ impl TransferState {
         )
     }
 
+    pub(crate) const fn failed(failure: TransferFailure) -> Self {
+        Self::Failed { failure }
+    }
+
     const fn moved(&self) -> u64 {
         match self {
             Self::Running { moved, .. } => *moved,
@@ -1173,9 +1177,7 @@ impl Transfers {
             let mut remembered = self.remembered();
             for (key, authorised) in &mut *remembered {
                 if authorised.running() && elapsed(now, authorised.seen) >= TRANSFER_WAIT {
-                    authorised.state = TransferState::Failed {
-                        failure: TransferFailure::NoPair,
-                    };
+                    authorised.state = TransferState::failed(TransferFailure::NoPair);
                     authorised.seen = now;
                     if let Some(outcome) = authorised.take_outcome() {
                         ended.push((key.clone(), outcome));
@@ -1222,15 +1224,11 @@ impl Transfers {
             }
             match self.rights.records().reread(&peer) {
                 Ok(Some(record)) if record.is_withdrawn() => {
-                    return TransferState::Failed {
-                        failure: TransferFailure::TrustWithdrawn,
-                    };
+                    return TransferState::failed(TransferFailure::TrustWithdrawn);
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => {
-                    return TransferState::Failed {
-                        failure: TransferFailure::TrustWithdrawn,
-                    };
+                    return TransferState::failed(TransferFailure::TrustWithdrawn);
                 }
                 Err(_) => {
                     if let Some(state) = self
@@ -1262,9 +1260,7 @@ impl Transfers {
                 continue;
             };
             if bounds.stalled_out() {
-                return TransferState::Failed {
-                    failure: TransferFailure::NoProgress,
-                };
+                return TransferState::failed(TransferFailure::NoProgress);
             }
             let attempt = self
                 .attempt(&peer, &traffic, offering, shared, offered)
@@ -1289,16 +1285,14 @@ impl Transfers {
                     let now = self.runtime.now();
                     let since_throttle = *throttled.get_or_insert(now);
                     if now.duration_since(since_throttle) >= TRANSFER_WAIT {
-                        return TransferState::Failed {
-                            failure: if unanswered >= SILENT_OFFERS {
-                                TransferFailure::NoPair
-                            } else {
-                                TransferFailure::Limit {
-                                    which,
-                                    retry_after: Some(after),
-                                }
-                            },
-                        };
+                        return TransferState::failed(if unanswered >= SILENT_OFFERS {
+                            TransferFailure::NoPair
+                        } else {
+                            TransferFailure::Limit {
+                                which,
+                                retry_after: Some(after),
+                            }
+                        });
                     }
                     if !shared.stopped() {
                         shared.set(TransferState::Throttled { retry_after: after });
@@ -1377,9 +1371,7 @@ impl Transfers {
             return Some(TransferState::Stopped);
         }
         bounds.spent_waiting(self.runtime.now());
-        bounds
-            .waited_out()
-            .then_some(TransferState::Failed { failure: ends })
+        bounds.waited_out().then_some(TransferState::failed(ends))
     }
 
     async fn attempt(
@@ -1415,9 +1407,7 @@ impl Transfers {
             match self.read_answer(&mut words, left.min(TRANSFER_POLL)).await {
                 Heard::Answer(answer) => break answer,
                 Heard::Other => {
-                    return Attempt::Done(TransferState::Failed {
-                        failure: TransferFailure::NotUnderstood,
-                    });
+                    return Attempt::Done(TransferState::failed(TransferFailure::NotUnderstood));
                 }
                 Heard::Gone => return Attempt::Unanswered,
                 Heard::Silent => {}
@@ -1447,9 +1437,9 @@ impl Transfers {
                     },
                 }
             }
-            TransferAnswer::Resume { .. } => Attempt::Done(TransferState::Failed {
-                failure: TransferFailure::NotUnderstood,
-            }),
+            TransferAnswer::Resume { .. } => {
+                Attempt::Done(TransferState::failed(TransferFailure::NotUnderstood))
+            }
             // Once an offer of this transfer has left, a transfer running under this name is its
             // own earlier attempt: the sender waits for it to let go, and the offset it states
             // keeps a slow sink from looking stopped.
@@ -1498,16 +1488,12 @@ impl Transfers {
                     };
                 }
                 Word::Other => {
-                    return Attempt::Done(TransferState::Failed {
-                        failure: TransferFailure::NotUnderstood,
-                    });
+                    return Attempt::Done(TransferState::failed(TransferFailure::NotUnderstood));
                 }
                 Word::Gone => return Attempt::Again { have: landed },
             }
             if self.runtime.now().duration_since(last) >= TRANSFER_SENDER_BOUND {
-                return Attempt::Done(TransferState::Failed {
-                    failure: TransferFailure::NoProgress,
-                });
+                return Attempt::Done(TransferState::failed(TransferFailure::NoProgress));
             }
         }
     }
@@ -1622,9 +1608,9 @@ impl Transfers {
                                 }
                                 if self.runtime.now().duration_since(last) >= TRANSFER_SENDER_BOUND
                                 {
-                                    return Sent::Over(TransferState::Failed {
-                                        failure: TransferFailure::NoProgress,
-                                    });
+                                    return Sent::Over(TransferState::failed(
+                                        TransferFailure::NoProgress,
+                                    ));
                                 }
                             }
                         }
@@ -1642,12 +1628,10 @@ impl Transfers {
                         Ok(()) => TransferFailure::RefusedByProduct,
                         Err(_) => TransferFailure::NotRecorded,
                     };
-                    return Sent::Over(TransferState::Failed { failure });
+                    return Sent::Over(TransferState::failed(failure));
                 }
                 Read::Bytes(_) | Read::Ended | Read::Missing | Read::Failed => {
-                    return Sent::Over(TransferState::Failed {
-                        failure: TransferFailure::SourceUnreadable,
-                    });
+                    return Sent::Over(TransferState::failed(TransferFailure::SourceUnreadable));
                 }
                 Read::NotNow => {
                     if shared.stopped() {
@@ -1660,9 +1644,7 @@ impl Transfers {
                         Look::Over(ended) => return ended,
                     }
                     if self.runtime.now().duration_since(last) >= TRANSFER_SENDER_BOUND {
-                        return Sent::Over(TransferState::Failed {
-                            failure: TransferFailure::NoProgress,
-                        });
+                        return Sent::Over(TransferState::failed(TransferFailure::NoProgress));
                     }
                 }
             }
@@ -1682,9 +1664,9 @@ impl Transfers {
                 },
                 None => Sent::Over(state_of(&answer, length)),
             }),
-            Word::Other => Look::Over(Sent::Over(TransferState::Failed {
-                failure: TransferFailure::NotUnderstood,
-            })),
+            Word::Other => Look::Over(Sent::Over(TransferState::failed(
+                TransferFailure::NotUnderstood,
+            ))),
             Word::Gone => Look::Over(Sent::Moved { have: *landed }),
         }
     }
@@ -1875,9 +1857,7 @@ impl Transfers {
             } else {
                 self.settle(
                     key,
-                    TransferState::Failed {
-                        failure: TransferFailure::Refused { step: Step::Right },
-                    },
+                    TransferState::failed(TransferFailure::Refused { step: Step::Right }),
                 );
                 return Ok(Decided::Answered {
                     under: None,
@@ -2164,9 +2144,7 @@ impl Transfers {
                 Some(Ok(_) | Err(ReadError::Reset(_))) => {
                     self.settle(
                         key,
-                        TransferState::Failed {
-                            failure: TransferFailure::SourceUnreadable,
-                        },
+                        TransferState::failed(TransferFailure::SourceUnreadable),
                     );
                     return None;
                 }
@@ -2175,12 +2153,7 @@ impl Transfers {
                     return None;
                 }
                 None => {
-                    self.settle(
-                        key,
-                        TransferState::Failed {
-                            failure: TransferFailure::NoProgress,
-                        },
-                    );
+                    self.settle(key, TransferState::failed(TransferFailure::NoProgress));
                     return None;
                 }
             };
@@ -2205,12 +2178,7 @@ impl Transfers {
                                 self.settle(key, state);
                                 return None;
                             }
-                            self.settle(
-                                key,
-                                TransferState::Failed {
-                                    failure: TransferFailure::StoreFailed,
-                                },
-                            );
+                            self.settle(key, TransferState::failed(TransferFailure::StoreFailed));
                             return Some(TransferAnswer::StoreFailed);
                         }
                         sleep(&*self.runtime, TRANSFER_POLL).await;
@@ -2221,29 +2189,17 @@ impl Transfers {
                             .audit_product_refusal(now, &run.pair, run.right.capability(), None)
                             .is_err()
                         {
-                            self.settle(
-                                key,
-                                TransferState::Failed {
-                                    failure: TransferFailure::NotRecorded,
-                                },
-                            );
+                            self.settle(key, TransferState::failed(TransferFailure::NotRecorded));
                             return Some(TransferAnswer::NotRecorded);
                         }
                         self.settle(
                             key,
-                            TransferState::Failed {
-                                failure: TransferFailure::RefusedByProduct,
-                            },
+                            TransferState::failed(TransferFailure::RefusedByProduct),
                         );
                         return Some(TransferAnswer::RefusedByProduct);
                     }
                     Stored::Failed => {
-                        self.settle(
-                            key,
-                            TransferState::Failed {
-                                failure: TransferFailure::StoreFailed,
-                            },
-                        );
+                        self.settle(key, TransferState::failed(TransferFailure::StoreFailed));
                         return Some(TransferAnswer::StoreFailed);
                     }
                 }
@@ -2346,42 +2302,26 @@ fn state_of(answer: &TransferAnswer, length: u64) -> TransferState {
             TransferState::Finished { bytes: length }
         }
         TransferAnswer::Running { .. } => TransferState::AlreadyRunning,
-        TransferAnswer::Refused { step } => TransferState::Failed {
-            failure: TransferFailure::Refused { step: *step },
-        },
-        TransferAnswer::RefusedByProduct => TransferState::Failed {
-            failure: TransferFailure::RefusedByProduct,
-        },
-        TransferAnswer::NotRecorded => TransferState::Failed {
-            failure: TransferFailure::NotRecorded,
-        },
-        TransferAnswer::Limit { which, retry_after } => TransferState::Failed {
-            failure: TransferFailure::Limit {
+        TransferAnswer::Refused { step } => {
+            TransferState::failed(TransferFailure::Refused { step: *step })
+        }
+        TransferAnswer::RefusedByProduct => {
+            TransferState::failed(TransferFailure::RefusedByProduct)
+        }
+        TransferAnswer::NotRecorded => TransferState::failed(TransferFailure::NotRecorded),
+        TransferAnswer::Limit { which, retry_after } => {
+            TransferState::failed(TransferFailure::Limit {
                 which: *which,
                 retry_after: *retry_after,
-            },
-        },
-        TransferAnswer::Conflict => TransferState::Failed {
-            failure: TransferFailure::Conflict,
-        },
-        TransferAnswer::TooLarge => TransferState::Failed {
-            failure: TransferFailure::TooLarge,
-        },
-        TransferAnswer::DigestMismatch => TransferState::Failed {
-            failure: TransferFailure::DigestMismatch,
-        },
-        TransferAnswer::StoreFailed => TransferState::Failed {
-            failure: TransferFailure::StoreFailed,
-        },
-        TransferAnswer::Stopped => TransferState::Failed {
-            failure: TransferFailure::StoppedByReceiver,
-        },
-        TransferAnswer::Malformed => TransferState::Failed {
-            failure: TransferFailure::Malformed,
-        },
-        TransferAnswer::Resume { .. } => TransferState::Failed {
-            failure: TransferFailure::NotUnderstood,
-        },
+            })
+        }
+        TransferAnswer::Conflict => TransferState::failed(TransferFailure::Conflict),
+        TransferAnswer::TooLarge => TransferState::failed(TransferFailure::TooLarge),
+        TransferAnswer::DigestMismatch => TransferState::failed(TransferFailure::DigestMismatch),
+        TransferAnswer::StoreFailed => TransferState::failed(TransferFailure::StoreFailed),
+        TransferAnswer::Stopped => TransferState::failed(TransferFailure::StoppedByReceiver),
+        TransferAnswer::Malformed => TransferState::failed(TransferFailure::Malformed),
+        TransferAnswer::Resume { .. } => TransferState::failed(TransferFailure::NotUnderstood),
     }
 }
 
@@ -2396,9 +2336,9 @@ async fn last_look(
         Some(Err(ReadError::Reset(code))) if code == VarInt::from_u32(TRANSFER_STOP_CODE) => {
             Some(TransferState::Stopped)
         }
-        Some(Err(ReadError::Reset(_))) => Some(TransferState::Failed {
-            failure: TransferFailure::SourceUnreadable,
-        }),
+        Some(Err(ReadError::Reset(_))) => {
+            Some(TransferState::failed(TransferFailure::SourceUnreadable))
+        }
         Some(Err(_)) => Some(TransferState::Waiting),
         Some(Ok(Some(_) | None)) | None => None,
     }
