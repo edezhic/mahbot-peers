@@ -220,11 +220,12 @@ fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
             path: path.to_owned(),
             source,
         })?;
+    let malformed = |reason| KeyFileError::Malformed {
+        path: path.to_owned(),
+        reason,
+    };
     if bytes.is_empty() {
-        return Err(KeyFileError::Malformed {
-            path: path.to_owned(),
-            reason: Malformed::Empty,
-        });
+        return Err(malformed(Malformed::Empty));
     }
     let found = length.map_or(bytes.len(), |length| {
         usize::try_from(length).unwrap_or(usize::MAX)
@@ -234,26 +235,11 @@ fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
     bytes.zeroize();
     match decoded {
         Decoded::Key(identity) => Ok(Some(identity)),
-        Decoded::Mismatched => Err(KeyFileError::Malformed {
-            path: path.to_owned(),
-            reason: Malformed::Mismatched,
-        }),
-        Decoded::Truncated => Err(KeyFileError::Malformed {
-            path: path.to_owned(),
-            reason: Malformed::Truncated { bytes: found },
-        }),
-        Decoded::DamagedKey => Err(KeyFileError::Malformed {
-            path: path.to_owned(),
-            reason: Malformed::DamagedKey,
-        }),
-        Decoded::Version(version) => Err(KeyFileError::Malformed {
-            path: path.to_owned(),
-            reason: Malformed::Unsupported { version },
-        }),
-        Decoded::Foreign => Err(KeyFileError::Malformed {
-            path: path.to_owned(),
-            reason: Malformed::NotAKey { bytes: found },
-        }),
+        Decoded::Mismatched => Err(malformed(Malformed::Mismatched)),
+        Decoded::Truncated => Err(malformed(Malformed::Truncated { bytes: found })),
+        Decoded::DamagedKey => Err(malformed(Malformed::DamagedKey)),
+        Decoded::Version(version) => Err(malformed(Malformed::Unsupported { version })),
+        Decoded::Foreign => Err(malformed(Malformed::NotAKey { bytes: found })),
     }
 }
 

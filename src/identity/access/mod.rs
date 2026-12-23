@@ -10,8 +10,12 @@ use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
 mod unix;
+#[cfg(unix)]
+use unix as platform;
 #[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+use windows as platform;
 
 /// The fact in words and the repair where the rule can build one. `Display` prints the fact alone:
 /// the command needs the path, so it is built when the message is printed.
@@ -370,50 +374,22 @@ pub(crate) enum Opening {
 }
 
 pub(crate) fn open(path: &Path, options: &mut std::fs::OpenOptions) -> std::io::Result<Opening> {
-    #[cfg(unix)]
-    {
-        unix::open(path, options)
-    }
-    #[cfg(windows)]
-    {
-        windows::open(path, options)
-    }
+    platform::open(path, options)
 }
 
 /// The facts are read from the descriptor, not the path: what is checked and what is read are one.
 pub(crate) fn check(file: &File) -> std::io::Result<Option<Insecurity>> {
-    #[cfg(unix)]
-    {
-        unix::check(file)
-    }
-    #[cfg(windows)]
-    {
-        windows::check(file)
-    }
+    platform::check(file)
 }
 
 /// A write bit lets another account delete a record, a silent un-pairing; a read bit takes nothing.
 pub(crate) fn check_directory(dir: &Path) -> std::io::Result<Option<Insecurity>> {
-    #[cfg(unix)]
-    {
-        unix::check_dir(dir)
-    }
-    #[cfg(windows)]
-    {
-        windows::check_dir(dir)
-    }
+    platform::check_dir(dir)
 }
 
 /// A product's storage root may legitimately be a link, so its target is judged instead.
 fn check_following(path: &Path, object: Object) -> std::io::Result<Option<Insecurity>> {
-    #[cfg(unix)]
-    {
-        unix::check_following(path, object)
-    }
-    #[cfg(windows)]
-    {
-        windows::check_following(path, object)
-    }
+    platform::check_following(path, object)
 }
 
 /// `path` is the root as given or the directory that holds it, and the message says which.
@@ -513,26 +489,12 @@ fn judged(path: &Path, object: Object) -> Option<Insecurity> {
 /// creating call, because a file hardened afterwards is reachable through the inherited list in
 /// between.
 pub(crate) fn create_private_file(path: &Path) -> std::io::Result<File> {
-    #[cfg(unix)]
-    {
-        unix::create_file(path)
-    }
-    #[cfg(windows)]
-    {
-        windows::create_file(path)
-    }
+    platform::create_file(path)
 }
 
 /// The counterpart: 0700 on unix, a protected access list on Windows, in the creating call.
 pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
-    #[cfg(unix)]
-    {
-        unix::create_directory(path)
-    }
-    #[cfg(windows)]
-    {
-        windows::create_directory(path)
-    }
+    platform::create_directory(path)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
