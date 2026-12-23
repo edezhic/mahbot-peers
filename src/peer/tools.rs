@@ -467,27 +467,35 @@ impl Tools {
         prefix: Vec<u8>,
     ) -> Result<(), RightsError> {
         let now = self.moment.now();
-        let bytes = match stream::read_request(
-            &*self.runtime,
-            &self.windows,
-            &peer,
-            now,
-            LISTING_WINDOW,
-            MAX_LISTINGS_PER_WINDOW,
-            &mut recv,
-            prefix,
-            LISTING_REQUEST_BYTES,
-        )
-        .await
+        let bytes = if let Some(retry_after) =
+            self.windows
+                .admit(&peer, now, LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW)
         {
-            stream::Request::Frame(bytes) => bytes,
-            stream::Request::SlowDown(retry_after) => {
-                let answer = wire::slow_down(retry_after);
-                stream::write_reply(&*self.runtime, send, &answer, stream::REQUEST_BUDGET).await;
-                return Ok(());
+            let _ = stream::read_rest(
+                &*self.runtime,
+                &mut recv,
+                prefix,
+                LISTING_REQUEST_BYTES,
+                stream::REQUEST_DRAIN,
+            )
+            .await;
+            let answer = wire::slow_down(retry_after);
+            stream::write_reply(&*self.runtime, send, &answer, stream::REQUEST_BUDGET).await;
+            return Ok(());
+        } else {
+            match stream::read_rest(
+                &*self.runtime,
+                &mut recv,
+                prefix,
+                LISTING_REQUEST_BYTES,
+                stream::REQUEST_BUDGET,
+            )
+            .await
+            {
+                Ok(bytes) => bytes,
+                // A frame this layer cannot read is answered nothing; the caller's own read answers.
+                Err(_) => return Ok(()),
             }
-            // A frame this layer cannot read is answered nothing; the caller's own read answers.
-            stream::Request::TooLong | stream::Request::Stopped => return Ok(()),
         };
         if !wire::decodes_request(&bytes) {
             return Ok(());

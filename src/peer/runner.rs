@@ -1469,7 +1469,7 @@ impl Peer {
                             .await;
                         }
                     };
-                    crate::peer::stream::either(service, stopped).await
+                    crate::peer::stream::either(Box::pin(service), Box::pin(stopped)).await
                 }
                 None => None,
             };

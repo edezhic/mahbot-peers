@@ -5,16 +5,12 @@
 
 use std::future::Future;
 use std::panic::{self, AssertUnwindSafe};
-use std::pin::pin;
 use std::time::{Duration, Instant};
 
 use quinn::{Connection, RecvStream, Runtime, SendStream, VarInt};
 
 use crate::beacon::timeout;
-use crate::identity::PeerId;
-use crate::peer::Timestamp;
 use crate::peer::transfer::{Digest, Held, Read, Settled, Stored};
-use crate::peer::window::Windows;
 
 /// The longest request magic is `mahbot-peer-folder-request`; a whole prefix tells a message from
 /// an action, a listing, a transfer, a screen, a folder or a byte-stream request.
@@ -70,34 +66,15 @@ pub(crate) async fn read_frame(
     mut bytes: Vec<u8>,
     deadline: Instant,
 ) -> Result<Vec<u8>, FrameFault> {
-    let left = || deadline.saturating_duration_since(runtime.now());
     let header = magic.len() + FRAME_HEADER_BYTES;
     if bytes.len() > cap {
         return Err(FrameFault::Malformed);
     }
-    if bytes.len() < magic.len() {
-        let ended = read_upto(runtime, recv, &mut bytes, magic.len(), left()).await;
-        if bytes.len() < magic.len() {
-            return Err(if ended {
-                FrameFault::Lost
-            } else {
-                FrameFault::NotReached
-            });
-        }
-    }
+    reach(runtime, recv, &mut bytes, magic.len(), deadline).await?;
     if !is_open_magic(magic, &bytes) {
         return Err(FrameFault::Malformed);
     }
-    if bytes.len() < header {
-        let ended = read_upto(runtime, recv, &mut bytes, header, left()).await;
-        if bytes.len() < header {
-            return Err(if ended {
-                FrameFault::Lost
-            } else {
-                FrameFault::NotReached
-            });
-        }
-    }
+    reach(runtime, recv, &mut bytes, header, deadline).await?;
     let Some(length) = body_length(&bytes, header) else {
         return Err(FrameFault::Malformed);
     };
@@ -105,18 +82,33 @@ pub(crate) async fn read_frame(
     if total > cap || bytes.len() > total {
         return Err(FrameFault::Malformed);
     }
-    if bytes.len() < total {
-        let ended = read_upto(runtime, recv, &mut bytes, total, left()).await;
-        if bytes.len() < total {
-            return Err(if ended {
-                FrameFault::Lost
-            } else {
-                FrameFault::NotReached
-            });
-        }
-    }
+    reach(runtime, recv, &mut bytes, total, deadline).await?;
     bytes.truncate(total);
     Ok(bytes)
+}
+
+/// Read until `bytes` holds `want` bytes or the stream ends, telling a lost stream from a stalled
+/// one.
+async fn reach(
+    runtime: &dyn Runtime,
+    recv: &mut RecvStream,
+    bytes: &mut Vec<u8>,
+    want: usize,
+    deadline: Instant,
+) -> Result<(), FrameFault> {
+    if bytes.len() >= want {
+        return Ok(());
+    }
+    let left = deadline.saturating_duration_since(runtime.now());
+    let ended = read_upto(runtime, recv, bytes, want, left).await;
+    if bytes.len() < want {
+        return Err(if ended {
+            FrameFault::Lost
+        } else {
+            FrameFault::NotReached
+        });
+    }
+    Ok(())
 }
 
 /// Give up a stream without answering, resetting both halves with the layer's code.
@@ -159,40 +151,6 @@ pub(crate) fn settled_of(call: impl FnOnce() -> Settled) -> Settled {
 pub(crate) enum ReadFault {
     TooLong,
     Stalled,
-}
-
-pub(crate) enum Request {
-    Frame(Vec<u8>),
-    SlowDown(Duration),
-    TooLong,
-    Stopped,
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "the runtime, the window, the peer and the frame are each the caller's own, and no \
-              two share a type"
-)]
-pub(crate) async fn read_request(
-    runtime: &dyn Runtime,
-    windows: &Windows,
-    peer: &PeerId,
-    now: Timestamp,
-    window: Duration,
-    limit: u32,
-    recv: &mut RecvStream,
-    prefix: Vec<u8>,
-    cap: usize,
-) -> Request {
-    if let Some(retry_after) = windows.admit(peer, now, window, limit) {
-        let _ = read_rest(runtime, recv, prefix, cap, REQUEST_DRAIN).await;
-        return Request::SlowDown(retry_after);
-    }
-    match read_rest(runtime, recv, prefix, cap, REQUEST_BUDGET).await {
-        Ok(bytes) => Request::Frame(bytes),
-        Err(ReadFault::TooLong) => Request::TooLong,
-        Err(ReadFault::Stalled) => Request::Stopped,
-    }
 }
 
 pub(crate) async fn read_prefix(runtime: &dyn Runtime, recv: &mut RecvStream) -> Vec<u8> {
@@ -325,16 +283,8 @@ where
     F: Future<Output = T>,
     S: Future<Output = T>,
 {
-    let mut first = pin!(first);
-    let mut second = pin!(second);
-    std::future::poll_fn(|context| {
-        if let std::task::Poll::Ready(result) = first.as_mut().poll(context) {
-            return std::task::Poll::Ready(result);
-        }
-        if let std::task::Poll::Ready(result) = second.as_mut().poll(context) {
-            return std::task::Poll::Ready(result);
-        }
-        std::task::Poll::Pending
-    })
-    .await
+    match crate::peer::traverse::race2(first, second).await {
+        crate::peer::traverse::Either::First(value)
+        | crate::peer::traverse::Either::Second(value) => value,
+    }
 }
