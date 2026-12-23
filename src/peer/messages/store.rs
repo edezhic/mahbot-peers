@@ -431,105 +431,96 @@ impl MessageStore {
         body: &[u8],
     ) -> Result<Envelope, MessageError> {
         let _held = self.lock(peer)?;
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        if cached.file.queued.len() >= MAX_QUEUE {
-            return Err(MessageError::Full {
-                peer: *peer,
-                limit: MAX_QUEUE,
+        self.with_cached(peer, |cached| {
+            if cached.file.queued.len() >= MAX_QUEUE {
+                return Err(MessageError::Full {
+                    peer: *peer,
+                    limit: MAX_QUEUE,
+                });
+            }
+            let id = EnvelopeId::from_bytes(random_id()?);
+            let count = cached.file.next_count;
+            let composed_at = at;
+            let record = enqueued_record(id, count, composed_at, at, body);
+            // A record that would cross the file's churn bound or the dead-record threshold
+            // rewrites the live entries first, dropping dead records and keeping the append within
+            // the bound.
+            if cached.needs_rewrite(record.len()) {
+                let generation = cached
+                    .generation
+                    .expect("checked just above")
+                    .wrapping_add(1);
+                self.rewrite(peer, cached, generation)?;
+            }
+            let record_offset = if cached.generation.is_some() {
+                let offset = cached.offset;
+                self.append_only(peer, cached, &record)?;
+                offset
+            } else {
+                let snapshot = header(1, count.saturating_add(1), cached.file.last_count, 1);
+                let mut bytes = snapshot;
+                bytes.extend_from_slice(&record);
+                self.files.publish(peer, &bytes).map_err(fault)?;
+                cached.generation = Some(1);
+                cached.offset = bytes.len() as u64;
+                cached.records = 1;
+                cached.boundary = store::last_eight(&bytes);
+                HEADER_LEN as u64
+            };
+            cached.file.next_count = count.saturating_add(1);
+            cached.file.queued.push(Queued {
+                id,
+                count,
+                composed_at,
+                at,
+                record_offset,
+                body_offset: record_offset + RECORD_HEADER_LEN as u64 + QUEUED_PREFIX_BYTES as u64,
+                body_len: body.len(),
             });
-        }
-        let id = EnvelopeId::from_bytes(random_id()?);
-        let count = cached.file.next_count;
-        let composed_at = at;
-        let record = enqueued_record(id, count, composed_at, at, body);
-        // A record that would cross the file's churn bound or the dead-record threshold rewrites
-        // the live entries first, dropping dead records and keeping the append within the bound.
-        if cached.needs_rewrite(record.len()) {
-            let generation = cached
-                .generation
-                .expect("checked just above")
-                .wrapping_add(1);
-            self.rewrite(peer, &mut cached, generation)?;
-        }
-        let record_offset = if cached.generation.is_some() {
-            let offset = cached.offset;
-            self.append_only(peer, &mut cached, &record)?;
-            offset
-        } else {
-            let snapshot = header(1, count.saturating_add(1), cached.file.last_count, 1);
-            let mut bytes = snapshot;
-            bytes.extend_from_slice(&record);
-            self.files.publish(peer, &bytes).map_err(fault)?;
-            cached.generation = Some(1);
-            cached.offset = bytes.len() as u64;
-            cached.records = 1;
-            cached.boundary = store::last_eight(&bytes);
-            HEADER_LEN as u64
-        };
-        cached.file.next_count = count.saturating_add(1);
-        cached.file.queued.push(Queued {
-            id,
-            count,
-            composed_at,
-            at,
-            record_offset,
-            body_offset: record_offset + RECORD_HEADER_LEN as u64 + QUEUED_PREFIX_BYTES as u64,
-            body_len: body.len(),
-        });
-        cached.publish_entries();
-        Ok(Envelope {
-            id,
-            count,
-            composed_at,
+            cached.publish_entries();
+            Ok(Envelope {
+                id,
+                count,
+                composed_at,
+            })
         })
     }
 
     pub(crate) fn depth(&self, peer: &PeerId) -> Result<usize, MessageError> {
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        Ok(cached.file.queued.len())
+        self.with_cached(peer, |cached| Ok(cached.file.queued.len()))
     }
 
     pub(crate) fn pending(&self, peer: &PeerId) -> Result<Vec<Envelope>, MessageError> {
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        Ok(cached.file.queued.iter().map(Queued::envelope).collect())
+        self.with_cached(peer, |cached| {
+            Ok(cached.file.queued.iter().map(Queued::envelope).collect())
+        })
     }
 
     pub(crate) fn taken(&self, peer: &PeerId) -> Result<Vec<EnvelopeId>, MessageError> {
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        Ok(cached.file.taken.iter().map(|entry| entry.id).collect())
+        self.with_cached(peer, |cached| {
+            Ok(cached.file.taken.iter().map(|entry| entry.id).collect())
+        })
     }
 
     pub(crate) fn receipts(&self, peer: &PeerId) -> Result<Vec<Receipt>, MessageError> {
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        Ok(cached
-            .file
-            .receipts
-            .iter()
-            .map(|entry| Receipt {
-                id: entry.id,
-                at: entry.at,
-            })
-            .collect())
+        self.with_cached(peer, |cached| {
+            Ok(cached
+                .file
+                .receipts
+                .iter()
+                .map(|entry| Receipt {
+                    id: entry.id,
+                    at: entry.at,
+                })
+                .collect())
+        })
     }
 
     pub(crate) fn head(&self, peer: &PeerId) -> Result<Option<Message>, MessageError> {
         for _ in 0..HEAD_ATTEMPTS {
-            let (first, generation) = {
-                let cache = self.cache(peer);
-                let mut cached = cache.lock().expect("the message queue is not poisoned");
-                self.refresh(peer, &mut cached)?;
-                (cached.file.queued.first().cloned(), cached.generation)
-            };
+            let (first, generation) = self.with_cached(peer, |cached| {
+                Ok((cached.file.queued.first().cloned(), cached.generation))
+            })?;
             let Some(first) = first else {
                 return Ok(None);
             };
@@ -565,39 +556,37 @@ impl MessageStore {
         receipt: Option<Timestamp>,
     ) -> Result<(), MessageError> {
         let _held = self.lock(peer)?;
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        let cached = &mut *cached;
-        let Some(index) = cached
-            .file
-            .queued
-            .iter()
-            .position(|queued| queued.id == *id)
-        else {
-            return Ok(());
-        };
-        cached.file.queued.remove(index);
-        let record = match receipt {
-            Some(at) => {
-                let mut record = Vec::new();
-                if !cached.file.receipts.contains(id) {
-                    cached.file.receipts.insert(Entry {
-                        id: *id,
-                        at,
-                        count: 0,
-                    });
-                    if cached.file.receipts.trim(at, MAX_RECEIPTS) {
-                        record.extend_from_slice(&cut_record(at));
+        self.with_cached(peer, |cached| {
+            let Some(index) = cached
+                .file
+                .queued
+                .iter()
+                .position(|queued| queued.id == *id)
+            else {
+                return Ok(());
+            };
+            cached.file.queued.remove(index);
+            let record = match receipt {
+                Some(at) => {
+                    let mut record = Vec::new();
+                    if !cached.file.receipts.contains(id) {
+                        cached.file.receipts.insert(Entry {
+                            id: *id,
+                            at,
+                            count: 0,
+                        });
+                        if cached.file.receipts.trim(at, MAX_RECEIPTS) {
+                            record.extend_from_slice(&cut_record(at));
+                        }
                     }
+                    record.extend_from_slice(&receipt_record(*id, at));
+                    record
                 }
-                record.extend_from_slice(&receipt_record(*id, at));
-                record
-            }
-            None => removed_record(*id),
-        };
-        cached.publish_entries();
-        self.commit(peer, cached, &record)
+                None => removed_record(*id),
+            };
+            cached.publish_entries();
+            self.commit(peer, cached, &record)
+        })
     }
 
     /// Take one offered message: hand it to `deliver`, then remember it if the caller kept it. A
@@ -660,23 +649,22 @@ impl MessageStore {
     /// reported as a gap; the identifier is not remembered as taken.
     pub(crate) fn note_refused(&self, sender: &PeerId, count: u64) -> Result<(), MessageError> {
         let _held = self.lock(sender)?;
-        let cache = self.cache(sender);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(sender, &mut cached)?;
-        if count <= cached.file.last_count {
-            return Ok(());
-        }
-        let path = self.files.path(sender);
-        let Some(mut file) =
-            private::repair_private(&path).map_err(|error| file_fault(&path, error))?
-        else {
+        self.with_cached(sender, |cached| {
+            if count <= cached.file.last_count {
+                return Ok(());
+            }
+            let path = self.files.path(sender);
+            let Some(mut file) =
+                private::repair_private(&path).map_err(|error| file_fault(&path, error))?
+            else {
+                cached.file.last_count = count;
+                let generation = cached.generation.unwrap_or(0).wrapping_add(1);
+                return self.rewrite(sender, cached, generation);
+            };
+            write_header_word(&mut file, &path, LAST_COUNT_OFFSET, count)?;
             cached.file.last_count = count;
-            let generation = cached.generation.unwrap_or(0).wrapping_add(1);
-            return self.rewrite(sender, &mut cached, generation);
-        };
-        write_header_word(&mut file, &path, LAST_COUNT_OFFSET, count)?;
-        cached.file.last_count = count;
-        Ok(())
+            Ok(())
+        })
     }
 
     /// Record one identifier as taken, and raise the high-water count with the count it carried.
@@ -688,22 +676,21 @@ impl MessageStore {
         now: Timestamp,
     ) -> Result<(), MessageError> {
         let _held = self.lock(sender)?;
-        let cache = self.cache(sender);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(sender, &mut cached)?;
-        if cached.file.taken.contains(&id) {
-            return Ok(());
-        }
-        cached.file.last_count = cached.file.last_count.max(count);
-        cached.file.taken.insert(Entry { id, at: now, count });
-        let expired = cached.file.taken.trim(now, MAX_TAKEN);
-        let mut record = Vec::new();
-        if expired {
-            record.extend_from_slice(&cut_record(now));
-        }
-        record.extend_from_slice(&taken_record(id, count, now));
-        cached.publish_entries();
-        self.commit(sender, &mut cached, &record)
+        self.with_cached(sender, |cached| {
+            if cached.file.taken.contains(&id) {
+                return Ok(());
+            }
+            cached.file.last_count = cached.file.last_count.max(count);
+            cached.file.taken.insert(Entry { id, at: now, count });
+            let expired = cached.file.taken.trim(now, MAX_TAKEN);
+            let mut record = Vec::new();
+            if expired {
+                record.extend_from_slice(&cut_record(now));
+            }
+            record.extend_from_slice(&taken_record(id, count, now));
+            cached.publish_entries();
+            self.commit(sender, cached, &record)
+        })
     }
 
     /// Drop every queued message whose retention passed at `now`. The log's cross-process lock is
@@ -741,16 +728,15 @@ impl MessageStore {
         // log that will not take its lock must not keep bodies on disk.
         let dropped: Vec<Envelope> = {
             let _held = self.lock(peer)?;
-            let cache = self.cache(peer);
-            let mut cached = cache.lock().expect("the message queue is not poisoned");
-            self.refresh(peer, &mut cached)?;
-            cached
-                .file
-                .queued
-                .iter()
-                .filter(|queued| !keep(queued))
-                .map(Queued::envelope)
-                .collect()
+            self.with_cached(peer, |cached| {
+                Ok(cached
+                    .file
+                    .queued
+                    .iter()
+                    .filter(|queued| !keep(queued))
+                    .map(Queued::envelope)
+                    .collect())
+            })?
         };
         if dropped.is_empty() {
             return Ok(0);
@@ -758,59 +744,55 @@ impl MessageStore {
         record(&dropped);
         let ids: Vec<EnvelopeId> = dropped.iter().map(Envelope::id).collect();
         let _held = self.lock(peer)?;
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        let present: Vec<EnvelopeId> = ids
-            .iter()
-            .copied()
-            .filter(|id| cached.file.queued.iter().any(|queued| queued.id == *id))
-            .collect();
-        cached
-            .file
-            .queued
-            .retain(|queued| !ids.contains(&queued.id));
-        let removed = present.len();
-        if removed == 0 {
-            return Ok(0);
-        }
-        let mut records = Vec::new();
-        for id in &present {
-            records.extend_from_slice(&removed_record(*id));
-        }
-        cached.publish_entries();
-        self.commit(peer, &mut cached, &records)?;
-        Ok(removed)
+        self.with_cached(peer, |cached| {
+            let present: Vec<EnvelopeId> = ids
+                .iter()
+                .copied()
+                .filter(|id| cached.file.queued.iter().any(|queued| queued.id == *id))
+                .collect();
+            cached
+                .file
+                .queued
+                .retain(|queued| !ids.contains(&queued.id));
+            let removed = present.len();
+            if removed == 0 {
+                return Ok(0);
+            }
+            let mut records = Vec::new();
+            for id in &present {
+                records.extend_from_slice(&removed_record(*id));
+            }
+            cached.publish_entries();
+            self.commit(peer, cached, &records)?;
+            Ok(removed)
+        })
     }
 
     /// Forget taken identifiers and receipts past retention and the oldest beyond their counts.
     /// The high-water count is not lowered: past the retention the same message is delivered again.
     pub(crate) fn expire(&self, peer: &PeerId, now: Timestamp) -> Result<(), MessageError> {
         let _held = self.lock(peer)?;
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        let cached = &mut *cached;
-        let before = (cached.file.taken.len(), cached.file.receipts.len());
-        cached.file.taken.trim(now, MAX_TAKEN);
-        cached.file.receipts.trim(now, MAX_RECEIPTS);
-        if (cached.file.taken.len(), cached.file.receipts.len()) == before {
-            return Ok(());
-        }
-        let record = cut_record(now);
-        cached.publish_entries();
-        self.commit(peer, cached, &record)
+        self.with_cached(peer, |cached| {
+            let before = (cached.file.taken.len(), cached.file.receipts.len());
+            cached.file.taken.trim(now, MAX_TAKEN);
+            cached.file.receipts.trim(now, MAX_RECEIPTS);
+            if (cached.file.taken.len(), cached.file.receipts.len()) == before {
+                return Ok(());
+            }
+            let record = cut_record(now);
+            cached.publish_entries();
+            self.commit(peer, cached, &record)
+        })
     }
 
     /// Rewrite the live entries under the next generation, as an append at the file ceiling does.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn compact(&self, peer: &PeerId) -> Result<(), MessageError> {
         let _held = self.lock(peer)?;
-        let cache = self.cache(peer);
-        let mut cached = cache.lock().expect("the message queue is not poisoned");
-        self.refresh(peer, &mut cached)?;
-        let generation = cached.generation.unwrap_or(0).wrapping_add(1);
-        self.rewrite(peer, &mut cached, generation)
+        self.with_cached(peer, |cached| {
+            let generation = cached.generation.unwrap_or(0).wrapping_add(1);
+            self.rewrite(peer, cached, generation)
+        })
     }
 
     /// Every peer with a queue file; a `.messages` name that is not 64 lowercase hex is refused.
@@ -857,6 +839,18 @@ impl MessageStore {
             cached.reset();
         }
         result
+    }
+
+    /// Take `peer`'s queue under its cache lock, refresh it from the journal, and run `use_cache`.
+    fn with_cached<T>(
+        &self,
+        peer: &PeerId,
+        use_cache: impl FnOnce(&mut Cached) -> Result<T, MessageError>,
+    ) -> Result<T, MessageError> {
+        let cache = self.cache(peer);
+        let mut cached = cache.lock().expect("the message queue is not poisoned");
+        self.refresh(peer, &mut cached)?;
+        use_cache(&mut cached)
     }
 
     #[expect(
