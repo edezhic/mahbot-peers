@@ -823,43 +823,35 @@ impl WatchInner {
         })
     }
 
+    async fn reach(&self, borrowed: &mut Borrowed<'_>, want: usize) -> Result<(), FolderError> {
+        if borrowed.partial.len() >= want {
+            return Ok(());
+        }
+        match read_slice(
+            &mut borrowed.recv,
+            &mut borrowed.partial,
+            want,
+            &self.signal,
+        )
+        .await
+        {
+            Slice::Got => Ok(()),
+            Slice::Stopped | Slice::Ended => Err(FolderError::Ended),
+            Slice::Lost => Err(FolderError::Lost),
+        }
+    }
+
     async fn read_event(&self, mut borrowed: Borrowed<'_>) -> Result<FolderChange, FolderError> {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(FolderError::Ended);
         }
         let magic = wire::EVENT_MAGIC;
-        if borrowed.partial.len() < magic.len() {
-            match read_slice(
-                &mut borrowed.recv,
-                &mut borrowed.partial,
-                magic.len(),
-                &self.signal,
-            )
-            .await
-            {
-                Slice::Got => {}
-                Slice::Stopped | Slice::Ended => return Err(FolderError::Ended),
-                Slice::Lost => return Err(FolderError::Lost),
-            }
-        }
+        self.reach(&mut borrowed, magic.len()).await?;
         if !stream::is_open_magic(magic, &borrowed.partial) {
             return Err(FolderError::Lost);
         }
         let header = wire::EVENT_HEADER_BYTES;
-        if borrowed.partial.len() < header {
-            match read_slice(
-                &mut borrowed.recv,
-                &mut borrowed.partial,
-                header,
-                &self.signal,
-            )
-            .await
-            {
-                Slice::Got => {}
-                Slice::Stopped | Slice::Ended => return Err(FolderError::Ended),
-                Slice::Lost => return Err(FolderError::Lost),
-            }
-        }
+        self.reach(&mut borrowed, header).await?;
         let Some(body) = stream::body_length(&borrowed.partial, header) else {
             return Err(FolderError::Malformed);
         };
@@ -867,20 +859,7 @@ impl WatchInner {
             return Err(FolderError::Malformed);
         }
         let total = header + body;
-        if borrowed.partial.len() < total {
-            match read_slice(
-                &mut borrowed.recv,
-                &mut borrowed.partial,
-                total,
-                &self.signal,
-            )
-            .await
-            {
-                Slice::Got => {}
-                Slice::Stopped | Slice::Ended => return Err(FolderError::Ended),
-                Slice::Lost => return Err(FolderError::Lost),
-            }
-        }
+        self.reach(&mut borrowed, total).await?;
         let frame = std::mem::take(&mut borrowed.partial);
         let Some(event) = wire::decode_event(&frame) else {
             return Err(FolderError::Malformed);
@@ -1384,6 +1363,23 @@ impl Folders {
         }
     }
 
+    async fn send_request(
+        &self,
+        traffic: &Traffic,
+        request: &wire::Request,
+        deadline: Instant,
+    ) -> Result<(SendStream, RecvStream), FolderError> {
+        let runtime = &*self.runtime;
+        let (mut send, recv) = self.open_stream(traffic, deadline).await?;
+        let bytes = wire::encode_request(request);
+        let left = deadline.saturating_duration_since(runtime.now());
+        if !stream::write_whole(runtime, &mut send, &bytes, left).await {
+            stream::abandon(send, recv, FOLDER_STOP_CODE);
+            return Err(FolderError::NotReached);
+        }
+        Ok((send, recv))
+    }
+
     async fn ask(
         &self,
         traffic: &Traffic,
@@ -1392,15 +1388,9 @@ impl Folders {
         deadline: Instant,
     ) -> Result<wire::Reply, FolderError> {
         let runtime = &*self.runtime;
-        let (mut send, mut recv) = self.open_stream(traffic, deadline).await?;
-        let left = || deadline.saturating_duration_since(runtime.now());
-        let bytes = wire::encode_request(request);
-        if !stream::write_whole(runtime, &mut send, &bytes, left()).await {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::NotReached);
-        }
+        let (mut send, mut recv) = self.send_request(traffic, request, deadline).await?;
         let _ = send.finish();
-        match stream::read_frame(
+        let frame = match stream::read_frame(
             runtime,
             &mut recv,
             wire::ANSWER_MAGIC,
@@ -1411,12 +1401,13 @@ impl Folders {
         .await
         .map_err(frame_error)
         {
-            Ok(frame) => wire::decode_reply(&frame).ok_or(FolderError::Malformed),
+            Ok(frame) => frame,
             Err(error) => {
                 let _ = recv.stop(VarInt::from_u32(FOLDER_STOP_CODE));
-                Err(error)
+                return Err(error);
             }
-        }
+        };
+        wire::decode_reply(&frame).ok_or(FolderError::Malformed)
     }
 
     /// Ask `peer` for its named folder's listing.
@@ -1589,39 +1580,20 @@ impl Folders {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
         let runtime = &*self.runtime;
-        let (mut send, mut recv) = self.open_stream(&traffic, deadline).await?;
-        let left = || deadline.saturating_duration_since(runtime.now());
-        let request = wire::encode_request(&wire::Request::Write {
+        let request = wire::Request::Write {
             folder: folder.clone(),
             name: name.clone(),
             length,
             digest,
             replace,
-        });
-        if !stream::write_whole(runtime, &mut send, &request, left()).await {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::NotReached);
-        }
-        let frame = match stream::read_frame(
-            runtime,
-            &mut recv,
-            wire::ANSWER_MAGIC,
-            wire::ANSWER_CAP,
-            Vec::new(),
-            deadline,
-        )
-        .await
-        .map_err(frame_error)
-        {
-            Ok(frame) => frame,
+        };
+        let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
+        let answer = match read_answer(runtime, &mut recv, deadline).await {
+            Ok(answer) => answer,
             Err(error) => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 return Err(error);
             }
-        };
-        let Some(answer) = wire::decode_reply(&frame).and_then(answer_of) else {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::Malformed);
         };
         let have = match answer {
             wire::Answer::Resume { have } => {
@@ -1870,36 +1842,17 @@ impl Folders {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
         let runtime = &*self.runtime;
-        let (mut send, mut recv) = self.open_stream(&traffic, deadline).await?;
-        let left = || deadline.saturating_duration_since(runtime.now());
-        let request = wire::encode_request(&wire::Request::Fetch {
+        let request = wire::Request::Fetch {
             folder: folder.clone(),
             name: name.clone(),
-        });
-        if !stream::write_whole(runtime, &mut send, &request, left()).await {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::NotReached);
-        }
-        let frame = match stream::read_frame(
-            runtime,
-            &mut recv,
-            wire::ANSWER_MAGIC,
-            wire::ANSWER_CAP,
-            Vec::new(),
-            deadline,
-        )
-        .await
-        .map_err(frame_error)
-        {
-            Ok(frame) => frame,
+        };
+        let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
+        let answer = match read_answer(runtime, &mut recv, deadline).await {
+            Ok(answer) => answer,
             Err(error) => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 return Err(error);
             }
-        };
-        let Some(answer) = wire::decode_reply(&frame).and_then(answer_of) else {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::Malformed);
         };
         let (length, digest) = match answer {
             wire::Answer::File { length, digest } => {
@@ -1996,7 +1949,8 @@ impl Folders {
             held.bytes.min(length)
         };
         let start = wire::encode_request(&wire::Request::FetchStart { offset });
-        if !stream::write_whole(runtime, &mut send, &start, left()).await {
+        let left = deadline.saturating_duration_since(runtime.now());
+        if !stream::write_whole(runtime, &mut send, &start, left).await {
             stream::abandon(send, recv, FOLDER_STOP_CODE);
             return Err(FolderError::NotReached);
         }
@@ -2151,36 +2105,16 @@ impl Folders {
     ) -> Result<FolderWatch, FolderError> {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
-        let runtime = &*self.runtime;
-        let (mut send, mut recv) = self.open_stream(&traffic, deadline).await?;
-        let left = || deadline.saturating_duration_since(runtime.now());
-        let request = wire::encode_request(&wire::Request::Watch {
+        let request = wire::Request::Watch {
             folder: folder.clone(),
-        });
-        if !stream::write_whole(runtime, &mut send, &request, left()).await {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::NotReached);
-        }
-        let frame = match stream::read_frame(
-            runtime,
-            &mut recv,
-            wire::ANSWER_MAGIC,
-            wire::ANSWER_CAP,
-            Vec::new(),
-            deadline,
-        )
-        .await
-        .map_err(frame_error)
-        {
-            Ok(frame) => frame,
+        };
+        let (send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
+        let answer = match read_answer(&*self.runtime, &mut recv, deadline).await {
+            Ok(answer) => answer,
             Err(error) => {
                 stream::abandon(send, recv, FOLDER_STOP_CODE);
                 return Err(error);
             }
-        };
-        let Some(answer) = wire::decode_reply(&frame).and_then(answer_of) else {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::Malformed);
         };
         match answer {
             wire::Answer::Allowed => {
@@ -2241,27 +2175,20 @@ impl Folders {
                 .await;
             return Ok(());
         }
-        let request = match stream::read_frame(
+        let request = match read_request(
             &*self.runtime,
             &mut recv,
-            wire::REQUEST_MAGIC,
-            wire::REQUEST_CAP,
             prefix,
             self.runtime.now() + stream::REQUEST_BUDGET,
         )
         .await
-        .map_err(frame_error)
         {
-            Ok(frame) => frame,
+            Ok(request) => request,
             Err(FolderError::Malformed) => {
                 self.answer(send, &wire::Answer::Malformed).await;
                 return Ok(());
             }
             Err(_) => return Ok(()),
-        };
-        let Some(request) = wire::decode_request(&request) else {
-            self.answer(send, &wire::Answer::Malformed).await;
-            return Ok(());
         };
         let now = self.moment.now();
         match request {
@@ -3062,25 +2989,22 @@ impl Folders {
         if !stream::write_whole(&*self.runtime, &mut send, &file, FOLDER_ANSWER_BUDGET).await {
             return Ok(());
         }
-        let frame = match stream::read_frame(
+        let request = match read_request(
             &*self.runtime,
             &mut recv,
-            wire::REQUEST_MAGIC,
-            wire::REQUEST_CAP,
             Vec::new(),
             self.runtime.now() + FOLDER_ANSWER_BUDGET,
         )
         .await
-        .map_err(frame_error)
         {
-            Ok(frame) => frame,
+            Ok(request) => request,
             Err(FolderError::Malformed) => {
                 self.answer(send, &wire::Answer::Malformed).await;
                 return Ok(());
             }
             Err(_) => return Ok(()),
         };
-        let Some(wire::Request::FetchStart { offset }) = wire::decode_request(&frame) else {
+        let wire::Request::FetchStart { offset } = request else {
             self.answer(send, &wire::Answer::Malformed).await;
             return Ok(());
         };
@@ -3301,6 +3225,45 @@ fn frame_error(fault: stream::FrameFault) -> FolderError {
     }
 }
 
+async fn read_answer(
+    runtime: &dyn Runtime,
+    recv: &mut RecvStream,
+    deadline: Instant,
+) -> Result<wire::Answer, FolderError> {
+    let frame = stream::read_frame(
+        runtime,
+        recv,
+        wire::ANSWER_MAGIC,
+        wire::ANSWER_CAP,
+        Vec::new(),
+        deadline,
+    )
+    .await
+    .map_err(frame_error)?;
+    wire::decode_reply(&frame)
+        .and_then(answer_of)
+        .ok_or(FolderError::Malformed)
+}
+
+async fn read_request(
+    runtime: &dyn Runtime,
+    recv: &mut RecvStream,
+    prefix: Vec<u8>,
+    deadline: Instant,
+) -> Result<wire::Request, FolderError> {
+    let frame = stream::read_frame(
+        runtime,
+        recv,
+        wire::REQUEST_MAGIC,
+        wire::REQUEST_CAP,
+        prefix,
+        deadline,
+    )
+    .await
+    .map_err(frame_error)?;
+    wire::decode_request(&frame).ok_or(FolderError::Malformed)
+}
+
 enum WriteEnd {
     Done,
     Stopped,
@@ -3312,26 +3275,12 @@ async fn read_write_verdict(
     recv: &mut RecvStream,
     deadline: Instant,
 ) -> Result<(), FolderError> {
-    let frame = match stream::read_frame(
-        runtime,
-        recv,
-        wire::ANSWER_MAGIC,
-        wire::ANSWER_CAP,
-        Vec::new(),
-        deadline,
-    )
-    .await
-    .map_err(frame_error)
-    {
-        Ok(frame) => frame,
+    let verdict = match read_answer(runtime, recv, deadline).await {
+        Ok(verdict) => verdict,
         Err(error) => {
             let _ = recv.stop(VarInt::from_u32(FOLDER_STOP_CODE));
             return Err(error);
         }
-    };
-    let Some(verdict) = wire::decode_reply(&frame).and_then(answer_of) else {
-        let _ = recv.stop(VarInt::from_u32(FOLDER_STOP_CODE));
-        return Err(FolderError::Malformed);
     };
     match verdict {
         wire::Answer::Complete => Ok(()),
