@@ -2092,15 +2092,12 @@ impl Folders {
         folder: FolderName,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, backing, send)) = self.admit_take(&peer, &folder, now, send).await?
+        let Some((pair, right, backing, send)) = self
+            .admit_take(&peer, &folder, FolderRequest::Listing, now, send)
+            .await?
         else {
             return Ok(());
         };
-        if Self::folder_refuses(backing, &peer, &folder, FolderRequest::Listing) {
-            return self
-                .refuse_product(&pair, &right, Some(&folder), now, send)
-                .await;
-        }
         let mut entries = match folder_listing(backing) {
             Ok(entries) => entries,
             Err(answer) => {
@@ -2147,11 +2144,13 @@ impl Folders {
         }
     }
 
-    /// Admit and resolve one named folder, answering and auditing an unknown name.
+    /// Admit and resolve one named folder, answering and auditing an unknown
+    /// name or a product refusal.
     async fn admit_folder<'a>(
         &'a self,
         admission: Result<Admission, RightsError>,
         folder: &FolderName,
+        request: FolderRequest,
         now: Timestamp,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
@@ -2163,6 +2162,11 @@ impl Folders {
                 .await?;
             return Ok(None);
         };
+        if Self::folder_refuses(implementation.as_ref(), pair.peer(), folder, request) {
+            self.refuse_product(&pair, &right, Some(folder), now, send)
+                .await?;
+            return Ok(None);
+        }
         Ok(Some((pair, right, implementation.as_ref(), send)))
     }
 
@@ -2171,13 +2175,15 @@ impl Folders {
         &'a self,
         peer: &Fingerprint,
         folder: &FolderName,
+        request: FolderRequest,
         now: Timestamp,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
         let admission = self
             .rights
             .may_take_files(peer, &*self.floor, now, Some(folder));
-        self.admit_folder(admission, folder, now, send).await
+        self.admit_folder(admission, folder, request, now, send)
+            .await
     }
 
     /// Admit a "put files on me" operation and resolve the named folder.
@@ -2185,13 +2191,15 @@ impl Folders {
         &'a self,
         peer: &Fingerprint,
         folder: &FolderName,
+        request: FolderRequest,
         now: Timestamp,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, &'a dyn Folder, SendStream)>, FolderError> {
         let admission = self
             .rights
             .may_put_file(peer, &*self.floor, now, Some(folder));
-        self.admit_folder(admission, folder, now, send).await
+        self.admit_folder(admission, folder, request, now, send)
+            .await
     }
 
     fn folder_refuses(
@@ -2299,16 +2307,12 @@ impl Folders {
         want: u32,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, send)) =
-            self.admit_take(&peer, &folder_name, now, send).await?
+        let Some((pair, right, folder, send)) = self
+            .admit_take(&peer, &folder_name, FolderRequest::Read, now, send)
+            .await?
         else {
             return Ok(());
         };
-        if Self::folder_refuses(folder, &peer, &folder_name, FolderRequest::Read) {
-            return self
-                .refuse_product(&pair, &right, Some(&folder_name), now, send)
-                .await;
-        }
         let want_usize = usize::try_from(want).unwrap_or(0);
         if want_usize == 0 {
             self.answer(send, &wire::Answer::Malformed).await;
@@ -2403,21 +2407,17 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, mut send)) =
-            self.admit_put(&peer, &folder_name, now, send).await?
-        else {
-            return Ok(());
-        };
         let request = if replace {
             FolderRequest::Replace
         } else {
             FolderRequest::Write
         };
-        if Self::folder_refuses(folder, &peer, &folder_name, request) {
-            return self
-                .refuse_product(&pair, &right, Some(&folder_name), now, send)
-                .await;
-        }
+        let Some((pair, right, folder, mut send)) = self
+            .admit_put(&peer, &folder_name, request, now, send)
+            .await?
+        else {
+            return Ok(());
+        };
         if length > MAX_TRANSFER_BYTES {
             self.answer(send, &wire::Answer::TooLarge).await;
             return Ok(());
@@ -2561,16 +2561,12 @@ impl Folders {
         name: FolderPath,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, send)) =
-            self.admit_put(&peer, &folder_name, now, send).await?
+        let Some((pair, right, folder, send)) = self
+            .admit_put(&peer, &folder_name, FolderRequest::Delete, now, send)
+            .await?
         else {
             return Ok(());
         };
-        if Self::folder_refuses(folder, &peer, &folder_name, FolderRequest::Delete) {
-            return self
-                .refuse_product(&pair, &right, Some(&folder_name), now, send)
-                .await;
-        }
         match stream::caught(|| Some(folder.holds(&name)), None) {
             Some(true) => {}
             Some(false) => {
@@ -2628,16 +2624,12 @@ impl Folders {
         to: FolderPath,
         send: SendStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, send)) =
-            self.admit_put(&peer, &folder_name, now, send).await?
+        let Some((pair, right, folder, send)) = self
+            .admit_put(&peer, &folder_name, FolderRequest::Rename, now, send)
+            .await?
         else {
             return Ok(());
         };
-        if Self::folder_refuses(folder, &peer, &folder_name, FolderRequest::Rename) {
-            return self
-                .refuse_product(&pair, &right, Some(&folder_name), now, send)
-                .await;
-        }
         match stream::caught(|| Some(folder.holds(&from)), None) {
             Some(true) => {}
             Some(false) => {
@@ -2714,16 +2706,12 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, folder, mut send)) =
-            self.admit_take(&peer, &folder_name, now, send).await?
+        let Some((pair, right, folder, mut send)) = self
+            .admit_take(&peer, &folder_name, FolderRequest::Read, now, send)
+            .await?
         else {
             return Ok(());
         };
-        if Self::folder_refuses(folder, &peer, &folder_name, FolderRequest::Read) {
-            return self
-                .refuse_product(&pair, &right, Some(&folder_name), now, send)
-                .await;
-        }
         let entries = match folder_listing(folder) {
             Ok(entries) => entries,
             Err(answer) => {
@@ -2841,16 +2829,12 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, backing, mut send)) =
-            self.admit_take(&peer, &folder, now, send).await?
+        let Some((pair, right, _, mut send)) = self
+            .admit_take(&peer, &folder, FolderRequest::Watch, now, send)
+            .await?
         else {
             return Ok(());
         };
-        if Self::folder_refuses(backing, &peer, &folder, FolderRequest::Watch) {
-            return self
-                .refuse_product(&pair, &right, Some(&folder), now, send)
-                .await;
-        }
         let key = (peer, folder.clone());
         let state = Arc::new(WatchState::new(pair.clone()));
         let reserved = {
