@@ -2265,15 +2265,17 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
                 event.from, event.to
             ));
         }
-        let fresh = Connections::new(
-            &left.identity,
-            left_store.clone(),
-            crate::messages::manager_moment(&sim),
-            None,
-            sim.clock().runtime(),
-            &left.transport,
-        )
-        .map_err(|error| error.to_string())?;
+        let fresh = Arc::new(
+            Connections::new(
+                &left.identity,
+                left_store.clone(),
+                crate::messages::manager_moment(&sim),
+                None,
+                sim.clock().runtime(),
+                &left.transport,
+            )
+            .map_err(|error| error.to_string())?,
+        );
         let mark = sim.link().trace().len();
         let (state, failure) = fresh.ensure(&endpoint, &right.fingerprint()).await;
         if !matches!(
@@ -2314,6 +2316,75 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
             .any(|event| event.from == left.addr() && event.to == right.addr())
         {
             return Err("a pair with nowhere to dial was dialled anyway".to_owned());
+        }
+        // An inbound connection from another build on the pair already stopped with nowhere to
+        // dial re-opens the stop and spends the episode naming the two versions: the arrival is
+        // proof the peer is somewhere.
+        let accept = tokio::spawn(Arc::clone(&fresh).serve(endpoint.clone()));
+        let theirs = PROTOCOL_VERSION + 1;
+        let (_raw_endpoint, connection) = raw_peer(
+            &sim,
+            &right,
+            left.fingerprint(),
+            left.addr(),
+            None,
+            Some(theirs),
+        )
+        .await?;
+        within(&sim, Duration::from_secs(60), connection.closed()).await?;
+        accept.abort();
+        let _ = accept.await;
+        let (state, failure) = fresh.ensure(&endpoint, &right.fingerprint()).await;
+        let until = match &state {
+            Recovery::Exhausted {
+                until,
+                dials,
+                last:
+                    Some(ConnectFailure::Version {
+                        spoken,
+                        theirs: answered,
+                        ..
+                    }),
+            } if *spoken == PROTOCOL_VERSION && *answered == theirs && *dials == RECOVERY_DIALS => {
+                *until
+            }
+            other => {
+                return Err(format!(
+                    "an inbound version refusal on a stopped pair left it reading `{other}`, not \
+                     an episode spent naming the two versions"
+                ));
+            }
+        };
+        if failure.is_some() {
+            return Err(format!(
+                "an inbound version refusal on a stopped pair reported `{failure:?}` before its \
+                 re-check was due"
+            ));
+        }
+        sim.clock()
+            .advance(until.saturating_duration_since(sim.clock().now()))
+            .await;
+        let (state, failure) = fresh.ensure(&endpoint, &right.fingerprint()).await;
+        match (&state, &failure) {
+            (
+                Recovery::Exhausted {
+                    dials,
+                    last: Some(ConnectFailure::Version { .. }),
+                    ..
+                },
+                Some(ConnectFailure::Version {
+                    spoken,
+                    theirs: answered,
+                    ..
+                }),
+            ) if *dials == RECOVERY_DIALS && *spoken == PROTOCOL_VERSION && *answered == theirs => {
+            }
+            other => {
+                return Err(format!(
+                    "a re-check on a pair refused for its version answered `{other:?}`, not \
+                     the same disagreement"
+                ));
+            }
         }
         // An inbound connection from another build is refused by its version; the next dial has
         // nowhere to go, and the episode is spent rather than paced as an ordinary failure.

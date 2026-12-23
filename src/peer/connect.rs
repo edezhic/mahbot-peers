@@ -2557,7 +2557,9 @@ impl Connections {
             theirs,
         };
         let now = self.runtime.now();
-        self.adjust(*peer, now, |watched| watched.noted(now, failure));
+        self.adjust(*peer, now, |watched| {
+            watched.noted(now, failure, self.recheck);
+        });
     }
 
     /// Write the one `Act::VersionRefused` row this disagreement is recorded with.
@@ -2828,10 +2830,22 @@ impl Watched {
         self.state.spent(now, failure, recheck);
     }
 
-    /// A version refusal met by a connection that arrived: the fact a product is shown.
-    fn noted(&mut self, now: Instant, failure: ConnectFailure) {
-        self.touched = now;
-        self.last = Some(failure);
+    /// A version refusal met by a connection that arrived: the fact a product is shown. A pair
+    /// stopped with nowhere to dial is re-opened first — the arrival is proof the peer is
+    /// somewhere, which is what the stop waits for — and its episode spent naming the refusal.
+    fn noted(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
+        if matches!(
+            self.state,
+            Recovery::Stopped {
+                cause: StopCause::Nowhere
+            }
+        ) {
+            self.state.located(now);
+            self.spent(now, failure, recheck);
+        } else {
+            self.touched = now;
+            self.last = Some(failure);
+        }
     }
 
     /// The pair was reached at this build's version, which is what a version refusal on file is
