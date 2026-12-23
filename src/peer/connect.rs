@@ -1948,9 +1948,9 @@ impl Connections {
                 // Nowhere to dial is configuration, not a network state: it is the one stop a
                 // version refusal can replace.
                 if let Some(version) = watched.version_instead_of_nowhere() {
-                    // The pair is down for a build disagreement: the existing recovery state paces
-                    // the next dial.
-                    watched.failed(now, version, self.recheck);
+                    // The pair is down for a build disagreement: the episode is spent and the slow
+                    // re-check paces the next dial.
+                    watched.spent(now, version, self.recheck);
                 } else if !matches!(watched.state, Recovery::Stopped { .. }) {
                     watched.state.stop(StopCause::Nowhere);
                 }
@@ -2822,7 +2822,7 @@ impl Watched {
         self.state.failed(now, failure, recheck);
     }
 
-    /// A dial reached no connection of this build: the episode is spent at once.
+    /// A version refusal left nothing to dial: the episode is spent at once.
     fn spent(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
         self.judged(now, &failure);
         self.state.spent(now, failure, recheck);

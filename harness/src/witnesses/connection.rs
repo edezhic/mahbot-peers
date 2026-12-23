@@ -13,10 +13,10 @@ use mahbot_peers::internals::beacon::{
 use mahbot_peers::internals::peer::actions;
 use mahbot_peers::internals::peer::{
     ActionError, ActionId, ConnectFailure, Connections, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
-    KEEPER_SETTLE, MAX_EXCHANGE_BYTES, Moment, NoFloor, NotTrustedCause, Presence, RECOVERY_DIALS,
-    RECOVERY_FIRST_GAP, RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore, Recovery, Refusal,
-    Registration, Started, StopCause, TRUST_POLL, TunnelReason, VANISH_BOUND, coordination_payload,
-    handshake_rate, rearmed_at,
+    KEEPER_SETTLE, MAX_EXCHANGE_BYTES, Moment, NoFloor, NotTrustedCause, PROTOCOL_VERSION,
+    Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore,
+    Recovery, Refusal, Registration, Started, StopCause, TRUST_POLL, TunnelReason, VANISH_BOUND,
+    coordination_payload, handshake_rate, rearmed_at,
 };
 
 use crate::beacon::TestBeacon;
@@ -24,6 +24,7 @@ use crate::clock::block_on;
 use crate::machine::Machine;
 use crate::sim::{Sim, within};
 
+use super::messages::raw_peer;
 use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
@@ -2313,6 +2314,55 @@ pub(crate) fn nowhere_to_dial_stops_the_keeper() -> Result<(), String> {
             .any(|event| event.from == left.addr() && event.to == right.addr())
         {
             return Err("a pair with nowhere to dial was dialled anyway".to_owned());
+        }
+        // An inbound connection from another build is refused by its version; the next dial has
+        // nowhere to go, and the episode is spent rather than paced as an ordinary failure.
+        let managed = Managed::start_without_beacon(&sim, &left, &left_store)?;
+        let theirs = PROTOCOL_VERSION + 1;
+        let (_raw_endpoint, connection) = raw_peer(
+            &sim,
+            &right,
+            left.fingerprint(),
+            left.addr(),
+            None,
+            Some(theirs),
+        )
+        .await?;
+        within(&sim, Duration::from_secs(60), connection.closed()).await?;
+        let (state, failure) = managed
+            .connections
+            .ensure(&managed.endpoint, &right.fingerprint())
+            .await;
+        match state {
+            Recovery::Exhausted {
+                dials,
+                last:
+                    Some(ConnectFailure::Version {
+                        spoken,
+                        theirs: answered,
+                        ..
+                    }),
+                ..
+            } if spoken == PROTOCOL_VERSION && answered == theirs && dials == RECOVERY_DIALS => {}
+            other => {
+                return Err(format!(
+                    "an inbound version refusal with nowhere to dial left the pair reading \
+                     `{other}`, not an episode spent naming the two versions"
+                ));
+            }
+        }
+        match failure {
+            Some(ConnectFailure::Version {
+                spoken,
+                theirs: answered,
+                ..
+            }) if spoken == PROTOCOL_VERSION && answered == theirs => {}
+            other => {
+                return Err(format!(
+                    "an inbound version refusal with nowhere to dial reported `{other:?}`, not \
+                     the version disagreement"
+                ));
+            }
         }
         Ok(())
     })
