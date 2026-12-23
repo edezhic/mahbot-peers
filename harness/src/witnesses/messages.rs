@@ -2856,17 +2856,22 @@ pub(crate) fn a_receipt_ages_out_after_the_taken_week_even_when_withdrawn() -> R
     })
 }
 
-pub(crate) fn a_receipt_list_keeps_the_newest_65536() -> Result<(), String> {
+fn keeps_newest(
+    max: usize,
+    noun: &str,
+    record: impl Fn(&[u8; 16], u64) -> Vec<u8>,
+    read: impl Fn(&Messaging, &Fingerprint) -> Result<Vec<[u8; 16]>, String>,
+) -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
         let peer = main.fingerprint();
-        let mut bytes = queue_head(1, 0, MAX_RECEIPTS as u64 + 1);
-        for index in 0..MAX_RECEIPTS as u64 + 1 {
+        let mut bytes = queue_head(1, 0, max as u64 + 1);
+        for index in 0..max as u64 + 1 {
             let mut id = [0u8; 16];
             id[..8].copy_from_slice(&index.to_be_bytes());
-            bytes.extend_from_slice(&receipt_record(&id, NOW));
+            bytes.extend_from_slice(&record(&id, index));
         }
         laptop
             .storage()
@@ -2876,71 +2881,61 @@ pub(crate) fn a_receipt_list_keeps_the_newest_65536() -> Result<(), String> {
             .messages
             .sweep()
             .map_err(|error| error.to_string())?;
-        let receipts = messaging
-            .messages
-            .receipts(&peer)
-            .map_err(|error| error.to_string())?;
-        if receipts.len() != MAX_RECEIPTS {
+        let kept = read(&messaging, &peer)?;
+        if kept.len() != max {
             return Err(format!(
-                "a queue holding {} receipts kept {} of them, not the newest {MAX_RECEIPTS}",
-                MAX_RECEIPTS + 1,
-                receipts.len()
+                "a queue holding {} {noun}s kept {} of them, not the newest {max}",
+                max + 1,
+                kept.len()
             ));
         }
         let mut oldest = [0u8; 16];
         oldest[..8].copy_from_slice(&1u64.to_be_bytes());
-        if receipts.first().map(|receipt| *receipt.id().as_bytes()) != Some(oldest) {
-            return Err("the count bound did not forget the oldest receipt first".to_owned());
+        if kept.first() != Some(&oldest) {
+            return Err(format!(
+                "the count bound did not forget the oldest {noun} first"
+            ));
         }
         let mut newest = [0u8; 16];
-        newest[..8].copy_from_slice(&(MAX_RECEIPTS as u64).to_be_bytes());
-        if receipts.last().map(|receipt| *receipt.id().as_bytes()) != Some(newest) {
-            return Err("the count bound did not keep the newest receipt".to_owned());
+        newest[..8].copy_from_slice(&(max as u64).to_be_bytes());
+        if kept.last() != Some(&newest) {
+            return Err(format!("the count bound did not keep the newest {noun}"));
         }
         Ok(())
     })
 }
 
+pub(crate) fn a_receipt_list_keeps_the_newest_65536() -> Result<(), String> {
+    keeps_newest(
+        MAX_RECEIPTS,
+        "receipt",
+        |id, _| receipt_record(id, NOW),
+        |messaging, peer| {
+            messaging
+                .messages
+                .receipts(peer)
+                .map(|receipts| {
+                    receipts
+                        .into_iter()
+                        .map(|receipt| *receipt.id().as_bytes())
+                        .collect()
+                })
+                .map_err(|error| error.to_string())
+        },
+    )
+}
+
 pub(crate) fn a_taken_list_keeps_the_newest_65536() -> Result<(), String> {
-    block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        let peer = main.fingerprint();
-        let mut bytes = queue_head(1, 0, MAX_TAKEN as u64 + 1);
-        for index in 0..MAX_TAKEN as u64 + 1 {
-            let mut id = [0u8; 16];
-            id[..8].copy_from_slice(&index.to_be_bytes());
-            bytes.extend_from_slice(&taken_record(&id, index + 1, NOW));
-        }
-        laptop
-            .storage()
-            .write_message(&peer, &bytes)
-            .map_err(io_error)?;
-        let taken =
-            messages::taken(&messaging.messages, &peer).map_err(|error| error.to_string())?;
-        if taken.len() != MAX_TAKEN {
-            return Err(format!(
-                "a queue holding {} taken identifiers kept {} of them, not the newest \
-                 {MAX_TAKEN}",
-                MAX_TAKEN + 1,
-                taken.len()
-            ));
-        }
-        let mut oldest = [0u8; 16];
-        oldest[..8].copy_from_slice(&1u64.to_be_bytes());
-        if taken.first().map(|id| *id.as_bytes()) != Some(oldest) {
-            return Err(
-                "the count bound did not forget the oldest taken identifier first".to_owned(),
-            );
-        }
-        let mut newest = [0u8; 16];
-        newest[..8].copy_from_slice(&(MAX_TAKEN as u64).to_be_bytes());
-        if taken.last().map(|id| *id.as_bytes()) != Some(newest) {
-            return Err("the count bound did not keep the newest taken identifier".to_owned());
-        }
-        Ok(())
-    })
+    keeps_newest(
+        MAX_TAKEN,
+        "taken identifier",
+        |id, index| taken_record(id, index + 1, NOW),
+        |messaging, peer| {
+            messages::taken(&messaging.messages, peer)
+                .map(|ids| ids.into_iter().map(|id| *id.as_bytes()).collect())
+                .map_err(|error| error.to_string())
+        },
+    )
 }
 
 /// A receiving product's refusal is its own typed answer; the sender drops the message at once and
