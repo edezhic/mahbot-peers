@@ -29,8 +29,8 @@ use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
     Account, BeaconConfig, Binding, Capability, Confirmation, Directory, Incoming, Instance, Label,
     Machine, MachineConfig, MachineState, Moment, NoFloor, Opening, Outcome, Pair, PairError,
-    PairedPeer, PeerState, Person, PersonName, Recovery, Source, Timestamp, Transfer, TransferName,
-    Unfinished,
+    PairedPeer, Peer, PeerState, Person, PersonName, Recovery, Refusal, Source, Timestamp,
+    Transfer, TransferName, Unfinished,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -510,7 +510,32 @@ async fn run(
 
 struct Shown {
     peer: PairedPeer,
-    state: Option<PeerState>,
+    /// `machine.peer` resolved once for the tick: the runner and its state, or the refusal it
+    /// answered for a peer this machine will not run.
+    resolved: Result<(Arc<Peer>, Option<PeerState>), Refusal>,
+}
+
+impl Shown {
+    fn state(&self) -> Option<&PeerState> {
+        self.resolved
+            .as_ref()
+            .ok()
+            .and_then(|(_, state)| state.as_ref())
+    }
+
+    /// The refusal `machine.peer` answered, unless the record's own trouble already says it.
+    fn refusal(&self) -> Option<&Refusal> {
+        let Err(refusal) = &self.resolved else {
+            return None;
+        };
+        let line = |refusal: &Refusal| console::trouble_line(Some(self.peer.peer), refusal);
+        let repeated = self
+            .peer
+            .trouble
+            .as_ref()
+            .is_some_and(|trouble| line(trouble) == line(refusal));
+        (!repeated).then_some(refusal)
+    }
 }
 
 struct Client<'a> {
@@ -662,7 +687,8 @@ impl Client<'_> {
         for each in &shown {
             text.push_str(&console::peer_detail(
                 &each.peer,
-                each.state.as_ref(),
+                each.state(),
+                each.refusal(),
                 self.machine.rights(),
             ));
         }
@@ -713,7 +739,7 @@ fn report_pair(outcome: Result<Outcome, PairError>) {
 async fn tick(machine: Arc<Machine>, sending: Arc<Mutex<Vec<Transfer>>>, mut printed: String) {
     let mut ticks = tokio::time::interval(TICK);
     let running: Arc<Mutex<BTreeSet<Fingerprint>>> = Arc::new(Mutex::new(BTreeSet::new()));
-    let mut rows: Option<usize> = None;
+    let mut rows: Option<u64> = None;
     let mut round: u32 = 0;
     loop {
         ticks.tick().await;
@@ -721,7 +747,7 @@ async fn tick(machine: Arc<Machine>, sending: Arc<Mutex<Vec<Transfer>>>, mut pri
         finish_transfers(&sending);
         let state = machine.state();
         let shown = shown_peers(&machine, &state);
-        start_loops(&machine, &shown, &running);
+        start_loops(&shown, &running);
         let block = status_block(&machine, &state, &shown, &sending);
         if block != printed {
             print!("{block}");
@@ -745,35 +771,29 @@ fn shown_peers(machine: &Machine, state: &MachineState) -> Vec<Shown> {
         .iter()
         .map(|peer| Shown {
             peer: peer.clone(),
-            state: shown_state(machine, peer),
+            resolved: machine.peer(&peer.peer).map(|runner| {
+                let state = runner.state();
+                (runner, state)
+            }),
         })
         .collect()
-}
-
-fn shown_state(machine: &Machine, peer: &PairedPeer) -> Option<PeerState> {
-    machine.peer(&peer.peer).ok()?.state()
 }
 
 fn loops(set: &Mutex<BTreeSet<Fingerprint>>) -> MutexGuard<'_, BTreeSet<Fingerprint>> {
     set.lock().expect("the running loops are not poisoned")
 }
 
-fn start_loops(
-    machine: &Arc<Machine>,
-    shown: &[Shown],
-    running: &Arc<Mutex<BTreeSet<Fingerprint>>>,
-) {
+fn start_loops(shown: &[Shown], running: &Arc<Mutex<BTreeSet<Fingerprint>>>) {
     for shown in shown {
-        let Some(state) = &shown.state else { continue };
+        let Ok((peer, Some(state))) = &shown.resolved else {
+            continue;
+        };
         // A loop that ended on a decision is `Stopped`, and the library re-derives `Idle` only when
         // the cause no longer holds.
         if !matches!(state.recovery, Recovery::Idle) {
             continue;
         }
         let id = shown.peer.peer;
-        let Ok(peer) = machine.peer(&id) else {
-            continue;
-        };
         {
             let mut running = loops(running);
             if !running.insert(id) {
@@ -782,6 +802,7 @@ fn start_loops(
         }
         println!("peer {id}: loop started");
         let set = Arc::clone(running);
+        let peer = Arc::clone(peer);
         tokio::spawn(async move {
             match peer.run().await {
                 Some(refusal) => println!("peer {id}: loop ended: {}", console::escaped(refusal)),
@@ -831,7 +852,10 @@ fn status_block(
     }
     // A peer's live connection address is deliberately not shown: the library exposes none.
     for each in shown {
-        lines.push(console::peer_line(&each.peer, each.state.as_ref()));
+        lines.push(console::peer_line(&each.peer, each.state()));
+        if let Some(refusal) = each.refusal() {
+            lines.push(console::trouble_line(Some(each.peer.peer), refusal));
+        }
     }
     for transfer in started(sending).iter() {
         let state = transfer.state();
@@ -854,7 +878,7 @@ fn status_block(
         if let Some(trouble) = &each.peer.trouble {
             lines.push(console::trouble_line(Some(each.peer.peer), trouble));
         }
-        if let Some(state) = &each.state {
+        if let Some(state) = each.state() {
             if let Some(trouble) = &state.trouble {
                 lines.push(console::trouble_line(Some(each.peer.peer), trouble));
             }
@@ -868,26 +892,54 @@ fn status_block(
     text
 }
 
-/// `rows` counts the rows at the tail already printed, so a row is never printed twice.
-fn tail_audit(machine: &Machine, rows: &mut Option<usize>) {
-    let entries = match machine.audit().entries() {
-        Ok(entries) => entries,
+/// `rows` is the total-ever count of audit rows already accounted for — printed plus the baseline
+/// the first tick deliberately skips — so compaction cannot make a row print twice or vanish.
+fn tail_audit(machine: &Machine, rows: &mut Option<u64>) {
+    let audit = machine.audit();
+    let Ok(before) = audit.removed() else {
+        return;
+    };
+    let read = || match audit.entries() {
+        Ok(entries) => Some(entries),
         Err(error) => {
             println!(
                 "audit: the log could not be read: {}",
                 console::escaped(error)
             );
-            return;
+            None
         }
     };
-    let already = match *rows {
-        Some(count) => count.min(entries.len()),
-        None => entries.len().saturating_sub(AUDIT_FIRST_ROWS),
+    let Some(mut entries) = read() else {
+        return;
     };
-    for entry in &entries[already..] {
+    let Ok(mut removed) = audit.removed() else {
+        return;
+    };
+    if before != removed {
+        // Compaction landed between the two reads; one fresh snapshot is accepted as it stands.
+        let Some(fresh) = read() else {
+            return;
+        };
+        let Ok(after) = audit.removed() else {
+            return;
+        };
+        entries = fresh;
+        removed = after;
+    }
+    let removed = removed.person + removed.peer;
+    let total = removed + entries.len() as u64;
+    let start = match *rows {
+        Some(already) if already <= total => already.saturating_sub(removed),
+        Some(_) => entries.len() as u64,
+        None => entries.len().saturating_sub(AUDIT_FIRST_ROWS) as u64,
+    };
+    let start = usize::try_from(start)
+        .unwrap_or(usize::MAX)
+        .min(entries.len());
+    for entry in &entries[start..] {
         if let Some(line) = console::audit_line(entry) {
             println!("{line}");
         }
     }
-    *rows = Some(entries.len());
+    *rows = Some(total);
 }

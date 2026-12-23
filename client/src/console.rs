@@ -292,8 +292,8 @@ fn standing(standing: Standing) -> String {
     }
 }
 
-/// `state` is `None` when this machine has no runner to ask, and the line says what that machine
-/// says.
+/// `state` is `None` when this machine has no runner to ask; a refusal `machine.peer` answered is
+/// printed on its own line beside this one.
 #[must_use]
 pub fn peer_line(peer: &PairedPeer, state: Option<&PeerState>) -> String {
     format!(
@@ -395,8 +395,16 @@ pub fn audit_line(entry: &Entry) -> Option<String> {
 /// Each right's standing is asked of `rights`, which reads the machine's clock; this module does
 /// not.
 #[must_use]
-pub fn peer_detail(peer: &PairedPeer, state: Option<&PeerState>, rights: &Rights) -> String {
+pub fn peer_detail(
+    peer: &PairedPeer,
+    state: Option<&PeerState>,
+    refusal: Option<&Refusal>,
+    rights: &Rights,
+) -> String {
     let mut lines = vec![peer_line(peer, state)];
+    if let Some(refusal) = refusal {
+        lines.push(trouble_line(Some(peer.peer), refusal));
+    }
     if let Some(state) = state {
         for right in &state.rights {
             lines.push(format!(
