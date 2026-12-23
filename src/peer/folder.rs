@@ -3162,14 +3162,11 @@ async fn write_stream(
     WriteEnd::Done
 }
 
-/// The folder's whole listing, with a panic answered as no listing.
-fn folder_entries(folder: &dyn Folder) -> Option<Vec<FolderEntry>> {
-    stream::caught(|| Some(folder.listing()), None)
-}
-
-/// The folder's listing when it fits the count bound, or the answer that says why not.
+/// The folder's listing when it fits the count bound, or the answer that says why not; a panic
+/// while listing is answered as no listing.
 fn folder_listing(folder: &dyn Folder) -> Result<Vec<FolderEntry>, wire::Answer> {
-    let entries = folder_entries(folder).ok_or(wire::Answer::StoreFailed)?;
+    let entries =
+        stream::caught(|| Some(folder.listing()), None).ok_or(wire::Answer::StoreFailed)?;
     if entries.len() > MAX_FOLDER_ENTRIES {
         return Err(wire::Answer::TooManyEntries);
     }
