@@ -26,6 +26,15 @@ impl Source {
             reachable: None,
         }
     }
+
+    #[must_use]
+    fn finding(&self, line: usize, detail: impl Into<String>) -> Finding {
+        Finding {
+            path: self.path.clone(),
+            line,
+            detail: detail.into(),
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -149,19 +158,16 @@ pub fn check(invariants: &[Invariant], sources: &[Source]) -> Report {
                 invariant: invariant.id,
             });
         }
-        if !sources.is_empty()
-            && !sources
-                .iter()
-                .any(|source| invariant.covers(&source.path) && !exempt(invariant.id, &source.path))
-        {
+        let covered: Vec<&Source> = sources
+            .iter()
+            .filter(|source| invariant.covers(&source.path) && !exempt(invariant.id, &source.path))
+            .collect();
+        if !sources.is_empty() && covered.is_empty() {
             report.violations.push(Violation::ScopeNotFound {
                 invariant: invariant.id,
             });
         }
-        for source in sources
-            .iter()
-            .filter(|source| invariant.covers(&source.path) && !exempt(invariant.id, &source.path))
-        {
+        for source in covered {
             for finding in (invariant.check)(source) {
                 report.violations.push(Violation::Found {
                     invariant: invariant.id,
@@ -187,11 +193,7 @@ pub fn forbidden(source: &Source, needles: &[&str]) -> Vec<Finding> {
     code_lines(&source.text)
         .filter_map(|(line, text)| {
             let needle = needles.iter().find(|needle| text.contains(**needle))?;
-            Some(Finding {
-                path: source.path.clone(),
-                line,
-                detail: format!("uses `{needle}`: {}", text.trim()),
-            })
+            Some(source.finding(line, format!("uses `{needle}`: {}", text.trim())))
         })
         .collect()
 }
@@ -629,11 +631,10 @@ fn no_process_global_state(source: &Source) -> Vec<Finding> {
     // A `static` is process-wide whatever its type, so the declaration is what is checked.
     for (line, text) in code_lines(&source.text) {
         if declares_static(text) {
-            findings.push(Finding {
-                path: source.path.clone(),
+            findings.push(source.finding(
                 line,
-                detail: format!("declares process-wide state: {}", text.trim()),
-            });
+                format!("declares process-wide state: {}", text.trim()),
+            ));
         }
     }
     findings
@@ -719,11 +720,10 @@ fn public_enums_are_marked(source: &Source) -> Vec<Finding> {
             .into_iter()
             .any(|earlier| earlier.contains("#[non_exhaustive]"))
         {
-            findings.push(Finding {
-                path: source.path.clone(),
-                line: index + 1,
-                detail: "an enum a host can reach is not marked `#[non_exhaustive]`".to_owned(),
-            });
+            findings.push(source.finding(
+                index + 1,
+                "an enum a host can reach is not marked `#[non_exhaustive]`",
+            ));
         }
     }
     findings
@@ -740,11 +740,10 @@ fn every_failure_answers_person_can_help(source: &Source) -> Vec<Finding> {
             continue;
         }
         if !declares_person_can_help(&found.lines, name) {
-            findings.push(Finding {
-                path: source.path.clone(),
-                line: index + 1,
-                detail: format!("`{name}` is a failure type with no `person_can_help`"),
-            });
+            findings.push(source.finding(
+                index + 1,
+                format!("`{name}` is a failure type with no `person_can_help`"),
+            ));
         }
     }
     findings
@@ -875,11 +874,7 @@ fn key_file_name_is_one_place(source: &Source) -> Vec<Finding> {
     }
     for (line, text) in code_lines(&source.text) {
         if names_file_in(text) {
-            findings.push(Finding {
-                path: source.path.clone(),
-                line,
-                detail: format!("uses `file_in`: {}", text.trim()),
-            });
+            findings.push(source.finding(line, format!("uses `file_in`: {}", text.trim())));
         }
     }
     findings
@@ -924,55 +919,42 @@ fn key_is_minted_in_one_place(source: &Source) -> Vec<Finding> {
     if source.path == KEY_MINT_SOURCE {
         match found.as_slice() {
             [_] => {}
-            [] => findings.push(Finding {
-                path: KEY_MINT_SOURCE.to_owned(),
-                line: 1,
-                detail: "the key's module builds no key pair at all".to_owned(),
-            }),
-            [second, ..] => findings.push(Finding {
-                path: KEY_MINT_SOURCE.to_owned(),
-                line: *second,
-                detail: format!(
+            [] => findings.push(source.finding(1, "the key's module builds no key pair at all")),
+            [second, ..] => findings.push(source.finding(
+                *second,
+                format!(
                     "the key's module builds a key pair {} times; every expansion goes through \
                      one construction",
                     found.len()
                 ),
-            }),
+            )),
         }
         let draws = occurrences(source, &[MINT_RANDOM]);
         match draws.as_slice() {
             [_] => {}
-            [] => findings.push(Finding {
-                path: KEY_MINT_SOURCE.to_owned(),
-                line: 1,
-                detail: "the key's module draws no fresh key material, so no key is minted"
-                    .to_owned(),
-            }),
-            [_, second, ..] => findings.push(Finding {
-                path: KEY_MINT_SOURCE.to_owned(),
-                line: *second,
-                detail: format!(
+            [] => findings.push(source.finding(
+                1,
+                "the key's module draws no fresh key material, so no key is minted",
+            )),
+            [_, second, ..] => findings.push(source.finding(
+                *second,
+                format!(
                     "the key's module draws fresh key material {} times; a key is minted once",
                     draws.len()
                 ),
-            }),
+            )),
         }
     } else {
         match found.as_slice() {
             [_] => {}
-            [] => findings.push(Finding {
-                path: KEY_FILE_SOURCE.to_owned(),
-                line: 1,
-                detail: "the key file's module never reaches the mint".to_owned(),
-            }),
-            [_, second, ..] => findings.push(Finding {
-                path: KEY_FILE_SOURCE.to_owned(),
-                line: *second,
-                detail: format!(
+            [] => findings.push(source.finding(1, "the key file's module never reaches the mint")),
+            [_, second, ..] => findings.push(source.finding(
+                *second,
+                format!(
                     "the key file's module mints a key {} times; there must be one",
                     found.len()
                 ),
-            }),
+            )),
         }
     }
     findings
@@ -1009,14 +991,13 @@ fn server_send_window_is_the_connection_window(source: &Source) -> Vec<Finding> 
     if calls == 1 && exact == 1 {
         return Vec::new();
     }
-    vec![Finding {
-        path: source.path.clone(),
-        line: first.unwrap_or(1),
-        detail: format!(
+    vec![source.finding(
+        first.unwrap_or(1),
+        format!(
             "the server sets the send window {calls} time(s), {exact} of them to CONNECTION_WINDOW; \
              it must set it once, to that figure"
         ),
-    }]
+    )]
 }
 
 const SERVER_CONFIG_FILE: &str = "beacon/src/config.rs";
@@ -1074,14 +1055,13 @@ fn one_peer_protocol_version(source: &Source) -> Vec<Finding> {
             DISK_VERSION_FILES.contains(&source.path.as_str())
         };
         if !allowed {
-            findings.push(Finding {
-                path: source.path.clone(),
+            findings.push(source.finding(
                 line,
-                detail: format!(
+                format!(
                     "declares `{name}`, a second version beside `PROTOCOL_VERSION`: {}",
                     text.trim()
                 ),
-            });
+            ));
         }
     }
     findings
@@ -1177,24 +1157,22 @@ fn one_name_to_a_path(source: &Source) -> Vec<Finding> {
         takes_proof |= text.contains("fn path_of(") && text.contains("name: Bare");
     }
     let mut findings = Vec::new();
-    let mut finding = |detail: String| {
-        findings.push(Finding {
-            path: source.path.clone(),
-            line: 1,
-            detail,
-        });
-    };
     if joins != 1 {
-        finding(format!(
-            "builds a final path in {joins} places, not the one"
+        findings.push(source.finding(
+            1,
+            format!("builds a final path in {joins} places, not the one"),
         ));
     }
     if !takes_proof {
-        finding("its path builder does not take the value the bare-name rule returns".to_owned());
+        findings.push(source.finding(
+            1,
+            "its path builder does not take the value the bare-name rule returns",
+        ));
     }
     if proofs != 1 {
-        finding(format!(
-            "builds that value in {proofs} places, not the rule's one"
+        findings.push(source.finding(
+            1,
+            format!("builds that value in {proofs} places, not the rule's one"),
         ));
     }
     findings
@@ -1209,19 +1187,16 @@ fn one_stream_acceptor(source: &Source) -> Vec<Finding> {
 /// Each acceptor file has at most one `accept_bi` call site: the binding exchange's first stream
 /// and the inbox's every stream after it.
 fn one_acceptor_per_file(source: &Source) -> Vec<Finding> {
-    let acceptors: Vec<usize> = code_lines(&source.text)
-        .flat_map(|(line, text)| std::iter::repeat_n(line, text.matches("accept_bi(").count()))
-        .collect();
+    let acceptors = occurrences(source, &["accept_bi("]);
     if let [_, second, ..] = acceptors.as_slice() {
-        return vec![Finding {
-            path: source.path.clone(),
-            line: *second,
-            detail: format!(
+        return vec![source.finding(
+            *second,
+            format!(
                 "has {} `accept_bi` call sites; each acceptor file has one reader, so remove all \
                  but one",
                 acceptors.len()
             ),
-        }];
+        )];
     }
     Vec::new()
 }
