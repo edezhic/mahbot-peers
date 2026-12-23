@@ -99,7 +99,7 @@ pub mod peer {
     pub fn refusal_step(refusal: &crate::peer::Refusal) -> crate::peer::Step {
         refusal.wire_step()
     }
-    pub use crate::peer::access::{FACT_VERSION, MAX_LABEL_BYTES};
+    pub use crate::peer::access::FACT_VERSION;
     pub use crate::peer::actions::{
         ACTION_BUDGET, ACTION_MEMORY_RETENTION, ACTION_WINDOW, EXECUTION_BUDGET, MAX_ACTIONS_BYTES,
         MAX_ACTIONS_PER_WINDOW, MAX_EXECUTED, MAX_UNKNOWN, Remembered,
@@ -112,8 +112,8 @@ pub mod peer {
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
     pub use crate::peer::messages::{
-        Answer, MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MAX_RECEIPTS, MESSAGE_RETENTION,
-        MESSAGE_WINDOW, Message, TAKEN_RETENTION,
+        Answer, MAX_MESSAGES_BYTES, MAX_OFFERS_PER_WINDOW, MESSAGE_RETENTION, MESSAGE_WINDOW,
+        Message, TAKEN_RETENTION,
     };
     pub use crate::peer::presence::{
         MAX_PUSH_SENDERS, MAX_STRANGER_HELD, PUSH_FLOOR, Presence, READ_BURST, SENDER_PUSH_BURST,
