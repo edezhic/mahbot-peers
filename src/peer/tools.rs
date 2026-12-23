@@ -468,35 +468,30 @@ impl Tools {
         prefix: Vec<u8>,
     ) -> Result<(), RightsError> {
         let now = self.moment.now();
-        let bytes = if let Some(retry_after) =
-            self.windows
-                .admit(&peer, now, LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW)
-        {
-            let _ = stream::read_rest(
-                &*self.runtime,
-                &mut recv,
-                prefix,
-                LISTING_REQUEST_BYTES,
-                stream::REQUEST_DRAIN,
-            )
-            .await;
+        let retry_after = self
+            .windows
+            .admit(&peer, now, LISTING_WINDOW, MAX_LISTINGS_PER_WINDOW);
+        // A throttled request drains its frame and answers SlowDown even if the drain fails.
+        let bytes = stream::read_rest(
+            &*self.runtime,
+            &mut recv,
+            prefix,
+            LISTING_REQUEST_BYTES,
+            if retry_after.is_some() {
+                stream::REQUEST_DRAIN
+            } else {
+                stream::REQUEST_BUDGET
+            },
+        )
+        .await;
+        if let Some(retry_after) = retry_after {
             let answer = wire::slow_down(retry_after);
             stream::write_reply(&*self.runtime, send, &answer, stream::REQUEST_BUDGET).await;
             return Ok(());
-        } else {
-            match stream::read_rest(
-                &*self.runtime,
-                &mut recv,
-                prefix,
-                LISTING_REQUEST_BYTES,
-                stream::REQUEST_BUDGET,
-            )
-            .await
-            {
-                Ok(bytes) => bytes,
-                // A frame this layer cannot read is answered nothing; the caller's own read answers.
-                Err(_) => return Ok(()),
-            }
+        }
+        let Ok(bytes) = bytes else {
+            // A frame this layer cannot read is answered nothing; the caller's own read answers.
+            return Ok(());
         };
         if !wire::is_request(&bytes) {
             return Ok(());

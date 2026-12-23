@@ -185,35 +185,33 @@ async fn tunnelled(
         .map_err(|error| Unavailable::Beacon(error.to_string()))?;
     // The machine with the smaller id dials and the other accepts: both sides compute the same
     // answer from facts they already have.
-    let connection = if me.fingerprint() < peer_id {
-        let connecting = endpoint
-            .connect(TUNNEL_PEER, SERVER_NAME)
-            .map_err(|error| Unavailable::Beacon(error.to_string()))?;
-        match timeout(runtime.as_ref(), DEFAULT_CONNECT_BUDGET, connecting).await {
-            Some(Ok(connection)) => connection,
-            Some(Err(error)) => return Err(Unavailable::Beacon(error.to_string())),
-            None => {
-                return Err(Unavailable::Beacon(
-                    "the tunnel handshake timed out".to_owned(),
-                ));
-            }
-        }
+    let connecting = if me.fingerprint() < peer_id {
+        Some(
+            endpoint
+                .connect(TUNNEL_PEER, SERVER_NAME)
+                .map_err(|error| Unavailable::Beacon(error.to_string()))?,
+        )
     } else {
-        // One bound covers the accept and the handshake, or the stage outlives the bound it states.
-        let accepting = async {
-            let Some(incoming) = endpoint.accept().await else {
-                return Err("the tunnel closed before the handshake".to_owned());
-            };
-            incoming.await.map_err(|error| error.to_string())
+        None
+    };
+    // One bound covers the dial or accept and the handshake, or the stage outlives the bound it
+    // states.
+    let handshake = async {
+        if let Some(connecting) = connecting {
+            return connecting.await.map_err(|error| error.to_string());
+        }
+        let Some(incoming) = endpoint.accept().await else {
+            return Err("the tunnel closed before the handshake".to_owned());
         };
-        match timeout(runtime.as_ref(), DEFAULT_CONNECT_BUDGET, accepting).await {
-            Some(Ok(connection)) => connection,
-            Some(Err(detail)) => return Err(Unavailable::Beacon(detail)),
-            None => {
-                return Err(Unavailable::Beacon(
-                    "the tunnel handshake timed out".to_owned(),
-                ));
-            }
+        incoming.await.map_err(|error| error.to_string())
+    };
+    let connection = match timeout(runtime.as_ref(), DEFAULT_CONNECT_BUDGET, handshake).await {
+        Some(Ok(connection)) => connection,
+        Some(Err(detail)) => return Err(Unavailable::Beacon(detail)),
+        None => {
+            return Err(Unavailable::Beacon(
+                "the tunnel handshake timed out".to_owned(),
+            ));
         }
     };
     // The tunnel proves a key exactly as a direct address does: a beacon that paired this machine
