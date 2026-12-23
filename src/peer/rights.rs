@@ -515,10 +515,6 @@ impl Rights {
         }
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one decision is the fixed order of its steps, each with its refusal row"
-    )]
     fn decide_asked(
         &self,
         question: &Question,
@@ -529,111 +525,64 @@ impl Rights {
     ) -> Result<Decision, RightsError> {
         let acts = self.acts();
         let pair = &question.pair;
+        let capability = question.capability;
+        let refuse = |refusal: Refusal| self.refuse(question, refusal, now, asked, folder);
         let authenticated = match question.speaker {
             Speaker::Authenticated(peer) => peer == *pair.peer(),
             Speaker::Unauthenticated => false,
         };
         if !authenticated {
-            return self.refuse(question, Refusal::NotAuthenticated, now, asked, folder);
+            return refuse(Refusal::NotAuthenticated);
         }
-        let record = self.records.reread(pair.peer())?;
-        let Some(record) = record else {
-            return self.refuse(
-                question,
-                self.records.absent(pair.peer()).into(),
-                now,
-                asked,
-                folder,
-            );
+        let Some(record) = self.records.reread(pair.peer())? else {
+            return refuse(self.records.absent(pair.peer()).into());
         };
         if let Some(untrusted) = record.untrusted(&self.records.limits()) {
-            return self.refuse(question, untrusted.into(), now, asked, folder);
+            return refuse(untrusted.into());
         }
         if record
             .binding()
             .is_some_and(|binding| binding.fact().assistant() != pair.assistant())
         {
-            return self.refuse(
-                question,
-                Refusal::NoRight {
-                    capability: question.capability,
-                },
-                now,
-                asked,
-                folder,
-            );
+            return refuse(Refusal::NoRight { capability });
         }
         // What this machine cannot carry out is the floor step's answer before anything the row
         // says: no person's act gives a machine a supply it lacks.
-        if !self.supplies.serves(question.capability) {
-            return self.refuse(
-                question,
-                Refusal::NotSupplied {
-                    capability: question.capability,
-                },
-                now,
-                asked,
-                folder,
-            );
+        if !self.supplies.serves(capability) {
+            return refuse(Refusal::NotSupplied { capability });
         }
-        let Some(right) = record.right(pair, question.capability).cloned() else {
-            return self.refuse(
-                question,
-                Refusal::NoRight {
-                    capability: question.capability,
-                },
-                now,
-                asked,
-                folder,
-            );
+        let Some(right) = record.right(pair, capability).cloned() else {
+            return refuse(Refusal::NoRight { capability });
         };
         match right.standing(now) {
             Standing::Live => {}
-            Standing::Withdrawn(at) => {
-                return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked, folder);
-            }
+            Standing::Withdrawn(at) => return refuse(Refusal::RightWithdrawn { at }),
             Standing::Ended(at) => {
                 if right.ended_at().is_none() {
-                    self.note_ending(pair, question.capability, now).map(drop)?;
+                    self.note_ending(pair, capability, now).map(drop)?;
                 }
-                return self.refuse(question, Refusal::RightEnded { at }, now, asked, folder);
+                return refuse(Refusal::RightEnded { at });
             }
         }
         // The floor is asked with no act lock held: a floor that blocks delays only its own
         // caller rather than every peer's decision.
         drop(acts);
-        let answer = panic::catch_unwind(AssertUnwindSafe(|| {
-            floor.refuses(pair, question.capability)
-        }));
+        let answer = panic::catch_unwind(AssertUnwindSafe(|| floor.refuses(pair, capability)));
         let _acts = self.acts();
         // A change that landed while the floor was being asked wins over the floor's answer.
-        match self.recheck(pair.peer(), pair, question.capability, now)? {
+        match self.recheck(pair.peer(), pair, capability, now)? {
             Recheck::Holds => {}
-            Recheck::Withdrawn { at } => {
-                return self.refuse(question, Refusal::RightWithdrawn { at }, now, asked, folder);
-            }
+            Recheck::Withdrawn { at } => return refuse(Refusal::RightWithdrawn { at }),
             Recheck::Ended { at } => {
-                self.note_ending(pair, question.capability, now).map(drop)?;
-                return self.refuse(question, Refusal::RightEnded { at }, now, asked, folder);
+                self.note_ending(pair, capability, now).map(drop)?;
+                return refuse(Refusal::RightEnded { at });
             }
-            Recheck::Rebound | Recheck::Gone => {
-                return self.refuse(
-                    question,
-                    Refusal::NoRight {
-                        capability: question.capability,
-                    },
-                    now,
-                    asked,
-                    folder,
-                );
-            }
+            Recheck::Rebound | Recheck::Gone => return refuse(Refusal::NoRight { capability }),
         }
         match answer {
             Ok(None) => Ok(Decision::Allowed { right }),
-            Ok(Some(reason)) => {
-                self.refuse(question, Refusal::Floor { reason }, now, asked, folder)
-            }
-            Err(_) => self.refuse(question, Refusal::FloorBroken, now, asked, folder),
+            Ok(Some(reason)) => refuse(Refusal::Floor { reason }),
+            Err(_) => refuse(Refusal::FloorBroken),
         }
     }
 
