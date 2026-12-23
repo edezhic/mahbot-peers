@@ -184,10 +184,7 @@ fn frame(reason: FramingFault) -> MessageError {
 }
 
 fn field_fault(tag: u8, detail: &str) -> MessageError {
-    frame(FramingFault::Field {
-        tag,
-        detail: detail.to_owned(),
-    })
+    frame(FramingFault::field(tag, detail))
 }
 
 fn field_error(error: tlv::FieldError) -> MessageError {

@@ -794,17 +794,11 @@ fn framing(reason: FramingFault) -> ActionMalformed {
 }
 
 fn field_fault(error: tlv::FieldError) -> ActionMalformed {
-    framing(FramingFault::Field {
-        tag: error.tag,
-        detail: error.detail.to_owned(),
-    })
+    framing(FramingFault::field(error.tag, error.detail))
 }
 
 fn unknown_field(tag: u8) -> ActionMalformed {
-    framing(FramingFault::Field {
-        tag,
-        detail: "is not a field this build reads".to_owned(),
-    })
+    framing(FramingFault::field(tag, "is not a field this build reads"))
 }
 
 fn malformed_at(path: &Path, reason: ActionMalformed) -> ActionError {

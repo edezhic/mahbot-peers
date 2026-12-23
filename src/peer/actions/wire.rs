@@ -253,15 +253,9 @@ fn frame(reason: FramingFault) -> ActionError {
 }
 
 fn field_error(error: FieldError) -> ActionError {
-    frame(FramingFault::Field {
-        tag: error.tag,
-        detail: error.detail.to_owned(),
-    })
+    frame(FramingFault::field(error.tag, error.detail))
 }
 
 fn field_fault(tag: u8, detail: &str) -> ActionError {
-    frame(FramingFault::Field {
-        tag,
-        detail: detail.to_owned(),
-    })
+    frame(FramingFault::field(tag, detail))
 }

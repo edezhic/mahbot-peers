@@ -228,11 +228,15 @@ pub enum FramingFault {
 }
 
 impl FramingFault {
-    pub(crate) fn twice(tag: u8) -> Self {
+    pub(crate) fn field(tag: u8, detail: impl Into<String>) -> Self {
         Self::Field {
             tag,
-            detail: "appears twice".to_owned(),
+            detail: detail.into(),
         }
+    }
+
+    pub(crate) fn twice(tag: u8) -> Self {
+        Self::field(tag, "appears twice")
     }
 }
 

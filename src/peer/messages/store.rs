@@ -387,24 +387,13 @@ enum MissingQueue {
     Fail,
 }
 
-/// The queues of one storage root; every clone shares the same directory and writer.
+/// The queues of one storage root.
 pub(crate) struct MessageStore {
     files: Arc<store::Files>,
     /// The messages being handed over right now in this process; a second offer gets nothing.
     inflight: Arc<Mutex<BTreeSet<(PeerId, EnvelopeId)>>>,
     queues: Arc<Mutex<Queues>>,
     limits: Arc<QueueLimits>,
-}
-
-impl Clone for MessageStore {
-    fn clone(&self) -> Self {
-        Self {
-            files: Arc::clone(&self.files),
-            inflight: Arc::clone(&self.inflight),
-            queues: Arc::clone(&self.queues),
-            limits: Arc::clone(&self.limits),
-        }
-    }
 }
 
 impl fmt::Debug for MessageStore {
@@ -917,12 +906,9 @@ impl MessageStore {
             let (generation, next_count, last_count, records) =
                 parse_header(&head[..filled]).map_err(|reason| malformed_at(&path, reason))?;
             if records > MAX_RECORDS {
-                return Err(malformed_at(
+                return Err(records_fault(
                     &path,
-                    framing(FramingFault::Field {
-                        tag: 0,
-                        detail: "the record count is larger than the queue allows".to_owned(),
-                    }),
+                    "the record count is larger than the queue allows",
                 ));
             }
             let len = file
@@ -938,12 +924,9 @@ impl MessageStore {
             let minimum =
                 (HEADER_LEN as u64).saturating_add(records.saturating_mul(CUT_RECORD_BYTES));
             if len < minimum {
-                return Err(malformed_at(
+                return Err(records_fault(
                     &path,
-                    framing(FramingFault::Field {
-                        tag: 0,
-                        detail: "the file is shorter than its record count".to_owned(),
-                    }),
+                    "the file is shorter than its record count",
                 ));
             }
             let maximum = (HEADER_LEN as u64)
@@ -954,12 +937,9 @@ impl MessageStore {
             }
             attempts += 1;
             if attempts >= REFRESH_ATTEMPTS {
-                return Err(malformed_at(
+                return Err(records_fault(
                     &path,
-                    framing(FramingFault::Field {
-                        tag: 0,
-                        detail: "the file is longer than its record count allows".to_owned(),
-                    }),
+                    "the file is longer than its record count allows",
                 ));
             }
         };
@@ -970,13 +950,7 @@ impl MessageStore {
                 == cached.boundary
         {
             if records < cached.records {
-                return Err(malformed_at(
-                    &path,
-                    framing(FramingFault::Field {
-                        tag: 0,
-                        detail: "the record count went backwards".to_owned(),
-                    }),
-                ));
+                return Err(records_fault(&path, "the record count went backwards"));
             }
             let expected = records - cached.records;
             let consumed = scan_records(
@@ -1484,10 +1458,7 @@ fn parse_header(bytes: &[u8]) -> Result<(u64, u64, u64, u64), MessageMalformed> 
             .expect("a record count is eight bytes"),
     );
     if next_count == 0 {
-        return Err(framing(FramingFault::Field {
-            tag: 0,
-            detail: "the next count is zero".to_owned(),
-        }));
+        return Err(framing(FramingFault::field(0, "the next count is zero")));
     }
     Ok((generation, next_count, last_count, records))
 }
@@ -1607,14 +1578,12 @@ impl QueuedTrack {
     }
 }
 
+fn field_fault(path: &Path, tag: u8, detail: impl Into<String>) -> MessageError {
+    malformed_at(path, framing(FramingFault::field(tag, detail)))
+}
+
 fn records_fault(path: &Path, detail: &str) -> MessageError {
-    malformed_at(
-        path,
-        framing(FramingFault::Field {
-            tag: 0,
-            detail: detail.to_owned(),
-        }),
-    )
+    field_fault(path, 0, detail)
 }
 
 /// Apply every complete record from `start` up to `end`; a trailing incomplete record is torn and
@@ -1667,22 +1636,18 @@ fn scan_records(
             tag::ENQUEUED => {
                 let length = usize::try_from(length).expect("a record body fits a usize");
                 if length < QUEUED_PREFIX_BYTES {
-                    return Err(malformed_at(
+                    return Err(field_fault(
                         path,
-                        framing(FramingFault::Field {
-                            tag: tag::ENQUEUED,
-                            detail: "is shorter than a queued message's fields".to_owned(),
-                        }),
+                        tag::ENQUEUED,
+                        "is shorter than a queued message's fields",
                     ));
                 }
                 let body_len = length - QUEUED_PREFIX_BYTES;
                 if body_len > MAX_BODY_BYTES {
-                    return Err(malformed_at(
+                    return Err(field_fault(
                         path,
-                        framing(FramingFault::Field {
-                            tag: tag::ENQUEUED,
-                            detail: "is longer than the body cap".to_owned(),
-                        }),
+                        tag::ENQUEUED,
+                        "is longer than the body cap",
                     ));
                 }
                 let mut prefix = [0u8; QUEUED_PREFIX_BYTES];
@@ -1703,13 +1668,7 @@ fn scan_records(
                         .expect("a count is eight bytes"),
                 );
                 if count == 0 {
-                    return Err(malformed_at(
-                        path,
-                        framing(FramingFault::Field {
-                            tag: tag::ENQUEUED,
-                            detail: "the count is zero".to_owned(),
-                        }),
-                    ));
+                    return Err(field_fault(path, tag::ENQUEUED, "the count is zero"));
                 }
                 let composed_at = Timestamp::from_unix_seconds(u64::from_be_bytes(
                     prefix[composed_at..at]
@@ -1721,12 +1680,10 @@ fn scan_records(
                 ));
                 state.next_count = state.next_count.max(count.saturating_add(1));
                 if queue.alive >= MAX_QUEUE {
-                    return Err(malformed_at(
+                    return Err(field_fault(
                         path,
-                        framing(FramingFault::Field {
-                            tag: tag::ENQUEUED,
-                            detail: "the queue is longer than its cap".to_owned(),
-                        }),
+                        tag::ENQUEUED,
+                        "the queue is longer than its cap",
                     ));
                 }
                 queue.add(Queued {
@@ -1747,12 +1704,10 @@ fn scan_records(
             }
             tag::TAKEN => {
                 if length != TAKEN_BODY_BYTES as u64 {
-                    return Err(malformed_at(
+                    return Err(field_fault(
                         path,
-                        framing(FramingFault::Field {
-                            tag: tag::TAKEN,
-                            detail: format!("is not {TAKEN_BODY_BYTES} bytes"),
-                        }),
+                        tag::TAKEN,
+                        format!("is not {TAKEN_BODY_BYTES} bytes"),
                     ));
                 }
                 let mut body = [0u8; TAKEN_BODY_BYTES];
@@ -1770,13 +1725,7 @@ fn scan_records(
                         .expect("a count is 8"),
                 );
                 if count == 0 {
-                    return Err(malformed_at(
-                        path,
-                        framing(FramingFault::Field {
-                            tag: tag::TAKEN,
-                            detail: "the count is zero".to_owned(),
-                        }),
-                    ));
+                    return Err(field_fault(path, tag::TAKEN, "the count is zero"));
                 }
                 let at = Timestamp::from_unix_seconds(u64::from_be_bytes(
                     body[ENVELOPE_ID_BYTES + MOMENT_BYTES..]
@@ -1791,12 +1740,10 @@ fn scan_records(
             }
             tag::RECEIPT => {
                 if length != RECEIPT_BODY_BYTES as u64 {
-                    return Err(malformed_at(
+                    return Err(field_fault(
                         path,
-                        framing(FramingFault::Field {
-                            tag: tag::RECEIPT,
-                            detail: format!("is not {RECEIPT_BODY_BYTES} bytes"),
-                        }),
+                        tag::RECEIPT,
+                        format!("is not {RECEIPT_BODY_BYTES} bytes"),
                     ));
                 }
                 let mut body = [0u8; RECEIPT_BODY_BYTES];
@@ -1819,12 +1766,10 @@ fn scan_records(
             }
             tag::REMOVED => {
                 if length != REMOVED_BODY_BYTES as u64 {
-                    return Err(malformed_at(
+                    return Err(field_fault(
                         path,
-                        framing(FramingFault::Field {
-                            tag: tag::REMOVED,
-                            detail: format!("is not {REMOVED_BODY_BYTES} bytes"),
-                        }),
+                        tag::REMOVED,
+                        format!("is not {REMOVED_BODY_BYTES} bytes"),
                     ));
                 }
                 let mut body = [0u8; REMOVED_BODY_BYTES];
@@ -1835,12 +1780,10 @@ fn scan_records(
             }
             tag::CUT => {
                 if length != CUT_BODY_BYTES as u64 {
-                    return Err(malformed_at(
+                    return Err(field_fault(
                         path,
-                        framing(FramingFault::Field {
-                            tag: tag::CUT,
-                            detail: format!("is not {CUT_BODY_BYTES} bytes"),
-                        }),
+                        tag::CUT,
+                        format!("is not {CUT_BODY_BYTES} bytes"),
                     ));
                 }
                 let mut body = [0u8; CUT_BODY_BYTES];
@@ -1852,13 +1795,7 @@ fn scan_records(
                 state.receipts.cut(at);
             }
             other => {
-                return Err(malformed_at(
-                    path,
-                    framing(FramingFault::Field {
-                        tag: other,
-                        detail: "is not a record this build reads".to_owned(),
-                    }),
-                ));
+                return Err(field_fault(path, other, "is not a record this build reads"));
             }
         }
         seen += 1;
