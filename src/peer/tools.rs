@@ -497,7 +497,7 @@ impl Tools {
                 Err(_) => return Ok(()),
             }
         };
-        if !wire::decodes_request(&bytes) {
+        if !wire::is_request(&bytes) {
             return Ok(());
         }
         let answer = match self.rights.may_list_tools(&peer, &*self.floor, now)? {
@@ -549,7 +549,7 @@ async fn offer(
     let bytes = stream::exchange(
         runtime,
         connection,
-        &wire::request(),
+        &wire::encode_request(),
         LISTING_ANSWER_BYTES,
         deadline,
     )

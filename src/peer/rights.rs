@@ -1,10 +1,11 @@
 //! The decision: may this connection, as this assistant, exercise this capability on this
 //! machine now?
 //!
-//! One order and no other: authenticate, right, the floor; a product's supply may then refuse the
-//! request it was handed. Only this machine's own person or
-//! its own default writes; the record is re-read before every question and every write, and
-//! the audit entry is appended before the record changes, under the records' lock.
+//! One order and no other: authenticate, the library's supply check (a capability this machine
+//! has no supply for is refused as the floor step's answer before the right is read), right, the
+//! floor; a product's supply may then refuse the request it was handed. Only this machine's own
+//! person or its own default writes; the record is re-read before every question and every
+//! write, and the audit entry is appended before the record changes, under the records' lock.
 
 use std::fmt;
 use std::panic::{self, AssertUnwindSafe};

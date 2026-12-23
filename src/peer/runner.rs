@@ -827,7 +827,7 @@ impl Machine {
     pub fn peer(&self, peer: &Fingerprint) -> Result<Arc<Peer>, Refusal> {
         let id = *peer;
         // One lock for the check and the insert: two callers cannot build two runners for one peer,
-        // which would be two keepers and two readers on one connection.
+        // which would be two keepers, two readers and two pushers on one connection.
         let mut peers = self
             .inner
             .peers
@@ -1297,8 +1297,8 @@ impl Machine {
 pub struct Peer {
     machine: Weak<Inner>,
     id: Fingerprint,
-    // One connection carries one keeper and one reader, so a second concurrent call answers `None`
-    // instead of starting a second of each.
+    // One connection carries one keeper, one reader and one pusher, so a second concurrent call
+    // answers `None` instead of starting a second of each.
     claimed: AtomicBool,
 }
 

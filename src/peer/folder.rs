@@ -1,11 +1,12 @@
 //! The named folders one machine exposes to a peer, and the files in them: one bidirectional
 //! stream per operation, told from a message, an action, a listing, a transfer, a view or a byte
 //! stream by the frame's magic.
-//! The receiver decides every operation on its own machine, in one order: authenticate, right,
-//! the floor, then the product's folder supply, which may refuse the request. A refusal before
-//! the effect is one refusal row; an accepted operation's effect row names the folder it concerns
-//! and is written before the product is asked to do the effect (before the product call for
-//! delete and rename, before the first bytes for write, replace and fetch). A product refusal
+//! The receiver decides every operation on its own machine, in one order: authenticate, the
+//! library's supply check (a capability with no supply is refused before the right is read),
+//! right, the floor, then the product's folder supply, which may refuse the request. A refusal
+//! before the effect is one refusal row; an accepted operation's effect row names the folder it
+//! concerns and is written before the product is asked to do the effect (before the product call
+//! for delete and rename, before the first bytes for write, replace and fetch). A product refusal
 //! mid-operation leaves the effect row it admitted and adds a refusal row.
 //! Listing, reading, fetching and watching are "take files from me"; writing, replacing, deleting
 //! and renaming are "put files on me"; listing folder names is a "take files" listing of the

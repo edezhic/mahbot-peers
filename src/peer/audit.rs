@@ -1,9 +1,10 @@
 //! The record of what happened: one `audit.log` under the storage root, in two parts.
 //!
-//! `mahbot-peer-audit`, one version byte, then a 64-byte header: generation (8), entries of
+//! `mahbot-peer-audit`, one 64-byte header: magic (17), version (1), generation (8), entries of
 //! each part that gave way (8 + 8), the person's budget (4), the peer-driven budget (4), 14
-//! reserved zeros. Frames follow: `[len u32][body]`, each body `[tag][len u16][body]` — `0x01`
-//! the moment, `0x02` the act as `[code u8]` and fields. Tags `0x0d` and `0x0e` are retired.
+//! reserved zeros. Frames follow: `[len u32][body]`, each body
+//! `[tag][len u16][body]` — `0x01` the moment, `0x02` the act as `[code u8]` and fields. Tags
+//! `0x0d` and `0x0e` are retired.
 
 use std::fmt;
 use std::fs::File;

@@ -224,16 +224,17 @@ floor refused: …", `Refusal::Product` prints "a product refused the request", 
 ## Product refusals
 
 The product may refuse any incoming request, and the caller sees the refusal. The order is
-authenticate, right, the floor, then the product's supply decides per request; a product refusal is
-never a `Step::Floor` refusal, and the `Floor` stays the host's per-pair, per-capability policy. A
-product refusal is its own typed outcome — the sender's product learns a message was refused from
-`Act::MessageRefused { reason: RefusedReason::Product }`, `Listing::RefusedByProduct` for a tool
-catalogue listing (`Listing::Unauthorised` when the receiver could not record its decision),
-`StreamError::RefusedByProduct` for a raw byte stream open,
+authenticate, the library's supply check (a capability with no supply is refused as the floor
+step's answer before the right is read), right, the floor, then the product's supply decides per
+request; a product refusal is never a `Step::Floor` refusal, and the `Floor` stays the host's
+per-pair, per-capability policy. A product refusal is its own typed outcome — the sender's product
+learns a message was refused from `Act::MessageRefused { reason: RefusedReason::Product }`,
+`Listing::RefusedByProduct` for a tool catalogue listing (`Listing::Unauthorised` when the receiver
+could not record its decision), `StreamError::RefusedByProduct` for a raw byte stream open,
 `FolderError::RefusedByProduct` for a folder request, a local fetch sink or a source it reads,
-`ViewRefusal::RefusedByProduct` for a screen view start, and `TransferFailure::RefusedByProduct` for
-a whole-file transfer — distinct from a rights refusal, a floor refusal and a store failure; its
-`person_can_help` is false because the other machine's product decided. A product refusal is
+`ViewRefusal::RefusedByProduct` for a screen view start, and `TransferFailure::RefusedByProduct`
+for a whole-file transfer — distinct from a rights refusal, a floor refusal and a store failure;
+its `person_can_help` is false because the other machine's product decided. A product refusal is
 audited as a refusal row with `Refusal::Product` (a tool catalogue listing with
 `Act::ListingRefused`, everything else with `Act::Refused`, naming the folder when one is named).
 An accepted operation's effect row (`FileWritten`, `FileReplaced`, `FileDeleted`, `FileRenamed`,

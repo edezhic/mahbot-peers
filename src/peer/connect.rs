@@ -93,8 +93,8 @@ pub const ADDRESS_FRESH: Duration = Duration::from_secs(300);
 pub const VANISH_BOUND: Duration = Duration::from_secs(20);
 
 /// How many incoming connections may be in a handshake at once: a public address flooded with
-/// half-finished handshakes costs at most this many, and the accept loop stops pulling until one
-/// finishes. It is not what throttles a punch.
+/// half-finished handshakes costs at most this many, and an attempt past the cap is refused before
+/// its handshake runs. It is not what throttles a punch.
 pub const ACCEPT_IN_FLIGHT: usize = 64;
 
 /// The coarse global handshake limit: this many new handshakes may start in a burst, refilled at
@@ -396,8 +396,8 @@ impl Frames {
         }
     }
 
-    /// Whether the connection carried anything the pair used: a datagram or stream frame beyond the
-    /// adoption counters and the last round's.
+    /// Whether the connection carried anything the pair used: a datagram frame beyond the adoption
+    /// counters, or a stream frame beyond those and the last round's.
     fn beyond(self, from: Self, quiet: Self) -> bool {
         self.datagrams_out > from.datagrams_out
             || self.datagrams_in > from.datagrams_in
@@ -1948,8 +1948,8 @@ impl Connections {
                 // Nowhere to dial is configuration, not a network state: it is the one stop a
                 // version refusal can replace.
                 if let Some(version) = watched.version_instead_of_nowhere() {
-                    // The pair is down for a build disagreement: the episode is spent and the slow
-                    // re-check paces the next dial.
+                    // The pair is down for a build disagreement: the existing recovery state paces
+                    // the next dial.
                     watched.failed(now, version, self.recheck);
                 } else if !matches!(watched.state, Recovery::Stopped { .. }) {
                     watched.state.stop(StopCause::Nowhere);
@@ -2545,7 +2545,7 @@ impl Connections {
     }
 
     /// Refuse a connection that arrived from a machine answering with another build: write the row
-    /// and close it.
+    /// and record the failure; the caller closes it.
     fn refuse_arrival(&self, peer: &PeerId, theirs: u8) {
         self.record_version(peer, theirs);
         if self.live(peer).is_some() {
@@ -2993,8 +2993,9 @@ pub(crate) fn proved(connection: &Connection, peer: &Fingerprint) -> Result<(), 
 /// What a connection that proved another machine's key is closed with.
 const NOT_THE_PEER: &str = "not the peer this machine asked for";
 
-/// Whether a connection carried anything the pair used: one QUIC datagram or stream frame either
-/// way, beyond the manager's own binding exchange and the layers' own rounds.
+/// Whether a connection carried anything the pair used: one QUIC datagram frame either way beyond
+/// the manager's own binding exchange, or one QUIC stream frame beyond that and the layers' own
+/// rounds.
 fn carried(connection: &Connection, watch: &Watch) -> bool {
     if watch.taken.load(Ordering::SeqCst) > 0 {
         return true;

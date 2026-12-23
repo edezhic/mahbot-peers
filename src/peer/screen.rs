@@ -1,9 +1,9 @@
 //! A viewer asks, the watched machine clamps, and whole frames travel until one side ends the view.
 //! The right "see the screen" is decided on the watched machine, in one order: authenticate,
-//! right, the floor, then the capture supply's per-peer and per-view decision. Each view is its own
-//! handle with a library-minted [`ViewId`], up to 1024 live
-//! views per peer per direction. Nothing is stored: a frame exists from the capture to the sink
-//! and nowhere else.
+//! the library's supply check (a capability with no supply is refused before the right is read),
+//! right, the floor, then the capture supply's per-peer and per-view decision. Each view is its
+//! own handle with a library-minted [`ViewId`], up to 1024 live views per peer per direction.
+//! Nothing is stored: a frame exists from the capture to the sink and nowhere else.
 //! At most one frame is outstanding per view — the viewer's acknowledgement lets the next be
 //! captured — and the cap is smaller than one stream's window, so a view never starves the pair's
 //! other services. A dropped connection ends the view; it does not resume.
@@ -950,7 +950,7 @@ impl Views {
             return Err(unanswered(ViewRefusal::Silent));
         };
         let (mut send, mut recv) = opened.map_err(|_| unanswered(ViewRefusal::Silent))?;
-        let request = wire::request(asked);
+        let request = wire::encode_request(asked);
         if !stream::write_whole(&*runtime, &mut send, &request, left()).await {
             return Err(unanswered(ViewRefusal::Silent));
         }
@@ -1070,7 +1070,7 @@ impl Views {
         if !stream::write_whole(
             &*self.runtime,
             &mut send,
-            &wire::answer(&answer),
+            &wire::encode_answer(&answer),
             SCREEN_WORD,
         )
         .await
@@ -1086,9 +1086,13 @@ impl Views {
                 // The view ends, and its person is told, before the viewer is told why.
                 place.outcome = Some(end.clone().into());
                 drop(place);
-                let _ =
-                    stream::write_whole(&*self.runtime, &mut send, &wire::end(&end), SCREEN_WORD)
-                        .await;
+                let _ = stream::write_whole(
+                    &*self.runtime,
+                    &mut send,
+                    &wire::encode_end(&end),
+                    SCREEN_WORD,
+                )
+                .await;
             }
             Ending::Unsent => place.outcome = Some(ViewOutcome::Unsent),
             Ending::Silence => {}
@@ -1809,7 +1813,13 @@ impl Views {
 
     /// Answer one request on its own stream and finish it: nothing follows an answer.
     async fn reply(&self, send: SendStream, answer: &Answer) {
-        stream::write_reply(&*self.runtime, send, &wire::answer(answer), SCREEN_WORD).await;
+        stream::write_reply(
+            &*self.runtime,
+            send,
+            &wire::encode_answer(answer),
+            SCREEN_WORD,
+        )
+        .await;
     }
 
     fn table(&self) -> MutexGuard<'_, ViewTable> {

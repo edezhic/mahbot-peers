@@ -7,6 +7,8 @@
 //! whole seconds.
 //! Status 13 is refused by the product; only the request opens a stream; a tag, status or reason
 //! this build does not write is refused.
+//! The decoders take a body already stripped from its frame, unlike the whole-frame decoders of
+//! the other wire modules.
 
 use std::time::Duration;
 
@@ -136,7 +138,7 @@ pub(super) enum End {
 }
 
 /// The size and the interval are the clamped values; the watched machine lowers them no further.
-pub(super) fn request(want: Want) -> Vec<u8> {
+pub(super) fn encode_request(want: Want) -> Vec<u8> {
     let mut body = Vec::new();
     put_u32(&mut body, request_tag::BYTES, size(want.bytes()));
     put_u32(&mut body, request_tag::EVERY, millis(want.every()));
@@ -160,7 +162,7 @@ pub(super) fn decode_request(body: &[u8]) -> Option<Want> {
     ))
 }
 
-pub(super) fn answer(answer: &Answer) -> Vec<u8> {
+pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
     let mut body = Vec::new();
     let status = match answer {
         Answer::Allowed { want, view } => {
@@ -234,7 +236,7 @@ pub(super) fn decode_answer(body: &[u8]) -> Option<Answer> {
     })
 }
 
-pub(super) fn end(end: &End) -> Vec<u8> {
+pub(super) fn encode_end(end: &End) -> Vec<u8> {
     let mut body = Vec::new();
     let (code, at) = match end {
         End::StoppedByWatch => (reason::STOPPED_BY_WATCH, None),

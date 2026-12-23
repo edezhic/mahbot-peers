@@ -3,7 +3,7 @@
 //! `0x01` name (32-byte digest, the file's 64-hex name), `0x02` pairing moment, `0x03`
 //! failures, `0x04` attempt (8 expiry, 4 lifetime), `0x05` withdrawal, `0x06` binding, `0x07`
 //! claim, `0x08` default marker, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
-//! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (digest `0x01`).
+//! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (version `0x01`).
 
 // The rig reads and writes records directly; a default build reaches them through the layers.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]

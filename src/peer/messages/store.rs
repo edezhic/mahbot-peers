@@ -89,6 +89,11 @@ const MAX_RECORDS: u64 =
 /// cover a burst without letting a writer that never pauses spin the reader.
 const REFRESH_ATTEMPTS: u8 = 4;
 
+/// A whole head read can need a retry when `body` answers `None`: the generation changed after a
+/// compaction or the record no longer matches the index. Four tries cover a burst without letting
+/// a writer that never pauses spin the reader.
+const HEAD_ATTEMPTS: u8 = 4;
+
 /// One record's header: its tag and a four-byte length.
 const RECORD_HEADER_LEN: usize = 1 + 4;
 
@@ -529,7 +534,7 @@ impl MessageStore {
     }
 
     pub(crate) fn head(&self, peer: &PeerId) -> Result<Option<Message>, MessageError> {
-        for _ in 0..4 {
+        for _ in 0..HEAD_ATTEMPTS {
             let (first, generation) = {
                 let cache = self.cache(peer);
                 let mut cached = cache.lock().expect("the message queue is not poisoned");

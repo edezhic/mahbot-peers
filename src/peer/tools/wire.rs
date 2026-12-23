@@ -45,14 +45,14 @@ mod status {
     pub const UNAUTHORISED: u8 = 6;
 }
 
-pub(super) fn request() -> Vec<u8> {
+pub(super) fn encode_request() -> Vec<u8> {
     let mut bytes = Vec::with_capacity(LISTING_MAGIC.len() + 1);
     bytes.extend_from_slice(LISTING_MAGIC);
     bytes.push(FORM);
     bytes
 }
 
-pub(super) fn decodes_request(bytes: &[u8]) -> bool {
+pub(super) fn is_request(bytes: &[u8]) -> bool {
     matches!(tlv::open_form(bytes, LISTING_MAGIC), Ok([]))
 }
 
