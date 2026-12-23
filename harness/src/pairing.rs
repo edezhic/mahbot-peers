@@ -6,7 +6,8 @@
 use std::sync::Arc;
 
 use mahbot_peers::peer::{
-    Account, Binding, Executor, Instance, Label, Opening, Outcome, Person, Registration,
+    Account, Binding, Confirmation, Executor, Instance, Label, Opening, Outcome, PeerState, Person,
+    Registration, Route,
 };
 
 use crate::actions::Executions;
@@ -72,6 +73,10 @@ where
     Ok(())
 }
 
+fn accepting(_: Confirmation) -> bool {
+    true
+}
+
 /// `left` and `right` are the handles the runners were built over, and each side is asked for the
 /// other.
 pub async fn connected(
@@ -81,12 +86,27 @@ pub async fn connected(
     left: &Machine,
     right: &Machine,
 ) -> Result<(), String> {
+    reached(sim, left_runner, right_runner, left, right, |state| {
+        state.route.is_some()
+    })
+    .await
+}
+
+/// Waits until both sides see a connection for the other that `arrived` accepts.
+async fn reached(
+    sim: &Sim,
+    left_runner: &Arc<Runner>,
+    right_runner: &Arc<Runner>,
+    left: &Machine,
+    right: &Machine,
+    arrived: impl Fn(&PeerState) -> bool,
+) -> Result<(), String> {
     within(sim, SEAM_BUDGET, async {
         loop {
             let left_state = left_runner.peer_state(right);
             let right_state = right_runner.peer_state(left);
-            if left_state.is_some_and(|state| state.route.is_some())
-                && right_state.is_some_and(|state| state.route.is_some())
+            if left_state.as_ref().is_some_and(&arrived)
+                && right_state.as_ref().is_some_and(&arrived)
             {
                 return Ok::<(), String>(());
             }
@@ -94,6 +114,62 @@ pub async fn connected(
         }
     })
     .await?
+}
+
+/// Runs the accepting ceremony and starts both peer runners.
+async fn started(
+    scaffold: &Scaffold,
+    left_runner: &Arc<Runner>,
+    right_runner: &Arc<Runner>,
+) -> Result<(), String> {
+    ceremony(
+        &scaffold.sim,
+        left_runner,
+        right_runner,
+        &scaffold.right,
+        accepting,
+        accepting,
+    )
+    .await?;
+    left_runner.run_peer(&scaffold.right)?;
+    right_runner.run_peer(&scaffold.left)?;
+    Ok(())
+}
+
+/// The accepting ceremony, both peer runners and a connection over any route.
+pub async fn joined(
+    scaffold: &Scaffold,
+    left_runner: &Arc<Runner>,
+    right_runner: &Arc<Runner>,
+) -> Result<(), String> {
+    started(scaffold, left_runner, right_runner).await?;
+    connected(
+        &scaffold.sim,
+        left_runner,
+        right_runner,
+        &scaffold.left,
+        &scaffold.right,
+    )
+    .await
+}
+
+/// The accepting ceremony, both peer runners and a connection over `route`.
+pub async fn joined_over(
+    scaffold: &Scaffold,
+    left_runner: &Arc<Runner>,
+    right_runner: &Arc<Runner>,
+    route: Route,
+) -> Result<(), String> {
+    started(scaffold, left_runner, right_runner).await?;
+    reached(
+        &scaffold.sim,
+        left_runner,
+        right_runner,
+        &scaffold.left,
+        &scaffold.right,
+        |state| state.route == Some(route),
+    )
+    .await
 }
 
 pub struct Scaffold {

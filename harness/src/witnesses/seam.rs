@@ -1496,25 +1496,7 @@ pub(crate) fn a_machine_without_an_executor_refuses_work_at_grant_and_at_use() -
         left_runner.run();
         right_runner.run();
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::ceremony(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        left_runner.run_peer(&scaffold.right)?;
-        right_runner.run_peer(&scaffold.left)?;
-        pairing::connected(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.left,
-            &scaffold.right,
-        )
-        .await?;
+        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
         let pair = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
@@ -2222,25 +2204,7 @@ pub(crate) fn a_product_refuses_a_tool_listing() -> Result<(), String> {
             Some(binding(RIGHT_ASSISTANT)?),
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::ceremony(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        left_runner.run_peer(&scaffold.right)?;
-        right_runner.run_peer(&scaffold.left)?;
-        pairing::connected(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.left,
-            &scaffold.right,
-        )
-        .await?;
+        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
         let bound = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,

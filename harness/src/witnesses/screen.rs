@@ -14,8 +14,6 @@ use crate::runner::Supplies;
 use crate::screen::{Reel, Viewer, WatchLog};
 use crate::sim::within;
 
-use super::peer::Shown;
-
 /// Crosses the fill loop's 16 KiB chunk boundary without carrying a 4 MiB frame in the standard run.
 const FRAME_BYTES: usize = 128 * 1024;
 
@@ -46,25 +44,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
             Some(pairing::binding(RIGHT_ASSISTANT)?),
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::ceremony(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        left_runner.run_peer(&scaffold.right)?;
-        right_runner.run_peer(&scaffold.left)?;
-        pairing::connected(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.left,
-            &scaffold.right,
-        )
-        .await?;
+        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
         let bound = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
@@ -397,25 +377,7 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
             Some(pairing::binding(RIGHT_ASSISTANT)?),
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::ceremony(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        left_runner.run_peer(&scaffold.right)?;
-        right_runner.run_peer(&scaffold.left)?;
-        pairing::connected(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.left,
-            &scaffold.right,
-        )
-        .await?;
+        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
         let bound = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,

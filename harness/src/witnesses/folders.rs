@@ -25,8 +25,6 @@ use crate::runner::{Runner, Supplies};
 use crate::sim::{Sim, within};
 use crate::streams::Accepted;
 
-use super::peer::Shown;
-
 const BUDGET: Duration = Duration::from_secs(120);
 
 struct RefusingSource;
@@ -167,25 +165,7 @@ impl Duo {
             Some(pairing::binding(RIGHT_ASSISTANT)?),
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::ceremony(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        left_runner.run_peer(&scaffold.right)?;
-        right_runner.run_peer(&scaffold.left)?;
-        pairing::connected(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.left,
-            &scaffold.right,
-        )
-        .await?;
+        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
         Ok(Self {
             sim: scaffold.sim,
             _beacon: scaffold.beacon,

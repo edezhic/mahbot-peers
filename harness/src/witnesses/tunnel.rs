@@ -35,7 +35,6 @@ use crate::transfers::{Generated, Store};
 use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
-use super::peer::Shown;
 use super::support::{answer_version, io_error, spawn_keeper};
 
 struct TunnelPair {
@@ -1418,34 +1417,7 @@ pub(crate) fn a_floor_holds_over_the_tunnel() -> Result<(), String> {
             .sim
             .link()
             .blocks(scaffold.right.addr(), scaffold.left.addr());
-        pairing::ceremony(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        left_runner.run_peer(&scaffold.right)?;
-        right_runner.run_peer(&scaffold.left)?;
-        within(&scaffold.sim, SEAM_BUDGET, async {
-            loop {
-                let left = left_runner.peer_state(&scaffold.right);
-                let right = right_runner.peer_state(&scaffold.left);
-                if left
-                    .as_ref()
-                    .is_some_and(|state| state.route == Some(Route::Beacon))
-                    && right
-                        .as_ref()
-                        .is_some_and(|state| state.route == Some(Route::Beacon))
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+        pairing::joined_over(&scaffold, &left_runner, &right_runner, Route::Beacon).await?;
         left_runner
             .machine
             .send(&scaffold.right.fingerprint(), b"will you take this?")
@@ -1503,34 +1475,7 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             .sim
             .link()
             .blocks(scaffold.right.addr(), scaffold.left.addr());
-        pairing::ceremony(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        left_runner.run_peer(&scaffold.right)?;
-        right_runner.run_peer(&scaffold.left)?;
-        within(&scaffold.sim, SEAM_BUDGET, async {
-            loop {
-                let left = left_runner.peer_state(&scaffold.right);
-                let right = right_runner.peer_state(&scaffold.left);
-                if left
-                    .as_ref()
-                    .is_some_and(|state| state.route == Some(Route::Beacon))
-                    && right
-                        .as_ref()
-                        .is_some_and(|state| state.route == Some(Route::Beacon))
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+        pairing::joined_over(&scaffold, &left_runner, &right_runner, Route::Beacon).await?;
         let pair = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).map_err(|error| error.to_string())?,
@@ -1706,32 +1651,7 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
             .sim
             .link()
             .blocks(scaffold.right.addr(), scaffold.left.addr());
-        pairing::ceremony(
-            &scaffold.sim,
-            &left_runner,
-            &right_runner,
-            &scaffold.right,
-            Shown::accepting(),
-            Shown::accepting(),
-        )
-        .await?;
-        left_runner.run_peer(&scaffold.right)?;
-        right_runner.run_peer(&scaffold.left)?;
-        within(&scaffold.sim, SEAM_BUDGET, async {
-            loop {
-                let left = left_runner.peer_state(&scaffold.right);
-                let right = right_runner.peer_state(&scaffold.left);
-                if left.as_ref().is_some_and(|state| {
-                    state.route == Some(Route::Beacon) && state.route.is_some()
-                }) && right.as_ref().is_some_and(|state| {
-                    state.route == Some(Route::Beacon) && state.route.is_some()
-                }) {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await??;
+        pairing::joined_over(&scaffold, &left_runner, &right_runner, Route::Beacon).await?;
         scaffold.beacon.close();
         let state = within(&scaffold.sim, SEAM_BUDGET, async {
             loop {
