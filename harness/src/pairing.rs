@@ -162,6 +162,26 @@ pub async fn joined_over(
     .await
 }
 
+/// The standard pair: both machines bound to `LEFT_ASSISTANT` and `RIGHT_ASSISTANT`, then
+/// registered at the beacon and joined (the accepting ceremony, both runners and a connection over
+/// any route). A case with other bindings or a chosen route builds from `runners` directly.
+pub async fn paired(
+    scaffold: &Scaffold,
+    left: Supplies,
+    right: Supplies,
+) -> Result<(Arc<Runner>, Arc<Runner>), String> {
+    let (left_runner, right_runner) = runners(
+        scaffold,
+        left,
+        right,
+        Some(binding(LEFT_ASSISTANT)?),
+        Some(binding(RIGHT_ASSISTANT)?),
+    )?;
+    registered(&scaffold.sim, &left_runner, &right_runner).await?;
+    joined(scaffold, &left_runner, &right_runner).await?;
+    Ok((left_runner, right_runner))
+}
+
 pub struct Scaffold {
     pub sim: Sim,
     pub beacon: TestBeacon,

@@ -9,7 +9,7 @@ use mahbot_peers::peer::{
 };
 
 use crate::clock::block_on;
-use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
+use crate::pairing::{self, RIGHT_ASSISTANT};
 use crate::runner::{Runner, Supplies};
 use crate::screen::{Reel, Viewer, WatchLog};
 use crate::sim::within;
@@ -54,15 +54,7 @@ pub(crate) fn multiple_views_have_ids_and_stop_individually() -> Result<(), Stri
             watcher: Some(watch.clone()),
             ..Supplies::default()
         };
-        let (left_runner, right_runner) = pairing::runners(
-            &scaffold,
-            left,
-            right,
-            Some(pairing::binding(LEFT_ASSISTANT)?),
-            Some(pairing::binding(RIGHT_ASSISTANT)?),
-        )?;
-        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
+        let (left_runner, right_runner) = pairing::paired(&scaffold, left, right).await?;
         let bound = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).str_err()?,
@@ -350,15 +342,7 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
             watcher: Some(watch.clone()),
             ..Supplies::default()
         };
-        let (left_runner, right_runner) = pairing::runners(
-            &scaffold,
-            left,
-            right,
-            Some(pairing::binding(LEFT_ASSISTANT)?),
-            Some(pairing::binding(RIGHT_ASSISTANT)?),
-        )?;
-        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
+        let (left_runner, right_runner) = pairing::paired(&scaffold, left, right).await?;
         let bound = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).str_err()?,

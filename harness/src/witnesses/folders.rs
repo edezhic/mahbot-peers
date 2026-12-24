@@ -20,7 +20,7 @@ use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::folders::{BytesSource, ListingsGate, MemoryFolder, MemorySink, digest_of, generated};
 use crate::machine::Machine;
-use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
+use crate::pairing::{self, RIGHT_ASSISTANT};
 use crate::runner::{Runner, Supplies};
 use crate::sim::{Sim, poll_until, within};
 use crate::streams::Accepted;
@@ -159,15 +159,8 @@ impl Duo {
         left_sink: Arc<MemorySink>,
         right_streams: Arc<Accepted>,
     ) -> Result<Self, String> {
-        let (left_runner, right_runner) = pairing::runners(
-            &scaffold,
-            left_supplies,
-            right_supplies,
-            Some(pairing::binding(LEFT_ASSISTANT)?),
-            Some(pairing::binding(RIGHT_ASSISTANT)?),
-        )?;
-        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
+        let (left_runner, right_runner) =
+            pairing::paired(&scaffold, left_supplies, right_supplies).await?;
         Ok(Self {
             sim: scaffold.sim,
             _beacon: scaffold.beacon,

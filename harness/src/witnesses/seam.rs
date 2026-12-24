@@ -2159,15 +2159,7 @@ pub(crate) fn a_product_refuses_a_tool_listing() -> Result<(), String> {
             listings: Some(Arc::clone(&gate) as Arc<dyn Listings>),
             ..Supplies::default()
         };
-        let (left_runner, right_runner) = pairing::runners(
-            &scaffold,
-            left,
-            right,
-            Some(binding(LEFT_ASSISTANT)?),
-            Some(binding(RIGHT_ASSISTANT)?),
-        )?;
-        pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
-        pairing::joined(&scaffold, &left_runner, &right_runner).await?;
+        let (left_runner, right_runner) = pairing::paired(&scaffold, left, right).await?;
         let bound = Pair::new(
             scaffold.left.fingerprint(),
             &Label::new(RIGHT_ASSISTANT).str_err()?,
