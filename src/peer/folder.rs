@@ -96,7 +96,7 @@ pub(crate) const FOLDER_START_WINDOW: Duration = Duration::from_secs(60);
 /// own limit, so a throttle is clamped to this.
 pub(crate) const FOLDER_THROTTLE_CAP: Duration = FOLDER_START_WINDOW;
 
-/// The whole answer to one operation is bounded by it.
+/// Bounds one answer or event frame write and the wait for a fetch's `FetchStart` request.
 pub(crate) const FOLDER_ANSWER_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long reaching the pair may take: the record read and the dial share it.
@@ -518,7 +518,8 @@ pub enum FolderError {
     RefusedByPeer {
         step: Step,
     },
-    /// The far machine's product, or this machine's own sink, refused; a person cannot mend it.
+    /// The far machine's product, or this machine's own source or sink, refused; a person cannot
+    /// mend it.
     RefusedByProduct,
     NotReached,
     NoFetchSink,
@@ -984,9 +985,7 @@ impl WatchState {
             .ending
             .lock()
             .expect("a watch's ending is not poisoned");
-        if ending.is_none() {
-            *ending = Some(reason);
-        }
+        ending.get_or_insert(reason);
         drop(ending);
         self.signal.raise();
     }
@@ -1318,18 +1317,6 @@ impl Folders {
             })
     }
 
-    async fn open_stream(
-        &self,
-        traffic: &Traffic,
-        deadline: Instant,
-    ) -> Result<(SendStream, RecvStream), FolderError> {
-        let left = deadline.saturating_duration_since(self.runtime.now());
-        match timeout(&*self.runtime, left, traffic.connection().open_bi()).await {
-            Some(Ok(stream)) => Ok(stream),
-            _ => Err(FolderError::NotReached),
-        }
-    }
-
     async fn send_request(
         &self,
         traffic: &Traffic,
@@ -1337,7 +1324,12 @@ impl Folders {
         deadline: Instant,
     ) -> Result<(SendStream, RecvStream), FolderError> {
         let runtime = &*self.runtime;
-        let (mut send, recv) = self.open_stream(traffic, deadline).await?;
+        let left = deadline.saturating_duration_since(runtime.now());
+        let Some(Ok((mut send, recv))) =
+            timeout(runtime, left, traffic.connection().open_bi()).await
+        else {
+            return Err(FolderError::NotReached);
+        };
         let bytes = wire::encode_request(request);
         let left = deadline.saturating_duration_since(runtime.now());
         if !stream::write_whole(runtime, &mut send, &bytes, left).await {
@@ -2109,12 +2101,6 @@ impl Folders {
         stream::caught(|| folder.refuses(peer, folder_name, request), true)
     }
 
-    fn listings_refuses_folders(&self, peer: &Fingerprint) -> bool {
-        crate::peer::listings::refuses(self.listings.as_ref(), |listings| {
-            listings.refuses_folders(peer)
-        })
-    }
-
     /// Audit a product refusal and answer it with the closed product-refused status.
     async fn refuse_product(
         &self,
@@ -2169,7 +2155,9 @@ impl Folders {
         else {
             return Ok(());
         };
-        if self.listings_refuses_folders(&peer) {
+        if crate::peer::listings::refuses(self.listings.as_ref(), |listings| {
+            listings.refuses_folders(&peer)
+        }) {
             return self.refuse_product(&pair, &right, None, now, send).await;
         }
         let names: Vec<FolderName> = self.folders.keys().cloned().collect();
@@ -2687,13 +2675,13 @@ impl Folders {
         let mut send = match self.audit_row(now, act, send).await {
             Ok(send) => send,
             Err(error) => {
-                self.release_watch(&key);
+                self.watches().release(&key);
                 return Err(error);
             }
         };
         let allowed = wire::encode_answer(&wire::Answer::Allowed);
         if !stream::write_whole(&*self.runtime, &mut send, &allowed, FOLDER_ANSWER_BUDGET).await {
-            self.release_watch(&key);
+            self.watches().release(&key);
             return Ok(());
         }
         // One watch per (peer, folder): a new one replaces the watch already open for it, which
@@ -2728,7 +2716,7 @@ impl Folders {
                 if !stream::write_whole(&*self.runtime, &mut send, &event, FOLDER_ANSWER_BUDGET)
                     .await
                 {
-                    self.forget_watch(&key, &state);
+                    self.watches().forget(&key, &state);
                     return Ok(());
                 }
             }
@@ -2751,16 +2739,8 @@ impl Folders {
                 stream::write_whole(&*self.runtime, &mut send, &event, FOLDER_ANSWER_BUDGET).await;
         }
         let _ = send.finish();
-        self.forget_watch(&key, &state);
+        self.watches().forget(&key, &state);
         Ok(())
-    }
-
-    fn release_watch(&self, key: &(PeerId, FolderName)) {
-        self.watches().release(key);
-    }
-
-    fn forget_watch(&self, key: &(PeerId, FolderName), state: &Arc<WatchState>) {
-        self.watches().forget(key, state);
     }
 }
 

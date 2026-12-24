@@ -479,7 +479,9 @@ impl Tools {
         let answer = match self.rights.may_list_tools(&peer, &*self.floor, now)? {
             // The catalogue is this machine's, whole and in declaration order.
             Admission::Allowed { pair, right, .. } => {
-                if self.refuses(&peer) {
+                if crate::peer::listings::refuses(self.listings.as_ref(), |listings| {
+                    listings.refuses_tools(&peer)
+                }) {
                     if let Err(error) = self.rights.audit_refusal(
                         now,
                         Act::ListingRefused {
@@ -507,12 +509,6 @@ impl Tools {
         };
         stream::write_reply(&*self.runtime, send, &answer, stream::REQUEST_BUDGET).await;
         Ok(())
-    }
-
-    fn refuses(&self, peer: &Fingerprint) -> bool {
-        crate::peer::listings::refuses(self.listings.as_ref(), |listings| {
-            listings.refuses_tools(peer)
-        })
     }
 }
 

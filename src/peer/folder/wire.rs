@@ -576,9 +576,7 @@ pub(super) fn decode_reply(bytes: &[u8]) -> Option<Reply> {
                 folders.push(FolderName::new(std::str::from_utf8(body).ok()?).ok()?);
             }
             answer_tag::BYTES => {
-                bytes_field
-                    .get_or_insert_with(Vec::new)
-                    .extend_from_slice(body);
+                bytes_field.get_or_insert_default().extend_from_slice(body);
             }
             answer_tag::EOF => {
                 let byte = tlv::one_byte(body)?;
