@@ -148,7 +148,7 @@ const RECOVERY_SWEEP: Duration = TRUST_POLL;
 pub const REQUEST_RECORD_READ: Duration = Duration::from_secs(30);
 
 /// How long reaching the pair may take: the record read's window and one dial share it.
-pub(crate) const REACH_BUDGET: Duration =
+pub const REACH_BUDGET: Duration =
     Duration::from_secs(REQUEST_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs());
 
 // The dial is one half of the reach budget: a stage added to either without re-arguing it fails here.
@@ -1129,8 +1129,9 @@ impl Connections {
                 }
             }
         };
-        // A wrong key met on the way out outranks whatever the dial answered: the pair is not this
-        // one.
+        // A wrong key met on the way out is reported even when the dial also reached the peer: the
+        // address proved another key, while the connection the dial made stays live and `answer`
+        // reports `WrongPeer` beside `Connected`.
         if let Some(failure) = wrong_key(peer, &attempt.tried) {
             self.forget_wrong_keys(peer, &attempt.tried);
             return Err(failure);
@@ -2024,8 +2025,18 @@ impl Connections {
                         asked = true;
                     }
                     let (state, failed) = self.ensure(endpoint, peer).await;
+                    // A live pair is the answer whatever the dial reported: `WrongPeer` describes
+                    // an address that proved another key, not the connection the pair holds, and
+                    // the pair may have come up just after `ensure` answered.
+                    if let Some(traffic) = self.traffic(peer)
+                        && self.is_live(peer, &traffic)
+                    {
+                        return Ok(traffic);
+                    }
                     if let Some(failure) = failed
                         && !matches!(failure, ConnectFailure::Deferred { .. })
+                        && state != Recovery::Connected
+                        && self.live(peer).is_none()
                     {
                         return Err(Unreached::Named(failure));
                     }

@@ -107,8 +107,8 @@ pub mod peer {
     pub use crate::peer::binding::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
     pub use crate::peer::connect::{
         ACCEPT_IN_FLIGHT, Connections, DIAL_BUDGET, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
-        KEEPER_SETTLE, RECOVERY_FORGET, REQUEST_RECORD_READ, Started, TRUST_POLL, VANISH_BOUND,
-        handshake_rate,
+        KEEPER_SETTLE, REACH_BUDGET, RECOVERY_FORGET, REQUEST_RECORD_READ, Started, TRUST_POLL,
+        Traffic, VANISH_BOUND, handshake_rate,
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
     pub use crate::peer::messages::{
@@ -445,13 +445,25 @@ pub mod peer {
 
     /// Attach the rights the manager issues the default through, as the machine does.
     pub mod connect {
-        use crate::peer::connect::Connections;
+        use crate::peer::connect::{Connections, Traffic};
 
         pub fn attach_rights(
             connections: &Connections,
             rights: std::sync::Arc<crate::peer::rights::Rights>,
         ) {
             connections.attach_rights(rights);
+        }
+
+        pub async fn reach(
+            connections: &Connections,
+            endpoint: &quinn::Endpoint,
+            peer: &crate::identity::PeerId,
+            deadline: std::time::Instant,
+        ) -> Result<Traffic, Option<crate::peer::Refusal>> {
+            connections
+                .reach(endpoint, peer, deadline)
+                .await
+                .map_err(crate::peer::connect::Unreached::refusal)
         }
     }
 

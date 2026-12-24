@@ -11,12 +11,13 @@ use mahbot_peers::internals::beacon::{
     BEACON_REQUEST_TIMEOUT, Beacon, BeaconError, Request, handle_of, handles_for,
 };
 use mahbot_peers::internals::peer::actions;
+use mahbot_peers::internals::peer::connect::reach;
 use mahbot_peers::internals::peer::{
     ActionError, ActionId, ConnectFailure, Connections, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
     KEEPER_SETTLE, MAX_EXCHANGE_BYTES, Moment, NoFloor, NotTrustedCause, PROTOCOL_VERSION,
-    Presence, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET, RECOVERY_RECHECK, RecordStore,
-    Recovery, Refusal, Registration, Started, StopCause, TRUST_POLL, TunnelReason, VANISH_BOUND,
-    coordination_payload, handshake_rate, rearmed_at,
+    Presence, REACH_BUDGET, RECOVERY_DIALS, RECOVERY_FIRST_GAP, RECOVERY_FORGET, RECOVERY_RECHECK,
+    RecordStore, Recovery, Refusal, Registration, Started, StopCause, TRUST_POLL, TunnelReason,
+    VANISH_BOUND, coordination_payload, handshake_rate, rearmed_at,
 };
 
 use crate::beacon::TestBeacon;
@@ -247,12 +248,34 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
         right_store
             .record_address(&left.fingerprint(), wrong, NOW)
             .str_err()?;
+        // Another paired machine answering at a remembered address of the peer proves the wrong
+        // key: the dial still reaches the peer, and `reach` answers the live pair rather than the
+        // wrong-key address.
+        let other = sim.machine().map_err(io_error)?;
+        let other_store = other.records();
+        record_pair(&left_store, &other)?;
+        record_pair(&other_store, &left)?;
+        left_store
+            .record_address(&right.fingerprint(), other.addr(), NOW)
+            .str_err()?;
+        let _managed_other = Managed::start(&sim, &beacon, &other, &other_store)?;
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
         let managed_left = Managed::start(&sim, &beacon, &left, &left_store)?;
         let mark = sim.link().trace().len();
-        let connection = managed_left
-            .dial(&sim, &right.fingerprint(), Duration::from_secs(60))
-            .await?;
+        let connection = within(
+            &sim,
+            Duration::from_secs(60),
+            reach(
+                &managed_left.connections,
+                &managed_left.endpoint,
+                &right.fingerprint(),
+                sim.clock().now() + REACH_BUDGET,
+            ),
+        )
+        .await?
+        .map_err(|refusal| format!("reach on a live pair answered {refusal:?}"))?
+        .connection()
+        .clone();
         if connection.remote_address() != right.addr() {
             return Err("the remembered address was not the one dialed".to_owned());
         }
@@ -264,6 +287,20 @@ pub(crate) fn reconnect_uses_remembered_address_first() -> Result<(), String> {
             return Err(
                 "the beacon was consulted although the remembered address worked".to_owned(),
             );
+        }
+        if !trace[mark..]
+            .iter()
+            .any(|event| event.from == left.addr() && event.to == other.addr())
+        {
+            return Err("the wrong-key address was never dialled".to_owned());
+        }
+        let record = left_store
+            .reread(&right.fingerprint())
+            .str_err()?
+            .ok_or("the pair's record vanished")?;
+        if record.addresses().contains(&other.addr()) || !record.disproved().contains(&other.addr())
+        {
+            return Err("the wrong-key address was not forgotten".to_owned());
         }
         let recorded = right_store
             .get(&left.fingerprint())
