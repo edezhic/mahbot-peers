@@ -12,11 +12,11 @@ use std::future::Future;
 use std::net::SocketAddr;
 use std::time::Duration;
 
+use crate::address;
 use crate::beacon::{BeaconError, Introduction, sleep, timeout};
 use crate::identity::{Fingerprint, Identity, PublicKey};
 use crate::peer::PROTOCOL_VERSION;
 use crate::peer::access::Capability;
-use crate::peer::address;
 use crate::peer::binding::version_disagreement;
 use crate::peer::moment::Moment;
 use crate::peer::presence::{Flights, Presence};

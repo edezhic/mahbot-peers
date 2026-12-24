@@ -6,6 +6,7 @@
     clippy::doc_markdown,
     clippy::module_name_repetitions
 )]
+mod address;
 mod beacon;
 mod hex;
 pub mod identity;

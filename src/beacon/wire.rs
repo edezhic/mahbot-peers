@@ -7,10 +7,12 @@
 // The rig builds and reads raw frames; a default build reaches them through the beacon client.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
 
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 use quinn::{RecvStream, SendStream};
+
+use crate::address;
 
 use super::{BeaconError, Handle, MAX_KEY_BLOB_BYTES, MAX_SEALED_BYTES};
 
@@ -349,7 +351,11 @@ impl Response {
                 (kind::REGISTERED, seconds.to_be_bytes().to_vec())
             }
             Self::Address(found) => (kind::ADDRESS, encode_found(found.as_ref())),
-            Self::Observed(address) => (kind::OBSERVED, encode_address(*address)),
+            Self::Observed(observed) => {
+                let mut body = Vec::with_capacity(1 + 16 + 2 + 8);
+                address::encode(&mut body, Some(*observed));
+                (kind::OBSERVED, body)
+            }
             Self::Delivered => (kind::DELIVERED, Vec::new()),
             Self::UnknownPeer(handle) => (kind::UNKNOWN_PEER, handle.as_bytes().to_vec()),
             Self::Tunneled => (kind::TUNNELED, Vec::new()),
@@ -504,11 +510,6 @@ impl<'a> Reader<'a> {
         Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
     }
 
-    fn u16(&mut self) -> Result<u16, BeaconError> {
-        let bytes = self.take(2)?;
-        Ok(u16::from_be_bytes([bytes[0], bytes[1]]))
-    }
-
     fn handle(&mut self) -> Result<Handle, BeaconError> {
         Handle::from_bytes(self.take(HANDLE_LEN)?).ok_or(BeaconError::Malformed)
     }
@@ -534,31 +535,10 @@ impl<'a> Reader<'a> {
     }
 
     fn address(&mut self) -> Result<SocketAddr, BeaconError> {
-        match self.u8()? {
-            4 => {
-                let octets = self.take(4)?;
-                let port = self.u16()?;
-                Ok(SocketAddr::V4(SocketAddrV4::new(
-                    Ipv4Addr::new(octets[0], octets[1], octets[2], octets[3]),
-                    port,
-                )))
-            }
-            6 => {
-                let octets = self.take(16)?;
-                let mut bytes = [0u8; 16];
-                bytes.copy_from_slice(octets);
-                let port = self.u16()?;
-                let flowinfo = self.u32()?;
-                let scope_id = self.u32()?;
-                Ok(SocketAddr::V6(SocketAddrV6::new(
-                    Ipv6Addr::from(bytes),
-                    port,
-                    flowinfo,
-                    scope_id,
-                )))
-            }
-            _ => Err(BeaconError::Malformed),
-        }
+        let (address, rest) = address::decode(self.bytes).ok_or(BeaconError::Malformed)?;
+        let address = address.ok_or(BeaconError::Malformed)?;
+        self.bytes = rest;
+        Ok(address)
     }
 
     fn finish(self) -> Result<(), BeaconError> {
@@ -575,7 +555,7 @@ fn encode_found(found: Option<&Found>) -> Vec<u8> {
         None => vec![0],
         Some(found) => {
             let mut bytes = vec![1];
-            bytes.extend_from_slice(&encode_address(found.address));
+            address::encode(&mut bytes, Some(found.address));
             bytes.extend_from_slice(
                 &u32::try_from(found.key.len())
                     .unwrap_or(u32::MAX)
@@ -585,24 +565,4 @@ fn encode_found(found: Option<&Found>) -> Vec<u8> {
             bytes
         }
     }
-}
-
-fn encode_address(address: SocketAddr) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(1 + 16 + 2 + 8);
-    match address {
-        SocketAddr::V4(v4) => {
-            bytes.push(4);
-            bytes.extend_from_slice(&v4.ip().octets());
-            bytes.extend_from_slice(&v4.port().to_be_bytes());
-        }
-        SocketAddr::V6(v6) => {
-            bytes.push(6);
-            bytes.extend_from_slice(&v6.ip().octets());
-            bytes.extend_from_slice(&v6.port().to_be_bytes());
-            // A link-local address is meaningless without its scope, so both extra fields travel.
-            bytes.extend_from_slice(&v6.flowinfo().to_be_bytes());
-            bytes.extend_from_slice(&v6.scope_id().to_be_bytes());
-        }
-    }
-    bytes
 }

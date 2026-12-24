@@ -24,7 +24,6 @@ pub(crate) mod streams;
 pub(crate) mod tools;
 pub(crate) mod transfer;
 
-pub(crate) mod address;
 pub(crate) mod binding;
 pub(crate) mod connect;
 pub(crate) mod inbox;

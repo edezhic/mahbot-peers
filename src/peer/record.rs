@@ -18,13 +18,13 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
+use crate::address;
 use crate::hex;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
     Binding, Capability, Claim, Fact, FactError, Label, Pair, Right, Standing,
 };
-use crate::peer::address;
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
 use crate::private;

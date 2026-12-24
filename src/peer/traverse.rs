@@ -9,8 +9,8 @@ use std::pin::Pin;
 use std::task::Poll;
 use std::time::Duration;
 
+use crate::address;
 use crate::peer::PROTOCOL_VERSION;
-use crate::peer::address;
 use crate::peer::pair;
 
 /// The most candidates one punch may dial. Bounds both the payload and the dial set.
