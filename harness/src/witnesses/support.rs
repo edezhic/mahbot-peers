@@ -52,6 +52,14 @@ impl<T, E: Display> StrErr<T> for Result<T, E> {
     }
 }
 
+/// The acts an audit log holds, in order.
+pub(crate) fn audit_acts(audit: &AuditLog) -> Result<Vec<Act>, String> {
+    audit
+        .entries()
+        .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
+        .str_err()
+}
+
 /// A fresh simulation and a beacon over its link and clock. The beacon holds clones, not the
 /// simulation, so the two may be dropped in either order.
 pub(super) fn world() -> Result<(Sim, TestBeacon), String> {

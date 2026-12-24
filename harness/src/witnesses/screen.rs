@@ -14,7 +14,7 @@ use crate::runner::{Runner, Supplies};
 use crate::screen::{Reel, Viewer, WatchLog};
 use crate::sim::within;
 
-use super::support::StrErr;
+use super::support::{StrErr, audit_acts};
 
 /// Crosses the fill loop's 16 KiB chunk boundary without carrying a 4 MiB frame in the standard run.
 const FRAME_BYTES: usize = 128 * 1024;
@@ -386,14 +386,7 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
         if !right_runner.machine.views().running().is_empty() || !watch.started().is_empty() {
             return Err("a refused view was admitted or announced".to_owned());
         }
-        let acts = right_runner
-            .machine
-            .audit()
-            .entries()
-            .str_err()?
-            .into_iter()
-            .map(|entry| entry.act)
-            .collect::<Vec<_>>();
+        let acts = audit_acts(right_runner.machine.audit())?;
         if !acts.iter().any(|act| {
             matches!(
                 act,

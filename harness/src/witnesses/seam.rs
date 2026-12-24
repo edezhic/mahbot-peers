@@ -34,7 +34,9 @@ use super::peer::Shown;
 #[cfg(unix)]
 use super::support::PAIR_RECORD_PAUSE;
 use super::support::io_error;
-use super::support::{StrErr, TRANSFER_WAIT, moment_now, registered_at, right_standing, world};
+use super::support::{
+    StrErr, TRANSFER_WAIT, audit_acts, moment_now, registered_at, right_standing, world,
+};
 
 struct SeamPair {
     sim: Sim,
@@ -2237,14 +2239,7 @@ pub(crate) fn a_product_refuses_a_tool_listing() -> Result<(), String> {
         if gate.seen_tools() != vec![scaffold.left.fingerprint()] {
             return Err("the listing refusal was not asked with the asking peer".to_owned());
         }
-        let acts = right_runner
-            .machine
-            .audit()
-            .entries()
-            .str_err()?
-            .into_iter()
-            .map(|entry| entry.act)
-            .collect::<Vec<_>>();
+        let acts = audit_acts(right_runner.machine.audit())?;
         if !acts.iter().any(|act| {
             matches!(
                 act,

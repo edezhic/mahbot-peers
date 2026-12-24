@@ -25,7 +25,7 @@ use crate::runner::{Runner, Supplies};
 use crate::sim::{Sim, within};
 use crate::streams::Accepted;
 
-use super::support::StrErr;
+use super::support::{StrErr, audit_acts};
 
 const BUDGET: Duration = Duration::from_secs(120);
 
@@ -207,12 +207,7 @@ impl Duo {
     }
 
     fn acts(&self) -> Result<Vec<Act>, String> {
-        self.right_runner
-            .machine
-            .audit()
-            .entries()
-            .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
-            .str_err()
+        audit_acts(self.right_runner.machine.audit())
     }
 
     async fn list_folders(&self) -> Result<Result<Vec<FolderName>, FolderError>, String> {
@@ -2069,13 +2064,7 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         if !matches!(local, Err(FolderError::RefusedByProduct)) {
             return Err(format!("a refusing fetch sink answered {local:?}"));
         }
-        let left_acts: Vec<Act> = duo
-            .left_runner
-            .machine
-            .audit()
-            .entries()
-            .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
-            .str_err()?;
+        let left_acts = audit_acts(duo.left_runner.machine.audit())?;
         if !left_acts.iter().any(|act| {
             matches!(
                 act,
@@ -2103,13 +2092,7 @@ pub(crate) fn a_product_refuses_folder_requests_and_streams() -> Result<(), Stri
         if !matches!(write, Err(FolderError::RefusedByProduct)) {
             return Err(format!("a refusing write source answered {write:?}"));
         }
-        let left_acts: Vec<Act> = duo
-            .left_runner
-            .machine
-            .audit()
-            .entries()
-            .map(|entries| entries.into_iter().map(|entry| entry.act).collect())
-            .str_err()?;
+        let left_acts = audit_acts(duo.left_runner.machine.audit())?;
         if !left_acts[before_source..].iter().any(|act| {
             matches!(
                 act,

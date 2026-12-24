@@ -28,7 +28,7 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    Ready, StrErr, binding, exchange_frame, field, holds_bytes, io_error, main_binding,
+    Ready, StrErr, audit_acts, binding, exchange_frame, field, holds_bytes, io_error, main_binding,
     messaging_pair, offer_frame, pair, pair_both, ready, single_ending, spawn_keeper, wait_live,
     world,
 };
@@ -2762,14 +2762,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         if !connected.main_messages.collected.is_empty() {
             return Err("a refusing product still handed the message to its caller".to_owned());
         }
-        let receiver_acts = connected
-            .main
-            .audit()?
-            .entries()
-            .str_err()?
-            .into_iter()
-            .map(|entry| entry.act)
-            .collect::<Vec<_>>();
+        let receiver_acts = audit_acts(&connected.main.audit()?)?;
         if !receiver_acts.iter().any(|act| {
             matches!(
                 act,
@@ -2795,14 +2788,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         {
             return Err("a product-refused message left a receipt".to_owned());
         }
-        let sender_acts = connected
-            .laptop
-            .audit()?
-            .entries()
-            .str_err()?
-            .into_iter()
-            .map(|entry| entry.act)
-            .collect::<Vec<_>>();
+        let sender_acts = audit_acts(&connected.laptop.audit()?)?;
         if !sender_acts.iter().any(|act| {
             matches!(
                 act,

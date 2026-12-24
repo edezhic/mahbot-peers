@@ -35,8 +35,9 @@ use crate::transfers::{Generated, Received, Store, drive_transfer, drive_transfe
 use super::connection::{self, Managed};
 use super::rights::{label, paired_machines, person};
 use super::support::{
-    StrErr, answer_exchange, binding, counted_dial, field, io_error, keep_findable, offer_frame,
-    pair, pair_both, pair_without_address, record_pair, round_trip, spawn_keeper, wait_live, world,
+    StrErr, answer_exchange, audit_acts, binding, counted_dial, field, io_error, keep_findable,
+    offer_frame, pair, pair_both, pair_without_address, record_pair, round_trip, spawn_keeper,
+    wait_live, world,
 };
 
 /// How long the connection, the layers and the transfer may take, in virtual time.
@@ -5964,14 +5965,7 @@ pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
             return Err("a panicking refusal supply moved bytes".to_owned());
         }
         hashing.panic_refuses(false);
-        let acts = duo
-            .receiver
-            .audit()?
-            .entries()
-            .str_err()?
-            .into_iter()
-            .map(|entry| entry.act)
-            .collect::<Vec<_>>();
+        let acts = audit_acts(&duo.receiver.audit()?)?;
         if !acts.iter().any(|act| {
             matches!(
                 act,
@@ -5997,14 +5991,7 @@ pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
                 failure: TransferFailure::RefusedByProduct,
             },
         )?;
-        let sender_acts = duo
-            .sender
-            .audit()?
-            .entries()
-            .str_err()?
-            .into_iter()
-            .map(|entry| entry.act)
-            .collect::<Vec<_>>();
+        let sender_acts = audit_acts(&duo.sender.audit()?)?;
         if !sender_acts.iter().any(|act| {
             matches!(
                 act,
