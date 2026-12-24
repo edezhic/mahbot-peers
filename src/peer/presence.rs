@@ -273,7 +273,7 @@ impl Presence {
         now: u64,
     ) -> Result<Option<Looked>, BeaconError> {
         self.bounded(async {
-            let session = self.session_wait().await?;
+            let session = self.session_wait().await;
             lookup_handles(&session, id, now).await
         })
         .await
@@ -330,7 +330,7 @@ impl Presence {
         now: u64,
     ) -> Result<(), BeaconError> {
         self.bounded(async {
-            let session = self.session_wait().await?;
+            let session = self.session_wait().await;
             session.introduce_sealed(to, recipient, payload, now).await
         })
         .await
@@ -359,7 +359,7 @@ impl Presence {
     /// the answer is the last fact recorded: `Full` if the last dial was answered with no room,
     /// `VersionMismatch` if it was answered by another protocol version, `Unavailable` otherwise.
     async fn session(&self) -> Result<Session, BeaconError> {
-        self.bounded(self.session_wait()).await
+        self.bounded(async { Ok(self.session_wait().await) }).await
     }
 
     /// One request's whole work, including any wait for the registration, stays inside one
@@ -373,8 +373,8 @@ impl Presence {
             .unwrap_or_else(|| Err(self.timed_out()))
     }
 
-    async fn session_wait(&self) -> Result<Session, BeaconError> {
-        Ok(self.inner.changed.wait_for(|| self.inner.session()).await)
+    async fn session_wait(&self) -> Session {
+        self.inner.changed.wait_for(|| self.inner.session()).await
     }
 
     fn timed_out(&self) -> BeaconError {
@@ -599,16 +599,6 @@ struct PushRate {
     strangers: Rate<PeerId>,
 }
 
-impl PushRate {
-    fn admit(&mut self, from: PeerId, now: Instant, known: bool) -> Option<bool> {
-        if known {
-            self.known.take(from, now).then_some(true)
-        } else {
-            self.strangers.admit(from, now).then_some(false)
-        }
-    }
-}
-
 /// Separate bounded pools for known peers and strangers, with the oldest entry of the incoming
 /// entry's own class evicted when its pool is full.
 #[derive(Clone, Copy)]
@@ -780,17 +770,20 @@ impl Inner {
             .expect("the coordination store is not poisoned")
     }
 
-    fn push_rate(&self) -> MutexGuard<'_, PushRate> {
-        self.push_rate
-            .lock()
-            .expect("the push rate is not poisoned")
-    }
-
     /// A sender with a trusted record is a known peer; every other key is a stranger. The record is
     /// read outside the rate lock so no disk I/O happens under it.
     fn admit_push(&self, from: PeerId, now: Instant) -> Option<bool> {
         let known = self.store.trusted(&from);
-        self.push_rate().admit(from, now, known)
+        let mut rate = self
+            .push_rate
+            .lock()
+            .expect("the push rate is not poisoned");
+        let admitted = if known {
+            rate.known.take(from, now)
+        } else {
+            rate.strangers.admit(from, now)
+        };
+        admitted.then_some(known)
     }
 
     fn admit_read(&self, now: Instant) -> bool {
