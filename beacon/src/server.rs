@@ -417,22 +417,20 @@ async fn tunnel(
     let (mut mine_send, mine_recv) = mine;
     let (mut their_send, their_recv) = theirs;
     let ready = Response::Tunneled.encode();
-    let answered = async {
-        let first = timeout(
-            &*shared.runtime,
-            EXCHANGE_TIMEOUT,
-            wire::write_open(&mut mine_send, &ready),
-        )
-        .await;
-        let second = timeout(
-            &*shared.runtime,
-            EXCHANGE_TIMEOUT,
-            wire::write_open(&mut their_send, &ready),
-        )
-        .await;
-        matches!(first, Some(Ok(()))) && matches!(second, Some(Ok(())))
-    };
-    if !answered.await {
+    let mut answered = true;
+    for send in [&mut mine_send, &mut their_send] {
+        // Both writes are always attempted: do not turn this into `&&`.
+        answered &= matches!(
+            timeout(
+                &*shared.runtime,
+                EXCHANGE_TIMEOUT,
+                wire::write_open(send, &ready),
+            )
+            .await,
+            Some(Ok(()))
+        );
+    }
+    if !answered {
         lock(&shared.registry).tunnel_ended(key, carried);
         return;
     }

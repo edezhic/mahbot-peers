@@ -1,5 +1,6 @@
 //! The beacon server: the one global service, as the owner runs it.
-//! It holds only in-memory registrations and tunnels, keeps nothing on disk, cannot read the
+//! It holds only in-memory registrations and tunnels and keeps nothing about registrations,
+//! introductions or tunnels on disk (the identity key is configuration); it cannot read the
 //! end-to-end encrypted traffic it forwards, and loses every registration on restart.
 
 #![warn(clippy::pedantic)]

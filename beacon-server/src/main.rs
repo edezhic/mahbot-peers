@@ -1,5 +1,6 @@
 //! The beacon's process entry point: the one place that binds a real UDP socket, reads the
-//! environment and the wall clock, so it is exempt from exactly those three source-scan invariants.
+//! environment and the monotonic clock, so it is exempt from exactly those three source-scan
+//! invariants.
 //! Unix only; a `SIGTERM` or `SIGINT` closes every connection before exit, and a second exits at
 //! once.
 
@@ -186,7 +187,7 @@ impl Stop {
     }
 }
 
-/// Wall clock for the beacon's liveness bookkeeping, anchored when the server starts.
+/// Monotonic clock for the beacon's liveness bookkeeping, anchored when the server starts.
 struct SystemClock(Instant);
 
 impl Clock for SystemClock {

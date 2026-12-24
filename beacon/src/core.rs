@@ -377,8 +377,9 @@ impl Registry {
         }
     }
 
-    /// Lazy: it runs at the start of every request, so no timer is needed. Tunnel requests are not
-    /// timed: `disconnect` removes waiting entries, and the server drops their pending streams.
+    /// Lazy: it runs at the start of every request, so no timer is needed. The registry does not
+    /// expire waiting tunnel entries: `disconnect` removes them, and the server's own wait ends
+    /// them after `TUNNEL_CONSENT`.
     fn expire(&mut self, now: Duration) {
         self.entries.retain(|_, entry| entry.expires > now);
     }
