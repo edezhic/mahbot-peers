@@ -816,9 +816,8 @@ impl Rights {
     /// The withdrawal is one record publish — the flag, the rights and the default markers
     /// together — so there is no state in which the trust is gone and the rights still
     /// stand. A repeated withdrawal is a no-op: it answers zero, writes no audit row and leaves
-    /// the record and its last withdrawal moment untouched, so action marks recorded after the
-    /// first withdrawal are still remembered. The binding stays: the key did not change, so a
-    /// return needs no new comparison.
+    /// the record and its last withdrawal moment untouched. The binding stays: the key did not
+    /// change, so a return needs no new comparison.
     pub fn withdraw_trust(&self, peer: &Fingerprint, by: PersonName) -> Result<usize, RightsError> {
         let now = self.moment.now();
         let _acts = self.acts();

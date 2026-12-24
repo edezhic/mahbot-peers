@@ -3,7 +3,8 @@
 //! `0x01` name (32-byte digest, the file's 64-hex name), `0x02` pairing moment, `0x03`
 //! failures, `0x04` attempt (8 expiry, 4 lifetime), `0x05` withdrawal, `0x06` binding, `0x07`
 //! claim, `0x08` default marker, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
-//! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (version `0x01`).
+//! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (whose own first byte is
+//! `PUBLIC_KEY_VERSION` `0x01`; the record's `VERSION` is `2`).
 
 // The rig reads and writes records directly; a default build reaches them through the layers.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
@@ -78,8 +79,7 @@ mod tag {
     pub const CLAIM: u8 = 0x07;
     pub const DEFAULT: u8 = 0x08;
     pub const RIGHT: u8 = 0x09;
-    /// The moment of the fresh withdrawal that withdrew trust; a repeat while withdrawn leaves it
-    /// alone. Kept after a return, so the action memory knows what to forget.
+    /// The moment of the fresh withdrawal that withdrew trust; kept after a return.
     pub const LAST_WITHDRAWN: u8 = 0x0a;
     pub const ADDRESSES: u8 = 0x0b;
     pub const ADDRESS_MOMENTS: u8 = 0x0c;
@@ -87,7 +87,7 @@ mod tag {
     pub const PUBLIC_KEY: u8 = 0x0e;
 }
 
-/// Whole seconds since the Unix epoch; a lifetime below one second is recorded as zero.
+/// Whole seconds since the Unix epoch.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Timestamp(u64);
 
@@ -205,6 +205,7 @@ impl Limits {
 pub struct Attempt {
     pub expires_at: Timestamp,
     /// The lifetime it was made with, so a reader sees the value the expiry was computed from.
+    /// Encoded as whole seconds, so a fractional lifetime is truncated.
     pub lifetime: Duration,
 }
 
@@ -370,9 +371,9 @@ impl PeerRecord {
         changed
     }
 
-    /// A strictly newer proof wins whatever order the two facts arrive in; two facts of one whole
-    /// second are neither newer, so the one written last wins.
-    fn proves(&self, address: SocketAddr, at: Timestamp) -> bool {
+    /// A strictly newer stored proof outranks the incoming fact whatever order the two facts arrive
+    /// in; two facts of one whole second are neither newer, so the one written last wins.
+    fn stored_is_newer(&self, address: SocketAddr, at: Timestamp) -> bool {
         self.learned
             .get(&address)
             .is_some_and(|proved| *proved > at)
@@ -380,7 +381,7 @@ impl PeerRecord {
 
     /// A disproof carries no moment, so a proof always brings a disproved address back.
     fn apply(&mut self, fact: AddressFact) -> bool {
-        if self.proves(fact.address, fact.at) {
+        if self.stored_is_newer(fact.address, fact.at) {
             return false;
         }
         if fact.proved {
@@ -477,11 +478,8 @@ impl PeerRecord {
 
     #[must_use]
     pub(crate) fn ends(&self, pair: &Pair, capability: Capability, at: Timestamp) -> bool {
-        self.rights.iter().any(|right| {
-            right.assistant() == pair.assistant()
-                && right.capability() == capability
-                && ends_now(right, at)
-        })
+        self.right(pair, capability)
+            .is_some_and(|right| ends_now(right, at))
     }
 
     /// Absence means the default's one act is still owed: a machine that serves no "write to me"
@@ -779,10 +777,7 @@ impl RecordStore {
         let mut map = self.write_map();
         // A record the reload did not find is gone, and a held fact about it has no file left to be
         // published into.
-        self.inner
-            .unpublished
-            .lock()
-            .expect("the unpublished address facts are not poisoned")
+        self.unpublished_map()
             .retain(|peer, _| records.contains_key(peer));
         *map = records;
         Ok(())
@@ -897,11 +892,15 @@ impl RecordStore {
 
     /// The two locks are never taken in opposite orders: this one only while the record map's
     /// guard is held.
-    fn unpublished(&self, peer: &PeerId) -> Vec<AddressFact> {
+    fn unpublished_map(&self) -> std::sync::MutexGuard<'_, BTreeMap<PeerId, Vec<AddressFact>>> {
         self.inner
             .unpublished
             .lock()
             .expect("the unpublished address facts are not poisoned")
+    }
+
+    fn unpublished(&self, peer: &PeerId) -> Vec<AddressFact> {
+        self.unpublished_map()
             .get(peer)
             .cloned()
             .unwrap_or_default()
@@ -913,11 +912,7 @@ impl RecordStore {
     /// one has replaced.
     fn hold(&self, peer: &PeerId, fact: AddressFact) {
         let _records = self.records();
-        let mut unpublished = self
-            .inner
-            .unpublished
-            .lock()
-            .expect("the unpublished address facts are not poisoned");
+        let mut unpublished = self.unpublished_map();
         if !unpublished.contains_key(peer) && unpublished.len() >= MAX_HELD_PEERS {
             return;
         }
@@ -933,11 +928,7 @@ impl RecordStore {
     }
 
     fn settle(&self, peer: &PeerId, written: &[AddressFact]) {
-        let mut unpublished = self
-            .inner
-            .unpublished
-            .lock()
-            .expect("the unpublished address facts are not poisoned");
+        let mut unpublished = self.unpublished_map();
         if let Some(held) = unpublished.get_mut(peer) {
             held.retain(|entry| !written.contains(entry));
             if held.is_empty() {
@@ -947,11 +938,7 @@ impl RecordStore {
     }
 
     fn discard(&self, peer: &PeerId) {
-        self.inner
-            .unpublished
-            .lock()
-            .expect("the unpublished address facts are not poisoned")
-            .remove(peer);
+        self.unpublished_map().remove(peer);
     }
 
     /// A record that vanished from a `peers/` directory still there is absent; a directory not
@@ -1126,6 +1113,8 @@ impl RecordStore {
             .expect("the pending state is not poisoned")
     }
 
+    /// Re-reading the file is what keeps a writer from overwriting a pairing another process
+    /// completed: `change` only ever sees the record the file holds now.
     fn update_existing<F>(
         &self,
         peer: &PeerId,
@@ -1135,22 +1124,7 @@ impl RecordStore {
     where
         F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
     {
-        self.write(peer, Absent::Skip, locking, change)
-    }
-
-    /// Re-reading the file is what keeps a writer from overwriting a pairing another process
-    /// completed: `change` only ever sees the record the file holds now.
-    fn write<F>(
-        &self,
-        peer: &PeerId,
-        absent: Absent,
-        locking: Locking,
-        change: F,
-    ) -> Result<Option<PeerRecord>, RecordError>
-    where
-        F: FnOnce(&mut PeerRecord, &Limits) -> Result<Change, RecordError>,
-    {
-        self.locked(peer, locking)?.change(absent, change)
+        self.locked(peer, locking)?.change(Absent::Skip, change)
     }
 
     /// The directory's lock file is taken first and the in-process write guard second, so a
@@ -1350,8 +1324,7 @@ impl Locked<'_> {
     /// One publish is what makes the withdrawal one act: the flag without the removal would be a
     /// withdrawal whose rights still stand, and a return would find the default already spent.
     /// A right a person withdrew stays on file, because its presence is what stops the default
-    /// re-creating it. A repeat while already withdrawn changes nothing, keeping the last
-    /// withdrawal moment so action marks recorded after the first withdrawal are not forgotten.
+    /// re-creating it. A repeat while already withdrawn changes nothing.
     pub(crate) fn withdraw_trust(&mut self, at: Timestamp) -> Result<(), RecordError> {
         self.change(Absent::Refuse("withdrawal"), |record, _| {
             if record.withdrawn_at.is_some() {
@@ -1686,18 +1659,14 @@ fn load(dir: &Path) -> Result<BTreeMap<PeerId, PeerRecord>, RecordError> {
 }
 
 fn list(dir: &Path) -> Result<Vec<PeerId>, RecordError> {
-    let mut peers = Vec::new();
-    let entries = fs::read_dir(dir).map_err(|source| RecordError::Io {
+    let io_fault = |source| RecordError::Io {
         path: dir.to_owned(),
         source,
-    })?;
+    };
+    let mut peers = Vec::new();
+    let entries = fs::read_dir(dir).map_err(io_fault)?;
     for entry in entries {
-        let path = entry
-            .map_err(|source| RecordError::Io {
-                path: dir.to_owned(),
-                source,
-            })?
-            .path();
+        let path = entry.map_err(io_fault)?.path();
         if path
             .extension()
             .is_none_or(|extension| extension != RECORD_EXTENSION)
@@ -1813,16 +1782,11 @@ fn encode_addresses(
             address::encode(&mut body, Some(*address));
         }
         field(bytes, tag::ADDRESSES, &body, path)?;
-        let known: Vec<(SocketAddr, Timestamp)> = record
-            .addresses
-            .iter()
-            .map(|address| (*address, record.moment_of(*address)))
-            .collect();
-        let mut body = Vec::with_capacity(1 + known.len() * 35);
-        push_count(&mut body, known.len());
-        for (address, at) in &known {
+        let mut body = Vec::with_capacity(1 + record.addresses.len() * 35);
+        push_count(&mut body, record.addresses.len());
+        for address in &record.addresses {
             address::encode(&mut body, Some(*address));
-            body.extend_from_slice(&at.unix_seconds().to_be_bytes());
+            body.extend_from_slice(&record.moment_of(*address).unix_seconds().to_be_bytes());
         }
         field(bytes, tag::ADDRESS_MOMENTS, &body, path)?;
     }

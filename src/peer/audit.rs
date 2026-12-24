@@ -182,8 +182,8 @@ mod field_tag {
     pub const TOOL_NAME: u8 = 0x19;
     pub const SPOKEN: u8 = 0x1a;
     pub const THEIRS: u8 = 0x1b;
-    pub const FOLDER_NAME: u8 = 0x1c;
-    pub const FOLDER_TO: u8 = 0x1d;
+    pub const FILE_NAME: u8 = 0x1c;
+    pub const FILE_TO: u8 = 0x1d;
     pub const OFFSET: u8 = 0x1e;
     pub const FOLDER: u8 = 0x1f;
 }
@@ -598,9 +598,7 @@ impl Header {
         let rest = bytes
             .strip_prefix(MAGIC)
             .ok_or_else(|| malformed("the file does not open with the log magic"))?;
-        let (&version, _) = rest
-            .split_first()
-            .ok_or_else(|| malformed("the file has no version byte"))?;
+        let version = rest[0];
         if version != VERSION {
             return Err(malformed(&version_detail(version)));
         }
@@ -796,11 +794,9 @@ impl AuditLog {
         file.sync_all()
             .map_err(|source| io_fault(&self.path, source))?;
         let after = Cache {
-            generation: cache.generation,
             length: cache.length + frame,
             boundary: self.boundary(&mut file, cache.length + frame)?,
-            person: cache.person,
-            peer: cache.peer,
+            ..cache
         };
         self.remember(match part {
             Part::Person => Cache {
@@ -1352,8 +1348,8 @@ struct Fields {
     tool_name: Option<Vec<u8>>,
     spoken: Option<u8>,
     theirs: Option<u8>,
-    folder_name: Option<Vec<u8>>,
-    folder_to: Option<Vec<u8>>,
+    file_name: Option<Vec<u8>>,
+    file_to: Option<Vec<u8>>,
     offset: Option<u64>,
     folder: Option<FolderName>,
 }
@@ -1461,8 +1457,8 @@ impl Fields {
                 field_tag::TOOL_NAME => fields.tool_name = Some(body.to_vec()),
                 field_tag::SPOKEN => fields.spoken = Some(one_byte(tag, body)?),
                 field_tag::THEIRS => fields.theirs = Some(one_byte(tag, body)?),
-                field_tag::FOLDER_NAME => fields.folder_name = Some(body.to_vec()),
-                field_tag::FOLDER_TO => fields.folder_to = Some(body.to_vec()),
+                field_tag::FILE_NAME => fields.file_name = Some(body.to_vec()),
+                field_tag::FILE_TO => fields.file_to = Some(body.to_vec()),
                 field_tag::FOLDER => {
                     let text =
                         std::str::from_utf8(body).map_err(|_| field_detail(tag, "is not UTF-8"))?;
@@ -1576,7 +1572,7 @@ fn encode_entry(entry: &Entry) -> Result<Vec<u8>, String> {
 
 #[expect(
     clippy::too_many_lines,
-    reason = "one arm per act, each three lines: the act table is read in one place"
+    reason = "one arm per act: the act table is read in one place"
 )]
 fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
     let mut bytes = Vec::with_capacity(40);
@@ -1776,7 +1772,7 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             bytes.push(code::FILE_READ);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
             put_folder_name(&mut bytes, folder)?;
-            put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
+            put_field(&mut bytes, field_tag::FILE_NAME, name)?;
             put_field(&mut bytes, field_tag::OFFSET, &offset.to_be_bytes())?;
             put_field(
                 &mut bytes,
@@ -1840,7 +1836,7 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             bytes.push(code::FILE_DELETED);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
             put_folder_name(&mut bytes, folder)?;
-            put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
+            put_field(&mut bytes, field_tag::FILE_NAME, name)?;
         }
         Act::FileRenamed {
             pair,
@@ -1854,8 +1850,8 @@ fn encode_act(act: &Act) -> Result<Vec<u8>, String> {
             bytes.push(code::FILE_RENAMED);
             put_allowed(&mut bytes, pair, *capability, issuer, *expires_at)?;
             put_folder_name(&mut bytes, folder)?;
-            put_field(&mut bytes, field_tag::FOLDER_NAME, name)?;
-            put_field(&mut bytes, field_tag::FOLDER_TO, to)?;
+            put_field(&mut bytes, field_tag::FILE_NAME, name)?;
+            put_field(&mut bytes, field_tag::FILE_TO, to)?;
         }
         Act::FolderWatched {
             pair,
@@ -1905,7 +1901,7 @@ fn put_folder_file(
     length: u64,
     digest: &[u8; 32],
 ) -> Result<(), String> {
-    put_field(act, field_tag::FOLDER_NAME, name)?;
+    put_field(act, field_tag::FILE_NAME, name)?;
     put_field(act, field_tag::TRANSFER_LENGTH, &length.to_be_bytes())?;
     put_field(act, field_tag::TRANSFER_DIGEST, digest)
 }
@@ -2271,7 +2267,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             pair: fields.pair()?,
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
-            name: act_named(fields.folder_name.clone(), "folder name")?,
+            name: act_named(fields.file_name.clone(), "file name")?,
             offset: act_named(fields.offset, "offset")?,
             length: act_named(fields.transfer_length, "length")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
@@ -2281,7 +2277,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             pair: fields.pair()?,
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
-            name: act_named(fields.folder_name.clone(), "folder name")?,
+            name: act_named(fields.file_name.clone(), "file name")?,
             length: act_named(fields.transfer_length, "length")?,
             digest: act_named(fields.transfer_digest, "digest")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
@@ -2291,7 +2287,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             pair: fields.pair()?,
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
-            name: act_named(fields.folder_name.clone(), "folder name")?,
+            name: act_named(fields.file_name.clone(), "file name")?,
             length: act_named(fields.transfer_length, "length")?,
             digest: act_named(fields.transfer_digest, "digest")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
@@ -2301,7 +2297,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             pair: fields.pair()?,
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
-            name: act_named(fields.folder_name.clone(), "folder name")?,
+            name: act_named(fields.file_name.clone(), "file name")?,
             length: act_named(fields.transfer_length, "length")?,
             digest: act_named(fields.transfer_digest, "digest")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
@@ -2311,7 +2307,7 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             pair: fields.pair()?,
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
-            name: act_named(fields.folder_name.clone(), "folder name")?,
+            name: act_named(fields.file_name.clone(), "file name")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
@@ -2319,8 +2315,8 @@ fn decode_known_act(code: u8, fields: &[u8]) -> Result<Act, String> {
             pair: fields.pair()?,
             capability: fields.capability()?,
             folder: act_named(fields.folder.clone(), "folder")?,
-            name: act_named(fields.folder_name.clone(), "folder name")?,
-            to: act_named(fields.folder_to.clone(), "folder target")?,
+            name: act_named(fields.file_name.clone(), "file name")?,
+            to: act_named(fields.file_to.clone(), "file target")?,
             issuer: act_named(fields.issuer.clone(), "issuer")?,
             expires_at: fields.expiry,
         }),
