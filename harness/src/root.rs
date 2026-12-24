@@ -131,8 +131,9 @@ impl Root {
         Ok(self.resolve(&self.record_name(peer)?)?.is_file())
     }
 
-    /// Its record, and nothing else: the records' lock is one file for the directory, so a
-    /// ceremony with a stranger must leave nothing in this peer's name.
+    /// Whether any entry in the records directory has this peer's record file stem: a ceremony
+    /// with a stranger must leave nothing in this peer's name. Other peers' records have other
+    /// stems, and the shared lock file is the one name unrelated to any peer.
     pub(crate) fn names_record_file(&self, peer: &PeerId) -> io::Result<bool> {
         self.ensure_alive()?;
         let record = paths::record(self.dir.path(), peer);

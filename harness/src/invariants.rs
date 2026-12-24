@@ -310,7 +310,7 @@ pub const MINT_RANDOM: &str = "SystemRandom::new()";
 pub const INVARIANTS: &[Invariant] = &[
     Invariant {
         id: "workspace.no_ambient_configuration",
-        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — with two exceptions: the shipped file sink resolves the directory it was given with `fs::canonicalize` when it is opened, and the access rule resolves the storage root once when it judges it, each of which reads the working directory for a relative path",
+        claim: "no source performs a runtime environment lookup — a variable, an argument, the working, home or temporary directory, or the executable's own path — apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`, which read their command line, and two library exceptions: the shipped file sink resolves the directory it was given with `fs::canonicalize` when it is opened, and the access rule resolves the storage root once when it judges it, each of which reads the working directory for a relative path",
         scope: &[],
         control: r#"let root = std::env::var("MAHBOT_ROOT").unwrap();"#,
         check: no_ambient_configuration,
@@ -324,14 +324,14 @@ pub const INVARIANTS: &[Invariant] = &[
     },
     Invariant {
         id: "workspace.single_source_of_time",
-        claim: "time comes from the injected clock: no wall-clock instant, no sleep, no runtime timer, no real-time wait",
+        claim: "time comes from the injected clock: no wall-clock instant, no sleep, no runtime timer, no real-time wait, apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`",
         scope: &[],
         control: "let started = std::time::Instant::now();",
         check: single_source_of_time,
     },
     Invariant {
         id: "workspace.no_real_sockets",
-        claim: "datagrams travel only through the abstract-socket seam; no source creates a real socket",
+        claim: "datagrams travel only through the abstract-socket seam; no source creates a real socket, apart from the two exempt process entry points, `beacon-server/src/main.rs` and `client/src/main.rs`",
         scope: &[],
         control: r#"let socket = std::net::UdpSocket::bind("127.0.0.1:0")?;"#,
         check: no_real_sockets,

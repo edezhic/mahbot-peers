@@ -433,7 +433,8 @@ impl<'a> Storage<'a> {
         self.root.lock_record()
     }
 
-    /// Its record, and nothing else: the records' lock is one file for the directory.
+    /// Whether any entry in the records directory has this peer's record file stem: other peers'
+    /// records have other stems, and the shared lock file is the one name unrelated to any peer.
     pub fn names_record_file(&self, peer: &PeerId) -> io::Result<bool> {
         self.root.names_record_file(peer)
     }
