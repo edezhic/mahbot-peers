@@ -37,7 +37,7 @@ use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
 use crate::peer::listings::Listings;
 use crate::peer::moment::Moment;
-use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
+use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::{Refusal, Step};
 use crate::peer::rights::{
     Admission, Floor, Recheck, RecheckOutcome, Rights, RightsError, StandingCache, Supplies,
@@ -694,12 +694,6 @@ impl From<RightsError> for FolderError {
     }
 }
 
-impl From<Untrusted> for FolderError {
-    fn from(why: Untrusted) -> Self {
-        Self::Refused(why.into())
-    }
-}
-
 /// One live watch of a peer's folder. Dropping the last handle stops the watch.
 #[derive(Clone)]
 pub struct FolderWatch {
@@ -822,7 +816,7 @@ impl WatchInner {
         .await
         {
             Slice::Got => Ok(()),
-            Slice::Stopped | Slice::Ended => Err(FolderError::Ended),
+            Slice::Ended => Err(FolderError::Ended),
             Slice::Lost => Err(FolderError::Lost),
         }
     }
@@ -886,7 +880,6 @@ impl Drop for Borrowed<'_> {
 
 enum Slice {
     Got,
-    Stopped,
     Ended,
     Lost,
 }
@@ -913,7 +906,7 @@ async fn read_slice(
             },
             async {
                 signal.wait().await;
-                Err(Slice::Stopped)
+                Err(Slice::Ended)
             },
         )
         .await;
@@ -1014,9 +1007,9 @@ impl WatchState {
     }
 }
 
-/// The live watches and the places reserved for watches whose audit and permission are not yet
-/// written. A place is reserved before either side effect, so a watch that is answered Allowed is
-/// guaranteed a place and a refused one writes no audit row.
+/// The live watches and the places reserved for watches whose audit row is not yet written. A
+/// place is reserved after admission and before the audit row, so a watch that is answered Allowed
+/// is guaranteed a place and only a refused reservation writes no audit row.
 #[derive(Default)]
 struct WatchTable {
     live: BTreeMap<FolderName, BTreeMap<PeerId, Arc<WatchState>>>,
@@ -1124,15 +1117,6 @@ impl fmt::Debug for Folders {
             .field("fetch_sinks", &self.fetch_sinks.len())
             .finish_non_exhaustive()
     }
-}
-
-enum Gate {
-    Allowed(Pair, Right),
-    Answer(wire::Answer),
-    Failed {
-        answer: wire::Answer,
-        error: Box<FolderError>,
-    },
 }
 
 impl Folders {
@@ -1297,7 +1281,7 @@ impl Folders {
         .await;
     }
 
-    /// Write one answer back and finish the stream.
+    /// Write one answer back, finishing the stream only when the write succeeds.
     async fn answer(&self, send: SendStream, answer: &wire::Answer) {
         stream::write_reply(
             &*self.runtime,
@@ -1320,22 +1304,6 @@ impl Folders {
             return Err(FolderError::Audit(error));
         }
         Ok(send)
-    }
-
-    fn admit(admission: Result<Admission, RightsError>) -> Gate {
-        match admission {
-            Ok(Admission::Allowed { pair, right, .. }) => Gate::Allowed(pair, right),
-            Ok(Admission::Unbound) => Gate::Answer(wire::Answer::Refused {
-                step: Step::Authenticate,
-            }),
-            Ok(Admission::Refused(refusal)) => Gate::Answer(wire::Answer::Refused {
-                step: refusal.wire_step(),
-            }),
-            Err(error) => Gate::Failed {
-                answer: wire::Answer::Unauthorised,
-                error: Box::new(FolderError::Rights(error)),
-            },
-        }
     }
 
     async fn reach(
@@ -2083,15 +2051,31 @@ impl Folders {
         admission: Result<Admission, RightsError>,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, SendStream)>, FolderError> {
-        match Self::admit(admission) {
-            Gate::Allowed(pair, right) => Ok(Some((pair, right, send))),
-            Gate::Answer(answer) => {
-                self.answer(send, &answer).await;
+        match admission {
+            Ok(Admission::Allowed { pair, right, .. }) => Ok(Some((pair, right, send))),
+            Ok(Admission::Unbound) => {
+                self.answer(
+                    send,
+                    &wire::Answer::Refused {
+                        step: Step::Authenticate,
+                    },
+                )
+                .await;
                 Ok(None)
             }
-            Gate::Failed { answer, error } => {
-                self.answer(send, &answer).await;
-                Err(*error)
+            Ok(Admission::Refused(refusal)) => {
+                self.answer(
+                    send,
+                    &wire::Answer::Refused {
+                        step: refusal.wire_step(),
+                    },
+                )
+                .await;
+                Ok(None)
+            }
+            Err(error) => {
+                self.answer(send, &wire::Answer::Unauthorised).await;
+                Err(FolderError::Rights(error))
             }
         }
     }
@@ -2991,7 +2975,7 @@ fn settle_folder(folder: &dyn Folder, name: &FolderPath, outcome: TransferOutcom
 }
 
 /// The folder's listing when it fits the count bound, or the answer that says why not; a panic
-/// while listing is answered as no listing.
+/// while listing is answered as `StoreFailed`.
 fn folder_listing(folder: &dyn Folder) -> Result<Vec<FolderEntry>, wire::Answer> {
     let entries = stream::caught_option(|| folder.listing()).ok_or(wire::Answer::StoreFailed)?;
     if entries.len() > MAX_FOLDER_ENTRIES {
