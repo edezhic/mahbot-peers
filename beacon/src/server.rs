@@ -23,7 +23,7 @@ use mahbot_peers::internals::beacon::{
 use mahbot_peers::internals::net::InFlight;
 use mahbot_peers::internals::peer::{ACCEPT_IN_FLIGHT, handshake_rate};
 use mahbot_peers::internals::rate::Rate;
-use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
+use quinn::{Connection, Endpoint, Incoming, RecvStream, Runtime, SendStream};
 
 use crate::capacity::{Capacity, TUNNEL_COPY_BYTES};
 use crate::clock::Clock;
@@ -181,15 +181,9 @@ impl BeaconServer {
                 let runtime = Arc::clone(&shared.runtime);
                 runtime.spawn(Box::pin(async move {
                     let _slot = slot;
-                    let accepted = timeout(&*shared.runtime, EXCHANGE_TIMEOUT, async move {
-                        incoming.accept()?.await
-                    })
-                    .await;
-                    drop(place);
-                    let Some(Ok(connection)) = accepted else {
-                        return;
-                    };
-                    connection.close(FULL_CODE.into(), FULL_REASON);
+                    if let Some(connection) = accept_incoming(&shared, incoming, place).await {
+                        connection.close(FULL_CODE.into(), FULL_REASON);
+                    }
                 }));
                 continue;
             }
@@ -201,13 +195,7 @@ impl BeaconServer {
             let runtime = Arc::clone(&shared.runtime);
             runtime.spawn(Box::pin(async move {
                 let _slot = slot;
-                // quinn has no handshake timeout and cannot abort a half-open connection.
-                let accepted = timeout(&*shared.runtime, EXCHANGE_TIMEOUT, async move {
-                    incoming.accept()?.await
-                })
-                .await;
-                drop(place);
-                let Some(Ok(connection)) = accepted else {
+                let Some(connection) = accept_incoming(&shared, incoming, place).await else {
                     return;
                 };
                 lock(&shared.connections).insert(id, connection.clone());
@@ -222,6 +210,21 @@ impl BeaconServer {
 
 pub fn close(endpoint: &Endpoint) {
     endpoint.close(0u32.into(), SHUTDOWN_REASON);
+}
+
+/// quinn has no handshake timeout and cannot abort a half-open connection, so the accept is bounded
+/// here; `place` is held until the await ends and dropped before the connection is used.
+async fn accept_incoming(
+    shared: &Shared,
+    incoming: Incoming,
+    place: InFlight,
+) -> Option<Connection> {
+    let accepted = timeout(&*shared.runtime, EXCHANGE_TIMEOUT, async move {
+        incoming.accept()?.await
+    })
+    .await;
+    drop(place);
+    accepted.and_then(Result::ok)
 }
 
 struct Slot(Arc<AtomicUsize>);
@@ -303,12 +306,7 @@ async fn exchange(
             } else {
                 // The side that asked has not published its streams yet, or has gone.
                 lock(&shared.registry).tunnel_ended(key, carried);
-                answer(
-                    shared,
-                    &mut send,
-                    Response::Refused(Refusal::TunnelNotAsked),
-                )
-                .await;
+                refuse_not_asked(shared, &mut send).await;
             }
         }
         Some(Action::Wait { key, token }) => wait(shared, id, key, token, send, recv).await,
@@ -361,22 +359,12 @@ async fn wait(
         // waiting entry must not linger to block the connection's retry.
         lock(&shared.registry).give_up(key, id, token);
         let (mut send, _recv) = ours.take().expect("unpublished streams are this task's");
-        answer(
-            shared,
-            &mut send,
-            Response::Refused(Refusal::TunnelNotAsked),
-        )
-        .await;
+        refuse_not_asked(shared, &mut send).await;
         return;
     }
     if !lock(&shared.registry).waiting(key, id, token) {
         if let Some((mut send, _recv)) = take(&shared.pending, key, id, token) {
-            answer(
-                shared,
-                &mut send,
-                Response::Refused(Refusal::TunnelNotAsked),
-            )
-            .await;
+            refuse_not_asked(shared, &mut send).await;
         }
         return;
     }
@@ -417,12 +405,7 @@ async fn wait(
     let Some((mut send, _recv)) = mine else {
         return;
     };
-    answer(
-        shared,
-        &mut send,
-        Response::Refused(Refusal::TunnelNotAsked),
-    )
-    .await;
+    refuse_not_asked(shared, &mut send).await;
 }
 
 /// Each side's streams are the beacon's copy of the other's, answered before a byte is copied.
@@ -699,6 +682,10 @@ async fn answer(shared: &Shared, send: &mut SendStream, response: Response) {
         wire::write(send, &bytes),
     )
     .await;
+}
+
+async fn refuse_not_asked(shared: &Shared, send: &mut SendStream) {
+    answer(shared, send, Response::Refused(Refusal::TunnelNotAsked)).await;
 }
 
 async fn push(connection: &Connection, frame: &[u8]) -> Result<(), ()> {
