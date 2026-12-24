@@ -147,6 +147,16 @@ const RECOVERY_SWEEP: Duration = TRUST_POLL;
 /// transient fault of the moment is waited for rather than reported.
 pub const REQUEST_RECORD_READ: Duration = Duration::from_secs(30);
 
+/// How long reaching the pair may take: the record read's window and one dial share it.
+pub(crate) const REACH_BUDGET: Duration =
+    Duration::from_secs(REQUEST_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs());
+
+// The dial is one half of the reach budget: a stage added to either without re-arguing it fails here.
+const _: () = assert!(
+    DIAL_BUDGET.as_nanos() < REACH_BUDGET.as_nanos(),
+    "the reach budget is not longer than the dial its record read reserves"
+);
+
 /// How long a caller waits between rounds while a dial is in progress.
 pub(crate) const REQUEST_POLL: Duration = Duration::from_secs(1);
 
@@ -613,6 +623,15 @@ impl fmt::Display for Vanish {
             ),
         }
     }
+}
+
+/// Why a caller could not vouch the pair's record or reach its live connection.
+pub(crate) enum ReachFault {
+    /// A record this build cannot read, in the read's own words.
+    Unreadable(RecordError),
+    Refused(Refusal),
+    /// No connection became ready within [`REACH_BUDGET`], and the manager names no reason.
+    NotReached,
 }
 
 /// Why a caller's wait for the pair's live connection ended without one.
@@ -1962,6 +1981,29 @@ impl Connections {
             return self.state_and_reason(peer);
         }
         self.answer(peer, Some(failure))
+    }
+
+    /// Vouch the pair's record, then wait for its live connection, both within [`REACH_BUDGET`].
+    /// Answers the traffic and the deadline the rest of the request shares.
+    pub(crate) async fn reach_vouched(
+        &self,
+        endpoint: &Endpoint,
+        peer: &PeerId,
+        now: Instant,
+    ) -> Result<(Traffic, Instant), ReachFault> {
+        let deadline = now + REACH_BUDGET;
+        match self.vouched(peer, now + REQUEST_RECORD_READ).await {
+            Ok(_) => {}
+            Err(Unvouched::Unreadable(error)) => return Err(ReachFault::Unreadable(error)),
+            Err(Unvouched::Refused(refusal)) => return Err(ReachFault::Refused(refusal)),
+        }
+        match self.reach(endpoint, peer, deadline).await {
+            Ok(traffic) => Ok((traffic, deadline)),
+            Err(unreached) => Err(match unreached.refusal() {
+                Some(refusal) => ReachFault::Refused(refusal),
+                None => ReachFault::NotReached,
+            }),
+        }
     }
 
     /// Wait for the pair's live connection, waking the keeper to dial once, bounded by `deadline`.

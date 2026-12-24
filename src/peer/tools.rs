@@ -18,7 +18,7 @@ use quinn::{Connection, Endpoint, RecvStream, Runtime, SendStream};
 use crate::identity::Fingerprint;
 use crate::peer::access::breaks_a_line;
 use crate::peer::audit::{Act, AuditLog};
-use crate::peer::connect::{Connections, DIAL_BUDGET, REQUEST_RECORD_READ, Unvouched};
+use crate::peer::connect::{Connections, ReachFault};
 use crate::peer::listings::Listings;
 use crate::peer::moment::Moment;
 use crate::peer::record::RecordStore;
@@ -33,17 +33,6 @@ pub const MAX_TOOL_NAME_BYTES: usize = 32;
 /// The most bytes a catalogue's own fields may occupy: every tool's name and description fields.
 pub const MAX_CATALOGUE_BYTES: usize = 32 * 1024;
 
-/// How long a listing may take: the record read, the dial and the answer share it.
-pub const LISTING_BUDGET: Duration = Duration::from_secs(185);
-// The published total is the two halves: a stage added to either without re-arguing it fails here.
-const _: () = assert!(
-    LISTING_BUDGET.as_secs() == REQUEST_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs(),
-    "the listing budget is not the record read's window plus one dial"
-);
-const _: () = assert!(
-    DIAL_BUDGET.as_nanos() < LISTING_BUDGET.as_nanos(),
-    "the listing budget is not longer than the dial its record read reserves"
-);
 // The catalogue travels as one field, and a field's length is a `u16`.
 const _: () = assert!(
     MAX_CATALOGUE_BYTES <= u16::MAX as usize,
@@ -322,7 +311,7 @@ pub enum Listing {
     Catalogue(Catalogue),
     /// Neither a binding nor a claim has reached the receiver; the caller may ask again.
     NotReady,
-    /// The pair could not be reached: no connection was ready within `LISTING_BUDGET`, the request
+    /// The pair could not be reached: no connection was ready within the reach budget, the request
     /// or its answer did not complete, or an answer arrived that this build does not read.
     NotReached,
     SlowDown {
@@ -429,22 +418,12 @@ impl Tools {
         peer: &Fingerprint,
     ) -> Result<Listing, Refusal> {
         let now = self.runtime.now();
-        let deadline = now + LISTING_BUDGET;
-        // The read's window and the dial's are the budget's halves, checked at compile time.
-        let reading = now + REQUEST_RECORD_READ;
-        match connections.vouched(peer, reading).await {
-            Ok(_) => {}
-            Err(Unvouched::Unreadable(error)) => return Err(error.into()),
-            Err(Unvouched::Refused(refusal)) => return Err(refusal),
-        }
-        let traffic = match connections.reach(endpoint, peer, deadline).await {
-            Ok(traffic) => traffic,
-            // A dial that came back with a reason names it in the one vocabulary.
-            Err(unreached) => match unreached.refusal() {
-                Some(refusal) => return Err(refusal),
-                // Nothing was named: no connection became ready within the budget.
-                None => return Ok(Listing::NotReached),
-            },
+        let (traffic, deadline) = match connections.reach_vouched(endpoint, peer, now).await {
+            Ok(reached) => reached,
+            Err(ReachFault::Unreadable(error)) => return Err(error.into()),
+            Err(ReachFault::Refused(refusal)) => return Err(refusal),
+            // Nothing was named: no connection became ready within the budget.
+            Err(ReachFault::NotReached) => return Ok(Listing::NotReached),
         };
         let offered = {
             let _round = traffic.round();

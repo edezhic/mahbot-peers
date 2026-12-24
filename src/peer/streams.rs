@@ -23,9 +23,7 @@ use crate::identity::{Fingerprint, PeerId};
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Capability, Pair};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
-use crate::peer::connect::{
-    Connections, DIAL_BUDGET, REQUEST_RECORD_READ, TRUST_POLL, Traffic, Unvouched,
-};
+use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
 use crate::peer::refusal::{Refusal, Step};
@@ -49,17 +47,7 @@ pub(crate) const STREAM_THROTTLE_CAP: Duration = STREAM_START_WINDOW;
 pub(crate) const STREAM_START_BUDGET: Duration = Duration::from_secs(15);
 
 /// How long reaching the pair may take: the record read and the dial share it.
-pub const STREAM_BUDGET: Duration = Duration::from_secs(185);
-
-// The published total is the two halves: a stage added to either without re-arguing it fails here.
-const _: () = assert!(
-    STREAM_BUDGET.as_secs() == REQUEST_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs(),
-    "the stream budget is not the record read's window plus one dial"
-);
-const _: () = assert!(
-    DIAL_BUDGET.as_nanos() < STREAM_BUDGET.as_nanos(),
-    "the stream budget is not longer than the dial its record read reserves"
-);
+pub const STREAM_BUDGET: Duration = REACH_BUDGET;
 
 /// Slices every read, write and wait, so a stop, an ending or a due recheck is noticed within it.
 pub(crate) const STREAM_POLL: Duration = Duration::from_millis(100);
@@ -349,22 +337,14 @@ impl Streams {
         capability: Capability,
     ) -> Result<Stream, StreamError> {
         let now = self.runtime.now();
-        let deadline = now + STREAM_BUDGET;
-        let reading = now + REQUEST_RECORD_READ;
-        match connections.vouched(peer, reading).await {
-            Ok(_) => {}
-            Err(Unvouched::Unreadable(error)) => return Err(error.into()),
-            Err(Unvouched::Refused(refusal)) => return Err(StreamError::Refused(refusal)),
-        }
-        let traffic = match connections.reach(endpoint, peer, deadline).await {
-            Ok(traffic) => traffic,
-            Err(unreached) => {
-                return Err(match unreached.refusal() {
-                    Some(refusal) => StreamError::Refused(refusal),
-                    None => StreamError::NotReached,
-                });
-            }
-        };
+        let (traffic, _) = connections
+            .reach_vouched(endpoint, peer, now)
+            .await
+            .map_err(|fault| match fault {
+                ReachFault::Unreadable(error) => error.into(),
+                ReachFault::Refused(refusal) => StreamError::Refused(refusal),
+                ReachFault::NotReached => StreamError::NotReached,
+            })?;
         let _round = traffic.round();
         let connection = traffic.connection().clone();
         let runtime = Arc::clone(&self.runtime);

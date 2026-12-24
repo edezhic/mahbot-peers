@@ -34,9 +34,7 @@ use crate::identity::{Fingerprint, PeerId};
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Pair, Right, breaks_a_line};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
-use crate::peer::connect::{
-    Connections, DIAL_BUDGET, REQUEST_RECORD_READ, TRUST_POLL, Traffic, Unvouched,
-};
+use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
 use crate::peer::listings::Listings;
 use crate::peer::moment::Moment;
 use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
@@ -99,17 +97,8 @@ pub(crate) const FOLDER_THROTTLE_CAP: Duration = FOLDER_START_WINDOW;
 pub(crate) const FOLDER_ANSWER_BUDGET: Duration = Duration::from_secs(30);
 
 /// How long reaching the pair may take: the record read and the dial share it.
-pub const FOLDER_BUDGET: Duration = Duration::from_secs(185);
+pub const FOLDER_BUDGET: Duration = REACH_BUDGET;
 
-// The published total is the two halves: a stage added to either without re-arguing it fails here.
-const _: () = assert!(
-    FOLDER_BUDGET.as_secs() == REQUEST_RECORD_READ.as_secs() + DIAL_BUDGET.as_secs(),
-    "the folder budget is not the record read's window plus one dial"
-);
-const _: () = assert!(
-    DIAL_BUDGET.as_nanos() < FOLDER_BUDGET.as_nanos(),
-    "the folder budget is not longer than the dial its record read reserves"
-);
 const _: () = assert!(
     MIN_THROTTLE_WAIT.as_secs() <= FOLDER_START_WINDOW.as_secs(),
     "the shortest wait a folder start can name is longer than its window"
@@ -1356,20 +1345,14 @@ impl Folders {
         peer: &Fingerprint,
     ) -> Result<(Traffic, Instant), FolderError> {
         let now = self.runtime.now();
-        let deadline = now + FOLDER_BUDGET;
-        let reading = now + REQUEST_RECORD_READ;
-        match connections.vouched(peer, reading).await {
-            Ok(_) => {}
-            Err(Unvouched::Unreadable(error)) => return Err(error.into()),
-            Err(Unvouched::Refused(refusal)) => return Err(FolderError::Refused(refusal)),
-        }
-        match connections.reach(endpoint, peer, deadline).await {
-            Ok(traffic) => Ok((traffic, deadline)),
-            Err(unreached) => Err(match unreached.refusal() {
-                Some(refusal) => FolderError::Refused(refusal),
-                None => FolderError::NotReached,
-            }),
-        }
+        connections
+            .reach_vouched(endpoint, peer, now)
+            .await
+            .map_err(|fault| match fault {
+                ReachFault::Unreadable(error) => error.into(),
+                ReachFault::Refused(refusal) => FolderError::Refused(refusal),
+                ReachFault::NotReached => FolderError::NotReached,
+            })
     }
 
     async fn open_stream(
