@@ -637,24 +637,22 @@ impl Actions {
         let now = self.moment.now();
         // The rate window is spent where the action starts, before any of its body is read.
         if let Some(retry_after) = self.admit_action(&peer, now) {
-            reply(
+            return reply(
                 &*self.runtime,
                 send,
                 &ActionAnswer::SlowDown { retry_after },
             )
             .await;
-            return Ok(());
         }
         // The right is decided before the body is read: a peer without "work on me" cannot make
         // this machine hold a four-mebibyte body.
         let allowed = match self.rights.may_run_action(&peer, &*self.floor, now)? {
             Admission::Allowed { pair, right, since } => (pair, right, since),
             Admission::Unbound => {
-                reply(&*self.runtime, send, &ActionAnswer::NotReady).await;
-                return Ok(());
+                return reply(&*self.runtime, send, &ActionAnswer::NotReady).await;
             }
             Admission::Refused(refusal) => {
-                reply(
+                return reply(
                     &*self.runtime,
                     send,
                     &ActionAnswer::Refused {
@@ -662,7 +660,6 @@ impl Actions {
                     },
                 )
                 .await;
-                return Ok(());
             }
         };
         let deadline = self.runtime.now() + ACTION_TRANSFER_BUDGET;
@@ -678,14 +675,12 @@ impl Actions {
         {
             Ok(bytes) => bytes,
             Err(stream::FrameFault::Malformed) => {
-                reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
-                return Ok(());
+                return reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
             }
             Err(stream::FrameFault::Lost | stream::FrameFault::NotReached) => return Ok(()),
         };
         let Ok(action) = Action::decode(&bytes) else {
-            reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
-            return Ok(());
+            return reply(&*self.runtime, send, &ActionAnswer::Unreadable).await;
         };
         drop(bytes);
         self.decide_and_run(peer, action, allowed, now, send).await
@@ -710,31 +705,26 @@ impl Actions {
                     .tool_name()
                     .expect("a decoded tool call carries a name");
                 let Some(tool) = self.catalogue.get(name) else {
-                    reply(&*self.runtime, send, &ActionAnswer::NoSuchTool).await;
-                    return Ok(());
+                    return reply(&*self.runtime, send, &ActionAnswer::NoSuchTool).await;
                 };
                 // The name the audit records is the catalogue's own, not the frame's.
                 Some(tool)
             }
             _ => {
-                reply(&*self.runtime, send, &ActionAnswer::Unsupported).await;
-                return Ok(());
+                return reply(&*self.runtime, send, &ActionAnswer::Unsupported).await;
             }
         };
         let id = action.id();
         match self.remember(&peer, id, now, since) {
             Ok(Remembered::Inserted) => {}
             Ok(Remembered::Already) => {
-                reply(&*self.runtime, send, &ActionAnswer::AlreadyExecuted).await;
-                return Ok(());
+                return reply(&*self.runtime, send, &ActionAnswer::AlreadyExecuted).await;
             }
             Ok(Remembered::Full) => {
-                reply(&*self.runtime, send, &ActionAnswer::MemoryFull).await;
-                return Ok(());
+                return reply(&*self.runtime, send, &ActionAnswer::MemoryFull).await;
             }
             Err(ActionError::Busy { .. }) => {
-                reply(&*self.runtime, send, &ActionAnswer::Busy).await;
-                return Ok(());
+                return reply(&*self.runtime, send, &ActionAnswer::Busy).await;
             }
             Err(error) => return Err(error),
         }
@@ -815,8 +805,7 @@ impl Actions {
                 } else {
                     ActionAnswer::Ran { result }
                 };
-                reply(&*self.runtime, send, &answer).await;
-                Ok(())
+                reply(&*self.runtime, send, &answer).await
             }
             Some(Ok(Executed::Declined)) => {
                 // A decline executed nothing, so the identifier is released before the reply,
@@ -826,14 +815,11 @@ impl Actions {
             }
             // A panic is a bug: the identifier stays remembered, the sender is told unknown.
             Some(Err(())) => {
-                reply(&*self.runtime, send, &ActionAnswer::Unknown).await;
+                let _ = reply(&*self.runtime, send, &ActionAnswer::Unknown).await;
                 Err(ActionError::Execution { peer })
             }
             // Past the bound the identifier stays remembered, because the action may well have run.
-            None => {
-                reply(&*self.runtime, send, &ActionAnswer::Unknown).await;
-                Ok(())
-            }
+            None => reply(&*self.runtime, send, &ActionAnswer::Unknown).await,
         }
     }
 
@@ -899,7 +885,7 @@ impl Actions {
             Ok(()) | Err(ActionError::Busy { .. }) => Ok(()),
             Err(error) => Err(error),
         };
-        reply(&*self.runtime, send, &answer).await;
+        let _ = reply(&*self.runtime, send, &answer).await;
         released
     }
 
@@ -959,9 +945,14 @@ async fn offer(
 }
 
 /// Write one answer back under the transfer's allowance, so a four-mebibyte result is not cut off
-/// on a slow path.
-async fn reply(runtime: &dyn Runtime, send: SendStream, answer: &ActionAnswer) {
+/// on a slow path. Always answers `Ok(())`, so a caller can tail-return the call.
+async fn reply(
+    runtime: &dyn Runtime,
+    send: SendStream,
+    answer: &ActionAnswer,
+) -> Result<(), ActionError> {
     stream::write_reply(runtime, send, &answer.encode(), ACTION_TRANSFER_BUDGET).await;
+    Ok(())
 }
 
 /// Catch a panic raised while the machine's own code is running, as an answer rather than an abort.

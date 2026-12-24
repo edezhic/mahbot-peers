@@ -773,8 +773,7 @@ impl Messages {
             self.windows
                 .admit(&peer, now, MESSAGE_WINDOW, MAX_OFFERS_PER_WINDOW)
         {
-            reply(&*self.runtime, send, &Answer::Throttled { retry_after }).await;
-            return Ok(());
+            return reply(&*self.runtime, send, &Answer::Throttled { retry_after }).await;
         }
         let carried = !prefix.is_empty();
         let bytes = match stream::read_rest(
@@ -788,26 +787,30 @@ impl Messages {
         {
             Ok(bytes) => bytes,
             Err(ReadFault::TooLong) => {
-                reply(&*self.runtime, send, &Answer::Unreadable).await;
-                return Ok(());
+                return reply(&*self.runtime, send, &Answer::Unreadable).await;
             }
             // A frame that stalled after its first bytes cannot be read whole: answer `unreadable`.
             Err(ReadFault::Stalled) if carried => {
-                reply(&*self.runtime, send, &Answer::Unreadable).await;
-                return Ok(());
+                return reply(&*self.runtime, send, &Answer::Unreadable).await;
             }
             Err(ReadFault::Stalled) => return Ok(()),
         };
         if let Some(answer) = self.handle(&peer, &bytes)? {
-            reply(&*self.runtime, send, &answer).await;
+            let _ = reply(&*self.runtime, send, &answer).await;
         }
         Ok(())
     }
 }
 
-/// Write one answer back, bounded like every other wait this crate makes.
-async fn reply(runtime: &dyn Runtime, send: SendStream, answer: &Answer) {
+/// Write one answer back, bounded like every other wait this crate makes. Always answers `Ok(())`,
+/// so a caller can tail-return the call.
+async fn reply(
+    runtime: &dyn Runtime,
+    send: SendStream,
+    answer: &Answer,
+) -> Result<(), MessageError> {
     stream::write_reply(runtime, send, &answer.encode(), MESSAGE_BUDGET).await;
+    Ok(())
 }
 
 /// The rows that record a queue's drop, for the store to append between two holdings of the queue.
