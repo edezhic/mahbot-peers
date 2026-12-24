@@ -308,7 +308,8 @@ impl Rights {
     }
 
     /// What this machine grants `peer` under the pair the connection serves, as the granting
-    /// machine sees it now; `None` when there is no trusted, paired record.
+    /// machine sees it now; `None` when there is no trusted, paired record, and empty when the
+    /// trust is withdrawn.
     pub(crate) fn projection(&self, peer: &Fingerprint) -> Option<Projection> {
         crate::peer::held::Projection::of_store(&self.records, peer, self.moment.now())
     }
@@ -815,9 +816,10 @@ impl Rights {
 
     /// The withdrawal is one record publish — the flag, the rights and the default markers
     /// together — so there is no state in which the trust is gone and the rights still
-    /// stand. A repeated withdrawal is a no-op: it answers zero, writes no audit row and leaves
-    /// the record and its last withdrawal moment untouched. The binding stays: the key did not
-    /// change, so a return needs no new comparison.
+    /// stand. The cleared rights wake a projection push when the record had any to project. A
+    /// repeated withdrawal is a no-op: it answers zero, writes no audit row and leaves the record
+    /// and its last withdrawal moment untouched. The binding stays: the key did not change, so a
+    /// return needs no new comparison.
     pub fn withdraw_trust(&self, peer: &Fingerprint, by: PersonName) -> Result<usize, RightsError> {
         let now = self.moment.now();
         let _acts = self.acts();
@@ -835,6 +837,12 @@ impl Rights {
         // The lock, then the entry, then the withdrawal: an act that cannot have the lock is
         // refused before its entry names it.
         let mut locked = self.records.locked(peer, Locking::Bounded)?;
+        let before = Some(Projection::of_record(
+            &locked
+                .current()?
+                .ok_or(RightsError::Refused(Refusal::NotPaired))?,
+            now,
+        ));
         self.audit.append(&Entry {
             at: now,
             act: Act::TrustWithdrawn {
@@ -845,6 +853,7 @@ impl Rights {
         })?;
         locked.withdraw_trust(now)?;
         drop(locked);
+        self.mark_if_changed(peer, before, self.projection(peer));
         Ok(rights)
     }
 

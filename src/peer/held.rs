@@ -127,12 +127,15 @@ impl Projection {
         }
     }
 
-    /// `None` when there is no trusted, paired record to project; a paired record with no rights
-    /// under its pair is an empty projection.
+    /// `None` when there is no trusted, paired record to project; a withdrawn record grants
+    /// nothing and projects as empty, as does a paired record with no rights under its pair.
     pub(crate) fn of_store(store: &RecordStore, peer: &PeerId, now: Timestamp) -> Option<Self> {
         let Ok(Some(record)) = store.reread(peer) else {
             return None;
         };
+        if record.is_withdrawn() {
+            return Some(Self::empty());
+        }
         if record.untrusted(&store.limits()).is_some() {
             return None;
         }

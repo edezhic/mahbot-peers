@@ -12,7 +12,7 @@ use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
 use crate::sim::{Sim, poll_until, within};
 use mahbot_peers::internals::net::Transport;
-use mahbot_peers::internals::peer::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
+use mahbot_peers::internals::peer::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION, TRUST_POLL};
 use mahbot_peers::peer::{
     Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Deliveries, Executor, HeldRight,
     HeldStatus, Label, Pair, PersonName, Tool,
@@ -615,7 +615,7 @@ pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
         pair.right_runner
             .machine
             .rights()
-            .withdraw(&receiving, Capability::WORK, egor)
+            .withdraw(&receiving, Capability::WORK, egor.clone())
             .str_err()?;
         let withdrawn = pair
             .wait_held(Side::Left, "the withdrawal is pushed", |rows| {
@@ -625,6 +625,42 @@ pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
             .await?;
         if !live(&withdrawn, RIGHT_ASSISTANT, Capability::WRITE) {
             return Err("the pushed withdrawal lost the default write".to_owned());
+        }
+        // Withdrawing trust clears the record's rights, and the push itself must clear the far
+        // side's projection while the connection is still live. The wait stays inside the
+        // keeper's trust poll, and requires a live route, so a teardown clearing `held_rights`
+        // cannot pass for the push.
+        let sends = mahbot_peers::internals::peer::projection_sends(&pair.right_runner.machine);
+        pair.right_runner
+            .machine
+            .rights()
+            .withdraw_trust(&pair.left.fingerprint(), egor.clone())
+            .str_err()?;
+        let budget = TRUST_POLL.saturating_sub(Duration::from_secs(1));
+        poll_until(&pair.sim, budget, || {
+            let state = pair
+                .left_runner
+                .peer_state(&pair.right)
+                .ok_or("the machine keeps no runner for the peer")?;
+            Ok((state.held_rights.is_empty() && state.route.is_some()).then_some(()))
+        })
+        .await
+        .map_err(|error| format!("withdrawing trust is pushed: {error}"))?;
+        if mahbot_peers::internals::peer::projection_sends(&pair.right_runner.machine) != sends + 1
+        {
+            return Err("withdrawing trust prepared no projection push".to_owned());
+        }
+        let repeated = pair
+            .right_runner
+            .machine
+            .rights()
+            .withdraw_trust(&pair.left.fingerprint(), egor)
+            .str_err()?;
+        if repeated != 0
+            || mahbot_peers::internals::peer::projection_sends(&pair.right_runner.machine)
+                != sends + 1
+        {
+            return Err("a repeated trust withdrawal pushed a projection".to_owned());
         }
         Ok(())
     })
