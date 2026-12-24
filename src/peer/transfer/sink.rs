@@ -90,6 +90,7 @@ struct PublishedFile {
 }
 
 /// Names published in this process, oldest first so the bound drops the oldest.
+#[derive(Default)]
 struct Published {
     known: VecDeque<((Fingerprint, TransferName), PublishedFile)>,
     /// Whether this process published anything at all; a restart resets it.
@@ -97,13 +98,6 @@ struct Published {
 }
 
 impl Published {
-    fn new() -> Self {
-        Self {
-            known: VecDeque::new(),
-            ever: false,
-        }
-    }
-
     fn get(&self, peer: &Fingerprint, name: &TransferName) -> Option<PublishedFile> {
         self.known
             .iter()
@@ -175,7 +169,7 @@ impl Directory {
             dir,
             unfinished_dir,
             policy,
-            published: Mutex::new(Published::new()),
+            published: Mutex::new(Published::default()),
         })
     }
 
