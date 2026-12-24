@@ -376,7 +376,7 @@ struct Queues {
 /// What an append does when the queue file vanished before it opened.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum MissingQueue {
-    /// A commit whose live state is already in `cached` rewrites the snapshot.
+    /// A commit with no queued bodies rewrites the snapshot, since nothing is lost with the file.
     Rewrite,
     /// An enqueue fails, because its new entry is not in `cached` until the append returns.
     Fail,
@@ -449,7 +449,8 @@ impl MessageStore {
             }
             let record_offset = if cached.generation.is_some() {
                 let offset = cached.offset;
-                self.append_only(peer, cached, &record)?;
+                let result = self.append_record(peer, cached, &record, MissingQueue::Fail);
+                reset_on_err(cached, result)?;
                 offset
             } else {
                 let snapshot = header(1, count.saturating_add(1), cached.file.last_count, 1);
@@ -516,10 +517,7 @@ impl MessageStore {
             let (first, generation) = self.with_cached(peer, |cached| {
                 Ok((cached.file.queued.first().cloned(), cached.generation))
             })?;
-            let Some(first) = first else {
-                return Ok(None);
-            };
-            let Some(generation) = generation else {
+            let (Some(first), Some(generation)) = (first, generation) else {
                 return Ok(None);
             };
             if let Some(body) = self.body(peer, &first, generation)? {
@@ -542,8 +540,8 @@ impl MessageStore {
         self.drop_message(peer, id, Some(at))
     }
 
-    /// Remove one message, writing `receipt` with it when one is given: one record, so a crash
-    /// between the two would lose one or invent the other.
+    /// Remove one message, writing `receipt` with it when one is given: one append (a receipt and
+    /// any cut it carries), so a crash between the two would lose one or invent the other.
     fn drop_message(
         &self,
         peer: &PeerId,
@@ -631,10 +629,9 @@ impl MessageStore {
         // The claim is given back when this ends, panic or not: a stale one would hold the head.
         let answer = deliver(delivery);
         match answer {
-            super::Acceptance::Taken => match self.record(sender, id, count, now) {
-                Ok(()) => Ok(Outcome::Accepted),
-                Err(error) => Err(error),
-            },
+            super::Acceptance::Taken => self
+                .record(sender, id, count, now)
+                .map(|()| Outcome::Accepted),
             super::Acceptance::NotNow => Ok(Outcome::Declined),
             super::Acceptance::Refused => Ok(Outcome::Refused),
         }
@@ -753,10 +750,7 @@ impl MessageStore {
             if removed == 0 {
                 return Ok(0);
             }
-            let mut records = Vec::new();
-            for id in &present {
-                records.extend_from_slice(&removed_record(*id));
-            }
+            let records: Vec<u8> = present.iter().flat_map(|id| removed_record(*id)).collect();
             cached.publish_entries();
             self.commit(peer, cached, &records)?;
             Ok(removed)
@@ -793,18 +787,10 @@ impl MessageStore {
     /// Every peer with a queue file; a `.messages` name that is not 64 lowercase hex is refused.
     pub(crate) fn peers(&self) -> Result<Vec<PeerId>, MessageError> {
         let dir = self.files.dir();
-        let entries = fs::read_dir(dir).map_err(|source| MessageError::Io {
-            path: dir.to_owned(),
-            source,
-        })?;
+        let entries = fs::read_dir(dir).map_err(|source| io_fault(dir, source))?;
         let mut peers = BTreeSet::new();
         for entry in entries {
-            let path = entry
-                .map_err(|source| MessageError::Io {
-                    path: dir.to_owned(),
-                    source,
-                })?
-                .path();
+            let path = entry.map_err(|source| io_fault(dir, source))?.path();
             if path.extension().is_none_or(|extension| extension != NAME) {
                 continue;
             }
@@ -813,10 +799,7 @@ impl MessageStore {
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
             let Some(peer) = peer_of_name(&name) else {
-                return Err(MessageError::Malformed {
-                    path: path.clone(),
-                    reason: MessageMalformed::Name { name },
-                });
+                return Err(malformed_at(&path, MessageMalformed::Name { name }));
             };
             peers.insert(peer);
         }
@@ -827,10 +810,7 @@ impl MessageStore {
     /// whole again, and a trailing incomplete record is a torn append left for the next writer.
     fn refresh(&self, peer: &PeerId, cached: &mut Cached) -> Result<(), MessageError> {
         let result = self.refresh_inner(peer, cached);
-        if result.is_err() {
-            cached.reset();
-        }
-        result
+        reset_on_err(cached, result)
     }
 
     /// Take `peer`'s queue under its cache lock, refresh it from the journal, and run `use_cache`.
@@ -1005,12 +985,7 @@ impl MessageStore {
         if file.read_exact(&mut record).is_err() {
             return Ok(None);
         }
-        let length = usize::try_from(u32::from_be_bytes(
-            record[1..]
-                .try_into()
-                .expect("a record header's length is four bytes"),
-        ))
-        .expect("a record body fits a usize");
+        let length = usize::try_from(record_length(&record)).expect("a record body fits a usize");
         if record[0] != tag::ENQUEUED || length != QUEUED_PREFIX_BYTES + queued.body_len {
             return Ok(None);
         }
@@ -1042,10 +1017,7 @@ impl MessageStore {
         record: &[u8],
     ) -> Result<(), MessageError> {
         let result = self.commit_inner(peer, cached, record);
-        if result.is_err() {
-            cached.reset();
-        }
-        result
+        reset_on_err(cached, result)
     }
 
     fn commit_inner(
@@ -1074,12 +1046,9 @@ impl MessageStore {
         missing: MissingQueue,
     ) -> Result<(), MessageError> {
         let Some(generation) = cached.generation else {
-            return Err(io_fault(
+            return Err(not_found(
                 &self.files.path(peer),
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "the queue file is not open for an append",
-                ),
+                "the queue file is not open for an append",
             ));
         };
         let path = self.files.path(peer);
@@ -1089,12 +1058,9 @@ impl MessageStore {
             if missing == MissingQueue::Rewrite && cached.file.queued.is_empty() {
                 return self.rewrite(peer, cached, generation.wrapping_add(1));
             }
-            return Err(io_fault(
+            return Err(not_found(
                 &path,
-                io::Error::new(
-                    io::ErrorKind::NotFound,
-                    "the queue file vanished while it was open",
-                ),
+                "the queue file vanished while it was open",
             ));
         };
         store::cut_torn_tail(&file, cached.offset, "the queue file")
@@ -1118,20 +1084,6 @@ impl MessageStore {
         Ok(())
     }
 
-    /// Append one record that the caller already proved fits the ceiling.
-    fn append_only(
-        &self,
-        peer: &PeerId,
-        cached: &mut Cached,
-        record: &[u8],
-    ) -> Result<(), MessageError> {
-        let result = self.append_record(peer, cached, record, MissingQueue::Fail);
-        if result.is_err() {
-            cached.reset();
-        }
-        result
-    }
-
     /// Rewrite the live entries as one snapshot with the next generation. Bodies are copied from
     /// the file at their recorded offsets, one at a time, so memory stays bounded.
     fn rewrite(
@@ -1141,16 +1093,9 @@ impl MessageStore {
         generation: u64,
     ) -> Result<(), MessageError> {
         let result = self.rewrite_inner(peer, cached, generation);
-        if result.is_err() {
-            cached.reset();
-        }
-        result
+        reset_on_err(cached, result)
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one rewrite writes the header, copies bodies, writes the memories and publishes the snapshot"
-    )]
     fn rewrite_inner(
         &self,
         peer: &PeerId,
@@ -1164,12 +1109,9 @@ impl MessageStore {
             let Some(file) =
                 private::open_private(&path).map_err(|error| file_fault(&path, error))?
             else {
-                return Err(io_fault(
+                return Err(not_found(
                     &path,
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "the queue file vanished while it was being compacted",
-                    ),
+                    "the queue file vanished while it was being compacted",
                 ));
             };
             Some(file)
@@ -1207,12 +1149,9 @@ impl MessageStore {
             temp.write_all(&fixed)
                 .map_err(|source| io_fault(&path, source))?;
             let Some(old) = old.as_mut() else {
-                return Err(io_fault(
+                return Err(not_found(
                     &path,
-                    io::Error::new(
-                        io::ErrorKind::NotFound,
-                        "the queue file vanished while it was being compacted",
-                    ),
+                    "the queue file vanished while it was being compacted",
                 ));
             };
             old.seek(SeekFrom::Start(queued.body_offset))
@@ -1254,10 +1193,8 @@ impl MessageStore {
             .map_err(|source| io_fault(&path, source))?;
         let boundary =
             store::boundary(temp.as_file_mut(), total).map_err(|source| io_fault(&path, source))?;
-        temp.persist(&path).map_err(|error| MessageError::Io {
-            path: path.clone(),
-            source: error.error,
-        })?;
+        temp.persist(&path)
+            .map_err(|error| io_fault(&path, error.error))?;
         cached.generation = Some(generation);
         cached.offset = total;
         cached.records = records;
@@ -1374,17 +1311,22 @@ fn write_header_word(
     file.sync_all().map_err(|source| io_fault(path, source))
 }
 
+/// The body length a record header declares.
+fn record_length(header: &[u8]) -> u64 {
+    u64::from(u32::from_be_bytes(
+        header[1..RECORD_HEADER_LEN]
+            .try_into()
+            .expect("a record header's length is four bytes"),
+    ))
+}
+
 /// How many records one concatenated append carries.
 fn records_in(record: &[u8]) -> u64 {
     let mut at = 0usize;
     let mut count = 0u64;
     while at < record.len() {
-        let length = usize::try_from(u32::from_be_bytes(
-            record[at + 1..at + RECORD_HEADER_LEN]
-                .try_into()
-                .expect("a record header's length is four bytes"),
-        ))
-        .expect("a record body fits a usize");
+        let length =
+            usize::try_from(record_length(&record[at..])).expect("a record body fits a usize");
         at += RECORD_HEADER_LEN + length;
         count += 1;
     }
@@ -1408,26 +1350,10 @@ fn parse_header(bytes: &[u8]) -> Result<(u64, u64, u64, u64), MessageMalformed> 
     if rest.len() < needed {
         return Err(framing(FramingFault::Truncated));
     }
-    let generation = u64::from_be_bytes(
-        rest[..GENERATION_BYTES]
-            .try_into()
-            .expect("a generation is eight bytes"),
-    );
-    let next_count = u64::from_be_bytes(
-        rest[GENERATION_BYTES..GENERATION_BYTES + 8]
-            .try_into()
-            .expect("a count is eight bytes"),
-    );
-    let last_count = u64::from_be_bytes(
-        rest[GENERATION_BYTES + 8..GENERATION_BYTES + 16]
-            .try_into()
-            .expect("a count is eight bytes"),
-    );
-    let records = u64::from_be_bytes(
-        rest[GENERATION_BYTES + COUNTS_BYTES..needed]
-            .try_into()
-            .expect("a record count is eight bytes"),
-    );
+    let generation = word(&rest[..GENERATION_BYTES]);
+    let next_count = word(&rest[GENERATION_BYTES..GENERATION_BYTES + 8]);
+    let last_count = word(&rest[GENERATION_BYTES + 8..GENERATION_BYTES + 16]);
+    let records = word(&rest[GENERATION_BYTES + COUNTS_BYTES..needed]);
     if next_count == 0 {
         return Err(framing(FramingFault::field(0, "the next count is zero")));
     }
@@ -1461,10 +1387,8 @@ fn enqueued_record(
 }
 
 fn taken_record(id: EnvelopeId, count: u64, at: Timestamp) -> Vec<u8> {
-    let body =
-        usize::try_from(TAKEN_RECORD_BYTES).expect("a record fits a usize") - RECORD_HEADER_LEN;
-    let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + body);
-    bytes.extend_from_slice(&record_header(tag::TAKEN, body));
+    let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + TAKEN_BODY_BYTES);
+    bytes.extend_from_slice(&record_header(tag::TAKEN, TAKEN_BODY_BYTES));
     bytes.extend_from_slice(id.as_bytes());
     bytes.extend_from_slice(&count.to_be_bytes());
     bytes.extend_from_slice(&at.unix_seconds().to_be_bytes());
@@ -1472,10 +1396,8 @@ fn taken_record(id: EnvelopeId, count: u64, at: Timestamp) -> Vec<u8> {
 }
 
 fn receipt_record(id: EnvelopeId, at: Timestamp) -> Vec<u8> {
-    let body =
-        usize::try_from(RECEIPT_RECORD_BYTES).expect("a record fits a usize") - RECORD_HEADER_LEN;
-    let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + body);
-    bytes.extend_from_slice(&record_header(tag::RECEIPT, body));
+    let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + RECEIPT_BODY_BYTES);
+    bytes.extend_from_slice(&record_header(tag::RECEIPT, RECEIPT_BODY_BYTES));
     bytes.extend_from_slice(id.as_bytes());
     bytes.extend_from_slice(&at.unix_seconds().to_be_bytes());
     bytes
@@ -1489,8 +1411,7 @@ fn removed_record(id: EnvelopeId) -> Vec<u8> {
 }
 
 fn cut_record(at: Timestamp) -> Vec<u8> {
-    let mut bytes =
-        Vec::with_capacity(usize::try_from(CUT_RECORD_BYTES).expect("a record fits a usize"));
+    let mut bytes = Vec::with_capacity(RECORD_HEADER_LEN + CUT_BODY_BYTES);
     bytes.extend_from_slice(&record_header(tag::CUT, CUT_BODY_BYTES));
     bytes.extend_from_slice(&at.unix_seconds().to_be_bytes());
     bytes
@@ -1498,6 +1419,7 @@ fn cut_record(at: Timestamp) -> Vec<u8> {
 
 /// The live queued entries while scanning, keyed by journal order and by identifier so a receipt
 /// or removal drops them without keeping every record the journal ever held.
+#[derive(Default)]
 struct QueuedTrack {
     entries: BTreeMap<u64, Queued>,
     index: HashMap<EnvelopeId, Vec<u64>>,
@@ -1506,25 +1428,6 @@ struct QueuedTrack {
 }
 
 impl QueuedTrack {
-    fn new(queued: Vec<Queued>) -> Self {
-        let mut entries = BTreeMap::new();
-        let mut index: HashMap<EnvelopeId, Vec<u64>> = HashMap::new();
-        let mut next = 0u64;
-        for queued in queued {
-            let seq = next;
-            next = next.wrapping_add(1);
-            index.entry(queued.id).or_default().push(seq);
-            entries.insert(seq, queued);
-        }
-        let alive = entries.len();
-        Self {
-            entries,
-            index,
-            next,
-            alive,
-        }
-    }
-
     fn add(&mut self, queued: Queued) {
         let seq = self.next;
         self.next = self.next.wrapping_add(1);
@@ -1574,11 +1477,19 @@ fn fixed_body<const N: usize>(
     Ok(body)
 }
 
+/// Decode one big-endian word from a slice of exactly eight bytes.
+fn word(bytes: &[u8]) -> u64 {
+    u64::from_be_bytes(bytes.try_into().expect("a header word is eight bytes"))
+}
+
 /// Decode one moment from a slice of exactly eight bytes.
 fn moment(bytes: &[u8]) -> Timestamp {
-    Timestamp::from_unix_seconds(u64::from_be_bytes(
-        bytes.try_into().expect("a moment is eight bytes"),
-    ))
+    Timestamp::from_unix_seconds(word(bytes))
+}
+
+/// Decode one identifier from a slice of exactly sixteen bytes.
+fn envelope_id(bytes: &[u8]) -> EnvelopeId {
+    EnvelopeId::from_bytes(bytes.try_into().expect("an identifier is sixteen bytes"))
 }
 
 /// Apply every complete record from `start` up to `end`; a trailing incomplete record is torn and
@@ -1600,7 +1511,10 @@ fn scan_records(
         .seek(SeekFrom::Start(start))
         .map_err(|source| io_fault(path, source))?;
     let mut pos = start;
-    let mut queue = QueuedTrack::new(std::mem::take(&mut state.queued));
+    let mut queue = QueuedTrack::default();
+    for queued in std::mem::take(&mut state.queued) {
+        queue.add(queued);
+    }
     let mut seen = 0u64;
     while seen < expected {
         let remaining = end - pos;
@@ -1614,11 +1528,7 @@ fn scan_records(
         reader
             .read_exact(&mut head)
             .map_err(|source| io_fault(path, source))?;
-        let length = u64::from(u32::from_be_bytes(
-            head[1..]
-                .try_into()
-                .expect("a record header's length is four bytes"),
-        ));
+        let length = record_length(&head);
         let body_start = pos + RECORD_HEADER_LEN as u64;
         if length > remaining - RECORD_HEADER_LEN as u64 {
             return Err(records_fault(
@@ -1652,16 +1562,8 @@ fn scan_records(
                 let count_at = ENVELOPE_ID_BYTES;
                 let composed_at = count_at + MOMENT_BYTES;
                 let at = composed_at + MOMENT_BYTES;
-                let id = EnvelopeId::from_bytes(
-                    prefix[..ENVELOPE_ID_BYTES]
-                        .try_into()
-                        .expect("an identifier is sixteen bytes"),
-                );
-                let count = u64::from_be_bytes(
-                    prefix[count_at..composed_at]
-                        .try_into()
-                        .expect("a count is eight bytes"),
-                );
+                let id = envelope_id(&prefix[..ENVELOPE_ID_BYTES]);
+                let count = word(&prefix[count_at..composed_at]);
                 if count == 0 {
                     return Err(field_fault(path, tag::ENQUEUED, "the count is zero"));
                 }
@@ -1693,16 +1595,8 @@ fn scan_records(
             }
             tag::TAKEN => {
                 let body = fixed_body::<TAKEN_BODY_BYTES>(&mut reader, path, tag::TAKEN, length)?;
-                let id = EnvelopeId::from_bytes(
-                    body[..ENVELOPE_ID_BYTES]
-                        .try_into()
-                        .expect("an identifier is sixteen bytes"),
-                );
-                let count = u64::from_be_bytes(
-                    body[ENVELOPE_ID_BYTES..ENVELOPE_ID_BYTES + MOMENT_BYTES]
-                        .try_into()
-                        .expect("a count is 8"),
-                );
+                let id = envelope_id(&body[..ENVELOPE_ID_BYTES]);
+                let count = word(&body[ENVELOPE_ID_BYTES..ENVELOPE_ID_BYTES + MOMENT_BYTES]);
                 if count == 0 {
                     return Err(field_fault(path, tag::TAKEN, "the count is zero"));
                 }
@@ -1716,11 +1610,7 @@ fn scan_records(
             tag::RECEIPT => {
                 let body =
                     fixed_body::<RECEIPT_BODY_BYTES>(&mut reader, path, tag::RECEIPT, length)?;
-                let id = EnvelopeId::from_bytes(
-                    body[..ENVELOPE_ID_BYTES]
-                        .try_into()
-                        .expect("an identifier is sixteen bytes"),
-                );
+                let id = envelope_id(&body[..ENVELOPE_ID_BYTES]);
                 let at = moment(&body[ENVELOPE_ID_BYTES..]);
                 queue.remove(id);
                 state.receipts.insert(Entry { id, at, count: 0 });
@@ -1731,7 +1621,7 @@ fn scan_records(
             tag::REMOVED => {
                 let body =
                     fixed_body::<REMOVED_BODY_BYTES>(&mut reader, path, tag::REMOVED, length)?;
-                queue.remove(EnvelopeId::from_bytes(body));
+                queue.remove(envelope_id(&body));
             }
             tag::CUT => {
                 let body = fixed_body::<CUT_BODY_BYTES>(&mut reader, path, tag::CUT, length)?;
@@ -1785,6 +1675,20 @@ fn io_fault(path: &Path, source: io::Error) -> MessageError {
         path: path.to_owned(),
         source,
     }
+}
+
+fn not_found(path: &Path, detail: &'static str) -> MessageError {
+    io_fault(path, io::Error::new(io::ErrorKind::NotFound, detail))
+}
+
+fn reset_on_err<T>(
+    cached: &mut Cached,
+    result: Result<T, MessageError>,
+) -> Result<T, MessageError> {
+    if result.is_err() {
+        cached.reset();
+    }
+    result
 }
 
 fn framing(reason: FramingFault) -> MessageMalformed {

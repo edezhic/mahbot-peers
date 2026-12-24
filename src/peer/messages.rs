@@ -759,8 +759,8 @@ impl Messages {
 
 impl Messages {
     /// Answer one offer on `send`/`recv`, whose first bytes are `prefix`. The offer is counted
-    /// against the peer's window once the first bytes are read, before the rest of the frame, so
-    /// a peer that stalls still spends one; a frame this build cannot read is answered unreadable.
+    /// against the peer's window before its frame is read, so a peer that stalls still spends one;
+    /// a frame this build cannot read is answered unreadable.
     pub(crate) async fn receive(
         &self,
         peer: Fingerprint,
@@ -786,14 +786,11 @@ impl Messages {
         .await
         {
             Ok(bytes) => bytes,
-            Err(ReadFault::TooLong) => {
-                return reply(&*self.runtime, send, &Answer::Unreadable).await;
-            }
+            Err(ReadFault::Stalled) if !carried => return Ok(()),
             // A frame that stalled after its first bytes cannot be read whole: answer `unreadable`.
-            Err(ReadFault::Stalled) if carried => {
+            Err(ReadFault::TooLong | ReadFault::Stalled) => {
                 return reply(&*self.runtime, send, &Answer::Unreadable).await;
             }
-            Err(ReadFault::Stalled) => return Ok(()),
         };
         if let Some(answer) = self.handle(&peer, &bytes)? {
             let _ = reply(&*self.runtime, send, &answer).await;
@@ -1070,8 +1067,10 @@ impl From<RightsError> for MessageError {
 }
 
 impl MessageError {
-    /// Whether a person's act can change this: a fault of the moment is the machine's to retry, a
-    /// frame the peer's build's, and everything else a person's to repair.
+    /// Whether a person's act can change this: a carried refusal's or malformation's rule. A fault
+    /// of the moment is the machine's to retry, a frame the peer's build's, and a missing root, an
+    /// oversized body or full queue, a panicked delivery and missing randomness are not a person's
+    /// to repair.
     #[must_use]
     pub fn person_can_help(&self) -> bool {
         match self {
