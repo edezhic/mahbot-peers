@@ -67,9 +67,10 @@ struct AddressFact {
     proved: bool,
 }
 
-/// Sized for the composite public key and the pairs a machine can hold: nine pairs with every right
-/// and label at its cap fit in about 17.9 KiB. A hostile file is not read into memory.
-pub const MAX_RECORD_BYTES: u64 = 20 * 1024;
+/// The record ceiling: 10 MiB, room for a machine bound to very many assistants, since a pair's
+/// rights and markers take under 2 KiB. A write that would cross it is refused as too large. A
+/// hostile file is not read into memory.
+pub const MAX_RECORD_BYTES: u64 = 10 * 1024 * 1024;
 
 mod tag {
     pub const NAME: u8 = 0x01;
@@ -1931,6 +1932,8 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
     let mut record = PeerRecord::empty(*expected);
     let mut seen = tlv::Seen::default();
     let mut listed: Vec<SocketAddr> = Vec::new();
+    let mut seen_defaults = BTreeSet::new();
+    let mut seen_rights = BTreeSet::new();
     for field in tlv::Fields::new(rest) {
         let (tag, body) = field.map_err(|error| malformed(error.tag, error.detail))?;
         // Only `DEFAULT` and `RIGHT` are lists; every other known tag is written at most once.
@@ -1983,8 +1986,8 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
                 Fact::decode_stored(body).map_err(|detail| malformed(tag, detail))?;
                 record.claim = Some(body.to_vec());
             }
-            tag::DEFAULT => read_default(&mut record, tag, body)?,
-            tag::RIGHT => read_right(&mut record, tag, body)?,
+            tag::DEFAULT => read_default(&mut record, tag, body, &mut seen_defaults)?,
+            tag::RIGHT => read_right(&mut record, tag, body, &mut seen_rights)?,
             _ => return Err(malformed(tag, "is not a field this build reads")),
         }
     }
@@ -2160,7 +2163,12 @@ fn read_attempt(tag: u8, body: &[u8]) -> Result<Attempt, RecordMalformed> {
 
 /// A body that starts with a zero length is this peer while this machine has bound nothing: a
 /// label is never empty, so the two shapes cannot be confused.
-fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), RecordMalformed> {
+fn read_default(
+    record: &mut PeerRecord,
+    tag: u8,
+    body: &[u8],
+    seen: &mut BTreeSet<Option<Label>>,
+) -> Result<(), RecordMalformed> {
     let (assistant, rest) = if body.starts_with(&[0, 0]) {
         (None, &body[2..])
     } else {
@@ -2171,11 +2179,7 @@ fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Rec
     let seconds: [u8; 8] = rest
         .try_into()
         .map_err(|_| malformed(tag, "does not end in a moment"))?;
-    if record
-        .defaults
-        .iter()
-        .any(|(stored, _)| *stored == assistant)
-    {
+    if !seen.insert(assistant.clone()) {
         let which = assistant.as_ref().map_or_else(
             || "this peer with no binding".to_owned(),
             |assistant| format!("the pair with `{assistant}`"),
@@ -2189,11 +2193,14 @@ fn read_default(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Rec
     Ok(())
 }
 
-fn read_right(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), RecordMalformed> {
+fn read_right(
+    record: &mut PeerRecord,
+    tag: u8,
+    body: &[u8],
+    seen: &mut BTreeSet<(Label, Capability)>,
+) -> Result<(), RecordMalformed> {
     let right = Right::decode_body(body).map_err(|detail| malformed(tag, detail))?;
-    if record.rights.iter().any(|stored| {
-        stored.assistant() == right.assistant() && stored.capability() == right.capability()
-    }) {
+    if !seen.insert((right.assistant().clone(), right.capability())) {
         return Err(malformed(
             tag,
             format!(

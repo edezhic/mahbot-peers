@@ -189,7 +189,8 @@ header's record count rather than rewriting the file. A per-peer queue or action
 by its journal or its per-peer lock file; a journal missing beside an existing per-peer marker is
 damage, reported at open with the repair of deleting that peer's whole store (journal and lock
 included), never read as an empty queue or memory. A peer that never used the queue or action
-memory has no marker and is never reported damaged.
+memory has no marker and is never reported damaged. A peer record is capped at 10 MiB: a write that
+would take it past that ceiling is refused as too large and leaves the file as it was.
 
 An interrupted publish leaves a temporary beside its destination: `.identity.key.`, `.audit.` and
 `.peer.` in the root or `peers/`, and `.messages.<peer hex>.` or `.actions.<peer hex>.` in the
