@@ -22,7 +22,7 @@ use crate::folders::{BytesSource, ListingsGate, MemoryFolder, MemorySink, digest
 use crate::machine::Machine;
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
 use crate::runner::{Runner, Supplies};
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 use crate::streams::Accepted;
 
 use super::support::{StrErr, audit_acts};
@@ -366,16 +366,9 @@ impl Duo {
 async fn granted_stream_pair(duo: &Duo) -> Result<(Stream, Stream), String> {
     duo.grant(Capability::TAKE_FILES)?;
     let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
-    let accepted = within(&duo.sim, BUDGET, async {
-        loop {
-            if let Some(stream) = duo.right_streams.take() {
-                return Ok::<_, String>(stream);
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await?
-    .str_err()?;
+    let accepted = poll_until(&duo.sim, BUDGET, || Ok(duo.right_streams.take()))
+        .await
+        .str_err()?;
     Ok((opened, accepted))
 }
 

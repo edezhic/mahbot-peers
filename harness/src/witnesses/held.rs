@@ -10,7 +10,7 @@ use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 use mahbot_peers::internals::net::Transport;
 use mahbot_peers::internals::peer::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
 use mahbot_peers::peer::{
@@ -180,17 +180,12 @@ impl HeldPair {
         what: &str,
         mut ready: impl FnMut(&[HeldRight]) -> bool,
     ) -> Result<Vec<HeldRight>, String> {
-        within(&self.sim, SEAM_BUDGET, async {
-            loop {
-                let rows = self.rows(side)?;
-                if ready(&rows) {
-                    return Ok::<_, String>(rows);
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&self.sim, SEAM_BUDGET, || {
+            let rows = self.rows(side)?;
+            Ok(ready(&rows).then_some(rows))
         })
         .await
-        .map_err(|error| format!("{what}: {error}"))?
+        .map_err(|error| format!("{what}: {error}"))
     }
 }
 
@@ -757,19 +752,14 @@ pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
         .await?;
         pair.left_runner.cancel_peer();
         pair.right_runner.cancel_peer();
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                let left = pair
-                    .left_runner
-                    .peer_state(&pair.right)
-                    .ok_or("the machine keeps no runner for the peer")?;
-                if left.route.is_none() && left.held_rights.is_empty() {
-                    return Ok::<_, String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&pair.sim, SEAM_BUDGET, || {
+            let left = pair
+                .left_runner
+                .peer_state(&pair.right)
+                .ok_or("the machine keeps no runner for the peer")?;
+            Ok((left.route.is_none() && left.held_rights.is_empty()).then_some(()))
         })
-        .await??;
+        .await?;
         // A change made while the pair is down reaches the far side only on the next connection.
         pair.right_runner
             .machine

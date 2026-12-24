@@ -25,7 +25,7 @@ use crate::machine::Machine;
 use crate::messages::FixedMoment;
 use crate::pairing;
 use crate::runner::Supplies;
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 
 use super::connection::Managed;
 use super::rights::person;
@@ -2395,15 +2395,12 @@ pub(crate) fn a_stranger_cannot_evict_a_known_peer_at_the_beacon() -> Result<(),
             strangers.push(stranger);
         }
         let last = strangers.last().ok_or("no strangers were made")?;
-        within(&sim, BUDGET, async {
-            loop {
-                if held_candidates(&presence, &last.fingerprint()).is_some() {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&sim, BUDGET, || {
+            Ok(held_candidates(&presence, &last.fingerprint())
+                .is_some()
+                .then_some(()))
         })
-        .await??;
+        .await?;
 
         let held = held_candidates(&presence, &known.fingerprint())
             .ok_or("a stranger evicted the known peer's coordination")?;

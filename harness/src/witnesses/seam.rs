@@ -27,7 +27,7 @@ use crate::machine::Machine;
 use crate::messages::{Collected, NOW};
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 use crate::transfers::{Generated, Store};
 
 use super::peer::Shown;
@@ -178,42 +178,34 @@ impl SeamPair {
 
     /// A claim arrives with the pair's connection, and the default follows it.
     async fn claim(&self) -> Result<mahbot_peers::peer::Claim, String> {
-        within(&self.sim, SEAM_BUDGET, async {
-            loop {
-                if let Some(claim) = self
-                    .left_runner
-                    .machine
-                    .claim(&self.right.fingerprint())
-                    .str_err()?
-                {
-                    return Ok::<_, String>(claim);
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&self.sim, SEAM_BUDGET, || {
+            self.left_runner
+                .machine
+                .claim(&self.right.fingerprint())
+                .str_err()
         })
-        .await?
+        .await
     }
 
     async fn claimed(&self) -> Result<mahbot_peers::peer::Claim, String> {
         let claim = self.claim().await?;
-        within(&self.sim, SEAM_BUDGET, async {
-            loop {
-                let held = self
-                    .left_runner
-                    .peer_state(&self.right)
-                    .ok_or("the machine keeps no runner for the peer")?;
-                if held.rights.iter().any(|right| {
+        poll_until(&self.sim, SEAM_BUDGET, || {
+            let held = self
+                .left_runner
+                .peer_state(&self.right)
+                .ok_or("the machine keeps no runner for the peer")?;
+            Ok(held
+                .rights
+                .iter()
+                .any(|right| {
                     right.assistant() == claim.fact().assistant()
                         && right.capability() == Capability::WRITE
                         && *right.issuer() == Issuer::Default
                         && right_standing(right, NOW) == Standing::Live
-                }) {
-                    return Ok::<_, String>(claim);
-                }
-                tokio::task::yield_now().await;
-            }
+                })
+                .then_some(claim.clone()))
         })
-        .await?
+        .await
     }
 
     async fn receives(
@@ -222,45 +214,38 @@ impl SeamPair {
         sender: &Machine,
         body: &[u8],
     ) -> Result<(), String> {
-        within(&self.sim, SEAM_BUDGET, async {
-            loop {
-                let held = sink.deliveries();
-                if let Some(first) = held.first() {
-                    if held.len() != 1 {
-                        return Err(format!(
-                            "the receiving machine's sink holds {} messages, not one",
-                            held.len()
-                        ));
-                    }
-                    if first.sender != sender.fingerprint() {
-                        return Err("the delivered message names another author".to_owned());
-                    }
-                    if first.body != body {
-                        return Err("the delivered body is not the one composed".to_owned());
-                    }
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
+        poll_until(&self.sim, SEAM_BUDGET, || {
+            let held = sink.deliveries();
+            let Some(first) = held.first() else {
+                return Ok(None);
+            };
+            if held.len() != 1 {
+                return Err(format!(
+                    "the receiving machine's sink holds {} messages, not one",
+                    held.len()
+                ));
             }
+            if first.sender != sender.fingerprint() {
+                return Err("the delivered message names another author".to_owned());
+            }
+            if first.body != body {
+                return Err("the delivered body is not the one composed".to_owned());
+            }
+            Ok(Some(()))
         })
-        .await?
+        .await
     }
 
     async fn drained(&self, runner: &Runner, peer: &Machine) -> Result<(), String> {
-        within(&self.sim, SEAM_BUDGET, async {
-            loop {
-                let pending = runner
-                    .machine
-                    .messages()
-                    .pending(&peer.fingerprint())
-                    .str_err()?;
-                if pending.is_empty() {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&self.sim, SEAM_BUDGET, || {
+            let pending = runner
+                .machine
+                .messages()
+                .pending(&peer.fingerprint())
+                .str_err()?;
+            Ok(pending.is_empty().then_some(()))
         })
-        .await?
+        .await
     }
 
     fn refused_once(
@@ -875,19 +860,14 @@ pub(crate) fn withdrawal_stops_the_peer_runner() -> Result<(), String> {
                 ));
             }
         }
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                if pair
-                    .right_runner
-                    .peer_state(&pair.left)
-                    .is_some_and(|state| state.route.is_none())
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&pair.sim, SEAM_BUDGET, || {
+            Ok(pair
+                .right_runner
+                .peer_state(&pair.left)
+                .is_some_and(|state| state.route.is_none())
+                .then_some(()))
         })
-        .await??;
+        .await?;
         Ok(())
     })
 }
@@ -1651,16 +1631,11 @@ pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() 
 }
 
 async fn settled(sim: &Sim, transfer: &Transfer) -> Result<TransferState, String> {
-    within(sim, SEAM_BUDGET, async {
-        loop {
-            let state = transfer.state();
-            if state.is_over() {
-                return Ok::<_, String>(state);
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, SEAM_BUDGET, || {
+        let state = transfer.state();
+        Ok(state.is_over().then_some(state))
     })
-    .await?
+    .await
 }
 
 pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
@@ -1892,23 +1867,18 @@ pub(crate) fn a_pair_comes_back_by_itself() -> Result<(), String> {
             return Err("the link stayed up while every datagram was dropped".to_owned());
         }
         pair.sim.link().set_plan(FaultPlan::Clean);
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                if pair
-                    .left_runner
-                    .peer_state(&pair.right)
-                    .is_some_and(|state| state.route.is_some())
-                    && pair
-                        .right_runner
-                        .peer_state(&pair.left)
-                        .is_some_and(|state| state.route.is_some())
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&pair.sim, SEAM_BUDGET, || {
+            let both = pair
+                .left_runner
+                .peer_state(&pair.right)
+                .is_some_and(|state| state.route.is_some())
+                && pair
+                    .right_runner
+                    .peer_state(&pair.left)
+                    .is_some_and(|state| state.route.is_some());
+            Ok(both.then_some(()))
         })
-        .await?
+        .await
     })
 }
 
@@ -1926,19 +1896,14 @@ pub(crate) fn a_momentary_fault_does_not_end_the_runner() -> Result<(), String> 
             return Err("a momentary fault ended a peer runner".to_owned());
         }
         drop(hidden);
-        within(&pair.sim, SEAM_BUDGET, async {
-            loop {
-                if pair
-                    .left_runner
-                    .peer_state(&pair.right)
-                    .is_some_and(|state| state.route.is_some())
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&pair.sim, SEAM_BUDGET, || {
+            Ok(pair
+                .left_runner
+                .peer_state(&pair.right)
+                .is_some_and(|state| state.route.is_some())
+                .then_some(()))
         })
-        .await?
+        .await
     })
 }
 
@@ -2059,15 +2024,10 @@ pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
 }
 
 async fn wait_registered(sim: &Sim, runner: &Runner) -> Result<(), String> {
-    within(sim, SEAM_BUDGET, async {
-        loop {
-            if runner.state().registration == Some(Registration::Registered) {
-                return Ok::<(), String>(());
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, SEAM_BUDGET, || {
+        Ok((runner.state().registration == Some(Registration::Registered)).then_some(()))
     })
-    .await?
+    .await
 }
 
 /// A deferrable record fault reads as `Momentary`, not `RecordUnusable`: a retry outlasts it.

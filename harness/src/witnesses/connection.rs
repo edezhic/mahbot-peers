@@ -23,7 +23,7 @@ use mahbot_peers::internals::peer::{
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::machine::Machine;
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 
 use super::messages::raw_peer;
 use super::peer::NOW;
@@ -453,16 +453,11 @@ pub(crate) fn one_connection_per_pair() -> Result<(), String> {
         } else {
             Started::There
         };
-        let (left_started, right_started) = within(&sim, Duration::from_secs(60), async {
-            loop {
-                if let (Some(left), Some(right)) = (
-                    managed_left.connections.started_by(&right.fingerprint()),
-                    managed_right.connections.started_by(&left.fingerprint()),
-                ) {
-                    return (left, right);
-                }
-                tokio::task::yield_now().await;
-            }
+        let (left_started, right_started) = poll_until(&sim, Duration::from_secs(60), || {
+            Ok(managed_left
+                .connections
+                .started_by(&right.fingerprint())
+                .zip(managed_right.connections.started_by(&left.fingerprint())))
         })
         .await?;
         if left_started != expected_left {
@@ -522,23 +517,18 @@ pub(crate) fn same_starter_tie_break_keeps_one() -> Result<(), String> {
         })
         .await?;
         if first.is_err() || second.is_err() {
-            within(&sim, Duration::from_secs(60), async {
-                loop {
-                    if managed_left
+            poll_until(&sim, Duration::from_secs(60), || {
+                let both = managed_left
+                    .connections
+                    .live(&right.fingerprint())
+                    .is_some()
+                    && managed_right
                         .connections
-                        .live(&right.fingerprint())
-                        .is_some()
-                        && managed_right
-                            .connections
-                            .live(&left.fingerprint())
-                            .is_some()
-                    {
-                        return Ok::<(), String>(());
-                    }
-                    tokio::task::yield_now().await;
-                }
+                        .live(&left.fingerprint())
+                        .is_some();
+                Ok(both.then_some(()))
             })
-            .await??;
+            .await?;
         }
         let left_live = managed_left
             .connections
@@ -885,15 +875,10 @@ pub(super) async fn wait_connected(
     peer: &PeerId,
     different_from: Option<usize>,
 ) -> Result<quinn::Connection, String> {
-    within(sim, Duration::from_secs(60), async {
-        loop {
-            if let Some(connection) = connections.live(peer)
-                && Some(connection.stable_id()) != different_from
-            {
-                return connection;
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, Duration::from_secs(60), || {
+        Ok(connections
+            .live(peer)
+            .filter(|connection| Some(connection.stable_id()) != different_from))
     })
     .await
     .map_err(|_| "no live connection within the budget".to_owned())
@@ -1220,19 +1205,19 @@ pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
         let (left, right, left_store, _) = paired_machines(&sim)?;
         let managed_left = Managed::start_without_beacon(&sim, &left, &left_store)?;
         let keeper = spawn_keeper(&managed_left, &right);
-        let (dial, failure) = within(&sim, Duration::from_secs(600), async {
-            loop {
+        let (dial, failure) = poll_until(&sim, Duration::from_secs(600), || {
+            Ok(
                 match managed_left.connections.recovery(&right.fingerprint()) {
                     Recovery::Waiting {
                         last: Some(failure),
                         dial,
                         ..
-                    } => return Ok::<_, String>((dial, failure)),
-                    _ => tokio::task::yield_now().await,
-                }
-            }
+                    } => Some((dial, failure)),
+                    _ => None,
+                },
+            )
         })
-        .await??;
+        .await?;
         if dial != 1 {
             return Err(format!("the first failed dial is numbered {dial}, not 1"));
         }
@@ -3073,19 +3058,14 @@ pub(crate) fn an_empty_connection_is_paced() -> Result<(), String> {
         }
         closer.abort();
         let _managed_right = Managed::start(&sim, &beacon, &right, &right_store)?;
-        within(&sim, Duration::from_secs(120), async {
-            loop {
-                if managed_left
-                    .connections
-                    .live(&right.fingerprint())
-                    .is_some()
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&sim, Duration::from_secs(120), || {
+            Ok(managed_left
+                .connections
+                .live(&right.fingerprint())
+                .is_some()
+                .then_some(()))
         })
-        .await??;
+        .await?;
         keeper.abort();
         Ok(())
     })
@@ -3108,15 +3088,13 @@ pub(crate) fn a_replayed_coordination_does_not_hurry_an_exhausted_episode() -> R
         let payload = coordination_payload(&[right.addr()]).ok_or("a candidate did not encode")?;
         let before_rearm = rearmed_at(&managed.connections, &right.fingerprint());
         send_via_beacon(&sim, &beacon, &right, &left, &payload).await?;
-        within(&sim, Duration::from_secs(10), async {
-            loop {
-                if rearmed_at(&managed.connections, &right.fingerprint()) != before_rearm {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&sim, Duration::from_secs(10), || {
+            Ok(
+                (rearmed_at(&managed.connections, &right.fingerprint()) != before_rearm)
+                    .then_some(()),
+            )
         })
-        .await??;
+        .await?;
         let state = managed.connections.recovery(&right.fingerprint());
         let Recovery::Exhausted {
             until: after,

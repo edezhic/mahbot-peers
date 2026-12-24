@@ -14,7 +14,7 @@ use crate::actions::Executions;
 use crate::beacon::TestBeacon;
 use crate::machine::Machine;
 use crate::runner::{Runner, SEAM_BUDGET, Supplies};
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 
 pub const LEFT_ASSISTANT: &str = "left-assistant";
 
@@ -29,17 +29,12 @@ pub fn binding(assistant: &str) -> Result<Binding, String> {
 }
 
 pub async fn registered(sim: &Sim, left: &Arc<Runner>, right: &Arc<Runner>) -> Result<(), String> {
-    within(sim, SEAM_BUDGET, async {
-        loop {
-            if left.state().registration == Some(Registration::Registered)
-                && right.state().registration == Some(Registration::Registered)
-            {
-                return Ok::<(), String>(());
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, SEAM_BUDGET, || {
+        Ok((left.state().registration == Some(Registration::Registered)
+            && right.state().registration == Some(Registration::Registered))
+        .then_some(()))
     })
-    .await?
+    .await
 }
 
 /// The left machine initiates and names `right`, the one fact the ceremony takes from outside.
@@ -101,19 +96,14 @@ async fn reached(
     right: &Machine,
     arrived: impl Fn(&PeerState) -> bool,
 ) -> Result<(), String> {
-    within(sim, SEAM_BUDGET, async {
-        loop {
-            let left_state = left_runner.peer_state(right);
-            let right_state = right_runner.peer_state(left);
-            if left_state.as_ref().is_some_and(&arrived)
-                && right_state.as_ref().is_some_and(&arrived)
-            {
-                return Ok::<(), String>(());
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, SEAM_BUDGET, || {
+        let left_state = left_runner.peer_state(right);
+        let right_state = right_runner.peer_state(left);
+        let ready =
+            left_state.as_ref().is_some_and(&arrived) && right_state.as_ref().is_some_and(&arrived);
+        Ok(ready.then_some(()))
     })
-    .await?
+    .await
 }
 
 /// Runs the accepting ceremony and starts both peer runners.

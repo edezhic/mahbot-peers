@@ -16,7 +16,7 @@ use quinn::Connection;
 
 use crate::actions::Executions;
 use crate::beacon::TestBeacon;
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until};
 
 use super::rights::{label, person};
 use super::support::{Ready, StrErr, offer_frame, pair};
@@ -166,15 +166,10 @@ pub(super) async fn wait_for_executions(
     count: usize,
     budget: Duration,
 ) -> Result<Vec<Execution>, String> {
-    within(sim, budget, async {
-        loop {
-            if executions.count() >= count {
-                return Ok::<Vec<Execution>, String>(executions.handed());
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, budget, || {
+        Ok((executions.count() >= count).then_some(executions.handed()))
     })
-    .await?
+    .await
 }
 
 pub(super) const NOW: Timestamp = crate::messages::NOW;

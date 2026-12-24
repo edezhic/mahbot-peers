@@ -19,7 +19,7 @@ use mahbot_peers::peer::{DefaultAct, Restored};
 
 use crate::clock::block_on;
 use crate::machine::Machine;
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until};
 
 use super::peer::NOW;
 use super::support::{
@@ -102,18 +102,15 @@ pub(super) async fn wait_claim(
     peer: &PeerId,
     named: Option<&Label>,
 ) -> Result<Claim, String> {
-    within(sim, Duration::from_secs(60), async {
-        loop {
-            if let Ok(Some(record)) = store.reread(peer)
-                && let Some(claim) = record.claim()
-                && named.is_none_or(|named| claim.fact().assistant() == named)
-            {
-                return Ok::<Claim, String>(claim);
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, Duration::from_secs(60), || {
+        Ok(store
+            .reread(peer)
+            .ok()
+            .flatten()
+            .and_then(|record| record.claim())
+            .filter(|claim| named.is_none_or(|named| claim.fact().assistant() == named)))
     })
-    .await?
+    .await
 }
 
 fn acts(rights: &Rights) -> Result<Vec<Entry>, String> {

@@ -31,7 +31,7 @@ use crate::beacon::TestBeacon;
 use crate::invariants::Source;
 use crate::machine::Machine;
 use crate::messages::{Messaging, wait_empty};
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 
 use super::connection::Managed;
 use super::peer::NOW;
@@ -163,22 +163,17 @@ pub(super) async fn keep_findable(
     let presence = open_presence(beacon.client(machine)?, machine.records(), moment);
     let registry = beacon.registry();
     let peer = machine.fingerprint();
-    within(sim, Duration::from_secs(120), async {
-        loop {
-            let now = moment_now(sim);
-            let held = registry
-                .lock()
-                .expect("the beacon registry is not poisoned")
-                .snapshot()
-                .iter()
-                .any(|(id, _)| handles_for(&peer, now).contains(id));
-            if held && presence.state() == Registration::Registered {
-                return Ok::<(), String>(());
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, Duration::from_secs(120), || {
+        let now = moment_now(sim);
+        let held = registry
+            .lock()
+            .expect("the beacon registry is not poisoned")
+            .snapshot()
+            .iter()
+            .any(|(id, _)| handles_for(&peer, now).contains(id));
+        Ok((held && presence.state() == Registration::Registered).then_some(()))
     })
-    .await??;
+    .await?;
     Ok(presence)
 }
 
@@ -554,15 +549,12 @@ pub(super) async fn wait_live(
     connections: &mahbot_peers::internals::peer::Connections,
     peer: &PeerId,
 ) -> Result<Connection, String> {
-    within(sim, Duration::from_secs(120), async {
-        loop {
-            if let Some(traffic) = connections.traffic(peer) {
-                return Ok::<Connection, String>(traffic.connection().clone());
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, Duration::from_secs(120), || {
+        Ok(connections
+            .traffic(peer)
+            .map(|traffic| traffic.connection().clone()))
     })
-    .await?
+    .await
 }
 
 /// The write is answered locally the moment quinn buffers it, so the proof is the wait after it:
@@ -669,23 +661,18 @@ pub(super) async fn floor_refused(
     capability: Capability,
     words: &str,
 ) -> Result<(), String> {
-    let reason = crate::sim::within(sim, Duration::from_secs(120), async {
-        loop {
-            let entries = sender.entries().str_err()?;
-            if let Some(reason) = entries.iter().find_map(|entry| match &entry.act {
-                Act::MessageRefused {
-                    peer: refused,
-                    reason,
-                    ..
-                } if *refused == peer => Some(*reason),
-                _ => None,
-            }) {
-                return Ok::<RefusedReason, String>(reason);
-            }
-            tokio::task::yield_now().await;
-        }
+    let reason = poll_until(sim, Duration::from_secs(120), || {
+        let entries = sender.entries().str_err()?;
+        Ok(entries.iter().find_map(|entry| match &entry.act {
+            Act::MessageRefused {
+                peer: refused,
+                reason,
+                ..
+            } if *refused == peer => Some(*reason),
+            _ => None,
+        }))
     })
-    .await??;
+    .await?;
     if reason != RefusedReason::Rights {
         return Err(format!(
             "the sender's log holds `{reason}` for a message the host's floor refused"

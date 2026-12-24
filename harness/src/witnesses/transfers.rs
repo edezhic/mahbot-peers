@@ -29,7 +29,7 @@ use crate::clock::{MockClock, block_on};
 use crate::link::FaultPlan;
 use crate::machine::Machine;
 use crate::messages::{Collected, NOW, SimMoment, wait_for};
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 use crate::transfers::{Generated, Received, Store, drive_transfer, drive_transfer_in};
 
 use super::connection::{self, Managed};
@@ -4408,19 +4408,13 @@ fn accept_raw(machine: &Machine) -> Result<(tokio::task::JoinHandle<()>, Handoff
 }
 
 async fn accepted(sim: &Sim, handoff: &Handoff) -> Result<quinn::Connection, String> {
-    within(sim, BUDGET, async {
-        loop {
-            let held = handoff
-                .lock()
-                .expect("the raw handoff is not poisoned")
-                .clone();
-            if let Some(connection) = held {
-                return Ok::<quinn::Connection, String>(connection);
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, BUDGET, || {
+        Ok(handoff
+            .lock()
+            .expect("the raw handoff is not poisoned")
+            .clone())
     })
-    .await?
+    .await
 }
 
 async fn raw_connection(

@@ -14,7 +14,7 @@ use mahbot_peers::internals::tls::PeerPolicy;
 
 use crate::clock::block_on;
 use crate::machine::Machine;
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 
 use super::connection::Managed;
 use super::messages::raw_peer;
@@ -42,13 +42,8 @@ fn fact_at(assistant: &Label) -> Result<Vec<u8>, String> {
 }
 
 async fn wait_no_live(sim: &Sim, connections: &Connections, peer: &PeerId) -> Result<(), String> {
-    within(sim, Duration::from_secs(60), async {
-        loop {
-            if connections.live(peer).is_none() {
-                return;
-            }
-            tokio::task::yield_now().await;
-        }
+    poll_until(sim, Duration::from_secs(60), || {
+        Ok(connections.live(peer).is_none().then_some(()))
     })
     .await
 }
@@ -732,14 +727,12 @@ pub(crate) fn a_withdrawn_machine_is_not_reached() -> Result<(), String> {
         }
 
         let keeper = spawn_keeper(&managed_laptop, &main);
-        within(&sim, Duration::from_secs(60), async {
-            while managed_laptop
+        poll_until(&sim, Duration::from_secs(60), || {
+            Ok(managed_laptop
                 .connections
                 .live(&main.fingerprint())
-                .is_none()
-            {
-                tokio::task::yield_now().await;
-            }
+                .is_some()
+                .then_some(()))
         })
         .await?;
         laptop
@@ -810,14 +803,12 @@ pub(crate) fn a_withdrawal_is_seen_by_another_store() -> Result<(), String> {
             .await?;
         wait_claim(&sim, &manager_store, &main.fingerprint(), None).await?;
         let keeper = spawn_keeper(&managed_laptop, &main);
-        within(&sim, Duration::from_secs(60), async {
-            while managed_laptop
+        poll_until(&sim, Duration::from_secs(60), || {
+            Ok(managed_laptop
                 .connections
                 .live(&main.fingerprint())
-                .is_none()
-            {
-                tokio::task::yield_now().await;
-            }
+                .is_some()
+                .then_some(()))
         })
         .await?;
         laptop

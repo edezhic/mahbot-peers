@@ -32,7 +32,7 @@ use crate::connect::TrustSet;
 use crate::machine::Machine;
 use crate::raw::{RawClient, Rogue, RogueBeacon};
 use crate::root::detached_identity;
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 
 use super::support::{
     BUDGET, StrErr, holds_bytes, io_error, moment_now, open_session as session, paired_tunnels,
@@ -565,23 +565,20 @@ pub(crate) fn version_mismatch_is_explicit() -> Result<(), String> {
         let moment = crate::messages::layer_moment(sim.clock().clone());
         let presence =
             mahbot_peers::internals::peer::presence::open(client, machine.records(), moment);
-        within(&sim, Duration::from_secs(90), async {
-            loop {
-                if let Registration::VersionMismatch {
+        poll_until(&sim, Duration::from_secs(90), || {
+            Ok(matches!(
+                presence.state(),
+                Registration::VersionMismatch {
                     after,
                     beacon: found,
                     spoken,
-                } = presence.state()
-                    && found == other
+                } if found == other
                     && spoken == PROTOCOL_VERSION
                     && after > BEACON_REQUEST_TIMEOUT + Duration::from_secs(1)
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+            )
+            .then_some(()))
         })
-        .await??;
+        .await?;
         let refused = within(
             &sim,
             BEACON_REQUEST_TIMEOUT + Duration::from_secs(5),

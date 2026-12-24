@@ -106,6 +106,23 @@ pub(crate) async fn within<F: Future>(
     within_by(sim, budget, crate::clock::DRIVE_STEP, future).await
 }
 
+/// Poll `read` until it answers `Some`, yielding between polls without advancing the clock.
+pub(crate) async fn poll_until<T>(
+    sim: &Sim,
+    budget: Duration,
+    mut read: impl FnMut() -> Result<Option<T>, String>,
+) -> Result<T, String> {
+    within(sim, budget, async {
+        loop {
+            if let Some(value) = read()? {
+                return Ok::<_, String>(value);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?
+}
+
 /// As [`within`], with the clock moved in `step` increments: a long virtual budget stays fast.
 pub(crate) async fn within_by<F: Future>(
     sim: &Sim,

@@ -29,7 +29,7 @@ use crate::messages::{Collected, NOW};
 use crate::pairing::{self, LEFT_ASSISTANT, RIGHT_ASSISTANT};
 use crate::runner::{SEAM_BUDGET, Supplies};
 use crate::screen::{Reel, Viewer};
-use crate::sim::{Sim, within};
+use crate::sim::{Sim, poll_until, within};
 use crate::transfers::{Generated, Store};
 
 use crate::raw::{Rogue, RogueBeacon};
@@ -1013,20 +1013,15 @@ pub(crate) fn beacon_gone() -> Result<(), String> {
             return Err("the third machine's pair is not direct".to_owned());
         }
         beacon.close();
-        within(&sim, Duration::from_secs(120), async {
-            loop {
-                if pair
-                    .left_managed
-                    .connections
-                    .live(&pair.right.fingerprint())
-                    .is_none()
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&sim, Duration::from_secs(120), || {
+            Ok(pair
+                .left_managed
+                .connections
+                .live(&pair.right.fingerprint())
+                .is_none()
+                .then_some(()))
         })
-        .await??;
+        .await?;
         if pair
             .left_managed
             .connections
@@ -1378,22 +1373,20 @@ pub(crate) fn carries_everything() -> Result<(), String> {
             .machine
             .send(&scaffold.right.fingerprint(), body)
             .str_err()?;
-        within(&scaffold.sim, SEAM_BUDGET, async {
-            loop {
-                let held = deliveries.deliveries();
-                if let Some(first) = held.first() {
-                    if first.sender != scaffold.left.fingerprint() {
-                        return Err("the delivered message names another author".to_owned());
-                    }
-                    if first.body != body {
-                        return Err("the delivered body is not the one composed".to_owned());
-                    }
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
+        poll_until(&scaffold.sim, SEAM_BUDGET, || {
+            let held = deliveries.deliveries();
+            let Some(first) = held.first() else {
+                return Ok(None);
+            };
+            if first.sender != scaffold.left.fingerprint() {
+                return Err("the delivered message names another author".to_owned());
             }
+            if first.body != body {
+                return Err("the delivered body is not the one composed".to_owned());
+            }
+            Ok(Some(()))
         })
-        .await??;
+        .await?;
         scaffold.executions.run(b"done".to_vec());
         let answer = within(
             &scaffold.sim,
@@ -1421,18 +1414,12 @@ pub(crate) fn carries_everything() -> Result<(), String> {
                 offering.digest,
             )
             .str_err()?;
-        within(&scaffold.sim, SEAM_BUDGET, async {
-            loop {
-                match transfer.state() {
-                    TransferState::Finished { .. } => return Ok::<(), String>(()),
-                    TransferState::Failed { failure } => {
-                        return Err(format!("the transfer failed: {failure:?}"));
-                    }
-                    _ => tokio::task::yield_now().await,
-                }
-            }
+        poll_until(&scaffold.sim, SEAM_BUDGET, || match transfer.state() {
+            TransferState::Finished { .. } => Ok(Some(())),
+            TransferState::Failed { failure } => Err(format!("the transfer failed: {failure:?}")),
+            _ => Ok(None),
         })
-        .await??;
+        .await?;
         if !sink.finished(&scaffold.left.fingerprint(), &name) {
             return Err("the sink does not hold the whole file".to_owned());
         }
@@ -1462,15 +1449,10 @@ pub(crate) fn carries_everything() -> Result<(), String> {
         )
         .await?
         .map_err(|refusal| format!("the view was refused: {refusal}"))?;
-        within(&scaffold.sim, SEAM_BUDGET, async {
-            loop {
-                if viewer.count() >= 1 {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&scaffold.sim, SEAM_BUDGET, || {
+            Ok((viewer.count() >= 1).then_some(()))
         })
-        .await??;
+        .await?;
         let frames = viewer.frames();
         if frames
             .first()
@@ -1534,21 +1516,20 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
             .blocks(scaffold.right.addr(), scaffold.left.addr());
         pairing::joined_over(&scaffold, &left_runner, &right_runner, Route::Beacon).await?;
         scaffold.beacon.close();
-        let state = within(&scaffold.sim, SEAM_BUDGET, async {
-            loop {
-                if let Some(state) = left_runner.peer_state(&scaffold.right) {
-                    if matches!(state.recovery, StateRecovery::Stopped { .. }) {
-                        return Ok::<_, String>(state);
-                    }
-                    let named = named_refusal(&state);
-                    if state.route.is_none() && named.contains("beacon") {
-                        return Ok::<_, String>(state);
-                    }
-                }
-                tokio::task::yield_now().await;
+        let state = poll_until(&scaffold.sim, SEAM_BUDGET, || {
+            let Some(state) = left_runner.peer_state(&scaffold.right) else {
+                return Ok(None);
+            };
+            if matches!(state.recovery, StateRecovery::Stopped { .. }) {
+                return Ok(Some(state));
             }
+            let named = named_refusal(&state);
+            if state.route.is_none() && named.contains("beacon") {
+                return Ok(Some(state));
+            }
+            Ok(None)
         })
-        .await??;
+        .await?;
         if state.route.is_some() {
             return Err(format!(
                 "a dead tunnel still names the route {:?}",
@@ -1589,38 +1570,33 @@ pub(crate) fn state_names_the_beacon() -> Result<(), String> {
             .sim
             .link()
             .unblocks(scaffold.right.addr(), scaffold.left.addr());
-        within(&scaffold.sim, SEAM_BUDGET, async {
-            loop {
-                let mut direct = true;
-                for (side, state) in [
-                    ("left", left_runner.peer_state(&scaffold.right)),
-                    ("right", right_runner.peer_state(&scaffold.left)),
-                ] {
-                    let Some(state) = state else {
-                        return Err(format!("the {side} machine no longer describes the peer"));
-                    };
-                    if state.route != Some(Route::Direct) {
-                        direct = false;
-                        continue;
-                    }
-                    if matches!(
-                        state.last,
-                        Some(Refusal::Tunnel { .. } | Refusal::TunnelLost { .. })
-                    ) {
-                        return Err(format!(
-                            "the {side} side is direct and still names the tunnel as its last \
-                             refusal: {:?}",
-                            state.last
-                        ));
-                    }
+        poll_until(&scaffold.sim, SEAM_BUDGET, || {
+            let mut direct = true;
+            for (side, state) in [
+                ("left", left_runner.peer_state(&scaffold.right)),
+                ("right", right_runner.peer_state(&scaffold.left)),
+            ] {
+                let Some(state) = state else {
+                    return Err(format!("the {side} machine no longer describes the peer"));
+                };
+                if state.route != Some(Route::Direct) {
+                    direct = false;
+                    continue;
                 }
-                if direct {
-                    return Ok::<(), String>(());
+                if matches!(
+                    state.last,
+                    Some(Refusal::Tunnel { .. } | Refusal::TunnelLost { .. })
+                ) {
+                    return Err(format!(
+                        "the {side} side is direct and still names the tunnel as its last \
+                         refusal: {:?}",
+                        state.last
+                    ));
                 }
-                tokio::task::yield_now().await;
             }
+            Ok(direct.then_some(()))
         })
-        .await??;
+        .await?;
         Ok(())
     })
 }

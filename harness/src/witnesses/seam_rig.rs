@@ -10,7 +10,7 @@ use crate::clock::block_on;
 use crate::messages::NOW;
 use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
 use crate::runner::{Runner, SEAM_BUDGET};
-use crate::sim::within;
+use crate::sim::{poll_until, within};
 
 use super::peer::Shown;
 use super::seam::person_name;
@@ -183,18 +183,13 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
         }
         let runner = left_runner.peer(&right)?;
         left_runner.run_peer(&right)?;
-        within(&sim, SEAM_BUDGET, async {
-            loop {
-                if runner
-                    .state()
-                    .is_some_and(|state| state.recovery == Recovery::Connected)
-                {
-                    return Ok::<(), String>(());
-                }
-                tokio::task::yield_now().await;
-            }
+        poll_until(&sim, SEAM_BUDGET, || {
+            Ok(runner
+                .state()
+                .is_some_and(|state| state.recovery == Recovery::Connected)
+                .then_some(()))
         })
-        .await??;
+        .await?;
         left_runner
             .machine
             .rights()
