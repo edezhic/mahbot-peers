@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 use quinn::{Connection, RecvStream, Runtime, SendStream, VarInt};
 
 use crate::beacon::timeout;
-use crate::peer::transfer::{Digest, Held, Read, Settled, Stored};
+use crate::peer::transfer::{Digest, Read, Settled, Stored};
 
 /// The longest request magic is `mahbot-peer-folder-request`; a whole prefix tells a message from
 /// an action, a listing, a transfer, a screen, a folder or a byte-stream request.
@@ -119,13 +119,24 @@ pub(crate) fn abandon(mut send: SendStream, mut recv: RecvStream, code: u32) {
     let _ = recv.stop(VarInt::from_u32(code));
 }
 
+/// Give up a stream without answering and return `error`.
+pub(crate) fn abandoned<T, E>(
+    send: SendStream,
+    recv: RecvStream,
+    code: u32,
+    error: E,
+) -> Result<T, E> {
+    abandon(send, recv, code);
+    Err(error)
+}
+
 /// Run one product call with a panic answered as `fallback`.
 pub(crate) fn caught<T>(call: impl FnOnce() -> T, fallback: T) -> T {
     panic::catch_unwind(AssertUnwindSafe(call)).unwrap_or(fallback)
 }
 
-/// Ask a product's sink or folder what it holds, with a panic answered as "it cannot say".
-pub(crate) fn held_of(call: impl FnOnce() -> Held) -> Option<Held> {
+/// Run one product call with a panic answered as `None`.
+pub(crate) fn caught_option<T>(call: impl FnOnce() -> T) -> Option<T> {
     panic::catch_unwind(AssertUnwindSafe(call)).ok()
 }
 

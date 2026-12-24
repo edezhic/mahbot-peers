@@ -1923,7 +1923,8 @@ impl Transfers {
                 answer: TransferAnswer::RefusedByProduct,
             });
         }
-        let Some(held) = stream::held_of(|| sink.held(peer, &offer.name, offer.length)) else {
+        let Some(held) = stream::caught_option(|| sink.held(peer, &offer.name, offer.length))
+        else {
             return Ok(Decided::Answered {
                 under: Some((pair, right)),
                 answer: TransferAnswer::StoreFailed,

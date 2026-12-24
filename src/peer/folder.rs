@@ -1378,8 +1378,7 @@ impl Folders {
         let bytes = wire::encode_request(request);
         let left = deadline.saturating_duration_since(runtime.now());
         if !stream::write_whole(runtime, &mut send, &bytes, left).await {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::NotReached);
+            return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::NotReached);
         }
         Ok((send, recv))
     }
@@ -1580,10 +1579,7 @@ impl Folders {
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
         let answer = match read_answer(runtime, &mut recv, deadline).await {
             Ok(answer) => answer,
-            Err(error) => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(error);
-            }
+            Err(error) => return stream::abandoned(send, recv, FOLDER_STOP_CODE, error),
         };
         let have = match answer {
             wire::Answer::Resume { have } => {
@@ -1600,13 +1596,11 @@ impl Folders {
                     },
                     other => answer_error(&other),
                 };
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(error);
+                return stream::abandoned(send, recv, FOLDER_STOP_CODE, error);
             }
         };
         if have > length {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::Malformed);
+            return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::Malformed);
         }
         match self
             .send_bytes(&mut send, &*source, &name, have, length)
@@ -1676,28 +1670,19 @@ impl Folders {
         WriteEnd::Done
     }
 
-    /// Ask `peer` to remove `name` from its named folder.
-    pub(crate) async fn delete(
+    /// Send one request that ends in `Complete`, `Missing`, `Conflict` or a refusal.
+    async fn completed(
         &self,
         connections: &Arc<Connections>,
         endpoint: &Endpoint,
         peer: &Fingerprint,
-        folder: &FolderName,
-        name: &FolderPath,
+        request: &wire::Request,
     ) -> Result<(), FolderError> {
         let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
         let _round = traffic.round();
         let answer = answer_of(
-            self.ask(
-                &traffic,
-                &wire::Request::Delete {
-                    folder: folder.clone(),
-                    name: name.clone(),
-                },
-                wire::ANSWER_CAP,
-                deadline,
-            )
-            .await?,
+            self.ask(&traffic, request, wire::ANSWER_CAP, deadline)
+                .await?,
         )
         .ok_or(FolderError::Malformed)?;
         match answer {
@@ -1711,6 +1696,22 @@ impl Folders {
         }
     }
 
+    /// Ask `peer` to remove `name` from its named folder.
+    pub(crate) async fn delete(
+        &self,
+        connections: &Arc<Connections>,
+        endpoint: &Endpoint,
+        peer: &Fingerprint,
+        folder: &FolderName,
+        name: &FolderPath,
+    ) -> Result<(), FolderError> {
+        let request = wire::Request::Delete {
+            folder: folder.clone(),
+            name: name.clone(),
+        };
+        self.completed(connections, endpoint, peer, &request).await
+    }
+
     /// Ask `peer` to rename `from` to `to` in its named folder; it never overwrites.
     pub(crate) async fn rename(
         &self,
@@ -1721,31 +1722,12 @@ impl Folders {
         from: &FolderPath,
         to: &FolderPath,
     ) -> Result<(), FolderError> {
-        let (traffic, deadline) = self.reach(connections, endpoint, peer).await?;
-        let _round = traffic.round();
-        let answer = answer_of(
-            self.ask(
-                &traffic,
-                &wire::Request::Rename {
-                    folder: folder.clone(),
-                    from: from.clone(),
-                    to: to.clone(),
-                },
-                wire::ANSWER_CAP,
-                deadline,
-            )
-            .await?,
-        )
-        .ok_or(FolderError::Malformed)?;
-        match answer {
-            wire::Answer::Complete => {
-                traffic.took();
-                Ok(())
-            }
-            wire::Answer::Missing => Err(FolderError::NotFound),
-            wire::Answer::Conflict => Err(FolderError::Conflict),
-            other => Err(answer_error(&other)),
-        }
+        let request = wire::Request::Rename {
+            folder: folder.clone(),
+            from: from.clone(),
+            to: to.clone(),
+        };
+        self.completed(connections, endpoint, peer, &request).await
     }
 
     /// Fetch `name` from `peer`'s folder into this machine's fetch sink.
@@ -1785,10 +1767,7 @@ impl Folders {
         let (mut send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
         let answer = match read_answer(runtime, &mut recv, deadline).await {
             Ok(answer) => answer,
-            Err(error) => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(error);
-            }
+            Err(error) => return stream::abandoned(send, recv, FOLDER_STOP_CODE, error),
         };
         let (length, digest) = match answer {
             wire::Answer::File { length, digest } => {
@@ -1807,35 +1786,34 @@ impl Folders {
                     },
                     other => answer_error(&other),
                 };
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(error);
+                return stream::abandoned(send, recv, FOLDER_STOP_CODE, error);
             }
         };
         if length > MAX_TRANSFER_BYTES {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::TooLarge {
-                bytes: Some(length),
-                limit: MAX_TRANSFER_BYTES,
-            });
+            return stream::abandoned(
+                send,
+                recv,
+                FOLDER_STOP_CODE,
+                FolderError::TooLarge {
+                    bytes: Some(length),
+                    limit: MAX_TRANSFER_BYTES,
+                },
+            );
         }
-        let Some(held) = stream::held_of(|| sink.held(peer, name, length)) else {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::StoreFailed);
+        let Some(held) = stream::caught_option(|| sink.held(peer, name, length)) else {
+            return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::StoreFailed);
         };
         if held.taken {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::SinkTaken);
+            return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::SinkTaken);
         }
         if held.full {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::SinkFull);
+            return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::SinkFull);
         }
         let stale = held.bytes > length || held.conflicts_with(&digest);
         let offset = if stale {
             match on_stale {
                 OnStale::Refuse => {
-                    stream::abandon(send, recv, FOLDER_STOP_CODE);
-                    return Err(FolderError::Stale);
+                    return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::Stale);
                 }
                 OnStale::Restart => {
                     let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
@@ -1848,8 +1826,7 @@ impl Folders {
         let start = wire::encode_request(&wire::Request::FetchStart { offset });
         let left = deadline.saturating_duration_since(runtime.now());
         if !stream::write_whole(runtime, &mut send, &start, left).await {
-            stream::abandon(send, recv, FOLDER_STOP_CODE);
-            return Err(FolderError::NotReached);
+            return stream::abandoned(send, recv, FOLDER_STOP_CODE, FolderError::NotReached);
         }
         let _ = send.finish();
         let mut pos = offset;
@@ -1969,10 +1946,7 @@ impl Folders {
         let (send, mut recv) = self.send_request(&traffic, &request, deadline).await?;
         let answer = match read_answer(&*self.runtime, &mut recv, deadline).await {
             Ok(answer) => answer,
-            Err(error) => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
-                return Err(error);
-            }
+            Err(error) => return stream::abandoned(send, recv, FOLDER_STOP_CODE, error),
         };
         match answer {
             wire::Answer::Allowed => {
@@ -1982,12 +1956,16 @@ impl Folders {
                 })
             }
             other => {
-                stream::abandon(send, recv, FOLDER_STOP_CODE);
                 // A watch's answer set has no StoreFailed; it is malformed for a watch.
-                Err(match other {
-                    wire::Answer::StoreFailed => FolderError::Malformed,
-                    other => answer_error(&other),
-                })
+                stream::abandoned(
+                    send,
+                    recv,
+                    FOLDER_STOP_CODE,
+                    match other {
+                        wire::Answer::StoreFailed => FolderError::Malformed,
+                        other => answer_error(&other),
+                    },
+                )
             }
         }
     }
@@ -2405,7 +2383,7 @@ impl Folders {
             self.answer(send, &wire::Answer::TooLarge).await;
             return Ok(());
         }
-        let Some(held) = stream::held_of(|| folder.held(&name, length, replace)) else {
+        let Some(held) = stream::caught_option(|| folder.held(&name, length, replace)) else {
             self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
         };
@@ -2550,7 +2528,7 @@ impl Folders {
         else {
             return Ok(());
         };
-        match stream::caught(|| Some(folder.holds(&name)), None) {
+        match stream::caught_option(|| folder.holds(&name)) {
             Some(true) => {}
             Some(false) => {
                 self.answer(send, &wire::Answer::Missing).await;
@@ -2570,7 +2548,7 @@ impl Folders {
             expires_at: right.expires_at(),
         };
         let send = self.audit_row(now, act, send).await?;
-        let Some(done) = stream::caught(|| Some(folder.remove(&name)), None) else {
+        let Some(done) = stream::caught_option(|| folder.remove(&name)) else {
             self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
         };
@@ -2613,7 +2591,7 @@ impl Folders {
         else {
             return Ok(());
         };
-        match stream::caught(|| Some(folder.holds(&from)), None) {
+        match stream::caught_option(|| folder.holds(&from)) {
             Some(true) => {}
             Some(false) => {
                 self.answer(send, &wire::Answer::Missing).await;
@@ -2625,7 +2603,7 @@ impl Folders {
             }
         }
         if from != to {
-            match stream::caught(|| Some(folder.holds(&to)), None) {
+            match stream::caught_option(|| folder.holds(&to)) {
                 Some(true) => {
                     self.answer(send, &wire::Answer::Conflict).await;
                     return Ok(());
@@ -2647,7 +2625,7 @@ impl Folders {
             expires_at: right.expires_at(),
         };
         let send = self.audit_row(now, act, send).await?;
-        let Some(done) = stream::caught(|| Some(folder.rename(&from, &to)), None) else {
+        let Some(done) = stream::caught_option(|| folder.rename(&from, &to)) else {
             self.answer(send, &wire::Answer::StoreFailed).await;
             return Ok(());
         };
@@ -3061,8 +3039,7 @@ fn settle_folder(folder: &dyn Folder, name: &FolderPath, outcome: TransferOutcom
 /// The folder's listing when it fits the count bound, or the answer that says why not; a panic
 /// while listing is answered as no listing.
 fn folder_listing(folder: &dyn Folder) -> Result<Vec<FolderEntry>, wire::Answer> {
-    let entries =
-        stream::caught(|| Some(folder.listing()), None).ok_or(wire::Answer::StoreFailed)?;
+    let entries = stream::caught_option(|| folder.listing()).ok_or(wire::Answer::StoreFailed)?;
     if entries.len() > MAX_FOLDER_ENTRIES {
         return Err(wire::Answer::TooManyEntries);
     }

@@ -395,8 +395,7 @@ impl Streams {
             Ok(Answer::Unauthorised) => StreamError::Unauthorised,
             Err(error) => error,
         };
-        stream::abandon(send, recv, STREAM_STOP_CODE);
-        Err(error)
+        stream::abandoned(send, recv, STREAM_STOP_CODE, error)
     }
 
     /// Serve one request a peer opened on this machine; the handler owns the stream that follows.
