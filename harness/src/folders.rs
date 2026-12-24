@@ -1,5 +1,6 @@
 //! Folder fixtures: an in-memory folder the product side supplies, a fetch sink that keeps what
-//! it is handed, and a source generated from the absolute offset.
+//! it is handed, a `BytesSource` over fixed bytes, the shared `generated_at` bytes helper, and a
+//! `ListingsGate` refusing tool and folder listings per peer.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -41,14 +42,7 @@ pub(crate) fn digest_of_context(context: Context) -> Digest {
 }
 
 pub fn generated(length: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(usize::try_from(length).unwrap_or(usize::MAX));
-    let mut offset = 0u64;
-    while offset < length {
-        let step = STEP.min(length - offset);
-        out.extend_from_slice(&generated_at(offset, step));
-        offset += step;
-    }
-    out
+    generated_at(0, length)
 }
 
 pub(crate) fn digest_generated(length: u64) -> Digest {
@@ -80,13 +74,47 @@ struct Partial {
     bytes: Vec<u8>,
 }
 
+fn held_of(partial: Option<&Partial>) -> Held {
+    let (bytes, toward) = partial.map_or((0, None), |partial| {
+        (partial.bytes.len() as u64, Some(partial.toward))
+    });
+    Held {
+        bytes,
+        toward,
+        taken: false,
+        full: false,
+    }
+}
+
+fn accept_chunk(
+    partials: &mut BTreeMap<String, Partial>,
+    name: &FolderPath,
+    toward: &Digest,
+    offset: u64,
+    bytes: &[u8],
+) -> Stored {
+    let Ok(offset) = usize::try_from(offset) else {
+        return Stored::Failed;
+    };
+    let partial = partials
+        .entry(name.as_str().to_owned())
+        .or_insert_with(|| Partial {
+            toward: *toward,
+            bytes: Vec::new(),
+        });
+    if partial.toward != *toward || partial.bytes.len() != offset {
+        return Stored::Failed;
+    }
+    partial.bytes.extend_from_slice(bytes);
+    Stored::Accepted
+}
+
 pub struct MemoryFolder {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     partials: Mutex<BTreeMap<String, Partial>>,
     pub wrong_digest: AtomicUsize,
     refusals: Mutex<Vec<(Fingerprint, FolderRequest)>>,
-    refuse_peer: Mutex<Option<Fingerprint>>,
-    refuse_request: Mutex<Option<FolderRequest>>,
+    refusal: Mutex<Option<(Fingerprint, FolderRequest)>>,
     refuse_read: AtomicBool,
     refuse_read_after: AtomicU64,
     refuse_write: AtomicBool,
@@ -105,8 +133,7 @@ impl MemoryFolder {
             partials: Mutex::new(BTreeMap::new()),
             wrong_digest: AtomicUsize::new(0),
             refusals: Mutex::new(Vec::new()),
-            refuse_peer: Mutex::new(None),
-            refuse_request: Mutex::new(None),
+            refusal: Mutex::new(None),
             refuse_read: AtomicBool::new(false),
             refuse_read_after: AtomicU64::new(u64::MAX),
             refuse_write: AtomicBool::new(false),
@@ -125,22 +152,14 @@ impl MemoryFolder {
 
     pub fn refuse(&self, peer: Fingerprint, request: FolderRequest) {
         *self
-            .refuse_peer
+            .refusal
             .lock()
-            .expect("the fixture folder is not poisoned") = Some(peer);
-        *self
-            .refuse_request
-            .lock()
-            .expect("the fixture folder is not poisoned") = Some(request);
+            .expect("the fixture folder is not poisoned") = Some((peer, request));
     }
 
     pub fn accept(&self) {
         *self
-            .refuse_peer
-            .lock()
-            .expect("the fixture folder is not poisoned") = None;
-        *self
-            .refuse_request
+            .refusal
             .lock()
             .expect("the fixture folder is not poisoned") = None;
     }
@@ -178,40 +197,28 @@ impl MemoryFolder {
 
     pub fn put(&self, name: &str, bytes: &[u8]) -> Result<(), String> {
         let name = FolderPath::new(name).map_err(|error| error.to_string())?;
-        self.files
-            .lock()
-            .expect("the fixture folder is not poisoned")
+        self.files()
             .insert(name.as_str().to_owned(), bytes.to_vec());
         Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<Vec<u8>> {
-        self.files
-            .lock()
-            .expect("the fixture folder is not poisoned")
-            .get(name)
-            .cloned()
+        self.files().get(name).cloned()
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.files
-            .lock()
-            .expect("the fixture folder is not poisoned")
-            .contains_key(name)
+        self.files().contains_key(name)
     }
 
     pub fn seed_partial(&self, name: &str, toward: Digest, bytes: &[u8]) -> Result<(), String> {
         let name = FolderPath::new(name).map_err(|error| error.to_string())?;
-        self.partials
-            .lock()
-            .expect("the fixture folder is not poisoned")
-            .insert(
-                name.as_str().to_owned(),
-                Partial {
-                    toward,
-                    bytes: bytes.to_vec(),
-                },
-            );
+        self.partials().insert(
+            name.as_str().to_owned(),
+            Partial {
+                toward,
+                bytes: bytes.to_vec(),
+            },
+        );
         Ok(())
     }
 
@@ -226,6 +233,19 @@ impl MemoryFolder {
             .lock()
             .expect("the fixture folder is not poisoned")
     }
+
+    fn done_gate(&self) -> Option<FolderDone> {
+        if self.panic_done.load(Ordering::SeqCst) {
+            panic!("the fixture folder was told to panic");
+        }
+        if self.refuse_done.load(Ordering::SeqCst) {
+            return Some(FolderDone::Refused);
+        }
+        if self.fail_done.load(Ordering::SeqCst) {
+            return Some(FolderDone::Failed);
+        }
+        None
+    }
 }
 
 impl Folder for MemoryFolder {
@@ -237,17 +257,11 @@ impl Folder for MemoryFolder {
             .lock()
             .expect("the fixture folder is not poisoned")
             .push((*peer, request));
-        let peer_refused = *self
-            .refuse_peer
+        *self
+            .refusal
             .lock()
             .expect("the fixture folder is not poisoned")
-            == Some(*peer);
-        let request_refused = *self
-            .refuse_request
-            .lock()
-            .expect("the fixture folder is not poisoned")
-            == Some(request);
-        peer_refused && request_refused
+            == Some((*peer, request))
     }
 
     fn listing(&self) -> Vec<FolderEntry> {
@@ -299,20 +313,7 @@ impl Folder for MemoryFolder {
                 full: false,
             };
         }
-        if let Some(partial) = self.partials().get(name.as_str()) {
-            return Held {
-                bytes: partial.bytes.len() as u64,
-                toward: Some(partial.toward),
-                taken: false,
-                full: false,
-            };
-        }
-        Held {
-            bytes: 0,
-            toward: None,
-            taken: false,
-            full: false,
-        }
+        held_of(self.partials().get(name.as_str()))
     }
 
     fn write(
@@ -329,21 +330,7 @@ impl Folder for MemoryFolder {
         if self.refuse_write.load(Ordering::SeqCst) {
             return Stored::Refused;
         }
-        let mut partials = self.partials();
-        let Ok(offset) = usize::try_from(offset) else {
-            return Stored::Failed;
-        };
-        let partial = partials
-            .entry(name.as_str().to_owned())
-            .or_insert_with(|| Partial {
-                toward: *toward,
-                bytes: Vec::new(),
-            });
-        if partial.toward != *toward || partial.bytes.len() != offset {
-            return Stored::Failed;
-        }
-        partial.bytes.extend_from_slice(bytes);
-        Stored::Accepted
+        accept_chunk(&mut self.partials(), name, toward, offset, bytes)
     }
 
     fn assembled(&self, name: &FolderPath, replace: bool) -> Option<Digest> {
@@ -368,14 +355,8 @@ impl Folder for MemoryFolder {
     }
 
     fn remove(&self, name: &FolderPath) -> FolderDone {
-        if self.panic_done.load(Ordering::SeqCst) {
-            panic!("the fixture folder was told to panic");
-        }
-        if self.refuse_done.load(Ordering::SeqCst) {
-            return FolderDone::Refused;
-        }
-        if self.fail_done.load(Ordering::SeqCst) {
-            return FolderDone::Failed;
+        if let Some(done) = self.done_gate() {
+            return done;
         }
         if self.files().remove(name.as_str()).is_some() {
             FolderDone::Done
@@ -385,14 +366,8 @@ impl Folder for MemoryFolder {
     }
 
     fn rename(&self, from: &FolderPath, to: &FolderPath) -> FolderDone {
-        if self.panic_done.load(Ordering::SeqCst) {
-            panic!("the fixture folder was told to panic");
-        }
-        if self.refuse_done.load(Ordering::SeqCst) {
-            return FolderDone::Refused;
-        }
-        if self.fail_done.load(Ordering::SeqCst) {
-            return FolderDone::Failed;
+        if let Some(done) = self.done_gate() {
+            return done;
         }
         let mut files = self.files();
         if from != to && files.contains_key(to.as_str()) {
@@ -434,7 +409,6 @@ pub struct MemorySink {
     files: Mutex<BTreeMap<String, Vec<u8>>>,
     partials: Mutex<BTreeMap<String, Partial>>,
     pub writes: AtomicUsize,
-    pub assembled_calls: AtomicUsize,
     pub ended: Mutex<Vec<(String, TransferOutcome)>>,
     pub wrong_digest: AtomicUsize,
     refusing: AtomicBool,
@@ -446,7 +420,6 @@ impl MemorySink {
             files: Mutex::new(BTreeMap::new()),
             partials: Mutex::new(BTreeMap::new()),
             writes: AtomicUsize::new(0),
-            assembled_calls: AtomicUsize::new(0),
             ended: Mutex::new(Vec::new()),
             wrong_digest: AtomicUsize::new(0),
             refusing: AtomicBool::new(false),
@@ -463,25 +436,18 @@ impl MemorySink {
 
     pub fn seed_partial(&self, name: &str, toward: Digest, bytes: &[u8]) -> Result<(), String> {
         let name = FolderPath::new(name).map_err(|error| error.to_string())?;
-        self.partials
-            .lock()
-            .expect("the fixture sink is not poisoned")
-            .insert(
-                name.as_str().to_owned(),
-                Partial {
-                    toward,
-                    bytes: bytes.to_vec(),
-                },
-            );
+        self.partials().insert(
+            name.as_str().to_owned(),
+            Partial {
+                toward,
+                bytes: bytes.to_vec(),
+            },
+        );
         Ok(())
     }
 
     pub fn get(&self, name: &str) -> Option<Vec<u8>> {
-        self.files
-            .lock()
-            .expect("the fixture sink is not poisoned")
-            .get(name)
-            .cloned()
+        self.files().get(name).cloned()
     }
 
     pub fn outcomes(&self, name: &str) -> Vec<TransferOutcome> {
@@ -507,20 +473,7 @@ impl MemorySink {
 
 impl FolderSink for MemorySink {
     fn held(&self, _peer: &Fingerprint, name: &FolderPath, _length: u64) -> Held {
-        if let Some(partial) = self.partials().get(name.as_str()) {
-            return Held {
-                bytes: partial.bytes.len() as u64,
-                toward: Some(partial.toward),
-                taken: false,
-                full: false,
-            };
-        }
-        Held {
-            bytes: 0,
-            toward: None,
-            taken: false,
-            full: false,
-        }
+        held_of(self.partials().get(name.as_str()))
     }
 
     fn write(
@@ -535,25 +488,10 @@ impl FolderSink for MemorySink {
             return Stored::Refused;
         }
         self.writes.fetch_add(1, Ordering::SeqCst);
-        let mut partials = self.partials();
-        let Ok(offset) = usize::try_from(offset) else {
-            return Stored::Failed;
-        };
-        let partial = partials
-            .entry(name.as_str().to_owned())
-            .or_insert_with(|| Partial {
-                toward: *toward,
-                bytes: Vec::new(),
-            });
-        if partial.toward != *toward || partial.bytes.len() != offset {
-            return Stored::Failed;
-        }
-        partial.bytes.extend_from_slice(bytes);
-        Stored::Accepted
+        accept_chunk(&mut self.partials(), name, toward, offset, bytes)
     }
 
     fn assembled(&self, _peer: &Fingerprint, name: &FolderPath) -> Option<Digest> {
-        self.assembled_calls.fetch_add(1, Ordering::SeqCst);
         let partial = self.partials().remove(name.as_str())?;
         let digest = if self.wrong_digest.load(Ordering::SeqCst) > 0 {
             digest_of(b"not the bytes that arrived")
