@@ -20,7 +20,6 @@ use quinn::{Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt, WriteE
 
 use crate::beacon::{sleep, timeout};
 use crate::identity::{Fingerprint, PeerId};
-use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Capability, Pair};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
@@ -396,7 +395,6 @@ impl Streams {
             self.windows
                 .admit(&peer, now, STREAM_START_WINDOW, MAX_STREAM_STARTS)
         {
-            let retry_after = retry_after.clamp(MIN_THROTTLE_WAIT, STREAM_THROTTLE_CAP);
             refuse(
                 &*self.runtime,
                 send,
@@ -645,12 +643,8 @@ impl StreamInner {
     /// Record `reason` as the ending unless one already stands, and return the ending that now
     /// applies: the first ending wins.
     fn end(&self, reason: StreamError) -> StreamError {
-        if let Some(error) = self.ended_error() {
-            return error;
-        }
-        let error = repeated(&reason);
         self.end_with(reason);
-        error
+        self.ended_error().expect("an ending is recorded")
     }
 
     fn ended_error(&self) -> Option<StreamError> {
@@ -726,9 +720,7 @@ impl StreamInner {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(self.stopped_error());
         }
-        let Some(_reading) = Claim::take(&self.reading) else {
-            return Err(StreamError::Busy);
-        };
+        let _reading = Claim::take(&self.reading).ok_or(StreamError::Busy)?;
         let recv = {
             let mut slot = self
                 .recv
@@ -758,30 +750,21 @@ impl StreamInner {
                 return Err(error);
             }
             match timeout(&*self.runtime, STREAM_POLL, half.recv_mut().read(into)).await {
-                Some(Ok(Some(n))) => {
+                Some(Ok(read)) => {
                     if let Some(recv) = half.take() {
                         self.store_recv(recv)?;
                     }
-                    return Ok(Some(n));
+                    return Ok(read);
                 }
-                Some(Ok(None)) => {
-                    if let Some(recv) = half.take() {
-                        self.store_recv(recv)?;
-                    }
-                    return Ok(None);
-                }
-                Some(Err(ReadError::Reset(code))) => {
+                Some(Err(error)) => {
                     half.stop();
-                    let reason = if code == VarInt::from_u32(STREAM_STOP_CODE) {
-                        StreamError::Stopped
-                    } else {
-                        StreamError::Lost
+                    let reason = match error {
+                        ReadError::Reset(code) if code == VarInt::from_u32(STREAM_STOP_CODE) => {
+                            StreamError::Stopped
+                        }
+                        _ => StreamError::Lost,
                     };
                     return Err(self.end(reason));
-                }
-                Some(Err(_)) => {
-                    half.stop();
-                    return Err(self.end(StreamError::Lost));
                 }
                 None => {}
             }
@@ -795,9 +778,7 @@ impl StreamInner {
         if self.stopped.load(Ordering::SeqCst) {
             return Err(self.stopped_error());
         }
-        let Some(_writing) = Claim::take(&self.writing) else {
-            return Err(StreamError::Busy);
-        };
+        let _writing = Claim::take(&self.writing).ok_or(StreamError::Busy)?;
         let send = {
             let mut slot = self
                 .send
@@ -839,17 +820,15 @@ impl StreamInner {
                     return Err(self.end(StreamError::Lost));
                 }
                 Some(Ok(n)) => offset += n,
-                Some(Err(WriteError::ClosedStream)) => {
+                Some(Err(error)) => {
                     half.reset();
-                    return Err(self.ended_error().unwrap_or(StreamError::Closed));
-                }
-                Some(Err(WriteError::Stopped(_))) => {
-                    half.reset();
-                    return Err(self.end(StreamError::Stopped));
-                }
-                Some(Err(_)) => {
-                    half.reset();
-                    return Err(self.end(StreamError::Lost));
+                    return Err(match error {
+                        WriteError::ClosedStream => {
+                            self.ended_error().unwrap_or(StreamError::Closed)
+                        }
+                        WriteError::Stopped(_) => self.end(StreamError::Stopped),
+                        _ => self.end(StreamError::Lost),
+                    });
                 }
                 None => {}
             }
@@ -864,9 +843,7 @@ impl StreamInner {
         if let Some(error) = self.ended_error() {
             return Err(error);
         }
-        let Some(_writing) = Claim::take(&self.writing) else {
-            return Err(StreamError::Busy);
-        };
+        let _writing = Claim::take(&self.writing).ok_or(StreamError::Busy)?;
         let taken = {
             let mut slot = self
                 .send
