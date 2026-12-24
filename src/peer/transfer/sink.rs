@@ -137,7 +137,7 @@ impl Published {
 /// Publishing is a hard link that never replaces: FAT32 and exFAT cannot receive at all.
 pub struct Directory {
     dir: PathBuf,
-    place: PathBuf,
+    unfinished_dir: PathBuf,
     policy: Unfinished,
     published: Mutex<Published>,
 }
@@ -162,17 +162,18 @@ impl Directory {
             path: dir.to_owned(),
             source,
         })?;
-        let place = dir.join(UNFINISHED_DIR);
-        private::create_private_dir(&place).map_err(|error| sink_error(&place, error))?;
+        let unfinished_dir = dir.join(UNFINISHED_DIR);
+        private::create_private_dir(&unfinished_dir)
+            .map_err(|error| sink_error(&unfinished_dir, error))?;
         if policy == Unfinished::Remove {
-            sweep(&place).map_err(|source| SinkError::Io {
-                path: place.clone(),
+            sweep(&unfinished_dir).map_err(|source| SinkError::Io {
+                path: unfinished_dir.clone(),
                 source,
             })?;
         }
         Ok(Self {
             dir,
-            place,
+            unfinished_dir,
             policy,
             published: Mutex::new(Published::new()),
         })
@@ -183,16 +184,17 @@ impl Directory {
     }
 
     fn partial_path(&self, peer: &Fingerprint, name: &TransferName, toward: &Digest) -> PathBuf {
-        self.place.join(format!("{}.{toward}", key(peer, name)))
+        self.unfinished_dir
+            .join(format!("{}.{toward}", key(peer, name)))
     }
 
     /// The digest is in the file's name, so the key alone finds the partial — what lets a restart
     /// resume instead of conflict. The total rides the same walk: the bound is on what it adds.
-    fn place(&self, peer: &Fingerprint, name: &TransferName) -> Option<Place> {
+    fn place_of(&self, peer: &Fingerprint, name: &TransferName) -> Option<Place> {
         let key = key(peer, name);
         let mut partial: Option<(PathBuf, Digest, u64)> = None;
         let mut bytes = 0u64;
-        for entry in fs::read_dir(&self.place).ok()?.flatten() {
+        for entry in fs::read_dir(&self.unfinished_dir).ok()?.flatten() {
             let path = entry.path();
             let Some(length) = file_length(&path) else {
                 continue;
@@ -221,7 +223,7 @@ impl Directory {
     }
 
     fn partial(&self, peer: &Fingerprint, name: &TransferName) -> Option<(PathBuf, Digest, u64)> {
-        self.place(peer, name)?.partial
+        self.place_of(peer, name)?.partial
     }
 
     /// A hard link fails when the target exists, so the final name appears only once the whole file
@@ -308,7 +310,7 @@ impl Sink for Directory {
                 }
             };
         }
-        let Some(place) = self.place(peer, name.transfer()) else {
+        let Some(place) = self.place_of(peer, name.transfer()) else {
             return NOTHING;
         };
         // A full place is still reported with what the name holds: conflict is answered first.
