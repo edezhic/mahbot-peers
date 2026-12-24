@@ -41,10 +41,9 @@ use crate::peer::record::Timestamp;
 use crate::peer::store::{self, Fault};
 use crate::private::{self, PrivateFileError};
 
-const DIR: &str = "messages";
-
-/// A queue file's extension; a file without it is ignored, a file with it must be a queue.
-const EXTENSION: &str = "messages";
+/// The directory's name and a queue file's extension; a file without it is ignored, a file with
+/// it must be a queue.
+const NAME: &str = "messages";
 
 const VERSION: u8 = 3;
 
@@ -403,7 +402,7 @@ impl fmt::Debug for MessageStore {
 impl MessageStore {
     pub(crate) fn open(root: &Path) -> Result<Self, MessageError> {
         Ok(Self {
-            files: Arc::new(store::Files::open(root, DIR).map_err(fault)?),
+            files: Arc::new(store::Files::open(root, NAME).map_err(fault)?),
             inflight: Arc::new(Mutex::new(BTreeSet::new())),
             queues: Arc::new(Mutex::new(Queues::default())),
             limits: Arc::new(QueueLimits::new(
@@ -806,10 +805,7 @@ impl MessageStore {
                     source,
                 })?
                 .path();
-            if path
-                .extension()
-                .is_none_or(|extension| extension != EXTENSION)
-            {
+            if path.extension().is_none_or(|extension| extension != NAME) {
                 continue;
             }
             let name = path
@@ -1101,23 +1097,8 @@ impl MessageStore {
                 ),
             ));
         };
-        let len = file
-            .metadata()
-            .map_err(|source| io_fault(&path, source))?
-            .len();
-        if len < cached.offset {
-            return Err(io_fault(
-                &path,
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the queue file shrank while it was open",
-                ),
-            ));
-        }
-        if len > cached.offset {
-            file.set_len(cached.offset)
-                .map_err(|source| io_fault(&path, source))?;
-        }
+        store::cut_torn_tail(&file, cached.offset, "the queue file")
+            .map_err(|source| io_fault(&path, source))?;
         if cached.offset.saturating_add(record.len() as u64) > cached.limits.file_ceiling() {
             return Err(MessageError::TooLarge {
                 path,
@@ -1193,7 +1174,7 @@ impl MessageStore {
             };
             Some(file)
         };
-        let prefix = format!(".{EXTENSION}.");
+        let prefix = format!(".{NAME}.");
         let mut temp =
             private::private_temp(&path, &prefix).map_err(|error| file_fault(&path, error))?;
         let mut total = 0u64;
@@ -1818,11 +1799,11 @@ fn malformed_at(path: &Path, reason: MessageMalformed) -> MessageError {
 }
 
 pub(super) fn dir_in(root: &Path) -> PathBuf {
-    root.join(DIR)
+    root.join(NAME)
 }
 
 pub(super) fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
-    store::path_in(dir, peer, EXTENSION)
+    store::path_in(dir, peer, NAME)
 }
 
 pub(super) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {

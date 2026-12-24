@@ -31,9 +31,7 @@ use crate::peer::store::{self, Fault};
 use crate::peer::tlv;
 use crate::private::{self, PrivateFileError};
 
-const DIR: &str = "actions";
-
-const EXTENSION: &str = "actions";
+const NAME: &str = "actions";
 
 const MAGIC: &[u8] = b"mahbot-peer-actions";
 
@@ -234,7 +232,7 @@ impl ActionStore {
     /// Open the memories under `root`, creating `actions/` on the first start.
     pub(crate) fn open(root: &Path) -> Result<Self, ActionError> {
         Ok(Self {
-            files: Arc::new(store::Files::open(root, DIR).map_err(fault)?),
+            files: Arc::new(store::Files::open(root, NAME).map_err(fault)?),
             memories: Mutex::new(Memories::default()),
         })
     }
@@ -509,23 +507,8 @@ impl ActionStore {
         else {
             return self.rewrite(peer, cached, generation.wrapping_add(1));
         };
-        let len = file
-            .metadata()
-            .map_err(|source| io_fault(&path, source))?
-            .len();
-        if len < cached.offset {
-            return Err(io_fault(
-                &path,
-                io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "the action memory shrank while it was open",
-                ),
-            ));
-        }
-        if len > cached.offset {
-            file.set_len(cached.offset)
-                .map_err(|source| io_fault(&path, source))?;
-        }
+        store::cut_torn_tail(&file, cached.offset, "the action memory")
+            .map_err(|source| io_fault(&path, source))?;
         if cached.offset + records.len() as u64 > MAX_ACTIONS_BYTES {
             drop(file);
             return self.rewrite(peer, cached, generation.wrapping_add(1));
@@ -754,11 +737,11 @@ fn read_entry(bytes: &[u8]) -> Result<(ActionId, Timestamp), ActionMalformed> {
 }
 
 pub(super) fn dir_in(root: &Path) -> PathBuf {
-    root.join(DIR)
+    root.join(NAME)
 }
 
 pub(super) fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
-    store::path_in(dir, peer, EXTENSION)
+    store::path_in(dir, peer, NAME)
 }
 
 pub(super) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {

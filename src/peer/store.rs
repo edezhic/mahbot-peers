@@ -163,6 +163,21 @@ pub(crate) fn shared_lock_in(dir: &Path) -> PathBuf {
     dir.join(LOCK)
 }
 
+/// Cuts a file back to `offset` after a torn tail, refusing one that shrank past it.
+pub(crate) fn cut_torn_tail(file: &File, offset: u64, what: &str) -> io::Result<()> {
+    let len = file.metadata()?.len();
+    if len < offset {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{what} shrank while it was open"),
+        ));
+    }
+    if len > offset {
+        file.set_len(offset)?;
+    }
+    Ok(())
+}
+
 /// The eight bytes before `at`, or zeros when `at` is under eight; a file ending before `at` is
 /// an error.
 pub(crate) fn boundary(file: &mut File, at: u64) -> io::Result<[u8; 8]> {
