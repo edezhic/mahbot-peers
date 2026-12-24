@@ -10,8 +10,9 @@
 //! Event tags `0x01` kind (`1` change, `2` end), `0x02` name, `0x03` change (`1` changed,
 //! `2` removed, `3` renamed), `0x04` to, `0x05` reason, `0x06` moment in whole seconds.
 //! A tag, op, status or reason this build does not write is refused, never guessed.
-//! A read's bytes and a listing's entries repeat their field: one `[tag][len u16]` field cannot
-//! hold a read's bound, so the reader joins repeated byte fields and repeated entry fields.
+//! A read's bytes, a listing's entries and a folder-name list repeat their field: one
+//! `[tag][len u16]` field cannot hold a read's bound, so the reader joins repeated byte fields
+//! and collects repeated entry and folder-name fields.
 
 use std::time::Duration;
 

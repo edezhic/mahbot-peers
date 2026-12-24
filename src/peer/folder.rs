@@ -5,9 +5,12 @@
 //! library's supply check (a capability with no supply is refused before the right is read),
 //! right, the floor, then the product's folder supply, which may refuse the request. A refusal
 //! before the effect is one refusal row; an accepted operation's effect row names the folder it
-//! concerns and is written before the product is asked to do the effect (before the product call
-//! for delete and rename, before the first bytes for write, replace and fetch). A product refusal
-//! mid-operation leaves the effect row it admitted and adds a refusal row.
+//! concerns (except `list_names_op`, which names none) and is written before the product is
+//! asked to do the effect — before the product call for delete and rename, before the first
+//! bytes for write, replace and fetch. `read_op` and `list_op` append their row after the
+//! product call, `list_names_op` and `watch_op` have no product effect call, and `read_op`'s
+//! mid-operation refusal adds only a refusal row because no effect row exists yet. Any other
+//! product refusal mid-operation leaves the effect row it admitted and adds a refusal row.
 //! Listing, reading, fetching and watching are "take files from me"; writing, replacing, deleting
 //! and renaming are "put files on me"; listing folder names is a "take files" listing of the
 //! machine. A watch is one live stream per (peer, folder) that ends when the right is withdrawn or
@@ -110,8 +113,9 @@ const _: () = assert!(
 );
 const _: () = assert!(MAX_WATCH_QUEUE > 0 && MAX_WATCHES > 0);
 
-/// A bound on no progress while a product's source or folder answers
-/// [`Read::NotNow`] or [`Stored::NotNow`].
+/// A bound on no progress: while a product's source or folder answers [`Read::NotNow`] or
+/// [`Stored::NotNow`], while a stream write stalls, and while a write or fetch waits on the
+/// peer's bytes.
 pub(crate) const FOLDER_STALL: Duration = transfer::TRANSFER_STALL;
 
 /// Paces every wait measured in looks.
@@ -1352,17 +1356,7 @@ impl Folders {
         let runtime = &*self.runtime;
         let (mut send, mut recv) = self.send_request(traffic, request, deadline).await?;
         let _ = send.finish();
-        let frame = match stream::read_frame(
-            runtime,
-            &mut recv,
-            wire::ANSWER_MAGIC,
-            answer_cap,
-            Vec::new(),
-            deadline,
-        )
-        .await
-        .map_err(frame_error)
-        {
+        let frame = match read_answer_frame(runtime, &mut recv, answer_cap, deadline).await {
             Ok(frame) => frame,
             Err(error) => {
                 let _ = recv.stop(VarInt::from_u32(FOLDER_STOP_CODE));
@@ -2035,35 +2029,17 @@ impl Folders {
         admission: Result<Admission, RightsError>,
         send: SendStream,
     ) -> Result<Option<(Pair, Right, SendStream)>, FolderError> {
-        match admission {
-            Ok(Admission::Allowed { pair, right, .. }) => Ok(Some((pair, right, send))),
-            Ok(Admission::Unbound) => {
-                let _ = self
-                    .answer(
-                        send,
-                        &wire::Answer::Refused {
-                            step: Step::Authenticate,
-                        },
-                    )
-                    .await;
-                Ok(None)
-            }
-            Ok(Admission::Refused(refusal)) => {
-                let _ = self
-                    .answer(
-                        send,
-                        &wire::Answer::Refused {
-                            step: refusal.wire_step(),
-                        },
-                    )
-                    .await;
-                Ok(None)
-            }
+        let step = match admission {
+            Ok(Admission::Allowed { pair, right, .. }) => return Ok(Some((pair, right, send))),
+            Ok(Admission::Unbound) => Step::Authenticate,
+            Ok(Admission::Refused(refusal)) => refusal.wire_step(),
             Err(error) => {
                 let _ = self.answer(send, &wire::Answer::Unauthorised).await;
-                Err(FolderError::Rights(error))
+                return Err(FolderError::Rights(error));
             }
-        }
+        };
+        let _ = self.answer(send, &wire::Answer::Refused { step }).await;
+        Ok(None)
     }
 
     /// Admit and resolve one named folder, answering and auditing an unknown
@@ -2468,14 +2444,8 @@ impl Folders {
         else {
             return Ok(());
         };
-        match stream::caught_option(|| folder.holds(&name)) {
-            Some(true) => {}
-            Some(false) => {
-                return self.answer(send, &wire::Answer::Missing).await;
-            }
-            None => {
-                return self.answer(send, &wire::Answer::StoreFailed).await;
-            }
+        if let Some(answer) = holds_answer(folder, &name, Presence::Held) {
+            return self.answer(send, &answer).await;
         }
         let act = Act::FileDeleted {
             pair: pair.clone(),
@@ -2521,25 +2491,13 @@ impl Folders {
         else {
             return Ok(());
         };
-        match stream::caught_option(|| folder.holds(&from)) {
-            Some(true) => {}
-            Some(false) => {
-                return self.answer(send, &wire::Answer::Missing).await;
-            }
-            None => {
-                return self.answer(send, &wire::Answer::StoreFailed).await;
-            }
+        if let Some(answer) = holds_answer(folder, &from, Presence::Held) {
+            return self.answer(send, &answer).await;
         }
-        if from != to {
-            match stream::caught_option(|| folder.holds(&to)) {
-                Some(true) => {
-                    return self.answer(send, &wire::Answer::Conflict).await;
-                }
-                Some(false) => {}
-                None => {
-                    return self.answer(send, &wire::Answer::StoreFailed).await;
-                }
-            }
+        if from != to
+            && let Some(answer) = holds_answer(folder, &to, Presence::Absent)
+        {
+            return self.answer(send, &answer).await;
         }
         let act = Act::FileRenamed {
             pair: pair.clone(),
@@ -2821,21 +2779,22 @@ fn frame_error(fault: stream::FrameFault) -> FolderError {
     }
 }
 
+async fn read_answer_frame(
+    runtime: &dyn Runtime,
+    recv: &mut RecvStream,
+    cap: usize,
+    deadline: Instant,
+) -> Result<Vec<u8>, FolderError> {
+    stream::read_frame(runtime, recv, wire::ANSWER_MAGIC, cap, Vec::new(), deadline)
+        .await
+        .map_err(frame_error)
+}
 async fn read_answer(
     runtime: &dyn Runtime,
     recv: &mut RecvStream,
     deadline: Instant,
 ) -> Result<wire::Answer, FolderError> {
-    let frame = stream::read_frame(
-        runtime,
-        recv,
-        wire::ANSWER_MAGIC,
-        wire::ANSWER_CAP,
-        Vec::new(),
-        deadline,
-    )
-    .await
-    .map_err(frame_error)?;
+    let frame = read_answer_frame(runtime, recv, wire::ANSWER_CAP, deadline).await?;
     wire::decode_reply(&frame)
         .and_then(answer_of)
         .ok_or(FolderError::Malformed)
@@ -2927,6 +2886,29 @@ fn settle_sink(
 /// Settle a folder's outcome under `stream::settled_of`'s panic-catching contract.
 fn settle_folder(folder: &dyn Folder, name: &FolderPath, outcome: TransferOutcome) -> Settled {
     stream::settled_of(|| folder.ended(name, outcome))
+}
+
+/// What a delete or rename requires of a name's presence before it acts.
+enum Presence {
+    Held,
+    Absent,
+}
+
+/// Answer a delete or rename whose `holds` check fails: a missing required file is `Missing`,
+/// an existing destination is `Conflict`, and a panic is `StoreFailed`.
+fn holds_answer(
+    folder: &dyn Folder,
+    name: &FolderPath,
+    presence: Presence,
+) -> Option<wire::Answer> {
+    let Some(held) = stream::caught_option(|| folder.holds(name)) else {
+        return Some(wire::Answer::StoreFailed);
+    };
+    match (held, presence) {
+        (true, Presence::Held) | (false, Presence::Absent) => None,
+        (false, Presence::Held) => Some(wire::Answer::Missing),
+        (true, Presence::Absent) => Some(wire::Answer::Conflict),
+    }
 }
 
 /// The folder's listing when it fits the count bound, or the answer that says why not; a panic
