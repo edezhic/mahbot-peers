@@ -15,6 +15,7 @@ pub enum Behaviour {
     Run(Vec<u8>),
     Decline,
     Hold { by: Duration, result: Vec<u8> },
+    HoldPanic { by: Duration },
 }
 
 pub struct Executions {
@@ -65,6 +66,9 @@ impl Executions {
             },
         );
     }
+    pub fn hold_panic_for(&self, peer: &PeerId, by: Duration) {
+        self.set(Some(*peer), Behaviour::HoldPanic { by });
+    }
 
     #[must_use]
     pub fn handed(&self) -> Vec<Execution> {
@@ -114,6 +118,13 @@ impl Executor for Executions {
                 Box::pin(async move {
                     std::future::poll_fn(|context| timer.as_mut().poll(context)).await;
                     Executed::Ran { result }
+                })
+            }
+            Behaviour::HoldPanic { by } => {
+                let mut timer = self.runtime.new_timer(self.runtime.now() + by);
+                Box::pin(async move {
+                    std::future::poll_fn(|context| timer.as_mut().poll(context)).await;
+                    panic!("the case's executor panics after its hold");
                 })
             }
         }

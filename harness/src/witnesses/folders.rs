@@ -8,14 +8,15 @@ use mahbot_peers::internals::identity::PeerId;
 use mahbot_peers::internals::net::MAX_STREAM_BYTES;
 use mahbot_peers::internals::peer::folder::seed_live_watch;
 use mahbot_peers::peer::{
-    Act, Capability, ChangeKind, Digest, Fetched, FileRead, Folder, FolderChange,
+    Act, ActionId, Capability, ChangeKind, Digest, Fetched, FileRead, Folder, FolderChange,
     FolderConfigError, FolderEntry, FolderError, FolderName, FolderNameError, FolderPath,
     FolderPathError, FolderRequest, FolderSink, FolderSource, FolderWatch, Limits, Listings,
     MAX_FETCH_DESTINATIONS, MAX_FILE_READ_BYTES, MAX_FOLDER_NAME_BYTES, MAX_FOLDERS,
     MAX_TRANSFER_BYTES, MAX_WATCH_QUEUE, MAX_WATCHES, MachineError, OnStale, Pair, PersonName,
-    Read, Refusal, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport,
+    Read, Recovery, Refusal, Step, Stream, StreamError, StreamHandler, TransferOutcome, Transport,
 };
 
+use crate::actions::Executions;
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::folders::{BytesSource, ListingsGate, MemoryFolder, MemorySink, digest_of, generated};
@@ -47,6 +48,7 @@ struct Duo {
     right_folder: Arc<MemoryFolder>,
     left_sink: Arc<MemorySink>,
     right_streams: Arc<Accepted>,
+    executions: Arc<Executions>,
 }
 
 impl Duo {
@@ -161,6 +163,7 @@ impl Duo {
     ) -> Result<Self, String> {
         let (left_runner, right_runner) =
             pairing::paired(&scaffold, left_supplies, right_supplies).await?;
+        let executions = Arc::clone(&scaffold.executions);
         Ok(Self {
             sim: scaffold.sim,
             _beacon: scaffold.beacon,
@@ -171,6 +174,7 @@ impl Duo {
             right_folder,
             left_sink,
             right_streams,
+            executions,
         })
     }
 
@@ -1194,8 +1198,26 @@ pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
         })
         .await?
         .str_err()?;
-        duo.sim.link().blocks(duo.left.addr(), duo.right.addr());
-        duo.sim.link().blocks(duo.right.addr(), duo.left.addr());
+
+        // A stream task from the old connection is still in flight when the pair replaces it: an
+        // action whose executor is held. Its later failure belongs to the old connection and must
+        // leave the runner and the replacement alone.
+        duo.grant(Capability::WORK)?;
+        let hold = Duration::from_secs(300);
+        duo.executions.hold_panic_for(&duo.left.fingerprint(), hold);
+        let sender = Arc::clone(&duo.left_runner.machine);
+        let peer = duo.right.fingerprint();
+        let request = tokio::spawn(async move {
+            sender
+                .request(&peer, ActionId::from_bytes([0x51; 16]), b"a held action")
+                .await
+        });
+        poll_until(&duo.sim, BUDGET, || {
+            Ok((duo.executions.count() >= 1).then_some(()))
+        })
+        .await?;
+
+        duo.right_runner.machine.network_changed();
         let mut byte = [0u8; 1];
         let read = within(&duo.sim, Duration::from_secs(60), async {
             opened.read(&mut byte).await
@@ -1211,6 +1233,39 @@ pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
         if !matches!(event, Err(FolderError::Lost | FolderError::Ended)) {
             return Err(format!("a lost connection's watch answered {event:?}"));
         }
+        let connected = || -> Result<bool, String> {
+            let left = duo
+                .left_runner
+                .peer_state(&duo.right)
+                .ok_or("the left runner holds no peer state")?;
+            let right = duo
+                .right_runner
+                .peer_state(&duo.left)
+                .ok_or("the right runner holds no peer state")?;
+            Ok(left.route.is_some()
+                && left.recovery == Recovery::Connected
+                && right.route.is_some()
+                && right.recovery == Recovery::Connected)
+        };
+        poll_until(&duo.sim, BUDGET, || Ok(connected()?.then_some(()))).await?;
+        let acts_before = duo.acts()?.len();
+
+        duo.sim.clock().advance(hold + Duration::from_secs(3)).await;
+        for _ in 0..64 {
+            tokio::task::yield_now().await;
+        }
+        if duo.left_runner.any_ended() || duo.right_runner.any_ended() {
+            return Err("a failure from the replaced connection ended a runner".to_owned());
+        }
+        if !connected()? {
+            return Err(
+                "the replacement connection did not stay the pair's live connection".to_owned(),
+            );
+        }
+        if duo.acts()?.len() != acts_before {
+            return Err("a discarded failure from a replaced connection was audited".to_owned());
+        }
+        request.abort();
         Ok(())
     })
 }

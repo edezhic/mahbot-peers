@@ -172,7 +172,7 @@ impl Inbox {
                     Err(error) => return Err(InboxError::Actions(Box::new(error))),
                 }
             }
-            if let Some(error) = fault.take() {
+            if let Some(error) = fault.take(&connections, &peer) {
                 // A fault of the moment a stream task filed is dropped: this loop is the retry, and
                 // a decision ends it.
                 if !deferrable(&error) {
@@ -207,6 +207,8 @@ impl Inbox {
         mut recv: RecvStream,
         fault: Fault,
     ) {
+        // The connection this task belongs to, kept to tell a stale filing from the live pair's.
+        let origin = traffic.clone();
         let prefix = stream::read_prefix(&*self.runtime, &mut recv).await;
         let result = if prefix.starts_with(held::PUSH_MAGIC) {
             receive_push(
@@ -269,7 +271,7 @@ impl Inbox {
                 .map_err(|error| InboxError::Messages(Box::new(error)))
         };
         if let Err(error) = result {
-            fault.set(error);
+            fault.set(&connections, &peer, &origin, error);
         }
     }
 }
@@ -315,11 +317,16 @@ async fn reader(
     if presented != Some(peer) {
         let address = (traffic.route() == crate::peer::connect::Route::Direct)
             .then(|| connection.remote_address());
-        fault.set(InboxError::WrongPeer {
-            peer,
-            presented,
-            address,
-        });
+        fault.set(
+            &connections,
+            &peer,
+            &traffic,
+            InboxError::WrongPeer {
+                peer,
+                presented,
+                address,
+            },
+        );
         return;
     }
     while running.load(Ordering::SeqCst) {
@@ -344,25 +351,45 @@ async fn reader(
 }
 
 /// One cell for the whole service: a task a round started outlives the round, and the decision it
-/// files is the answer the product must act on.
+/// files is the answer the product must act on. Each filing carries the connection it came from: a
+/// failure from a connection the pair has since replaced is discarded, never filed against the
+/// pair or allowed to displace the live connection's own fault.
 #[derive(Clone, Default)]
-struct Fault(Arc<Mutex<Option<InboxError>>>);
+struct Fault(Arc<Mutex<Option<Filed>>>);
+
+struct Filed {
+    traffic: Traffic,
+    error: InboxError,
+}
 
 impl Fault {
-    fn take(&self) -> Option<InboxError> {
-        self.0
+    fn take(&self, connections: &Connections, peer: &PeerId) -> Option<InboxError> {
+        let filed = self
+            .0
             .lock()
             .expect("the inbox's fault is not poisoned")
-            .take()
+            .take()?;
+        connections
+            .is_live(peer, &filed.traffic)
+            .then_some(filed.error)
     }
 
-    fn set(&self, error: InboxError) {
-        let mut slot = self.0.lock().expect("the inbox's fault is not poisoned");
-        match &*slot {
-            Some(held) if deferrable(held) && !deferrable(&error) => *slot = Some(error),
-            Some(_) => {}
-            None => *slot = Some(error),
+    fn set(&self, connections: &Connections, peer: &PeerId, traffic: &Traffic, error: InboxError) {
+        // A failure from a connection the pair no longer holds is not the pair's.
+        if !connections.is_live(peer, traffic) {
+            return;
         }
+        let mut slot = self.0.lock().expect("the inbox's fault is not poisoned");
+        if let Some(held) = &*slot
+            && connections.is_live(peer, &held.traffic)
+            && (!deferrable(&held.error) || deferrable(&error))
+        {
+            return;
+        }
+        *slot = Some(Filed {
+            traffic: traffic.clone(),
+            error,
+        });
     }
 }
 
