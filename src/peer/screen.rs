@@ -589,7 +589,8 @@ impl ViewTable {
         }
     }
 
-    /// Hold `id` for a watched view while its audit row is written.
+    /// Hold `id` for a watched view while its audit row is written; leaves no mark when it
+    /// answers false.
     fn hold_id(&mut self, id: ViewId) -> bool {
         !self.live.contains_key(&id) && self.pending_ids.insert(id)
     }
@@ -1015,13 +1016,12 @@ impl Views {
             .windows
             .admit(&peer, now, SCREEN_START_WINDOW, MAX_SCREEN_STARTS);
         if self.table().at_ceiling(peer, Direction::Watched) {
-            let answer = Answer::TooManyViews;
-            self.reply(send, &answer).await;
+            self.reply(send, &Answer::TooManyViews).await;
             return Ok(());
         }
         if let Some(retry_after) = retry_after {
-            let answer = Answer::TooManyStarts { retry_after };
-            self.reply(send, &answer).await;
+            self.reply(send, &Answer::TooManyStarts { retry_after })
+                .await;
             return Ok(());
         }
         let request = match self
@@ -1153,14 +1153,13 @@ impl Views {
         if !self.table().reserve(peer, Direction::Watched) {
             return Ok(Claimed::refused(Answer::TooManyViews));
         }
-        let Some(id) = ViewId::mint() else {
-            self.table().release(key);
-            return Ok(Claimed::refused(Answer::Failed));
+        let id = match ViewId::mint() {
+            Some(id) if self.table().hold_id(id) => id,
+            _ => {
+                self.table().release(key);
+                return Ok(Claimed::refused(Answer::Failed));
+            }
         };
-        if !self.table().hold_id(id) {
-            self.table().release(key);
-            return Ok(Claimed::refused(Answer::Failed));
-        }
         // The product's decision sees the peer and the view it is being asked about, before the
         // view is admitted; a panic in the supply refuses rather than grants.
         if stream::caught(|| capture.refuses(&peer, id), true) {
