@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
+use crate::identity::{FINGERPRINT_LEN, Fingerprint};
 use crate::peer::access::{Capability, Issuer, Label, Pair, PersonName};
 use crate::peer::folder::FolderName;
 use crate::peer::record::Timestamp;
@@ -48,6 +48,36 @@ pub(crate) const HEADER_LEN: usize = 64;
 const HEADER_BYTES: u64 = HEADER_LEN as u64;
 
 pub(crate) const MAX_ENTRY_BYTES: u32 = 16 * 1024;
+
+/// One `Dropped` record in a `DROPPED` field: its count and its identifier.
+const DROPPED_RECORD_BYTES: usize = 8 + 16;
+
+/// What a `MessagesDropped` entry adds around its dropped records: the moment field, the act
+/// field header, the act code, the peer field, the dropped field header, and the drop reason
+/// field.
+const MESSAGES_DROPPED_OVERHEAD: usize = (tlv::HEADER_BYTES + 8)
+    + tlv::HEADER_BYTES
+    + 1
+    + (tlv::HEADER_BYTES + FINGERPRINT_LEN)
+    + tlv::HEADER_BYTES
+    + (tlv::HEADER_BYTES + 1);
+
+/// The most dropped records one `MessagesDropped` entry carries and still fits
+/// `MAX_ENTRY_BYTES`.
+const MAX_DROPPED_PER_ENTRY: usize =
+    (MAX_ENTRY_BYTES as usize - MESSAGES_DROPPED_OVERHEAD) / DROPPED_RECORD_BYTES;
+
+// A row at the bound fits, and one record more does not.
+const _: () = {
+    assert!(
+        MESSAGES_DROPPED_OVERHEAD + MAX_DROPPED_PER_ENTRY * DROPPED_RECORD_BYTES
+            <= MAX_ENTRY_BYTES as usize
+    );
+    assert!(
+        MESSAGES_DROPPED_OVERHEAD + (MAX_DROPPED_PER_ENTRY + 1) * DROPPED_RECORD_BYTES
+            > MAX_ENTRY_BYTES as usize
+    );
+};
 
 /// A log is read up to this and one torn entry past it; the next append brings it back under.
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
@@ -416,6 +446,24 @@ pub(crate) enum Part {
 }
 
 impl Act {
+    /// The rows that record one drop of `dropped`: each carries as many records as fit
+    /// `MAX_ENTRY_BYTES`, in the order given, so a queue of any length is recorded whole.
+    #[must_use]
+    pub(crate) fn messages_dropped(
+        peer: Fingerprint,
+        dropped: &[Dropped],
+        reason: DropReason,
+    ) -> Vec<Self> {
+        dropped
+            .chunks(MAX_DROPPED_PER_ENTRY)
+            .map(|chunk| Self::MessagesDropped {
+                peer,
+                dropped: chunk.to_vec(),
+                reason,
+            })
+            .collect()
+    }
+
     /// A grant the default issued and the already-held marker are peer-driven: they are written
     /// as often as peers appear.
     #[must_use]
@@ -2346,8 +2394,9 @@ pub enum AuditError {
         path: PathBuf,
         source: io::Error,
     },
-    /// Neither can be produced by this build's own writes: every part's budget holds one whole
-    /// entry, and a log over its cap is brought back under by the next append.
+    /// An encoded entry exceeds `MAX_ENTRY_BYTES`. This build's own writes fit: every part's
+    /// budget holds one whole entry, and a `MessagesDropped` row is chunked to the records that
+    /// fit. It remains for an entry whose fixed parts or a crafted input exceed the budget.
     TooLarge {
         path: PathBuf,
         bytes: u64,

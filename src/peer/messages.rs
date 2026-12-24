@@ -627,20 +627,23 @@ impl Messages {
         let mut sweep = Sweep::default();
         if withdrawn {
             sweep.withdrawn = self.store.drop_queue(peer, |dropped| {
-                self.note(now, dropped_act(peer, dropped, DropReason::TrustWithdrawn));
+                self.note(now, dropped_acts(peer, dropped, DropReason::TrustWithdrawn));
             })?;
         } else {
             sweep.expired = self.store.drop_expired(peer, now, |expired| {
-                self.note(now, dropped_act(peer, expired, DropReason::Expired));
+                self.note(now, dropped_acts(peer, expired, DropReason::Expired));
             })?;
         }
         self.store.expire(peer, now)?;
         Ok(sweep)
     }
 
-    /// Write down a dropped message; best effort, and never a reason to keep bodies.
-    fn note(&self, at: Timestamp, act: Act) {
-        let _ = self.rights.audit().append(&Entry { at, act });
+    /// Write down dropped messages; best effort, and never a reason to keep bodies. The rows are
+    /// already sized to fit the log's entry bound.
+    fn note(&self, at: Timestamp, acts: impl IntoIterator<Item = Act>) {
+        for act in acts {
+            let _ = self.rights.audit().append(&Entry { at, act });
+        }
     }
 
     /// Apply one offer's answer to the queue, answering whether the head left it. A queue that
@@ -806,19 +809,16 @@ async fn reply(runtime: &dyn Runtime, send: SendStream, answer: &Answer) {
     stream::write_reply(runtime, send, &answer.encode(), MESSAGE_BUDGET).await;
 }
 
-/// The act that records a queue's drop, for the store to append between two holdings of the queue.
-fn dropped_act(peer: &Fingerprint, dropped: &[Envelope], reason: DropReason) -> Act {
-    Act::MessagesDropped {
-        peer: *peer,
-        dropped: dropped
-            .iter()
-            .map(|envelope| Dropped {
-                count: envelope.count(),
-                id: *envelope.id().as_bytes(),
-            })
-            .collect(),
-        reason,
-    }
+/// The rows that record a queue's drop, for the store to append between two holdings of the queue.
+fn dropped_acts(peer: &Fingerprint, dropped: &[Envelope], reason: DropReason) -> Vec<Act> {
+    let records: Vec<Dropped> = dropped
+        .iter()
+        .map(|envelope| Dropped {
+            count: envelope.count(),
+            id: *envelope.id().as_bytes(),
+        })
+        .collect();
+    Act::messages_dropped(*peer, &records, reason)
 }
 
 /// The act that records a message a receiver would not take.

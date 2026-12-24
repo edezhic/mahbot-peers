@@ -566,12 +566,75 @@ pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), S
             return Err("the withdrawal of trust recorded no dropped queue".to_owned());
         }
         match messages::send(&messaging.messages, &main.fingerprint(), b"still there?") {
-            Err(MessageError::Refused(Refusal::TrustWithdrawn)) => Ok(()),
-            Err(error) => Err(format!(
-                "a message to a withdrawn machine was refused with `{error}`, not as withdrawn"
-            )),
-            Ok(_) => Err("a message to a withdrawn machine was queued".to_owned()),
+            Err(MessageError::Refused(Refusal::TrustWithdrawn)) => {}
+            Err(error) => {
+                return Err(format!(
+                    "a message to a withdrawn machine was refused with `{error}`, not as withdrawn"
+                ));
+            }
+            Ok(_) => return Err("a message to a withdrawn machine was queued".to_owned()),
         }
+
+        // A whole queue dropped at once is recorded in as many rows as the entry bound needs.
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
+        let mut planted = queue_head(MAX_QUEUE as u64 + 1, 0, MAX_QUEUE as u64);
+        let mut expected = Vec::with_capacity(MAX_QUEUE);
+        for index in 0..MAX_QUEUE {
+            let mut id = [0u8; 16];
+            id[..8].copy_from_slice(&(index as u64).to_be_bytes());
+            let count = index as u64 + 1;
+            planted.extend_from_slice(&queued_record(&id, count, NOW, b"x"));
+            expected.push(Dropped { count, id });
+        }
+        laptop
+            .storage()
+            .write_message(&main.fingerprint(), &planted)
+            .map_err(io_error)?;
+        laptop
+            .rights()?
+            .withdraw_trust(&main.fingerprint(), person("owner")?)
+            .str_err()?;
+        let sweep = messaging.messages.sweep().str_err()?;
+        if sweep.withdrawn != MAX_QUEUE || sweep.expired != 0 {
+            return Err(format!(
+                "the sweep dropped {} withdrawn and {} expired messages, not {MAX_QUEUE} and none",
+                sweep.withdrawn, sweep.expired
+            ));
+        }
+        if !messaging
+            .messages
+            .pending(&main.fingerprint())
+            .str_err()?
+            .is_empty()
+        {
+            return Err("a queue of withdrawn messages is still there".to_owned());
+        }
+        let entries = laptop.audit()?.entries().str_err()?;
+        let rows: Vec<&[Dropped]> = entries
+            .iter()
+            .filter_map(|entry| match &entry.act {
+                Act::MessagesDropped {
+                    peer,
+                    dropped,
+                    reason: DropReason::TrustWithdrawn,
+                } if *peer == main.fingerprint() => Some(dropped.as_slice()),
+                _ => None,
+            })
+            .collect();
+        if rows.len() < 2 {
+            return Err(format!(
+                "a queue of {MAX_QUEUE} dropped messages was recorded in {} rows, not more than one",
+                rows.len()
+            ));
+        }
+        let recorded: Vec<Dropped> = rows.concat();
+        if recorded != expected {
+            return Err(format!(
+                "the {} recorded drops do not match the {MAX_QUEUE} queued in order",
+                recorded.len()
+            ));
+        }
+        Ok(())
     })
 }
 
