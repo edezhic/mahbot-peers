@@ -11,7 +11,6 @@ mod wire;
 pub(crate) use wire::REQUEST_MAGIC;
 
 use std::fmt;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -474,7 +473,8 @@ impl Streams {
             .handler
             .as_ref()
             .expect("a stream handler gates admission");
-        if panic::catch_unwind(AssertUnwindSafe(|| handler.opened(stream))).is_err() {
+        // A handler that panics may not hold its stream, so it is stopped here.
+        if stream::caught_option(|| handler.opened(stream)).is_none() {
             guard_handle.stop();
         }
         Ok(())

@@ -16,7 +16,6 @@ mod wire;
 use std::fmt;
 use std::future::Future;
 use std::io;
-use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
@@ -791,8 +790,7 @@ impl Actions {
             .expect("the decision refuses WORK when this machine has no executor");
         let ran = timeout(&*self.runtime, EXECUTION_BUDGET, async {
             // A panic in `execute` or its future is caught here, so neither kills the task.
-            let Ok(future) = panic::catch_unwind(AssertUnwindSafe(|| executor.execute(execution)))
-            else {
+            let Some(future) = stream::caught_option(|| executor.execute(execution)) else {
                 return Err(());
             };
             CatchUnwind(future).await
@@ -965,10 +963,10 @@ impl<F: Future + Unpin> Future for CatchUnwind<F> {
         // The future is a pinned box by the `Executor` contract, so it is `Unpin`.
         let this = self.get_mut();
         let inner = &mut this.0;
-        match panic::catch_unwind(AssertUnwindSafe(|| Pin::new(inner).poll(context))) {
-            Ok(poll) => poll.map(Ok),
-            Err(_) => Poll::Ready(Err(())),
-        }
+        stream::caught(
+            || Pin::new(inner).poll(context).map(Ok),
+            Poll::Ready(Err(())),
+        )
     }
 }
 

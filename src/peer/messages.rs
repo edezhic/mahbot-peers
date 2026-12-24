@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::fmt;
 use std::io;
-use std::panic::{self, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -714,9 +713,7 @@ impl Messages {
                 // A caller's panic is caught here, never left to unwind through the task.
                 let panicked = Cell::new(false);
                 let accepted = self.store.accept(peer, &message, now, |delivery| {
-                    let answer =
-                        panic::catch_unwind(AssertUnwindSafe(|| deliveries.deliver(delivery)));
-                    answer.unwrap_or_else(|_| {
+                    stream::caught_option(|| deliveries.deliver(delivery)).unwrap_or_else(|| {
                         panicked.set(true);
                         Acceptance::NotNow
                     })
