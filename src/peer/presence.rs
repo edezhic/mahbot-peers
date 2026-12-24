@@ -803,12 +803,6 @@ impl Inner {
         self.next_serial.fetch_add(1, Ordering::SeqCst)
     }
 
-    fn running(&self, run: u64) -> bool {
-        self.attempt()
-            .as_ref()
-            .is_some_and(|attempt| attempt.run == run)
-    }
-
     fn token(&self, run: u64) -> Option<u64> {
         self.attempt()
             .as_ref()
@@ -828,8 +822,7 @@ impl Inner {
         let mut held = self.attempt();
         let run = self.mint();
         let token = self.mint();
-        let previous = held.replace(Attempt::new(run, token, Status::Idle));
-        if let Some(mut previous) = previous {
+        if let Some(mut previous) = held.replace(Attempt::new(run, token, Status::Idle)) {
             previous.close(b"this machine's presence was restarted");
         }
         drop(held);
@@ -909,61 +902,50 @@ impl Inner {
     /// connection it never chose.
     fn install(&self, token: u64, session: Session) -> bool {
         let mut held = self.attempt();
-        let installed = match held.as_mut() {
-            Some(attempt) if attempt.token == token => {
-                attempt.live = Some(session);
-                attempt.observed = None;
-                true
-            }
-            _ => {
-                session.close(b"this machine's presence moved on");
-                false
-            }
+        let Some(attempt) = held.as_mut().filter(|attempt| attempt.token == token) else {
+            session.close(b"this machine's presence moved on");
+            return false;
         };
+        attempt.live = Some(session);
+        attempt.observed = None;
         drop(held);
-        if installed {
-            self.changed.open();
-        }
-        installed
+        self.changed.open();
+        true
     }
 
     /// An open connection the presence no longer holds is one the beacon still counts as this
     /// machine's registration, so a peer would be told it is reachable on a connection nobody
     /// reads. `why` travels to the beacon as the close's reason.
     fn close(&self, token: u64, why: &'static [u8]) {
-        let mut held = self.attempt();
-        if let Some(attempt) = held.as_mut()
-            && attempt.token == token
-        {
-            attempt.close(why);
-        }
+        self.with_attempt(token, |attempt| attempt.close(why));
     }
 
     /// Kept only for the current attempt: an address observed on a superseded session may be the
     /// one the change invalidated.
     fn set_observed(&self, token: u64, address: SocketAddr) {
-        let mut held = self.attempt();
-        if let Some(attempt) = held.as_mut()
-            && attempt.token == token
-        {
-            attempt.observed = Some(address);
-        }
+        self.with_attempt(token, |attempt| attempt.observed = Some(address));
     }
 
     /// The check and the write are one step under the attempt's own lock: a superseded attempt
     /// reports nothing, so a machine that has moved on is never shown a registration or an outage
     /// for the attempt that lost.
     fn set(&self, token: u64, state: Status) -> bool {
-        let mut held = self.attempt();
-        match held.as_mut() {
-            Some(attempt) if attempt.token == token => {
-                attempt.state = state;
-                drop(held);
-                self.changed.open();
-                true
-            }
-            _ => false,
+        let reported = self.with_attempt(token, |attempt| attempt.state = state);
+        if reported {
+            self.changed.open();
         }
+        reported
+    }
+
+    /// Applies `change` only when the attempt still names `token`. The attempt guard is released
+    /// when this returns, so a caller that opens the gate afterwards does so outside the lock.
+    fn with_attempt(&self, token: u64, change: impl FnOnce(&mut Attempt)) -> bool {
+        let mut held = self.attempt();
+        let Some(attempt) = held.as_mut().filter(|attempt| attempt.token == token) else {
+            return false;
+        };
+        change(attempt);
+        true
     }
 
     async fn pause(&self, seen: u64) {
@@ -1109,7 +1091,7 @@ async fn keep(inner: Arc<Inner>, run: u64) {
             // An attempt superseded during the dial: its session is nobody's, and the next round
             // dials.
             if !inner.install(token, session.handle()) {
-                if !inner.running(run) {
+                if inner.token(run).is_none() {
                     return;
                 }
                 continue;
@@ -1160,7 +1142,7 @@ async fn read(inner: Arc<Inner>, run: u64) {
         // Read before the checks: a stop between the check and the wait opens the gate, so the wait
         // returns at once.
         let seen = inner.changed.generation();
-        if !inner.running(run) {
+        if inner.token(run).is_none() {
             return;
         }
         let Some(session) = inner.session() else {
