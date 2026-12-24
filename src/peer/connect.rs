@@ -1,13 +1,14 @@
 //! The per-machine connection manager: dialling, accepting, one connection per pair, and the punch.
-//! One dial tries: every address the record proved within [`ADDRESS_FRESH`], all at once; the
-//! beacon, asked only when nothing above worked and dialled beside the record's stale addresses;
-//! and last the tunnel, inside the same dial, only when every direct address failed.
+//! One dial tries: every address the record proved within [`ADDRESS_FRESH`] (every accepted address
+//! when there is no beacon), all at once; the beacon, asked only when nothing above worked and
+//! dialled beside the record's stale addresses; and last the tunnel, inside the same dial, only
+//! when every direct address failed.
 //! Freshness decides the order, never whether an address is dialled: a beacon that is down must not
 //! take a pair with it.
 //!
 //! Only an address whose handshake completed is written to the record — never a claim, and a
-//! tunnelled connection writes none; the peer's version is read before anything else on a completed
-//! handshake, and another build is refused, never adopted. The tunnel is a fallback: it never
+//! tunnelled connection writes none; a connection is adopted only after the peer's version is read,
+//! and another build is refused, never adopted. The tunnel is a fallback: it never
 //! outranks a live direct connection, is never converted into one, and ends with the pair's
 //! connection so the beacon frees the pair's slot.
 
@@ -59,8 +60,9 @@ const _: () =
 /// The longest one dial can take before it answers: the stages are the module's order, and the
 /// paths through the last of them are alternatives rather than additions. A failed direct attempt
 /// cannot eat the fallback's budget and the fallback cannot extend the direct attempt; the version
-/// exchange is added once per stage that can complete one, and a set dialled together shares one.
-/// The two direct budgets are the fresh address set and the stale one, dialled in turn.
+/// exchange is added once per stage that can complete one, and a set dialled together runs its
+/// exchanges concurrently under one budget. The two direct budgets are the fresh address set and
+/// the stale one, dialled in turn.
 pub const DIAL_BUDGET: Duration = Duration::from_secs(
     (2 * DEFAULT_CONNECT_BUDGET.as_secs())
         + (2 * BEACON_REQUEST_TIMEOUT.as_secs())
@@ -504,10 +506,6 @@ fn open<'a>(pairs: &'a BTreeMap<PeerId, Live>, peer: &PeerId) -> Option<&'a Live
     live.connection.close_reason().is_none().then_some(live)
 }
 
-fn live_route(pairs: &BTreeMap<PeerId, Live>, peer: &PeerId) -> Option<Route> {
-    open(pairs, peer).map(|live| live.watch.route)
-}
-
 /// Where the beacon stage speaks: the machine's one registration, or a session the manager opened
 /// for this dial.
 enum Leg<'a> {
@@ -937,7 +935,7 @@ impl Connections {
     #[must_use]
     pub fn route(&self, peer: &PeerId) -> Option<Route> {
         let pairs = self.pairs();
-        live_route(&pairs, peer)
+        open(&pairs, peer).map(|live| live.watch.route)
     }
 
     /// The pair's live connection as the service layers take it.
@@ -1088,11 +1086,17 @@ impl Connections {
             local,
         );
         let mut attempt = Dialled::default();
+        // The first step of the order: every address the record proved within [`ADDRESS_FRESH`] at
+        // once — they are equally authenticated, so their order says nothing.
         let answer = match self
-            .dial_known(endpoint, peer, &remembered.fresh, &mut attempt)
+            .dial_and_adopt(
+                endpoint,
+                peer,
+                remembered.fresh.iter().copied(),
+                DEFAULT_CONNECT_BUDGET,
+                &mut attempt,
+            )
             .await
-            // An accept may have connected the pair while this dial was trying its known addresses.
-            .or_else(|| self.live(peer))
         {
             Some(connection) => Ok(connection),
             None => {
@@ -1130,29 +1134,9 @@ impl Connections {
         answer
     }
 
-    /// The first step of the order: every address the record proved within [`ADDRESS_FRESH`] at
-    /// once — they are equally authenticated, so their order says nothing.
-    async fn dial_known(
-        &self,
-        endpoint: &Endpoint,
-        peer: &Fingerprint,
-        fresh: &[SocketAddr],
-        attempt: &mut Dialled,
-    ) -> Option<Connection> {
-        if fresh.is_empty() {
-            return None;
-        }
-        self.dial_and_adopt(
-            endpoint,
-            peer,
-            fresh.iter().copied(),
-            DEFAULT_CONNECT_BUDGET,
-            attempt,
-        )
-        .await
-    }
-
-    /// Dial a whole set at once, record every fault it met, and adopt whatever completed.
+    /// Dial a whole set at once, record every fault it met, and adopt whatever completed. An empty
+    /// set still answers the pair's live connection: an accept may have connected the pair while
+    /// this dial was trying its known addresses.
     async fn dial_and_adopt(
         &self,
         endpoint: &Endpoint,
@@ -1414,8 +1398,9 @@ impl Connections {
     }
 
     /// Adopt every connection a set of dials completed, and answer the pair's one connection. Every
-    /// connection one of them completes is handed back rather than dropped, and the set shares one
-    /// version exchange, so a set that answers and then says nothing costs one budget.
+    /// connection one of them completes is handed back rather than dropped, and each reached
+    /// connection runs its own version exchange concurrently under one budget, so a set that
+    /// answers and then says nothing costs one budget.
     async fn adopt_all(
         &self,
         peer: &Fingerprint,
@@ -1864,9 +1849,9 @@ impl Connections {
         // One read of the record answers both questions: whether this machine trusts the peer, and
         // where it is.
         let standing = self.standing(peer);
-        let reachable = self.somewhere_to_dial(peer, endpoint);
         let record = match standing {
             RecordRead::Trusted(record) => {
+                let reachable = self.somewhere_to_dial(peer, endpoint);
                 // A stop whose cause has gone is not a stop: a person restored trust, or an address
                 // arrived.
                 self.transition(*peer, |state| {
@@ -2284,8 +2269,8 @@ impl Connections {
         }
     }
 
-    /// Fold one change into `peer`'s recovery state alone; [`Self::adjust`] is the one that also
-    /// records the entry.
+    /// Fold one change into `peer`'s recovery state alone, recording an entry for a pair that has
+    /// none.
     fn transition(&self, peer: PeerId, change: impl FnOnce(&mut Recovery)) {
         self.adjust(peer, self.runtime.now(), |watched| {
             change(&mut watched.state);
@@ -2731,8 +2716,6 @@ impl Connections {
             connection.close(0u32.into(), TIE_BREAK_CAUSE.as_bytes());
             return None;
         };
-        // A connection that died between completing its handshake and reaching here cannot take the
-        // pair.
         let keep_new = keep_new
             && (connection.close_reason().is_none()
                 || existing.connection.close_reason().is_some());
@@ -2925,17 +2908,14 @@ impl Watched {
 
     /// What the policy says about the pair, with a dial in flight reported as dialling.
     fn report(&self) -> Recovery {
-        // A claim means a dial is in flight, and a pair that answers a wait while one is belongs to
-        // it.
-        if self.dialing.is_some() {
-            // A dial in flight is what the pair is doing, and the projection mirrors the reason the
-            // state names.
-            if let Recovery::Waiting { last, .. } | Recovery::Exhausted { last, .. } = &self.state {
-                return Recovery::Dialling {
-                    dial: self.dial,
-                    last: last.clone(),
-                };
-            }
+        // A claim means a dial is in flight: a pair that answers a wait while one is belongs to it.
+        if self.dialing.is_some()
+            && let Recovery::Waiting { last, .. } | Recovery::Exhausted { last, .. } = &self.state
+        {
+            return Recovery::Dialling {
+                dial: self.dial,
+                last: last.clone(),
+            };
         }
         self.state.clone()
     }
@@ -3004,8 +2984,9 @@ pub(crate) fn presented(connection: &Connection) -> Option<PublicKey> {
     PublicKey::from_bytes(certificates.first()?.as_ref())
 }
 
-/// Check that a completed handshake proved the key this machine asked for, closing the connection
-/// with [`NOT_THE_PEER`] when it did not.
+/// Check that a completed handshake proved the key this machine asked for. A connection that
+/// presented another key is closed with [`NOT_THE_PEER`]; one that presented no identity answers
+/// [`AddressError::NoIdentity`] without an explicit close.
 pub(crate) fn proved(connection: &Connection, peer: &Fingerprint) -> Result<(), AddressError> {
     let Some(presented) = presented(connection) else {
         return Err(AddressError::NoIdentity);
@@ -3205,9 +3186,11 @@ struct Dialled {
 
 /// One read of the record, split the way a dial's stages use it.
 struct Remembered {
-    /// The addresses a handshake proved within [`ADDRESS_FRESH`].
+    /// The addresses a handshake proved within [`ADDRESS_FRESH`]; without a beacon every accepted
+    /// address is here, since there is no lookup to wait for.
     fresh: Vec<SocketAddr>,
-    /// The ones it proved longer ago; dialled beside the beacon's answer, or alone without one.
+    /// The ones it proved longer ago, dialled after the beacon's answer; always empty without a
+    /// beacon.
     stale: Vec<SocketAddr>,
 }
 
