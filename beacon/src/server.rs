@@ -42,9 +42,9 @@ pub const SHUTDOWN_BOUND: Duration = Duration::from_secs(5);
 
 const SHUTDOWN_REASON: &[u8] = b"the beacon is shutting down";
 
-/// One pair is paced rather than allowed to take the beacon's one link: 4 MiB/s carries the largest
-/// transfer the peer layer allows in about four minutes. The window below makes that pace
-/// reachable.
+/// Each direction of a pair is paced rather than allowed to take the beacon's one link: 4 MiB/s per
+/// direction carries the largest transfer the peer layer allows in about four minutes. The window
+/// below makes that pace reachable.
 pub const TUNNEL_RATE: u64 = 4 * 1024 * 1024;
 
 /// A quarter second of [`TUNNEL_RATE`]: the window a tunnel needs for the pace to be reachable.
@@ -58,12 +58,14 @@ pub const TUNNEL_QUOTA: u64 = 4 * 1024 * 1024 * 1024;
 
 const _: () = assert!(TUNNEL_QUOTA >= 4 * mahbot_peers::internals::peer::MAX_TRANSFER_BYTES);
 
-const TUNNEL_MAX_FILE: Duration = Duration::from_mins(10);
+const TUNNEL_MAX_FILE_TIME: Duration = Duration::from_mins(10);
 const _: () = assert!(
-    mahbot_peers::internals::peer::MAX_TRANSFER_BYTES / TUNNEL_RATE <= TUNNEL_MAX_FILE.as_secs()
+    mahbot_peers::internals::peer::MAX_TRANSFER_BYTES / TUNNEL_RATE
+        <= TUNNEL_MAX_FILE_TIME.as_secs()
 );
 
-/// The pacing is a token bucket, so an idle tunnel cannot bank credit and then spend it.
+/// The pacing is a token bucket capped at one second's burst, so an idle tunnel banks at most that
+/// burst and then spends it.
 const TUNNEL_BURST: Duration = Duration::from_secs(1);
 
 /// A tunnel that carries nothing for the hold is reset: the hold is what a place costs in time.
@@ -93,7 +95,7 @@ struct Shared {
     runtime: Arc<dyn Runtime>,
     clock: Arc<dyn Clock>,
     registry: Arc<Mutex<Registry>>,
-    connections: Arc<Mutex<HashMap<ConnectionId, Connection>>>,
+    connections: Mutex<HashMap<ConnectionId, Connection>>,
     tunnel_rate: AtomicU64,
     tunnel_quota: AtomicU64,
     /// The streams of tunnel requests waiting for their peer, filed under the pair.
@@ -118,7 +120,7 @@ impl BeaconServer {
             runtime,
             clock,
             registry,
-            connections: Arc::new(Mutex::new(HashMap::new())),
+            connections: Mutex::new(HashMap::new()),
             tunnel_rate: AtomicU64::new(TUNNEL_RATE),
             tunnel_quota: AtomicU64::new(TUNNEL_QUOTA),
             pending: Mutex::new(HashMap::new()),
@@ -241,7 +243,8 @@ async fn serve(shared: &Arc<Shared>, connection: Connection, id: ConnectionId) {
         let Ok((send, recv)) = connection.accept_bi().await else {
             break;
         };
-        // One stream, one task: a stalled stream holds only that task, not the registration loop.
+        // One stream, one task: a stalled stream holds only that task, not this connection's accept
+        // loop.
         let shared = Arc::clone(shared);
         let connection = connection.clone();
         let runtime = Arc::clone(&shared.runtime);
@@ -362,7 +365,7 @@ async fn wait(
         refuse_not_asked(shared, &mut send).await;
         return;
     }
-    if !lock(&shared.registry).waiting(key, id, token) {
+    if !lock(&shared.registry).still_waiting(key, id, token) {
         if let Some((mut send, _recv)) = take(&shared.pending, key, id, token) {
             refuse_not_asked(shared, &mut send).await;
         }
@@ -467,8 +470,7 @@ async fn tunnel(
     lock(&shared.registry).tunnel_ended(key, carried);
 }
 
-/// A direction at the byte limit resets with [`TUNNEL_LIMIT_CODE`], a machine that goes away with
-/// [`TUNNEL_PEER_GONE_CODE`], and an expired hold with [`TUNNEL_EXPIRED_CODE`].
+/// Runs both directions of a carried tunnel to completion.
 async fn both(first: impl Future<Output = ()>, second: impl Future<Output = ()>) {
     let mut first = std::pin::pin!(first);
     let mut second = std::pin::pin!(second);
@@ -540,8 +542,10 @@ impl Hold {
     }
 }
 
-/// A token bucket refilled by [`TUNNEL_RATE`]: one second is the most sent at once, and each read
-/// waits at most what the hold has left.
+/// A token bucket refilled at the server's tunnel rate: one second's burst is the most sent at once,
+/// and each read waits at most what the hold has left. A direction at the byte limit resets with
+/// [`TUNNEL_LIMIT_CODE`], a machine that goes away with [`TUNNEL_PEER_GONE_CODE`], and an expired
+/// hold with [`TUNNEL_EXPIRED_CODE`].
 async fn copy(
     runtime: Arc<dyn Runtime>,
     mut from: RecvStream,
@@ -555,7 +559,7 @@ async fn copy(
         vec![0u8; usize::try_from(TUNNEL_COPY_BYTES).expect("a copy buffer fits a usize")];
     loop {
         let left = lock(hold).remaining(runtime.now());
-        // A hold with nothing left is charged before the read: no hold, no bytes.
+        // A hold with nothing left makes no read: no hold, no bytes.
         let read = if left.is_zero() {
             None
         } else {

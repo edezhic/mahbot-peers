@@ -79,7 +79,7 @@ struct Entry {
 #[derive(Debug)]
 struct Waiting {
     /// The handle the requester named as its own, shown in the registry's rendering.
-    peer: Handle,
+    from: Handle,
     connection: ConnectionId,
     /// Identifies this wait, so an older task waking after a newer request on the same connection
     /// and pair cannot take the newer request's place.
@@ -115,7 +115,7 @@ pub enum Action {
     },
 }
 
-/// The streams of a waiting request are the server's and live beside it.
+/// What the beacon remembers: registrations, waiting tunnel requests and carried tunnels.
 #[derive(Debug)]
 pub struct Registry {
     entries: HashMap<Handle, Entry>,
@@ -272,7 +272,7 @@ impl Registry {
                         self.waiting.insert(
                             key,
                             Waiting {
-                                peer: from,
+                                from,
                                 connection,
                                 token,
                             },
@@ -356,7 +356,12 @@ impl Registry {
 
     /// An entry that is gone means the peer asked in the instant before.
     #[must_use]
-    pub fn waiting(&self, key: (Handle, Handle), connection: ConnectionId, token: u64) -> bool {
+    pub fn still_waiting(
+        &self,
+        key: (Handle, Handle),
+        connection: ConnectionId,
+        token: u64,
+    ) -> bool {
         self.waiting
             .get(&key)
             .is_some_and(|waiting| waiting.connection == connection && waiting.token == token)
@@ -365,7 +370,7 @@ impl Registry {
     /// `false` means the peer asked and the tunnel is already carried, the connection went away,
     /// or a newer request on the same pair has taken this wait's place.
     pub fn give_up(&mut self, key: (Handle, Handle), connection: ConnectionId, token: u64) -> bool {
-        if self.waiting(key, connection, token) {
+        if self.still_waiting(key, connection, token) {
             self.waiting.remove(&key);
             return true;
         }
@@ -380,7 +385,7 @@ impl Registry {
     }
 
     /// Lazy: it runs at the start of every request, so no timer is needed. Tunnel requests are not
-    /// swept; they live as long as the task holding their streams.
+    /// timed: `disconnect` removes waiting entries, and the server drops their pending streams.
     fn expire(&mut self, now: Duration) {
         self.entries.retain(|_, entry| entry.expires > now);
     }
@@ -396,8 +401,7 @@ impl Registry {
         entries
     }
 
-    /// Every field is named in the destructuring below, so a payload field cannot be added
-    /// silently.
+    /// Every field is named in the destructuring below, so a field cannot be added silently.
     #[must_use]
     pub fn render(&self, now: Duration) -> String {
         let Self {
@@ -429,11 +433,11 @@ impl Registry {
         requests.sort_by_key(|(key, _)| **key);
         for (key, waiting) in requests {
             let Waiting {
-                peer, connection, ..
+                from, connection, ..
             } = waiting;
             let _ = writeln!(
                 rendered,
-                "tunnel {key:?} waiting on {connection:?} asked by {peer}"
+                "tunnel {key:?} waiting on {connection:?} asked by {from}"
             );
         }
         let mut tunnels: Vec<(&(Handle, Handle), &Carried)> = carried.iter().collect();

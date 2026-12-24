@@ -1010,7 +1010,7 @@ pub(crate) fn stale_tunnel_wait_cannot_steal_a_newer_wait() -> Result<(), String
         if registry.give_up(key, ConnectionId(1), first_token) {
             return Err("an older wait task removed a newer waiting entry".to_owned());
         }
-        if !registry.waiting(key, ConnectionId(1), second_token) {
+        if !registry.still_waiting(key, ConnectionId(1), second_token) {
             return Err("the newer waiting entry did not survive the older task's wake".to_owned());
         }
         if !registry.give_up(key, ConnectionId(1), second_token) {
