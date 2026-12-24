@@ -11,10 +11,9 @@ use std::time::Duration;
 
 use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Envelope, Instance,
-    Issuer, Label, Listing, Listings, MAX_ACTION_BODY_BYTES, MessageError, NoFloor, Opening,
-    Outcome, Pair, PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError,
-    Standing, Step, Tool, Transfer, TransferFailure, TransferName, TransferOutcome, TransferState,
-    TunnelReason,
+    Issuer, Label, Listing, Listings, MAX_ACTION_BODY_BYTES, MessageError, Opening, Outcome, Pair,
+    PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError, Standing, Step, Tool,
+    Transfer, TransferFailure, TransferName, TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -733,14 +732,7 @@ pub(crate) fn a_claim_read_over_an_unreadable_record_is_the_reads_fault() -> Res
         let sim = Sim::new().map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
-        let runner = Runner::start(
-            &sim,
-            None,
-            &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
+        let runner = Runner::bare(&sim, None, &machine, Some(binding(LEFT_ASSISTANT)?))?;
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
         std::fs::create_dir(&path).map_err(io_error)?;
         match runner.machine.claim(&peer.fingerprint()) {
@@ -2002,12 +1994,10 @@ pub(crate) fn a_dropped_machine_stops_its_registration() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
-        let runner = Runner::start(
+        let runner = Runner::bare(
             &sim,
             Some(&beacon),
             &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
@@ -2031,12 +2021,10 @@ pub(crate) fn a_stopped_machine_run_stops_its_registration() -> Result<(), Strin
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
-        let runner = Runner::start(
+        let runner = Runner::bare(
             &sim,
             Some(&beacon),
             &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
@@ -2060,12 +2048,10 @@ pub(crate) fn a_stop_during_a_dial_stays_idle() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let machine = sim.machine().map_err(io_error)?;
-        let runner = Runner::start(
+        let runner = Runner::bare(
             &sim,
             Some(&beacon),
             &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         sim.link().silence(beacon.address());

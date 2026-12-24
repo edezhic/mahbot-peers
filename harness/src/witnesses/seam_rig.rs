@@ -2,12 +2,10 @@
 //!
 //! They set or read a record through `mahbot_peers::internals`, which no consumer can call.
 
-use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::peer::{Capability, Label, NoFloor, Opening, Outcome, Pair, Recovery, Refusal};
+use mahbot_peers::peer::{Capability, Label, Opening, Outcome, Pair, Recovery, Refusal};
 
-use crate::actions::Executions;
 use crate::clock::block_on;
 use crate::messages::NOW;
 use crate::pairing::{LEFT_ASSISTANT, RIGHT_ASSISTANT, binding};
@@ -31,12 +29,10 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
         let store = machine.records_with(limits)?;
         store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
-        let _runner = Runner::start(
+        let _runner = Runner::bare(
             &sim,
             Some(&beacon),
             &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         let store = mahbot_peers::internals::peer::RecordStore::open(machine.root.path(), limits)
@@ -78,12 +74,10 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
                 Some(Duration::from_secs(1)),
             )
             .str_err()?;
-        let runner = Runner::start(
+        let runner = Runner::bare(
             &sim,
             Some(&beacon),
             &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
@@ -122,12 +116,10 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
         for peer in [&before, &corrupt, &after] {
             record_pair(&store, peer)?;
         }
-        let runner = Runner::start(
+        let runner = Runner::bare(
             &sim,
             Some(&beacon),
             &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
@@ -166,23 +158,9 @@ pub(crate) fn an_unreadable_record_keeps_a_stop() -> Result<(), String> {
         let (sim, beacon) = world()?;
         let left = sim.machine().map_err(io_error)?;
         let right = sim.machine().map_err(io_error)?;
-        let runtime = sim.clock().runtime();
-        let left_runner = Runner::start(
-            &sim,
-            Some(&beacon),
-            &left,
-            Arc::new(NoFloor),
-            Executions::new(Arc::clone(&runtime)),
-            Some(binding(LEFT_ASSISTANT)?),
-        )?;
-        let right_runner = Runner::start(
-            &sim,
-            Some(&beacon),
-            &right,
-            Arc::new(NoFloor),
-            Executions::new(runtime),
-            Some(binding(RIGHT_ASSISTANT)?),
-        )?;
+        let left_runner = Runner::bare(&sim, Some(&beacon), &left, Some(binding(LEFT_ASSISTANT)?))?;
+        let right_runner =
+            Runner::bare(&sim, Some(&beacon), &right, Some(binding(RIGHT_ASSISTANT)?))?;
         left_runner.run();
         right_runner.run();
         let (paired, answered) = within(&sim, SEAM_BUDGET, async {
@@ -261,12 +239,10 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
         sim.clock().advance(Duration::from_secs(10)).await;
         let lock = machine.storage().lock_record().map_err(io_error)?;
         lock.lock().map_err(io_error)?;
-        let runner = Runner::start(
+        let runner = Runner::bare(
             &sim,
             Some(&beacon),
             &machine,
-            Arc::new(NoFloor),
-            Executions::new(sim.clock().runtime()),
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         lock.unlock().map_err(io_error)?;

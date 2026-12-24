@@ -13,7 +13,7 @@ use mahbot_peers::peer::Transport;
 use mahbot_peers::peer::{
     BeaconConfig, Binding, Capture, Catalogue, Deliveries, Executor, Floor, Folder, FolderName,
     FolderSink, Frames, Limits, Listings, Machine as Seam, MachineConfig, MachineState, Moment,
-    Peer, PeerState, Refusal, Runtime, Sink, Source, StreamHandler, Watcher,
+    NoFloor, Peer, PeerState, Refusal, Runtime, Sink, Source, StreamHandler, Watcher,
 };
 use quinn::AsyncUdpSocket;
 
@@ -30,12 +30,11 @@ pub struct Runner {
 }
 
 impl Runner {
-    pub fn start(
+    /// A runner with no floor, an in-process executor and otherwise default supplies.
+    pub fn bare(
         sim: &Sim,
         beacon: Option<&TestBeacon>,
         machine: &Machine,
-        floor: Arc<dyn Floor>,
-        executor: Arc<dyn Executor>,
         binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
         Self::start_with(
@@ -43,10 +42,10 @@ impl Runner {
             beacon,
             machine,
             Supplies {
-                floor,
+                floor: Arc::new(NoFloor),
                 ..Default::default()
             },
-            executor,
+            crate::actions::Executions::new(sim.clock().runtime()),
             binding,
         )
     }

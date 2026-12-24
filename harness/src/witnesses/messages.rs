@@ -33,6 +33,26 @@ use super::support::{
     world,
 };
 
+async fn dial_pair(
+    sim: &Sim,
+    main: &Machine,
+    laptop: &Machine,
+    main_managed: &Managed,
+    laptop_managed: &Managed,
+) -> Result<Connection, String> {
+    let connection = crate::connect::dial(
+        sim.clock(),
+        &laptop_managed.connections,
+        &laptop_managed.endpoint,
+        &main.fingerprint(),
+    )
+    .await
+    .str_err()?;
+    wait_live(sim, &main_managed.connections, &laptop.fingerprint()).await?;
+    wait_live(sim, &laptop_managed.connections, &main.fingerprint()).await?;
+    Ok(connection)
+}
+
 async fn offer_raw(connection: &Connection, message: &Message) -> Result<Answer, String> {
     let bytes = message.encode().str_err()?;
     offer_bytes(connection, &bytes).await
@@ -754,16 +774,7 @@ pub(crate) fn the_same_envelope_reaches_the_caller_once() -> Result<(), String> 
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let main_messages = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        let connection = crate::connect::dial(
-            sim.clock(),
-            &laptop_managed.connections,
-            &laptop_managed.endpoint,
-            &main.fingerprint(),
-        )
-        .await
-        .str_err()?;
-        wait_live(&sim, &main_managed.connections, &laptop.fingerprint()).await?;
-        wait_live(&sim, &laptop_managed.connections, &main.fingerprint()).await?;
+        let connection = dial_pair(&sim, &main, &laptop, &main_managed, &laptop_managed).await?;
         main_messages.serve(&main_managed.connections, &laptop);
         let envelope =
             messages::send(&laptop_messages.messages, &main.fingerprint(), b"hello").str_err()?;
@@ -858,16 +869,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
         let mut main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let laptop_managed = Managed::start(&sim, &beacon, &laptop, &laptop.records())?;
         let laptop_messages = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
-        let connection = crate::connect::dial(
-            sim.clock(),
-            &laptop_managed.connections,
-            &laptop_managed.endpoint,
-            &main.fingerprint(),
-        )
-        .await
-        .str_err()?;
-        wait_live(&sim, &main_managed.connections, &laptop.fingerprint()).await?;
-        wait_live(&sim, &laptop_managed.connections, &main.fingerprint()).await?;
+        let connection = dial_pair(&sim, &main, &laptop, &main_managed, &laptop_managed).await?;
         let envelope = messages::send(
             &laptop_messages.messages,
             &main.fingerprint(),
@@ -904,15 +906,7 @@ pub(crate) fn the_receivers_memory_survives_its_restart() -> Result<(), String> 
         main_managed = Managed::start(&sim, &beacon, &main, &main.records())?;
         let after = Messaging::open(&sim, &main, Arc::new(NoFloor))?;
         after.serve(&main_managed.connections, &laptop);
-        let connection = crate::connect::dial(
-            sim.clock(),
-            &laptop_managed.connections,
-            &laptop_managed.endpoint,
-            &main.fingerprint(),
-        )
-        .await
-        .str_err()?;
-        wait_live(&sim, &main_managed.connections, &laptop.fingerprint()).await?;
+        let connection = dial_pair(&sim, &main, &laptop, &main_managed, &laptop_managed).await?;
         let answer = within(
             &sim,
             Duration::from_secs(60),
@@ -1254,15 +1248,7 @@ pub(crate) fn a_dropped_message_is_declared_as_a_gap() -> Result<(), String> {
         if lost.count() != 2 || third.count() != 3 {
             return Err("the sender did not count the three messages one, two, three".to_owned());
         }
-        let connection = crate::connect::dial(
-            sim.clock(),
-            &laptop_managed.connections,
-            &laptop_managed.endpoint,
-            &main.fingerprint(),
-        )
-        .await
-        .str_err()?;
-        wait_live(&sim, &main_managed.connections, &laptop.fingerprint()).await?;
+        let connection = dial_pair(&sim, &main, &laptop, &main_managed, &laptop_managed).await?;
         main_messages.serve(&main_managed.connections, &laptop);
         let one = Message::new(first, b"first".to_vec()).str_err()?;
         let three = Message::new(third, b"third".to_vec()).str_err()?;
@@ -1980,24 +1966,12 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
         let bound = pair(&connected.laptop, &admin);
         let rights = connected.main.rights()?;
         let before = rights.rights(&bound).str_err()?;
-        let connection = crate::connect::dial(
-            sim.clock(),
-            &connected.laptop_managed.connections,
-            &connected.laptop_managed.endpoint,
-            &connected.main.fingerprint(),
-        )
-        .await
-        .str_err()?;
-        wait_live(
+        let connection = dial_pair(
             &sim,
-            &connected.main_managed.connections,
-            &connected.laptop.fingerprint(),
-        )
-        .await?;
-        wait_live(
-            &sim,
-            &connected.laptop_managed.connections,
-            &connected.main.fingerprint(),
+            &connected.main,
+            &connected.laptop,
+            &connected.main_managed,
+            &connected.laptop_managed,
         )
         .await?;
         connected.serve_main();
