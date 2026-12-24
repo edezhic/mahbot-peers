@@ -163,7 +163,8 @@ pub(crate) fn shared_lock_in(dir: &Path) -> PathBuf {
     dir.join(LOCK)
 }
 
-/// The eight bytes before `at`, or zeros when the file is shorter than that.
+/// The eight bytes before `at`, or zeros when `at` is under eight; a file ending before `at` is
+/// an error.
 pub(crate) fn boundary(file: &mut File, at: u64) -> io::Result<[u8; 8]> {
     let mut bytes = [0u8; 8];
     if at >= 8 {

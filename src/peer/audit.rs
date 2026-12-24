@@ -19,6 +19,7 @@ use crate::peer::access::{Capability, Issuer, Label, Pair, PersonName};
 use crate::peer::folder::FolderName;
 use crate::peer::record::Timestamp;
 use crate::peer::rights::{Refusal, Step};
+use crate::peer::store;
 use crate::peer::tlv;
 use crate::private;
 
@@ -883,14 +884,7 @@ impl AuditLog {
     /// A hint that the prefix the cache counted is still the file's, not a proof: eight bytes can
     /// coincide.
     fn boundary(&self, file: &mut File, at: u64) -> Result<[u8; 8], AuditError> {
-        let mut bytes = [0u8; 8];
-        if at >= 8 {
-            file.seek(SeekFrom::Start(at - 8))
-                .map_err(|source| io_fault(&self.path, source))?;
-            file.read_exact(&mut bytes)
-                .map_err(|source| unreadable_fault(&self.path, source))?;
-        }
-        Ok(bytes)
+        store::boundary(file, at).map_err(|source| unreadable_fault(&self.path, source))
     }
 
     /// The cap is part of it, so a hint that under-counted a part cannot outlive the room the
@@ -1505,15 +1499,9 @@ fn read_dropped(tag: u8, body: &[u8]) -> Result<Vec<Dropped>, String> {
     let mut dropped = Vec::with_capacity(chunks.len());
     for chunk in chunks {
         let (count, id) = chunk.split_at(8);
-        let count: [u8; 8] = count
-            .try_into()
-            .map_err(|_| field_detail(tag, "is not 24-byte records"))?;
-        let id: [u8; 16] = id
-            .try_into()
-            .map_err(|_| field_detail(tag, "is not 24-byte records"))?;
         dropped.push(Dropped {
-            count: u64::from_be_bytes(count),
-            id,
+            count: u64::from_be_bytes(count.try_into().expect("a 24-byte chunk")),
+            id: id.try_into().expect("a 24-byte chunk"),
         });
     }
     Ok(dropped)
