@@ -1,9 +1,12 @@
-//! What the beacon remembers: one map of registrations (handle → address, live connection, expiry,
-//! sealed key material), one of tunnel requests waiting for the other machine, and one of the
-//! tunnels being carried. Nothing else — no payload, no pending introduction, no bytes: the beacon
-//! never holds what it relays, and a tunnel is a pair of streams carrying the pair's own encrypted
-//! connection. It knows nobody behind a handle; its shares are per connection and its capacity is
-//! global.
+//! What the beacon remembers is its content maps — registrations (handle → address, live
+//! connection, expiry, sealed key material), tunnel requests waiting for the other machine, and the
+//! tunnels being carried — plus the rate and capacity bookkeeping that bounds them: a bounded
+//! per-connection introduction bucket (rate-limit bookkeeping only, never pending introduction
+//! content), the served-connection capacity its shares derive from, and a wrapping token
+//! distinguishing successive waits. Nothing else — no payload, no pending introduction, no bytes:
+//! the beacon never holds what it relays, and a tunnel is a pair of streams carrying the pair's own
+//! encrypted connection. It knows nobody behind a handle; its shares are per connection and its
+//! capacity is global. `is_empty()` reports only the content maps.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -115,7 +118,10 @@ pub enum Action {
     },
 }
 
-/// What the beacon remembers: registrations, waiting tunnel requests and carried tunnels.
+/// What the beacon remembers: the content maps below, plus the rate and capacity bookkeeping that
+/// bounds them — the per-connection introduction bucket (rate-limit only, never pending
+/// introduction content), the served-connection capacity the shares derive from, and a wrapping
+/// token distinguishing successive waits. [`Registry::is_empty`] reports only the content maps.
 #[derive(Debug)]
 pub struct Registry {
     entries: HashMap<Handle, Entry>,
