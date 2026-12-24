@@ -37,8 +37,8 @@ const COMMITMENT_LEN: usize = 32;
 /// symbols may take minutes. An abandoned attempt counts against nobody and is left to expire.
 pub const PAIR_FLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// How old a signed opening may be: the same order as the flight timeout, so a replayed opening is
-/// stale before it can do harm.
+/// How old a signed opening may be, judged against the moment it carries: `PAIR_OPENING_WINDOW`
+/// plus a `PAIR_CLOCK_SKEW` allowance in either direction. An older opening is retired.
 pub const PAIR_OPENING_WINDOW: Duration = PAIR_FLIGHT_TIMEOUT;
 
 /// The clock skew allowed in either direction when judging an opening's moment.
@@ -60,8 +60,7 @@ const CONFIRM_DOMAIN: &[u8] = b"mahbot-peers pairing confirmation v1";
 
 const PAIRED_DOMAIN: &[u8] = b"mahbot-peers pairing already-paired v1";
 
-/// It is a rendering, not a secret: six characters long, printed by `Display`, and nothing else has
-/// a textual form.
+/// It is a rendering, not a secret: six characters long, printed by `Display`.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Comparison([u8; COMPARISON_SYMBOLS]);
 
@@ -293,36 +292,22 @@ fn foreign_kind(payload: &[u8]) -> Option<Kind> {
 fn body_shape(kind: Kind, body: &[u8]) -> Result<Body, &'static str> {
     match kind {
         Kind::Commit => {
-            let commitment = body
-                .get(..COMMITMENT_LEN)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or("the commitment is not 32 bytes")?;
-            let at = body
-                .get(COMMITMENT_LEN..)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or("the opening has no moment")?;
+            let commitment = fixed(body.get(..COMMITMENT_LEN), "the commitment is not 32 bytes")?;
+            let at = fixed(body.get(COMMITMENT_LEN..), "the opening has no moment")?;
             Ok(Body::Commitment {
                 commitment,
                 at: Timestamp::from_unix_seconds(u64::from_be_bytes(at)),
             })
         }
         Kind::Answer => {
-            let nonce = body
-                .get(..NONCE_LEN)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or("the fresh value is not 32 bytes")?;
-            let binding = body
-                .get(NONCE_LEN..)
-                .and_then(|bytes| bytes.try_into().ok())
-                .ok_or("the binding is not 32 bytes")?;
+            let nonce = fixed(body.get(..NONCE_LEN), "the fresh value is not 32 bytes")?;
+            let binding = fixed(body.get(NONCE_LEN..), "the binding is not 32 bytes")?;
             Ok(Body::Answer { nonce, binding })
         }
-        Kind::Reveal => {
-            let nonce = body
-                .try_into()
-                .map_err(|_| "the fresh value is not 32 bytes")?;
-            Ok(Body::Nonce(nonce))
-        }
+        Kind::Reveal => Ok(Body::Nonce(fixed(
+            Some(body),
+            "the fresh value is not 32 bytes",
+        )?)),
         Kind::Confirm => {
             let (&accepted, binding) = body.split_first().ok_or("the confirmation has no bit")?;
             let accepted = match accepted {
@@ -330,18 +315,20 @@ fn body_shape(kind: Kind, body: &[u8]) -> Result<Body, &'static str> {
                 1 => true,
                 _ => return Err("the confirmation is not one this build writes"),
             };
-            let binding = binding
-                .try_into()
-                .map_err(|_| "the confirmation binding is not 32 bytes")?;
+            let binding = fixed(Some(binding), "the confirmation binding is not 32 bytes")?;
             Ok(Body::Confirmation { accepted, binding })
         }
-        Kind::Paired => {
-            let binding = body
-                .try_into()
-                .map_err(|_| "the paired binding is not 32 bytes")?;
-            Ok(Body::Paired { binding })
-        }
+        Kind::Paired => Ok(Body::Paired {
+            binding: fixed(Some(body), "the paired binding is not 32 bytes")?,
+        }),
     }
+}
+
+fn fixed<const N: usize>(
+    bytes: Option<&[u8]>,
+    error: &'static str,
+) -> Result<[u8; N], &'static str> {
+    bytes.and_then(|bytes| bytes.try_into().ok()).ok_or(error)
 }
 
 /// A confirmation does, because the peer's person may still be comparing the same string.
@@ -950,20 +937,20 @@ where
     let attempt = store
         .begin_attempt(&peer, moment.now())
         .map_err(PairError::Record)?;
-    let flight = Flight {
+    let mut flight = Flight {
         presence,
         store,
         moment,
+        peer,
         expires_at: attempt.expires_at,
         grants,
     };
-    // Boxed: `drive` is a 16.7 KiB future that `clippy::large_futures` refuses inline.
+    // Boxed: `drive` is a large future, kept out of line to keep this state machine small.
     let outcome = Box::pin(drive(
         &mut ceremony,
         first,
-        peer,
         &mut person,
-        &flight,
+        &mut flight,
         &flights,
     ))
     .await;
@@ -995,8 +982,26 @@ struct Flight<'a> {
     presence: &'a Presence,
     store: &'a crate::peer::record::RecordStore,
     moment: &'a dyn Moment,
+    peer: Fingerprint,
     expires_at: Timestamp,
     grants: Option<Capability>,
+}
+
+impl Flight<'_> {
+    async fn send(&self, ceremony: &Ceremony, bytes: &[u8]) -> Result<(), PairError> {
+        send(
+            self.presence,
+            self.peer,
+            ceremony.peer_key.as_ref(),
+            bytes,
+            self.moment.now().unix_seconds(),
+        )
+        .await
+    }
+
+    async fn finish(&self, ceremony: &Ceremony, outcome: Outcome) -> Result<Outcome, PairError> {
+        finish(self.presence, self.store, self.moment, ceremony, outcome).await
+    }
 }
 
 /// A flight of any kind — opening, answer, nonce or confirmation — that is stale, malformed,
@@ -1015,25 +1020,23 @@ fn retired<T>(result: Result<T, PairError>) -> Result<Option<T>, PairError> {
 async fn drive<P>(
     ceremony: &mut Ceremony,
     first: Turn,
-    peer: Fingerprint,
     person: &mut P,
-    flight: &Flight<'_>,
+    flight: &mut Flight<'_>,
     flights: &Flights<'_>,
 ) -> Result<Outcome, PairError>
 where
     P: Person,
 {
-    if let Some(outcome) = apply(first, ceremony, peer, person, flight).await? {
+    if let Some(outcome) = apply(first, ceremony, person, flight).await? {
         return Ok(outcome);
     }
     let moment = flight.moment;
-    let expires_at = flight.expires_at;
     loop {
         // A machine flight waits at most PAIR_FLIGHT_TIMEOUT. A confirmation waits for what is left
         // of the attempt: the peer's own person is comparing the same string.
-        let remaining = expires_at.remaining(moment.now());
+        let remaining = flight.expires_at.remaining(moment.now());
         if remaining.is_zero() {
-            return Err(PairError::AttemptExpired { peer });
+            return Err(PairError::AttemptExpired { peer: flight.peer });
         }
         let bound = if ceremony.awaits_confirmation() {
             remaining
@@ -1042,10 +1045,13 @@ where
         };
         let Some(introduction) = timeout(&**flight.presence.runtime(), bound, flights.next()).await
         else {
-            if moment.now() >= expires_at {
-                return Err(PairError::AttemptExpired { peer });
+            if moment.now() >= flight.expires_at {
+                return Err(PairError::AttemptExpired { peer: flight.peer });
             }
-            return Err(PairError::FlightTimeout { peer, after: bound });
+            return Err(PairError::FlightTimeout {
+                peer: flight.peer,
+                after: bound,
+            });
         };
         let Some(message) = retired(Message::parse(introduction.payload()))? else {
             continue;
@@ -1053,7 +1059,7 @@ where
         // Both sides started at once: the smaller fingerprint's attempt wins.
         if ceremony.started() && ceremony.awaits_reply() && message.kind() == Kind::Commit {
             if ceremony.me() > ceremony.peer {
-                let already = flight.store.is_paired(&peer);
+                let already = flight.store.is_paired(&flight.peer);
                 let Some((responder, turn)) = retired(Ceremony::answer(
                     &ceremony.own_key,
                     &introduction,
@@ -1065,12 +1071,13 @@ where
                 else {
                     continue;
                 };
-                flight
+                let restarted = flight
                     .store
-                    .restart_attempt(&peer, moment.now())
+                    .restart_attempt(&flight.peer, moment.now())
                     .map_err(PairError::Record)?;
+                flight.expires_at = restarted.expires_at;
                 *ceremony = responder;
-                if let Some(outcome) = apply(turn, ceremony, peer, person, flight).await? {
+                if let Some(outcome) = apply(turn, ceremony, person, flight).await? {
                     return Ok(outcome);
                 }
             }
@@ -1079,7 +1086,7 @@ where
         let Some(turn) = retired(ceremony.receive_message(&introduction, message))? else {
             continue;
         };
-        if let Some(outcome) = apply(turn, ceremony, peer, person, flight).await? {
+        if let Some(outcome) = apply(turn, ceremony, person, flight).await? {
             return Ok(outcome);
         }
     }
@@ -1090,7 +1097,6 @@ where
 async fn apply<P>(
     turn: Turn,
     ceremony: &mut Ceremony,
-    peer: Fingerprint,
     person: &mut P,
     flight: &Flight<'_>,
 ) -> Result<Option<Outcome>, PairError>
@@ -1098,21 +1104,14 @@ where
     P: Person,
 {
     if let Some(bytes) = turn.send {
-        send(
-            flight.presence,
-            peer,
-            ceremony.peer_key.as_ref(),
-            &bytes,
-            flight.moment.now().unix_seconds(),
-        )
-        .await?;
+        flight.send(ceremony, &bytes).await?;
     }
     if let Some(comparison) = turn.show {
         let remaining = flight.expires_at.remaining(flight.moment.now());
         if remaining.is_zero() {
-            return Err(PairError::AttemptExpired { peer });
+            return Err(PairError::AttemptExpired { peer: flight.peer });
         }
-        let confirmation = Confirmation::new(comparison, peer, flight.grants, ceremony.role);
+        let confirmation = Confirmation::new(comparison, flight.peer, flight.grants, ceremony.role);
         let Some(accepted) = timeout(
             &**flight.presence.runtime(),
             remaining,
@@ -1120,41 +1119,18 @@ where
         )
         .await
         else {
-            return Err(PairError::AttemptExpired { peer });
+            return Err(PairError::AttemptExpired { peer: flight.peer });
         };
         let answer = ceremony.confirm(accepted)?;
         if let Some(bytes) = answer.send {
-            send(
-                flight.presence,
-                peer,
-                ceremony.peer_key.as_ref(),
-                &bytes,
-                flight.moment.now().unix_seconds(),
-            )
-            .await?;
+            flight.send(ceremony, &bytes).await?;
         }
         if let Some(outcome) = answer.outcome {
-            return finish(
-                flight.presence,
-                flight.store,
-                flight.moment,
-                ceremony,
-                outcome,
-            )
-            .await
-            .map(Some);
+            return flight.finish(ceremony, outcome).await.map(Some);
         }
     }
     match turn.outcome {
-        Some(outcome) => finish(
-            flight.presence,
-            flight.store,
-            flight.moment,
-            ceremony,
-            outcome,
-        )
-        .await
-        .map(Some),
+        Some(outcome) => flight.finish(ceremony, outcome).await.map(Some),
         None => Ok(None),
     }
 }
