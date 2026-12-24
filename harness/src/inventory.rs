@@ -1181,16 +1181,12 @@ pub(crate) fn module_of_source(path: &str) -> Option<String> {
 /// Both variants are compiled on every host and one is chosen, so a table that cannot build
 /// elsewhere cannot ship green.
 fn platform_capabilities() -> Vec<Capability> {
-    let insecure_file = if cfg!(unix) {
-        Capability::witnessed("library.identity.key_file.insecure_file")
-            .with_procedure(UNIX_MODE_HOW)
-    } else {
-        Capability::unproducible(
-            "library.identity.key_file.insecure_file",
-            "the case is unix-only: this host has none of the facts it is built on — no mode bits, no ownership numbers, and no second account. A link or a directory at the key's path is refused by the Windows reader as well, but no case here builds those states for it — creating a link needs an elevated prompt or Developer Mode — and the access-list states have their own entry (`library.identity.key_file.windows_dacl`)",
-            UNIX_MODE_HOW,
-        )
-    };
+    let insecure_file = host_dependent(
+        "library.identity.key_file.insecure_file",
+        "the case is unix-only: this host has none of the facts it is built on — no mode bits, no ownership numbers, and no second account. A link or a directory at the key's path is refused by the Windows reader as well, but no case here builds those states for it — creating a link needs an elevated prompt or Developer Mode — and the access-list states have their own entry (`library.identity.key_file.windows_dacl`)",
+        UNIX_MODE_HOW,
+    );
+    // `host_dependent` branches on `cfg!(unix)`, so the three macOS entries stay inline.
     let extended_acl = if cfg!(target_os = "macos") {
         Capability::witnessed("library.identity.key_file.extended_acl")
             .with_procedure(MACOS_ACL_HOW)
@@ -1221,121 +1217,66 @@ fn platform_capabilities() -> Vec<Capability> {
             MACOS_ROOT_HOW,
         )
     };
-    let peer_record_insecure = if cfg!(unix) {
-        Capability::witnessed("library.peer.record.insecure_file")
-            .with_procedure(PEER_RECORD_INSECURE_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.record.insecure_file",
-            "the case sets a unix mode on the record file: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
-            PEER_RECORD_INSECURE_HOW,
-        )
-    };
-    let sink_private = if cfg!(unix) {
-        Capability::witnessed("library.peer.transfer.sink_private").with_procedure(SINK_PRIVATE_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.transfer.sink_private",
-            "the case sets unix modes on the sink's directory and reads them back: this host has no mode bits, and the state it would need instead — a directory granting `Everyone` read — is one no case here builds, because this workspace has no Windows host and its access-list reader is only type-checked, by `windows-check`, for both Windows targets",
-            SINK_PRIVATE_HOW,
-        )
-    };
-    let peer_record_insecure_dir = if cfg!(unix) {
-        Capability::witnessed("library.peer.record.insecure_directory")
-            .with_procedure(PEER_RECORD_INSECURE_DIR_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.record.insecure_directory",
-            "the case sets a unix mode on the records directory: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
-            PEER_RECORD_INSECURE_DIR_HOW,
-        )
-    };
-    let peer_record_private_dir = if cfg!(unix) {
-        Capability::witnessed("library.peer.record.private_directory")
-            .with_procedure(PEER_RECORD_PRIVATE_DIR_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.record.private_directory",
-            "the case reads the created directory's unix mode: this host has no mode bits, and the access list a created directory is given instead is covered by `library.peer.record.windows_dacl`",
-            PEER_RECORD_PRIVATE_DIR_HOW,
-        )
-    };
-    let peer_record_symlink = if cfg!(unix) {
-        Capability::witnessed("library.peer.record.symlinked_directory")
-            .with_procedure(PEER_RECORD_SYMLINK_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.record.symlinked_directory",
-            "the case replaces `peers/` with a symbolic link: this host has no unix links, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
-            PEER_RECORD_SYMLINK_HOW,
-        )
-    };
-    let audit_before_effect = if cfg!(unix) {
-        Capability::witnessed("library.peer.audit.before_effect")
-            .with_procedure(AUDIT_BEFORE_EFFECT_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.audit.before_effect",
-            "the case makes the record write fail by closing a directory to writes with a unix mode: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
-            AUDIT_BEFORE_EFFECT_HOW,
-        )
-    };
-    let audit_private = if cfg!(unix) {
-        Capability::witnessed("library.peer.audit.private").with_procedure(AUDIT_PRIVATE_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.audit.private",
-            "the case sets a unix mode on the log: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.audit.windows_dacl`)",
-            AUDIT_PRIVATE_HOW,
-        )
-    };
-    let audit_private_on_write = if cfg!(unix) {
-        Capability::witnessed("library.peer.audit.private_on_write")
-            .with_procedure(AUDIT_PRIVATE_ON_WRITE_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.audit.private_on_write",
-            "the case sets a unix mode on the log between two appends: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.audit.windows_dacl`)",
-            AUDIT_PRIVATE_ON_WRITE_HOW,
-        )
-    };
-    let unreadable_record = if cfg!(unix) {
-        Capability::witnessed("library.peer.connect.unreadable_record")
-            .with_procedure(UNREADABLE_RECORD_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.connect.unreadable_record",
-            "the case makes a record unreadable by loosening its unix mode: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
-            UNREADABLE_RECORD_HOW,
-        )
-    };
-    let messages_private = if cfg!(unix) {
-        Capability::witnessed("library.peer.messages.private").with_procedure(MESSAGES_PRIVATE_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.messages.private",
-            "the case sets a unix mode on the messages directory and on one queue file: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
-            MESSAGES_PRIVATE_HOW,
-        )
-    };
-    let actions_private = if cfg!(unix) {
-        Capability::witnessed("library.peer.actions.private").with_procedure(ACTIONS_PRIVATE_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.actions.private",
-            "the case sets a unix mode on the actions directory and on one action memory: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
-            ACTIONS_PRIVATE_HOW,
-        )
-    };
-    let actions_untraced = if cfg!(unix) {
-        Capability::witnessed("library.peer.actions.untraced").with_procedure(ACTIONS_UNTRACED_HOW)
-    } else {
-        Capability::unproducible(
-            "library.peer.actions.untraced",
-            "the case makes the actions directory readable but not writable with a unix mode: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
-            ACTIONS_UNTRACED_HOW,
-        )
-    };
+    let peer_record_insecure = host_dependent(
+        "library.peer.record.insecure_file",
+        "the case sets a unix mode on the record file: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
+        PEER_RECORD_INSECURE_HOW,
+    );
+    let sink_private = host_dependent(
+        "library.peer.transfer.sink_private",
+        "the case sets unix modes on the sink's directory and reads them back: this host has no mode bits, and the state it would need instead — a directory granting `Everyone` read — is one no case here builds, because this workspace has no Windows host and its access-list reader is only type-checked, by `windows-check`, for both Windows targets",
+        SINK_PRIVATE_HOW,
+    );
+    let peer_record_insecure_dir = host_dependent(
+        "library.peer.record.insecure_directory",
+        "the case sets a unix mode on the records directory: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
+        PEER_RECORD_INSECURE_DIR_HOW,
+    );
+    let peer_record_private_dir = host_dependent(
+        "library.peer.record.private_directory",
+        "the case reads the created directory's unix mode: this host has no mode bits, and the access list a created directory is given instead is covered by `library.peer.record.windows_dacl`",
+        PEER_RECORD_PRIVATE_DIR_HOW,
+    );
+    let peer_record_symlink = host_dependent(
+        "library.peer.record.symlinked_directory",
+        "the case replaces `peers/` with a symbolic link: this host has no unix links, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
+        PEER_RECORD_SYMLINK_HOW,
+    );
+    let audit_before_effect = host_dependent(
+        "library.peer.audit.before_effect",
+        "the case makes the record write fail by closing a directory to writes with a unix mode: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
+        AUDIT_BEFORE_EFFECT_HOW,
+    );
+    let audit_private = host_dependent(
+        "library.peer.audit.private",
+        "the case sets a unix mode on the log: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.audit.windows_dacl`)",
+        AUDIT_PRIVATE_HOW,
+    );
+    let audit_private_on_write = host_dependent(
+        "library.peer.audit.private_on_write",
+        "the case sets a unix mode on the log between two appends: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.audit.windows_dacl`)",
+        AUDIT_PRIVATE_ON_WRITE_HOW,
+    );
+    let unreadable_record = host_dependent(
+        "library.peer.connect.unreadable_record",
+        "the case makes a record unreadable by loosening its unix mode: this host has no mode bits, and the access-list state it would need instead has its own entry (`library.peer.record.windows_dacl`)",
+        UNREADABLE_RECORD_HOW,
+    );
+    let messages_private = host_dependent(
+        "library.peer.messages.private",
+        "the case sets a unix mode on the messages directory and on one queue file: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
+        MESSAGES_PRIVATE_HOW,
+    );
+    let actions_private = host_dependent(
+        "library.peer.actions.private",
+        "the case sets a unix mode on the actions directory and on one action memory: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
+        ACTIONS_PRIVATE_HOW,
+    );
+    let actions_untraced = host_dependent(
+        "library.peer.actions.untraced",
+        "the case makes the actions directory readable but not writable with a unix mode: this host has no mode bits, and the access-list state it would need instead is the one `library.peer.record.windows_dacl` records, which no case builds here",
+        ACTIONS_UNTRACED_HOW,
+    );
     let root_write = host_dependent(
         "library.identity.key_file.root_write",
         "the case sets a mode on the storage root: this host has no mode bits, and the access-list states a root can carry instead are recorded by `library.identity.key_file.windows_dacl`",
