@@ -567,9 +567,8 @@ impl Client<'_> {
         } else {
             println!("no pairing completed within five minutes");
             if self.operator.prompted {
-                // A ceremony cut here leaves an attempt behind, and the next one is refused.
                 println!(
-                    "the symbols were shown, so an unfinished acquaintance is recorded for that peer: clear <the other machine's fingerprint> removes it"
+                    "the pairing was abandoned; this machine records an outcome only if the comparison was already answered"
                 );
             }
         }

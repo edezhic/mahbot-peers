@@ -946,7 +946,9 @@ impl Rights {
             at: now,
             act: Act::AttemptLockCleared { peer: *peer, by },
         })?;
-        locked.clear()?;
+        if let Some(attempt) = locked.clear()? {
+            self.records.disown_attempt(peer, attempt);
+        }
         Ok(())
     }
 

@@ -1,6 +1,7 @@
 //! Peer-layer cases: the durable record and the acquaintance ceremony.
 
 use std::net::SocketAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -123,6 +124,23 @@ impl Person for Shown {
             link.blocks(*from, *to);
         }
         self.accept
+    }
+}
+
+/// A person who never answers the comparison; `asked` records that the ceremony reached them.
+struct Waiting(Arc<AtomicBool>);
+
+impl Waiting {
+    fn new() -> (Self, Arc<AtomicBool>) {
+        let asked = Arc::new(AtomicBool::new(false));
+        (Self(Arc::clone(&asked)), asked)
+    }
+}
+
+impl Person for Waiting {
+    async fn ask(&mut self, _: Confirmation) -> bool {
+        self.0.store(true, Ordering::SeqCst);
+        std::future::pending().await
     }
 }
 
@@ -1550,7 +1568,7 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
         let kept = record
             .attempt()
             .ok_or("the restart dropped the unfinished attempt")?;
-        if kept.expires_at != attempt.expires_at || kept.lifetime != attempt.lifetime {
+        if kept.expires_at != attempt.expires_at() || kept.lifetime != attempt.lifetime() {
             return Err(format!(
                 "the attempt reads {kept:?} after the restart, not {attempt:?}"
             ));
@@ -1559,7 +1577,7 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
             Err(RecordError::AttemptInProgress { .. }) => {}
             other => return Err(format!("the restart lost the attempt's guard: {other:?}")),
         }
-        let later = attempt.expires_at.plus(Duration::from_secs(1));
+        let later = attempt.expires_at().plus(Duration::from_secs(1));
         store.prune_expired(later).str_err()?;
         if store
             .get(&peer.fingerprint())
@@ -1907,7 +1925,7 @@ pub(crate) fn pairing_attempt_expires() -> Result<(), String> {
         let store = machine.records();
         let limits = store.limits();
         let first = store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
-        if first.expires_at <= NOW || first.lifetime != limits.attempt_lifetime() {
+        if first.expires_at() <= NOW || first.lifetime() != limits.attempt_lifetime() {
             return Err(format!("the attempt reads {first:?}"));
         }
         match store.begin_attempt(&peer.fingerprint(), NOW.plus(Duration::from_secs(1))) {
@@ -2164,6 +2182,286 @@ pub(crate) fn pairing_failure_leaves_no_attempt() -> Result<(), String> {
             return Err(format!(
                 "the retry after a beacon failure was blocked: {left_outcome:?} / {right_outcome:?}"
             ));
+        }
+
+        // Dropping a ceremony at the comparison clears a recorded peer's durable attempt and an
+        // unrecorded peer's in-memory one, so the next pairing starts.
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_store = left.records();
+        let right_store = right.records();
+        record_pair(&left_store, &right)?;
+        let left_presence = keep_findable(&sim, &live, &left).await?;
+        let right_presence = keep_findable(&sim, &live, &right).await?;
+        let (left_person, left_asked) = Waiting::new();
+        let (right_person, right_asked) = Waiting::new();
+        let moment = FixedMoment(NOW);
+        let mut left_pair = Box::pin(pair::run(
+            &left_presence,
+            &left.identity,
+            Opening::Initiate(right.fingerprint()),
+            &left_store,
+            &moment,
+            left_person,
+            write_grants,
+        ));
+        let mut right_pair = Box::pin(pair::run(
+            &right_presence,
+            &right.identity,
+            Opening::Respond,
+            &right_store,
+            &moment,
+            right_person,
+            write_grants,
+        ));
+        within(&sim, PAIRING_BUDGET, async {
+            tokio::select! {
+                _ = &mut left_pair => {
+                    Err("the initiator ended before it could be cancelled".to_owned())
+                }
+                _ = &mut right_pair => {
+                    Err("the responder ended before it could be cancelled".to_owned())
+                }
+                () = async {
+                    while !(left_asked.load(Ordering::SeqCst) && right_asked.load(Ordering::SeqCst)) {
+                        tokio::task::yield_now().await;
+                    }
+                } => Ok(()),
+            }
+        })
+        .await??;
+        drop(left_pair);
+        drop(right_pair);
+        if left_store
+            .get(&right.fingerprint())
+            .is_some_and(|record| record.attempt().is_some())
+        {
+            return Err("cancelling a pending attempt left the durable attempt behind".to_owned());
+        }
+        let (left_outcome, right_outcome) = pair_together(
+            &sim,
+            Pairing::new(&left, &right, &left_presence, &right_presence),
+        )
+        .await?;
+        if !paired(&left_outcome) || !paired(&right_outcome) {
+            return Err(format!(
+                "the retry after a cancelled attempt was blocked: {left_outcome:?} / \
+                 {right_outcome:?}"
+            ));
+        }
+
+        // An opening taken from the peer stays answerable when the attempt cannot begin.
+        let opener = sim.machine().map_err(io_error)?;
+        let responder = sim.machine().map_err(io_error)?;
+        let responder_store = responder.records();
+        record_pair(&responder_store, &opener)?;
+        let responder_presence = keep_findable(&sim, &live, &responder).await?;
+        let opening = initiate_opening(&opener, &responder, None, NOW)?;
+        route_push(
+            &responder_presence,
+            signed_introduction(&opener, &responder, opening)?,
+        );
+        let live_claim = responder_store
+            .begin_attempt(&opener.fingerprint(), NOW)
+            .str_err()?;
+        let outcome = run_one(
+            &sim,
+            BUDGET,
+            &responder_presence,
+            &responder,
+            Opening::Respond,
+        )
+        .await?;
+        if !matches!(
+            outcome,
+            Err(PairError::Record(RecordError::AttemptInProgress { .. }))
+        ) {
+            return Err(format!(
+                "an opening whose attempt could not begin ended {outcome:?}"
+            ));
+        }
+        let restored = within(&sim, BUDGET, responder_presence.openings().next()).await?;
+        if restored.from() != opener.fingerprint() {
+            return Err(format!(
+                "the opening whose attempt could not begin was not kept: it came from {}",
+                restored.from()
+            ));
+        }
+        responder_store
+            .end_attempt(&opener.fingerprint(), live_claim)
+            .str_err()?;
+
+        // Dropping a responder after its attempt began but before its answer flight was sent
+        // clears the attempt and returns the opening.
+        let opening = initiate_opening(&opener, &responder, None, NOW)?;
+        route_push(
+            &responder_presence,
+            signed_introduction(&opener, &responder, opening)?,
+        );
+        sim.link().blocks(responder.addr(), live.address());
+        let mut responder_pair = Box::pin(pair::run(
+            &responder_presence,
+            &responder.identity,
+            Opening::Respond,
+            &responder_store,
+            &moment,
+            Shown::accepting(),
+            write_grants,
+        ));
+        within(&sim, Duration::from_secs(60), async {
+            tokio::select! {
+                outcome = &mut responder_pair => Err(format!(
+                    "the responder ended before it could be cancelled: {outcome:?}"
+                )),
+                () = async {
+                    loop {
+                        if responder_store
+                            .get(&opener.fingerprint())
+                            .is_some_and(|record| record.attempt().is_some())
+                        {
+                            return;
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                } => Ok(()),
+            }
+        })
+        .await??;
+        drop(responder_pair);
+        sim.link().unblocks(responder.addr(), live.address());
+        if responder_store
+            .get(&opener.fingerprint())
+            .is_some_and(|record| record.attempt().is_some())
+        {
+            return Err("cancelling a responder left its attempt behind".to_owned());
+        }
+        let restored = within(&sim, BUDGET, responder_presence.openings().next()).await?;
+        if restored.from() != opener.fingerprint() {
+            return Err(format!(
+                "the cancelled responder's opening was not kept: it came from {}",
+                restored.from()
+            ));
+        }
+
+        // A claim from an earlier ceremony clears only its own attempt.
+        let owner_machine = sim.machine().map_err(io_error)?;
+        let owner_peer = sim.machine().map_err(io_error)?;
+        let owner_store = owner_machine.records();
+        record_pair(&owner_store, &owner_peer)?;
+        let first = owner_store
+            .begin_attempt(&owner_peer.fingerprint(), NOW)
+            .str_err()?;
+        owner_store
+            .end_attempt(&owner_peer.fingerprint(), first)
+            .str_err()?;
+        let second = owner_store
+            .begin_attempt(&owner_peer.fingerprint(), NOW)
+            .str_err()?;
+        owner_store
+            .end_attempt(&owner_peer.fingerprint(), first)
+            .str_err()?;
+        if owner_store
+            .get(&owner_peer.fingerprint())
+            .is_none_or(|record| record.attempt().is_none())
+        {
+            return Err("a stale claim cleared a later ceremony's attempt".to_owned());
+        }
+        let restarted = owner_store
+            .restart_attempt(&owner_peer.fingerprint(), NOW.plus(Duration::from_secs(1)))
+            .str_err()?;
+        owner_store
+            .end_attempt(&owner_peer.fingerprint(), second)
+            .str_err()?;
+        if owner_store
+            .get(&owner_peer.fingerprint())
+            .is_none_or(|record| record.attempt().is_none())
+        {
+            return Err("a claim from before a restart cleared the restarted attempt".to_owned());
+        }
+        owner_store
+            .end_attempt(&owner_peer.fingerprint(), restarted)
+            .str_err()?;
+        if owner_store
+            .get(&owner_peer.fingerprint())
+            .is_some_and(|record| record.attempt().is_some())
+        {
+            return Err("the owner's claim did not clear its own attempt".to_owned());
+        }
+
+        // Dropping a ceremony after the person answered still records the rejection and counts it
+        // toward the three-strike lock.
+        let left = sim.machine().map_err(io_error)?;
+        let right = sim.machine().map_err(io_error)?;
+        let left_store = left.records();
+        let right_store = right.records();
+        record_pair(&left_store, &right)?;
+        let left_presence = keep_findable(&sim, &live, &left).await?;
+        let right_presence = keep_findable(&sim, &live, &right).await?;
+        let moment = FixedMoment(NOW);
+        for rejection in 1..=3 {
+            let left_person = Shown::rejecting_cut(live.address(), left.addr(), sim.link());
+            let left_seen = left_person.clone();
+            let mut left_pair = Box::pin(pair::run(
+                &left_presence,
+                &left.identity,
+                Opening::Initiate(right.fingerprint()),
+                &left_store,
+                &moment,
+                left_person,
+                write_grants,
+            ));
+            let mut right_pair = Box::pin(pair::run(
+                &right_presence,
+                &right.identity,
+                Opening::Respond,
+                &right_store,
+                &moment,
+                Shown::accepting(),
+                write_grants,
+            ));
+            let right_outcome = within(&sim, PAIRING_BUDGET, async {
+                tokio::select! {
+                    outcome = &mut left_pair => Err(format!(
+                        "the rejecting initiator ended before it could be cancelled: {outcome:?}"
+                    )),
+                    outcome = &mut right_pair => Ok(Some(outcome)),
+                    () = async {
+                        while left_seen.confirmations().is_empty() {
+                            tokio::task::yield_now().await;
+                        }
+                    } => Ok(None),
+                }
+            })
+            .await??;
+            drop(left_pair);
+            sim.link().unblocks(live.address(), left.addr());
+            let Some(record) = left_store.get(&right.fingerprint()) else {
+                return Err("dropping a rejection removed the peer record".to_owned());
+            };
+            if record.attempt().is_some() || record.failures() != rejection {
+                return Err(format!(
+                    "dropping rejection {rejection} left attempt={:?} and {} failures",
+                    record.attempt(),
+                    record.failures()
+                ));
+            }
+            let right_outcome = match right_outcome {
+                Some(outcome) => outcome,
+                None => within(&sim, BUDGET, &mut right_pair).await?,
+            };
+            if !matches!(right_outcome, Ok(Outcome::PeerRejected { .. })) {
+                return Err(format!(
+                    "the responder ended {right_outcome:?} after the rejection was dropped"
+                ));
+            }
+            if rejection < 3 && left_store.is_closed(&right.fingerprint()) {
+                return Err(format!(
+                    "the pair closed after only {rejection} dropped rejections"
+                ));
+            }
+        }
+        if !left_store.is_closed(&right.fingerprint()) {
+            return Err("three dropped rejections did not close the pair".to_owned());
         }
         Ok(())
     })

@@ -340,18 +340,18 @@ impl Presence {
     /// The handle is the ceremony's claim on that peer: dropping the last handle takes the claim
     /// and its waiting flight.
     #[must_use]
-    pub fn flights(&self, peer: PeerId) -> Flights<'_> {
+    pub fn flights(&self, peer: PeerId) -> Flights {
         self.inner.mail().acquire(peer);
         Flights {
-            inner: &self.inner,
+            inner: Arc::clone(&self.inner),
             wait: Wait::Peer(peer),
         }
     }
 
     #[must_use]
-    pub fn openings(&self) -> Flights<'_> {
+    pub fn openings(&self) -> Flights {
         Flights {
-            inner: &self.inner,
+            inner: Arc::clone(&self.inner),
             wait: Wait::Any(self.inner.next_id()),
         }
     }
@@ -500,8 +500,8 @@ pub(crate) struct Looked {
 
 /// It is the claim on a peer's flights, or an opening reader's own id: dropping it releases the
 /// claim and any flight waiting for it.
-pub struct Flights<'a> {
-    inner: &'a Inner,
+pub struct Flights {
+    inner: Arc<Inner>,
     wait: Wait,
 }
 
@@ -510,7 +510,7 @@ enum Wait {
     Any(u64),
 }
 
-impl fmt::Debug for Flights<'_> {
+impl fmt::Debug for Flights {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let mut debug = f.debug_struct("Flights");
         match self.wait {
@@ -521,19 +521,66 @@ impl fmt::Debug for Flights<'_> {
     }
 }
 
-impl Flights<'_> {
+impl Flights {
     /// One wait at a time: the handle files one waker for the flight it will take next.
     pub async fn next(&self) -> Introduction {
         std::future::poll_fn(|context| self.inner.poll_next(self, context)).await
     }
+
+    /// Like [`Self::next`], but keeps the opening's metadata so an unanswered one can go back to
+    /// the mail when the ceremony is dropped.
+    pub(crate) async fn next_opening(&self) -> TakenOpening {
+        std::future::poll_fn(|context| {
+            self.inner
+                .poll_next_held(self, context)
+                .map(|held| TakenOpening {
+                    inner: Arc::clone(&self.inner),
+                    held: Some(held),
+                })
+        })
+        .await
+    }
 }
 
-impl Drop for Flights<'_> {
+impl Drop for Flights {
     fn drop(&mut self) {
         let mut mail = self.inner.mail();
         match self.wait {
             Wait::Peer(peer) => mail.release(peer),
             Wait::Any(id) => mail.forget(id),
+        }
+    }
+}
+
+/// An opening taken from the mail for a responder. While it is armed, dropping it returns it to
+/// the mail, so a ceremony that cannot start or is cancelled before its answer flight is sent
+/// leaves the peer's opening answerable.
+pub(crate) struct TakenOpening {
+    inner: Arc<Inner>,
+    held: Option<Held>,
+}
+
+impl TakenOpening {
+    pub(crate) fn introduction(&self) -> &Introduction {
+        &self
+            .held
+            .as_ref()
+            .expect("an armed opening holds its introduction")
+            .introduction
+    }
+
+    /// Stops the drop from returning the opening to the mail: the answer flight was sent, or the
+    /// opening was refused as stale, malformed, misaddressed, of another build's version or for a
+    /// closed peer.
+    pub(crate) fn disarm(&mut self) {
+        self.held = None;
+    }
+}
+
+impl Drop for TakenOpening {
+    fn drop(&mut self) {
+        if let Some(held) = self.held.take() {
+            self.inner.restore_opening(held);
         }
     }
 }
@@ -709,6 +756,37 @@ impl Mail {
             .iter()
             .position(|held| held.introduction.from() == peer)?;
         self.held_openings.remove(index)
+    }
+
+    /// Puts an unanswered opening back without displacing a newer one for the same peer or
+    /// evicting an opening already held; the older restored opening yields to both.
+    fn restore(&mut self, held: Held) -> bool {
+        let from = held.introduction.from();
+        if self
+            .held_openings
+            .iter()
+            .any(|existing| existing.introduction.from() == from)
+        {
+            return false;
+        }
+        if Pools::OPENINGS
+            .displaced(
+                self.held_openings
+                    .iter()
+                    .map(|held| (held.introduction.from(), held.known, held.at)),
+                held.known,
+            )
+            .is_some()
+        {
+            return false;
+        }
+        let index = self
+            .held_openings
+            .iter()
+            .position(|existing| existing.at > held.at)
+            .unwrap_or(self.held_openings.len());
+        self.held_openings.insert(index, held);
+        true
     }
 
     fn acquire(&mut self, peer: PeerId) {
@@ -1031,7 +1109,12 @@ impl Inner {
         }
     }
 
-    fn poll_next(&self, flights: &Flights<'_>, context: &mut Context<'_>) -> Poll<Introduction> {
+    fn poll_next(&self, flights: &Flights, context: &mut Context<'_>) -> Poll<Introduction> {
+        self.poll_next_held(flights, context)
+            .map(|held| held.introduction)
+    }
+
+    fn poll_next_held(&self, flights: &Flights, context: &mut Context<'_>) -> Poll<Held> {
         let now = self.runtime().now();
         let mut mail = self.mail();
         let peer = match flights.wait {
@@ -1047,7 +1130,7 @@ impl Inner {
                 if let Some(index) = chosen
                     && let Some(held) = mail.held_openings.remove(index)
                 {
-                    return Poll::Ready(held.introduction);
+                    return Poll::Ready(held);
                 }
                 mail.any_openings.insert(id, context.waker().clone());
                 return Poll::Pending;
@@ -1058,11 +1141,30 @@ impl Inner {
         // A flight whose sender has given up is dropped and the wait goes on.
         while let Some(held) = slot.flights.pop_front() {
             if held.fresh(now) {
-                return Poll::Ready(held.introduction);
+                return Poll::Ready(held);
             }
         }
         record_waker(&mut slot.wakers, context.waker());
         Poll::Pending
+    }
+
+    fn restore_opening(&self, held: Held) {
+        let now = self.runtime().now();
+        if !held.fresh(now) {
+            return;
+        }
+        let wakers = {
+            let mut mail = self.mail();
+            if !mail.restore(held) {
+                return;
+            }
+            std::mem::take(&mut mail.any_openings)
+                .into_values()
+                .collect::<Vec<_>>()
+        };
+        for waker in wakers {
+            waker.wake();
+        }
     }
 }
 

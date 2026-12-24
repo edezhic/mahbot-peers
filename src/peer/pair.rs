@@ -19,8 +19,8 @@ use crate::peer::PROTOCOL_VERSION;
 use crate::peer::access::Capability;
 use crate::peer::binding::version_disagreement;
 use crate::peer::moment::Moment;
-use crate::peer::presence::{Flights, Presence};
-use crate::peer::record::{RecordError, Timestamp};
+use crate::peer::presence::{Flights, Presence, TakenOpening};
+use crate::peer::record::{AttemptClaim, RecordError, Timestamp};
 use crate::peer::refusal::Refusal;
 use crate::peer::rights::RightsError;
 
@@ -34,7 +34,8 @@ const COMMITMENT_LEN: usize = 32;
 
 /// The bound on the cryptographic flights, which one machine sends to another; the wait for the
 /// other machine's person is the attempt's own lifetime instead, because a human comparing six
-/// symbols may take minutes. An abandoned attempt counts against nobody and is left to expire.
+/// symbols may take minutes. An abandoned ceremony clears its own attempt and returns an unanswered
+/// opening; a process crash or restart leaves the attempt to expire.
 pub const PAIR_FLIGHT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// How old a signed opening may be, judged against the moment it carries: `PAIR_OPENING_WINDOW`
@@ -843,6 +844,85 @@ where
     }
 }
 
+/// Resolves the opening into the ceremony, its first turn and the peer's flight slot; a responder
+/// keeps the taken opening until its answer flight is sent.
+async fn open(
+    presence: &Presence,
+    me: &Identity,
+    opening: Opening,
+    store: &crate::peer::record::RecordStore,
+    moment: &dyn Moment,
+) -> Result<(Fingerprint, Ceremony, Turn, Flights, Option<TakenOpening>), PairError> {
+    let me_id = me.fingerprint();
+    match opening {
+        Opening::Initiate(peer) => {
+            if peer == me_id {
+                return Err(PairError::OwnIdentity);
+            }
+            if store.is_closed(&peer) {
+                return Err(PairError::Closed { peer });
+            }
+            let already = store.is_paired(&peer);
+            // The address is a hint the peer may dial, not identity: a beacon that cannot answer it
+            // does not stop the ceremony.
+            let address = presence.observed_address().await.ok();
+            let flights = presence.flights(peer);
+            let (ceremony, first) =
+                Ceremony::initiate(me.public_key(), peer, address, already, moment.now())?;
+            Ok((
+                peer,
+                ceremony,
+                Turn {
+                    send: Some(first),
+                    ..Turn::default()
+                },
+                flights,
+                None,
+            ))
+        }
+        Opening::Respond => {
+            let openings = presence.openings();
+            loop {
+                let mut taken = openings.next_opening().await;
+                let peer_id = taken.introduction().from();
+                if peer_id == me_id || store.is_closed(&peer_id) {
+                    taken.disarm();
+                    continue;
+                }
+                let already = store.is_paired(&peer_id);
+                let address = presence.observed_address().await.ok();
+                let (ceremony, turn) = match Ceremony::respond(
+                    me.public_key(),
+                    taken.introduction(),
+                    address,
+                    already,
+                    moment.now(),
+                ) {
+                    Ok(answer) => answer,
+                    // A foreign build's opening is answered as a version refusal, not silently
+                    // retired. A stale, malformed, misaddressed or own-key introduction is retired
+                    // and the wait goes on: a compromised beacon cannot end a person's pending
+                    // wait with one.
+                    Err(PairError::Version { spoken, theirs }) => {
+                        taken.disarm();
+                        return Err(PairError::Version { spoken, theirs });
+                    }
+                    Err(PairError::Entropy) => {
+                        taken.disarm();
+                        return Err(PairError::Entropy);
+                    }
+                    Err(_) => {
+                        taken.disarm();
+                        continue;
+                    }
+                };
+                let flights = presence.flights(peer_id);
+                return Ok((peer_id, ceremony, turn, flights, Some(taken)));
+            }
+        }
+    }
+}
+
 /// Runs one ceremony over the machine's one `Presence`: it opens no session of its own and
 /// registers none, because a second registration would displace the machine's. `store` is the
 /// runner's one record store and `moment` supplies every moment, because the library never reads a
@@ -861,67 +941,10 @@ where
     G: Fn(&Fingerprint) -> Option<Capability>,
 {
     let mut person = person;
-    let me_id = me.fingerprint();
     // The attempt is written once the opening flight is decided: a ceremony that cannot start at
     // all is not an attempt.
-    let (peer, mut ceremony, first, flights) = match opening {
-        Opening::Initiate(peer) => {
-            if peer == me_id {
-                return Err(PairError::OwnIdentity);
-            }
-            if store.is_closed(&peer) {
-                return Err(PairError::Closed { peer });
-            }
-            let already = store.is_paired(&peer);
-            // The address is a hint the peer may dial, not identity: a beacon that cannot answer it
-            // does not stop the ceremony.
-            let address = presence.observed_address().await.ok();
-            let flights = presence.flights(peer);
-            let (ceremony, first) =
-                Ceremony::initiate(me.public_key(), peer, address, already, moment.now())?;
-            (
-                peer,
-                ceremony,
-                Turn {
-                    send: Some(first),
-                    ..Turn::default()
-                },
-                flights,
-            )
-        }
-        Opening::Respond => {
-            let openings = presence.openings();
-            loop {
-                let introduction = openings.next().await;
-                let peer_id = introduction.from();
-                if peer_id == me_id || store.is_closed(&peer_id) {
-                    continue;
-                }
-                let already = store.is_paired(&peer_id);
-                let address = presence.observed_address().await.ok();
-                let (ceremony, turn) = match Ceremony::respond(
-                    me.public_key(),
-                    &introduction,
-                    address,
-                    already,
-                    moment.now(),
-                ) {
-                    Ok(answer) => answer,
-                    // A foreign build's opening is answered as a version refusal, not silently
-                    // retired. A stale, malformed, misaddressed or own-key introduction is retired
-                    // and the wait goes on: a compromised beacon cannot end a person's pending
-                    // wait with one.
-                    Err(PairError::Version { spoken, theirs }) => {
-                        return Err(PairError::Version { spoken, theirs });
-                    }
-                    Err(PairError::Entropy) => return Err(PairError::Entropy),
-                    Err(_) => continue,
-                };
-                let flights = presence.flights(peer_id);
-                break (peer_id, ceremony, turn, flights);
-            }
-        }
-    };
+    let (peer, mut ceremony, first, flights, mut opening) =
+        open(presence, me, opening, store, moment).await?;
     let grants = grants(&peer);
     if let Some(outcome) = first.outcome {
         if let Some(bytes) = first.send {
@@ -934,9 +957,12 @@ where
             )
             .await?;
         }
-        return finish(presence, store, moment, &ceremony, outcome).await;
+        if let Some(opening) = &mut opening {
+            opening.disarm();
+        }
+        return finish(presence, store, moment, &ceremony, outcome, None).await;
     }
-    let attempt = store
+    let claim = store
         .begin_attempt(&peer, moment.now())
         .map_err(PairError::Record)?;
     let mut flight = Flight {
@@ -944,24 +970,31 @@ where
         store,
         moment,
         peer,
-        expires_at: attempt.expires_at,
+        attempt: Some(claim),
+        decided: None,
+        expires_at: claim.expires_at(),
         grants,
     };
     // Boxed: `drive` is a large future, kept out of line to keep this state machine small.
-    let outcome = Box::pin(drive(
-        &mut ceremony,
-        first,
-        &mut person,
-        &mut flight,
-        &flights,
-    ))
+    let outcome = Box::pin(async {
+        if let Some(bytes) = first.send {
+            flight.send(&ceremony, &bytes).await?;
+        }
+        // The answer flight went out: a later drop must not answer the same opening again.
+        if let Some(opening) = &mut opening {
+            opening.disarm();
+        }
+        drive(&mut ceremony, &mut person, &mut flight, &flights).await
+    })
     .await;
-    if outcome.is_err() {
-        // An error clears the attempt without adding a failure, even after a comparison (a person
-        // timing out, or a failed accepting-side confirmation send).
-        let _ = store.end_attempt(&peer);
+    match outcome {
+        Ok(outcome) => Ok(outcome),
+        Err(error) => {
+            // A returned error clears the attempt without recording a decided outcome, as before.
+            flight.fail();
+            Err(error)
+        }
     }
-    outcome
 }
 
 /// The beacon's one answer about a delivery is `BeaconError::UnknownPeer`, which the sealed
@@ -986,8 +1019,17 @@ struct Flight<'a> {
     store: &'a crate::peer::record::RecordStore,
     moment: &'a dyn Moment,
     peer: Fingerprint,
+    attempt: Option<AttemptClaim>,
+    decided: Option<Decided>,
     expires_at: Timestamp,
     grants: Option<Capability>,
+}
+
+/// An outcome the person's answer or the peer's confirmation already decided; a dropped future
+/// writes it once instead of leaving the attempt to expire.
+struct Decided {
+    outcome: Outcome,
+    key: Option<PublicKey>,
 }
 
 impl Flight<'_> {
@@ -1002,8 +1044,60 @@ impl Flight<'_> {
         .await
     }
 
-    async fn finish(&self, ceremony: &Ceremony, outcome: Outcome) -> Result<Outcome, PairError> {
-        finish(self.presence, self.store, self.moment, ceremony, outcome).await
+    async fn finish(
+        &mut self,
+        ceremony: &Ceremony,
+        outcome: Outcome,
+    ) -> Result<Outcome, PairError> {
+        self.decide(outcome.clone(), ceremony);
+        let result = finish(
+            self.presence,
+            self.store,
+            self.moment,
+            ceremony,
+            outcome,
+            self.attempt,
+        )
+        .await;
+        if result.is_ok() {
+            self.disarm();
+        }
+        result
+    }
+
+    fn decide(&mut self, outcome: Outcome, ceremony: &Ceremony) {
+        self.decided = Some(Decided {
+            outcome,
+            key: ceremony.peer_key.clone(),
+        });
+    }
+
+    /// A returned error drops a decided outcome and lets the drop clear this ceremony's attempt.
+    fn fail(&mut self) {
+        self.decided = None;
+    }
+
+    fn disarm(&mut self) {
+        self.decided = None;
+        self.attempt = None;
+    }
+}
+
+impl Drop for Flight<'_> {
+    fn drop(&mut self) {
+        // Drop-time cleanup is best-effort: a record that cannot be written leaves the attempt to
+        // its expiry, which the person can still clear.
+        if let Some(decided) = self.decided.take() {
+            let _ = record_outcome(
+                self.store,
+                self.moment,
+                &decided.outcome,
+                decided.key.as_ref(),
+                self.attempt,
+            );
+        } else if let Some(claim) = self.attempt.take() {
+            let _ = self.store.end_attempt(&self.peer, claim);
+        }
     }
 }
 
@@ -1022,17 +1116,13 @@ fn retired<T>(result: Result<T, PairError>) -> Result<Option<T>, PairError> {
 /// Every wait is measured from the attempt's expiry, never from the moment the last flight arrived.
 async fn drive<P>(
     ceremony: &mut Ceremony,
-    first: Turn,
     person: &mut P,
     flight: &mut Flight<'_>,
-    flights: &Flights<'_>,
+    flights: &Flights,
 ) -> Result<Outcome, PairError>
 where
     P: Person,
 {
-    if let Some(outcome) = apply(first, ceremony, person, flight).await? {
-        return Ok(outcome);
-    }
     let moment = flight.moment;
     loop {
         // A machine flight waits at most PAIR_FLIGHT_TIMEOUT. A confirmation waits for what is left
@@ -1078,7 +1168,8 @@ where
                     .store
                     .restart_attempt(&flight.peer, moment.now())
                     .map_err(PairError::Record)?;
-                flight.expires_at = restarted.expires_at;
+                flight.attempt = Some(restarted);
+                flight.expires_at = restarted.expires_at();
                 *ceremony = responder;
                 if let Some(outcome) = apply(turn, ceremony, person, flight).await? {
                     return Ok(outcome);
@@ -1101,7 +1192,7 @@ async fn apply<P>(
     turn: Turn,
     ceremony: &mut Ceremony,
     person: &mut P,
-    flight: &Flight<'_>,
+    flight: &mut Flight<'_>,
 ) -> Result<Option<Outcome>, PairError>
 where
     P: Person,
@@ -1125,6 +1216,10 @@ where
             return Err(PairError::AttemptExpired { peer: flight.peer });
         };
         let answer = ceremony.confirm(accepted)?;
+        // The person has answered: a drop during the confirmation send still records the outcome.
+        if let Some(outcome) = answer.outcome.clone() {
+            flight.decide(outcome, ceremony);
+        }
         if let Some(bytes) = answer.send {
             if matches!(&answer.outcome, Some(Outcome::Rejected { .. })) {
                 // The local rejection stands and counts its failure even when the peer cannot be
@@ -1150,31 +1245,38 @@ async fn finish(
     moment: &dyn Moment,
     ceremony: &Ceremony,
     outcome: Outcome,
+    attempt: Option<AttemptClaim>,
 ) -> Result<Outcome, PairError> {
     let runtime = &**presence.runtime();
     let deferrable = crate::peer::record::RecordError::deferrable;
-    let written = match &outcome {
-        Outcome::Paired { .. } => {
-            let key = ceremony
-                .peer_key
-                .as_ref()
-                .expect("a paired ceremony received the peer's key");
-            retry_record(
-                runtime,
-                || store.record_pairing(key, moment.now()),
-                deferrable,
-            )
-            .await
-        }
-        Outcome::Rejected { peer } => {
-            retry_record(runtime, || store.record_failure(peer), deferrable).await
-        }
-        Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => {
-            retry_record(runtime, || store.end_attempt(peer), deferrable).await
-        }
-    };
-    written.map_err(PairError::Record)?;
+    retry_record(
+        runtime,
+        || record_outcome(store, moment, &outcome, ceremony.peer_key.as_ref(), attempt),
+        deferrable,
+    )
+    .await
+    .map_err(PairError::Record)?;
     Ok(outcome)
+}
+
+fn record_outcome(
+    store: &crate::peer::record::RecordStore,
+    moment: &dyn Moment,
+    outcome: &Outcome,
+    key: Option<&PublicKey>,
+    attempt: Option<AttemptClaim>,
+) -> Result<(), RecordError> {
+    match outcome {
+        Outcome::Paired { .. } => {
+            let key = key.expect("a paired outcome carries the peer's key");
+            store.record_pairing(key, moment.now())
+        }
+        Outcome::Rejected { peer } => store.record_failure(peer),
+        Outcome::AlreadyPaired { peer } | Outcome::PeerRejected { peer } => match attempt {
+            Some(claim) => store.end_attempt(peer, claim),
+            None => Ok(()),
+        },
+    }
 }
 
 /// The ceremony's last write and the machine runner's bind are the same shape: a write another

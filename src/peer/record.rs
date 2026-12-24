@@ -218,6 +218,27 @@ impl Attempt {
     }
 }
 
+/// A ceremony's hold on an attempt record. [`RecordStore::end_attempt`] clears the attempt only
+/// while this hold is still the one that wrote it, so an abandoned ceremony cannot clear a later
+/// ceremony's attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AttemptClaim {
+    attempt: Attempt,
+    owner: u64,
+}
+
+impl AttemptClaim {
+    #[must_use]
+    pub const fn expires_at(&self) -> Timestamp {
+        self.attempt.expires_at
+    }
+
+    #[must_use]
+    pub const fn lifetime(&self) -> Duration {
+        self.attempt.lifetime
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Untrusted {
     Withdrawn(PeerId),
@@ -581,6 +602,10 @@ struct Inner {
     /// rejection counts against it without writing a file, and the map is bounded.
     pending: Mutex<BTreeMap<PeerId, Pending>>,
     next_pending: AtomicU64,
+    /// The ceremony in this process that owns each peer's attempt; a claim from an older ceremony
+    /// clears nothing.
+    attempt_owners: Mutex<BTreeMap<PeerId, AttemptClaim>>,
+    next_attempt: AtomicU64,
     /// One change signal per peer, shared by every layer's `Rights` over this store.
     changes: Arc<crate::peer::held::Changes>,
     /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
@@ -638,6 +663,8 @@ impl RecordStore {
                 unpublished: Mutex::new(BTreeMap::new()),
                 pending: Mutex::new(BTreeMap::new()),
                 next_pending: AtomicU64::new(1),
+                attempt_owners: Mutex::new(BTreeMap::new()),
+                next_attempt: AtomicU64::new(1),
                 changes: Arc::new(crate::peer::held::Changes::default()),
                 sweep_failures: Mutex::new(sweep_failures),
             }),
@@ -689,6 +716,7 @@ impl RecordStore {
                 first_error = Some(error);
             }
         }
+        self.owners().retain(|_, claim| !claim.attempt.expired(now));
         match first_error {
             Some(error) => Err(error),
             None => Ok(()),
@@ -751,17 +779,18 @@ impl RecordStore {
         peer: &PeerId,
         before: impl FnOnce() -> Result<(), E>,
     ) -> Result<bool, E> {
-        let present = {
+        let attempt = {
             let pending = self.pending();
-            pending
-                .get(peer)
-                .is_some_and(|entry| entry.failures > 0 || entry.attempt.is_some())
+            match pending.get(peer) {
+                Some(entry) if entry.failures > 0 || entry.attempt.is_some() => entry.attempt,
+                _ => return Ok(false),
+            }
         };
-        if !present {
-            return Ok(false);
-        }
         before()?;
         self.pending().remove(peer);
+        if let Some(attempt) = attempt {
+            self.disown_attempt(peer, attempt);
+        }
         Ok(true)
     }
 
@@ -810,10 +839,13 @@ impl RecordStore {
     pub fn record_pairing(&self, key: &PublicKey, at: Timestamp) -> Result<(), RecordError> {
         let peer = key.fingerprint();
         let mut locked = self.locked(&peer, Locking::Bounded)?;
-        let carried = {
+        let (carried, pending_attempt) = {
             let pending = self.pending();
-            pending.get(&peer).map_or(0, |pending| pending.failures)
+            pending
+                .get(&peer)
+                .map_or((0, None), |pending| (pending.failures, pending.attempt))
         };
+        let mut cleared = None;
         locked
             .change(Absent::Create, |record, limits| {
                 if record.is_closed(limits) || carried >= limits.max_failures {
@@ -826,6 +858,7 @@ impl RecordStore {
                     record.paired_at = Some(at);
                 }
                 record.public = Some(key.clone());
+                cleared = record.attempt;
                 record.attempt = None;
                 record.failures = record.failures.max(carried);
                 Ok(if changed {
@@ -836,6 +869,9 @@ impl RecordStore {
             })
             .map(drop)?;
         self.pending().remove(&peer);
+        if let Some(attempt) = cleared.or(pending_attempt) {
+            self.disown_attempt(&peer, attempt);
+        }
         Ok(())
     }
 
@@ -880,7 +916,9 @@ impl RecordStore {
     /// with it: a stranger's refusal writes no file, and a completed ceremony is what creates one.
     pub fn record_failure(&self, peer: &PeerId) -> Result<(), RecordError> {
         let mut locked = self.locked(peer, Locking::Bounded)?;
+        let mut cleared = None;
         let updated = locked.change(Absent::Skip, |record, limits| {
+            cleared = record.attempt;
             record.failures = record.failures.saturating_add(1).min(limits.max_failures);
             record.attempt = None;
             Ok(Change::Write)
@@ -891,9 +929,13 @@ impl RecordStore {
             let mut pending = self.pending();
             bound_pending(&mut pending, peer);
             let entry = pending.entry(*peer).or_default();
+            cleared = cleared.or(entry.attempt);
             entry.failures = entry.failures.saturating_add(1).min(max);
             entry.attempt = None;
             entry.order = order;
+        }
+        if let Some(attempt) = cleared {
+            self.disown_attempt(peer, attempt);
         }
         Ok(())
     }
@@ -1032,7 +1074,11 @@ impl RecordStore {
 
     /// Refused while the pair is closed and while an unexpired attempt is recorded; an expired
     /// one is replaced. An unrecorded key's attempt is kept in memory and writes no file.
-    pub fn begin_attempt(&self, peer: &PeerId, now: Timestamp) -> Result<Attempt, RecordError> {
+    pub fn begin_attempt(
+        &self,
+        peer: &PeerId,
+        now: Timestamp,
+    ) -> Result<AttemptClaim, RecordError> {
         self.attempt(peer, now, |existing, now| match existing {
             Some(live) if !live.expired(now) => Err(RecordError::AttemptInProgress {
                 peer: *peer,
@@ -1044,11 +1090,39 @@ impl RecordStore {
 
     /// This machine's own attempt yields to the other machine's opening flight, and the attempt
     /// is restarted, not ended and begun.
-    pub fn restart_attempt(&self, peer: &PeerId, now: Timestamp) -> Result<Attempt, RecordError> {
+    pub fn restart_attempt(
+        &self,
+        peer: &PeerId,
+        now: Timestamp,
+    ) -> Result<AttemptClaim, RecordError> {
         self.attempt(peer, now, |_, _| Ok(()))
     }
 
-    fn attempt<G>(&self, peer: &PeerId, now: Timestamp, guard: G) -> Result<Attempt, RecordError>
+    fn owners(&self) -> std::sync::MutexGuard<'_, BTreeMap<PeerId, AttemptClaim>> {
+        self.inner
+            .attempt_owners
+            .lock()
+            .expect("the attempt owners are not poisoned")
+    }
+
+    /// Drops the owner of an attempt that was cleared; a newer ceremony's claim is left alone.
+    /// Callers hold the record lock, so no later attempt can claim the peer in between.
+    pub(crate) fn disown_attempt(&self, peer: &PeerId, cleared: Attempt) {
+        let mut owners = self.owners();
+        if owners
+            .get(peer)
+            .is_some_and(|claim| claim.attempt == cleared)
+        {
+            owners.remove(peer);
+        }
+    }
+
+    fn attempt<G>(
+        &self,
+        peer: &PeerId,
+        now: Timestamp,
+        guard: G,
+    ) -> Result<AttemptClaim, RecordError>
     where
         G: Fn(Option<Attempt>, Timestamp) -> Result<(), RecordError>,
     {
@@ -1056,6 +1130,10 @@ impl RecordStore {
         let attempt = Attempt {
             expires_at: now.plus(lifetime),
             lifetime,
+        };
+        let claim = AttemptClaim {
+            attempt,
+            owner: self.inner.next_attempt.fetch_add(1, Ordering::Relaxed),
         };
         let mut locked = self.locked(peer, Locking::Bounded)?;
         let updated = locked.change(Absent::Skip, |record, limits| {
@@ -1079,23 +1157,43 @@ impl RecordStore {
             entry.attempt = Some(attempt);
             entry.order = order;
         }
-        Ok(attempt)
+        self.owners().insert(*peer, claim);
+        Ok(claim)
     }
 
-    /// An attempt that ended without a comparison counts against nobody and must not block a
-    /// retry; a record left holding nothing but the attempt is removed, unless an address fact is
-    /// held for it.
-    pub fn end_attempt(&self, peer: &PeerId) -> Result<(), RecordError> {
+    /// Clears an attempt only while `claim` still owns it, so a ceremony that was abandoned cannot
+    /// clear a later ceremony's attempt. An attempt that ended without a decided outcome counts
+    /// against nobody and must not block a retry; a record left holding nothing but the attempt is
+    /// removed, unless an address fact is held for it.
+    pub fn end_attempt(&self, peer: &PeerId, claim: AttemptClaim) -> Result<(), RecordError> {
+        if self.owners().get(peer) != Some(&claim) {
+            return Ok(());
+        }
         let mut locked = self.locked(peer, Locking::Bounded)?;
-        let updated = locked.change(Absent::Skip, |record, _| Ok(drop_attempt(record)))?;
+        // A later ceremony may have claimed the peer while this one waited for the file lock.
+        if self.owners().get(peer) != Some(&claim) {
+            return Ok(());
+        }
+        let updated = locked.change(Absent::Skip, |record, _| {
+            if record.attempt != Some(claim.attempt) {
+                return Ok(Change::Nothing);
+            }
+            Ok(drop_attempt(record))
+        })?;
         if updated.is_none() {
             let mut pending = self.pending();
-            if let Some(entry) = pending.get_mut(peer) {
+            if let Some(entry) = pending.get_mut(peer)
+                && entry.attempt == Some(claim.attempt)
+            {
                 entry.attempt = None;
                 if entry.failures == 0 {
                     pending.remove(peer);
                 }
             }
+        }
+        let mut owners = self.owners();
+        if owners.get(peer) == Some(&claim) {
+            owners.remove(peer);
         }
         Ok(())
     }
@@ -1389,16 +1487,17 @@ impl Locked<'_> {
 
     /// It does not un-pair, and a record whose only facts were the failures and the attempt is
     /// removed rather than rewritten empty, unless an address fact is held for it.
-    pub(crate) fn clear(&mut self) -> Result<(), RecordError> {
+    pub(crate) fn clear(&mut self) -> Result<Option<Attempt>, RecordError> {
+        let mut cleared = None;
         self.change(Absent::Skip, |record, _| {
             if record.failures == 0 && record.attempt.is_none() {
                 return Ok(Change::Nothing);
             }
+            cleared = record.attempt.take();
             record.failures = 0;
-            record.attempt = None;
             Ok(Change::Write)
-        })
-        .map(drop)
+        })?;
+        Ok(cleared)
     }
 }
 
