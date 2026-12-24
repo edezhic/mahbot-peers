@@ -15,7 +15,6 @@ pub(crate) use wire::REQUEST_MAGIC;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::future::Future;
-use std::panic::{self, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
@@ -70,8 +69,9 @@ pub const MAX_VIEWS: usize = 1024;
 /// How many views one peer may start on one machine in one `SCREEN_START_WINDOW`.
 pub const MAX_SCREEN_STARTS: u32 = 1024;
 
-/// A delay longer than the window it is measured in would hold a start back longer than the peer's
-/// own limit, so a throttle is clamped to this.
+/// The window [`MAX_SCREEN_STARTS`] is counted over, and the cap a throttle delay is clamped to: a
+/// delay longer than the window it is measured in would hold a start back longer than the peer's
+/// own limit.
 pub const SCREEN_START_WINDOW: Duration = Duration::from_secs(60);
 
 /// The margin past the viewer's own stall bound, so a viewer that gives up first is heard as its
@@ -1102,15 +1102,14 @@ impl Views {
     fn announce_start(&self, shared: &Shared) {
         if let Some(watcher) = &self.watcher {
             // A product's notice is not a decision: a panic in it must not take the service down.
-            let _ = panic::catch_unwind(AssertUnwindSafe(|| watcher.started(&shared.running())));
+            stream::caught(|| watcher.started(&shared.running()), ());
         }
     }
 
     /// Tell the watched machine's person that a view of its screen ended.
     fn announce_end(&self, shared: &Shared) {
         if let Some(watcher) = &self.watcher {
-            let _ =
-                panic::catch_unwind(AssertUnwindSafe(|| watcher.ended(&shared.peer, shared.id)));
+            stream::caught(|| watcher.ended(&shared.peer, shared.id), ());
         }
     }
 
@@ -1151,14 +1150,14 @@ impl Views {
             .clone()
             .expect("a view is allowed only when this machine has a capture");
         // The pre-flight never prompts: a supply that panics in it has no answer to give.
-        match panic::catch_unwind(AssertUnwindSafe(|| capture.available())) {
-            Ok(Available::Ready) => {}
-            Ok(Available::NoScreen) => return Ok(Claimed::refused(Answer::NoScreen)),
-            Ok(Available::Locked) => return Ok(Claimed::refused(Answer::Locked)),
-            Ok(Available::NotPermitted) => {
+        match stream::caught_option(|| capture.available()) {
+            Some(Available::Ready) => {}
+            Some(Available::NoScreen) => return Ok(Claimed::refused(Answer::NoScreen)),
+            Some(Available::Locked) => return Ok(Claimed::refused(Answer::Locked)),
+            Some(Available::NotPermitted) => {
                 return Ok(Claimed::refused(Answer::NotPermitted));
             }
-            Err(_) => return Ok(Claimed::refused(Answer::Failed)),
+            None => return Ok(Claimed::refused(Answer::Failed)),
         }
         let key = (peer, Direction::Watched);
         if !self.table().reserve(peer, Direction::Watched) {

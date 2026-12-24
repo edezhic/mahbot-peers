@@ -106,9 +106,9 @@ pub mod peer {
     };
     pub use crate::peer::binding::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
     pub use crate::peer::connect::{
-        ACCEPT_IN_FLIGHT, Connections, DIAL_BUDGET, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST,
-        KEEPER_SETTLE, REACH_BUDGET, RECOVERY_FORGET, REQUEST_RECORD_READ, Started, TRUST_POLL,
-        Traffic, VANISH_BOUND, handshake_rate,
+        ACCEPT_IN_FLIGHT, Connections, HANDSHAKE_BURST, HANDSHAKE_SOURCE_BURST, KEEPER_SETTLE,
+        REACH_BUDGET, RECOVERY_FORGET, REQUEST_RECORD_READ, Started, TRUST_POLL, VANISH_BOUND,
+        handshake_rate,
     };
     pub use crate::peer::inbox::{Inbox, InboxError};
     pub use crate::peer::messages::{
@@ -126,9 +126,8 @@ pub mod peer {
     };
     pub use crate::peer::rights::decision::{Decision, Question, Speaker};
     pub use crate::peer::transfer::{
-        MAX_PUBLISHED_NAMES, MAX_TRANSFER_RESUMES, MAX_TRANSFER_STARTS, Offering, TRANSFER_CHUNK,
-        TRANSFER_STALL, TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT,
-        UNFINISHED_DIR,
+        MAX_PUBLISHED_NAMES, MAX_TRANSFER_RESUMES, Offering, TRANSFER_CHUNK, TRANSFER_STALL,
+        TRANSFER_START_WINDOW, TRANSFER_THROTTLE_CAP, TRANSFER_WAIT, UNFINISHED_DIR,
     };
     pub const SILENT_OFFERS: u32 = crate::peer::transfer::SILENT_OFFERS;
     pub const TRANSFER_ANSWER_BUDGET: std::time::Duration =

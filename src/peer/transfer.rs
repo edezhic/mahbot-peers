@@ -2054,8 +2054,6 @@ impl Transfers {
             if !run.resumed && running >= MAX_RUNNING_TRANSFERS {
                 return false;
             }
-            // Take one of this machine's running places for the peer — or, for a resume, keep
-            // the one the transfer already holds — and record it as running from `have`.
             let earlier = remembered.get(key).filter(|_| run.resumed);
             let wrote = earlier.is_some_and(|earlier| earlier.wrote);
             let told = earlier.is_some_and(|earlier| earlier.told);
