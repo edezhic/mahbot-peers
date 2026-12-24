@@ -367,6 +367,23 @@ impl Duo {
     }
 }
 
+/// Grants `TAKE_FILES`, opens a stream and returns the opened side and the right's accepted side.
+async fn granted_stream_pair(duo: &Duo) -> Result<(Stream, Stream), String> {
+    duo.grant(Capability::TAKE_FILES)?;
+    let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
+    let accepted = within(&duo.sim, BUDGET, async {
+        loop {
+            if let Some(stream) = duo.right_streams.take() {
+                return Ok::<_, String>(stream);
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?
+    .str_err()?;
+    Ok((opened, accepted))
+}
+
 fn person_name(name: &str) -> Result<PersonName, String> {
     PersonName::new(name).str_err()
 }
@@ -947,18 +964,7 @@ pub(crate) fn watch_delivers_changes_and_ends() -> Result<(), String> {
 pub(crate) fn stream_moves_bytes_both_ways() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
-        let accepted = within(&duo.sim, BUDGET, async {
-            loop {
-                if let Some(stream) = duo.right_streams.take() {
-                    return Ok::<_, String>(stream);
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?
-        .str_err()?;
+        let (opened, accepted) = granted_stream_pair(&duo).await?;
         within(&duo.sim, BUDGET, async {
             let mut buf = [0u8; 5];
             let (written, got) = tokio::join!(opened.write_all(b"hello"), async {
@@ -1028,18 +1034,7 @@ pub(crate) fn stream_is_gated_and_withdrawn() -> Result<(), String> {
         ) {
             return Err(format!("an ungranted stream answered {refused:?}"));
         }
-        duo.grant(Capability::TAKE_FILES)?;
-        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
-        let accepted = within(&duo.sim, BUDGET, async {
-            loop {
-                if let Some(stream) = duo.right_streams.take() {
-                    return Ok::<_, String>(stream);
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?
-        .str_err()?;
+        let (opened, accepted) = granted_stream_pair(&duo).await?;
         duo.withdraw(Capability::TAKE_FILES)?;
         let mut buf = [0u8; 1];
         let ended = within(&duo.sim, Duration::from_secs(20), async {
@@ -1159,18 +1154,7 @@ pub(crate) fn fetch_without_a_sink_refuses() -> Result<(), String> {
 pub(crate) fn stream_backpressures_without_loss() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
-        let accepted = within(&duo.sim, BUDGET, async {
-            loop {
-                if let Some(stream) = duo.right_streams.take() {
-                    return Ok::<_, String>(stream);
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?
-        .str_err()?;
+        let (opened, accepted) = granted_stream_pair(&duo).await?;
         let bytes = generated(MAX_STREAM_BYTES as u64 + 64 * 1024);
         let writer = opened.clone();
         let payload = bytes.clone();
@@ -1216,18 +1200,7 @@ pub(crate) fn stream_backpressures_without_loss() -> Result<(), String> {
 pub(crate) fn stream_and_watch_end_with_the_connection() -> Result<(), String> {
     block_on(async {
         let duo = Duo::start(true, true).await?;
-        duo.grant(Capability::TAKE_FILES)?;
-        let opened = duo.stream(Capability::TAKE_FILES).await?.str_err()?;
-        let accepted = within(&duo.sim, BUDGET, async {
-            loop {
-                if let Some(stream) = duo.right_streams.take() {
-                    return Ok::<_, String>(stream);
-                }
-                tokio::task::yield_now().await;
-            }
-        })
-        .await?
-        .str_err()?;
+        let (opened, accepted) = granted_stream_pair(&duo).await?;
         let watch = duo.watch_folder(&folder_name()).await?.str_err()?;
         within(&duo.sim, BUDGET, async {
             opened.write_all(b"x").await.str_err()?;
