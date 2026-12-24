@@ -136,7 +136,8 @@ pub(super) enum End {
     Unauthorised,
 }
 
-/// The size and the interval are the clamped values; the watched machine lowers them no further.
+/// The size and the interval are the clamped values; the watched machine re-clamps a received
+/// request defensively.
 pub(super) fn encode_request(want: Want) -> Vec<u8> {
     let mut body = Vec::new();
     put_u32(&mut body, request_tag::BYTES, size(want.bytes()));

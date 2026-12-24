@@ -17,15 +17,15 @@ use super::STREAM_THROTTLE_CAP;
 /// What the inbox tells a byte stream from a message, an action, a listing, a transfer or a view.
 pub(crate) const REQUEST_MAGIC: &[u8] = b"mahbot-peer-byte-stream";
 
-/// The answer's magic extends the request's on purpose, so the inbox never mistakes one for the
-/// other.
+/// The answer's magic is distinct from the request's; the requester reads it on its own stream,
+/// while the inbox dispatches only on request magics.
 pub(super) const ANSWER_MAGIC: &[u8] = b"mahbot-peer-stream-answer";
 
 /// The most bytes one request or answer frame may have: a handful of small fields and tags.
 pub(super) const FRAME_CAP: usize = 128;
 
-// A request's magic and an answer's must fit whole in the `stream::PREFIX_BYTES` prefix the inbox
-// reads.
+// A request's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads; an
+// answer's magic fits that bound too.
 const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 const _: () = assert!(ANSWER_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 // A whole request with one capability is exactly the prefix the inbox reads, so the inbox never

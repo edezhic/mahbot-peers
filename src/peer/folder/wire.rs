@@ -18,6 +18,7 @@ use std::time::Duration;
 use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::record::Timestamp;
 use crate::peer::refusal::Step;
+use crate::peer::stream::FRAME_HEADER_BYTES;
 use crate::peer::tlv;
 use crate::peer::transfer::Digest;
 
@@ -37,9 +38,9 @@ pub(super) const EVENT_MAGIC: &[u8] = b"mahbot-peer-folder-event";
 // A request's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads.
 const _: () = assert!(REQUEST_MAGIC.len() < crate::peer::stream::PREFIX_BYTES);
 
-pub(super) const REQUEST_HEADER_BYTES: usize = REQUEST_MAGIC.len() + 1 + 4;
+pub(super) const REQUEST_HEADER_BYTES: usize = REQUEST_MAGIC.len() + FRAME_HEADER_BYTES;
 
-pub(super) const EVENT_HEADER_BYTES: usize = EVENT_MAGIC.len() + 1 + 4;
+pub(super) const EVENT_HEADER_BYTES: usize = EVENT_MAGIC.len() + FRAME_HEADER_BYTES;
 
 /// The most bytes one request frame may have: two bounded paths and every small field.
 pub(super) const REQUEST_CAP: usize = 4096;
@@ -55,8 +56,7 @@ pub(super) const LISTING_ANSWER_CAP: usize = MAX_FOLDER_LISTING_BYTES + 1024;
 
 /// The most bytes a folder-names answer may have: every name at its bound plus framing.
 pub(super) const FOLDERS_ANSWER_CAP: usize = ANSWER_MAGIC.len()
-    + 1
-    + 4
+    + FRAME_HEADER_BYTES
     + MAX_FOLDERS * (tlv::HEADER_BYTES + super::MAX_FOLDER_NAME_BYTES)
     + tlv::HEADER_BYTES
     + 1;
@@ -66,7 +66,7 @@ pub(super) const EVENT_CAP: usize = 4096;
 
 // A field's length is a `u16`, and a path travels as one field.
 const _: () = assert!(super::MAX_FOLDER_PATH_BYTES <= u16::MAX as usize);
-// A request holds every field at its largest: a folder name, two paths, three eight-byte numbers,
+// A request holds every field at its largest: a folder name, two paths, two eight-byte numbers,
 // a digest, an op and a want.
 const _: () = assert!(
     REQUEST_HEADER_BYTES
@@ -80,7 +80,7 @@ const _: () = assert!(
         + 4
         <= REQUEST_CAP
 );
-// A rename event holds two paths at their largest and every small field.
+// An event holds at most a rename's two paths and every small field.
 const _: () = assert!(
     EVENT_HEADER_BYTES + 6 * tlv::HEADER_BYTES + 2 + 2 * super::MAX_FOLDER_PATH_BYTES + 8
         <= EVENT_CAP

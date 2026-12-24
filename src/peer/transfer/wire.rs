@@ -1,8 +1,8 @@
 //! Offer `mahbot-peer-transfer`, answer `mahbot-peer-transfer-answer`.
 //! Layout: magic, one form byte, body length u32 big-endian, then `[tag][len u16][body]` fields.
 //! Offer tags: `0x01` name, `0x02` length, `0x03` SHA-256 digest, all three required.
-//! Answer tags: `0x01` status, `0x02` offset, `0x03` delay in whole seconds, `0x04` which limit;
-//! status 14 is refused by the product.
+//! Answer tags: `0x01` status, `0x02` offset, `0x03` delay in whole seconds, `0x04` the `Step`
+//! byte for a refusal or which limit for a `limit` status; status 14 is refused by the product.
 //! A status or tag this build does not write is refused, never guessed.
 //! A `running` answer is the first frame on a stream, or one that follows a `resume`.
 

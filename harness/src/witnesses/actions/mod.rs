@@ -29,7 +29,8 @@ pub(super) const LONG: Duration = Duration::from_secs(300);
 /// and the virtual hours cost hundreds of steps rather than hundreds of thousands.
 pub(super) const RUN_STEP: Duration = Duration::from_secs(10);
 
-/// The action wire's field: `[tag][len u32 big-endian][body]`, unlike the shared durable TLV.
+/// The action wire's field: `[tag][len u32 big-endian][body]`, unlike the short field framing
+/// elsewhere on the wire.
 pub(super) fn action_field(tag: u8, body: &[u8]) -> Vec<u8> {
     let mut out = vec![tag];
     out.extend_from_slice(

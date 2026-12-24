@@ -5,7 +5,7 @@
 //! tool's name. An answer is `mahbot-peer-action-answer` with the same header: `0x01` the status
 //! (1-14), `0x02` the step, `0x03` the result and `0x04` the delay in seconds. Fields are
 //! `[tag][len u32 big-endian][body]`, wide enough for a four-mebibyte body or result; unknown tags
-//! refused. The shared durable TLV stays a `u16`.
+//! refused. Elsewhere on the peer wire, fields keep the short `u16` framing.
 
 use crate::peer::FramingFault;
 use crate::peer::MIN_THROTTLE_WAIT;
@@ -22,9 +22,6 @@ pub(super) const ACTION_MAGIC: &[u8] = b"mahbot-peer-action";
 
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-action-answer";
 
-/// One field's header: its tag and a four-byte length.
-const FIELD_HEADER_BYTES: usize = 1 + 4;
-
 mod action_tag {
     pub const ID: u8 = 0x01;
     pub const KIND: u8 = 0x02;
@@ -39,31 +36,22 @@ mod answer_tag {
     pub const RETRY_AFTER: u8 = 0x04;
 }
 
+const ACTION_OVERHEAD: usize = ACTION_MAGIC.len() + FRAME_HEADER_BYTES + 4 * tlv::WIDE_HEADER_BYTES;
+
+const ANSWER_OVERHEAD: usize = ANSWER_MAGIC.len() + FRAME_HEADER_BYTES + 4 * tlv::WIDE_HEADER_BYTES;
+
 // The magic, the form and every field around a full body or result fit the margin over the cap.
 const _: () = assert!(
-    ACTION_MAGIC.len()
-        + FRAME_HEADER_BYTES
-        + (4 * FIELD_HEADER_BYTES)
-        + ACTION_ID_BYTES
-        + 1
-        + MAX_TOOL_NAME_BYTES
+    ACTION_OVERHEAD + ACTION_ID_BYTES + 1 + MAX_TOOL_NAME_BYTES
         <= super::MAX_ACTION_FRAME_BYTES - super::MAX_ACTION_BODY_BYTES
 );
-const _: () = assert!(
-    ANSWER_MAGIC.len() + FRAME_HEADER_BYTES + (4 * FIELD_HEADER_BYTES) + 1 + 1 + 4
-        <= super::ACTION_ANSWER_BYTES - super::MAX_RESULT_BYTES
-);
+const _: () =
+    assert!(ANSWER_OVERHEAD + 1 + 1 + 4 <= super::ACTION_ANSWER_BYTES - super::MAX_RESULT_BYTES);
 
 pub(super) fn encode_action(action: &Action) -> Vec<u8> {
     let body = action.body();
     let tool = action.tool_name();
-    let capacity = ACTION_MAGIC.len()
-        + FRAME_HEADER_BYTES
-        + (3 * FIELD_HEADER_BYTES)
-        + ACTION_ID_BYTES
-        + 1
-        + body.len()
-        + tool.map_or(0, |name| FIELD_HEADER_BYTES + name.len());
+    let capacity = ACTION_OVERHEAD + ACTION_ID_BYTES + 1 + body.len() + tool.map_or(0, str::len);
     let mut bytes = Vec::with_capacity(capacity);
     tlv::open_frame(&mut bytes, ACTION_MAGIC);
     tlv::put_wide(&mut bytes, action_tag::ID, action.id().as_bytes());
@@ -157,15 +145,7 @@ pub(super) fn encode_answer(answer: &ActionAnswer) -> Vec<u8> {
         ActionAnswer::Unreadable => (13, None, None, None),
         ActionAnswer::NoSuchTool => (14, None, None, None),
     };
-    let mut bytes = Vec::with_capacity(
-        ANSWER_MAGIC.len()
-            + FRAME_HEADER_BYTES
-            + (4 * FIELD_HEADER_BYTES)
-            + result.map_or(0, <[u8]>::len)
-            + 1
-            + 1
-            + 4,
-    );
+    let mut bytes = Vec::with_capacity(ANSWER_OVERHEAD + result.map_or(0, <[u8]>::len) + 1 + 1 + 4);
     tlv::open_frame(&mut bytes, ANSWER_MAGIC);
     tlv::put_wide(&mut bytes, answer_tag::STATUS, &[status]);
     if let Some(step) = step {

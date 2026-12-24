@@ -1,8 +1,9 @@
-//! Fields as `[tag][len u16 big-endian][body]` (four-byte lengths read by `Fields::wide` on the
-//! action and message wires) inside the `[magic][form][u32 body length]` frame most peer services
-//! share. The tools request and answer and the message answer omit the body length, carrying their
-//! form and fields directly, and are read through `open_form`. Every reader refuses a length that
-//! runs past the end the same way.
+//! Fields as `[tag][len u16 big-endian][body]` (four-byte lengths on the message request and both
+//! action frames) inside the `[magic][form][u32 body length]` frame most peer services share. The
+//! tools request and answer and the message answer omit the body length, carrying their form and
+//! fields directly, and are read through `open_form`. A frame whose body length does not match the
+//! rest is `FramingFault::Truncated`; a field whose length runs past the frame's end is refused by
+//! `Fields` as "runs past the end".
 
 use std::fmt;
 use std::time::Duration;
@@ -18,6 +19,9 @@ pub(crate) struct TooLong {
 /// The bytes one field adds to its body: a tag and a `u16` length.
 pub(crate) const HEADER_BYTES: usize = 3;
 
+/// The bytes one wide field adds to its body: a tag and a `u32` length.
+pub(crate) const WIDE_HEADER_BYTES: usize = 1 + 4;
+
 pub(crate) fn put(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), TooLong> {
     let length = u16::try_from(body.len()).map_err(|_| TooLong { len: body.len() })?;
     bytes.push(tag);
@@ -31,7 +35,8 @@ pub(crate) fn put_short(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
     put(bytes, tag, body).expect("a short field fits its frame");
 }
 
-/// Append one field whose length is four bytes wide, as the action and message wires carry it.
+/// Append one field whose length is four bytes wide, as the message request and both action frames
+/// carry it.
 pub(crate) fn put_wide(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
     let length = u32::try_from(body.len()).expect("a wide field fits a u32");
     bytes.push(tag);
@@ -152,7 +157,8 @@ impl<'a> Fields<'a> {
         }
     }
 
-    /// Fields whose lengths are four bytes wide, as the action and message wires carry them.
+    /// Fields whose lengths are four bytes wide, as the message request and both action frames
+    /// carry them.
     pub(crate) const fn wide(bytes: &'a [u8]) -> Self {
         Self {
             rest: bytes,

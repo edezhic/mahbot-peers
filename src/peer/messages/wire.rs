@@ -5,7 +5,7 @@
 //! seconds) and `0x04` the body. Fields are `[tag][len u32 big-endian][body]`, wide enough for a
 //! four-mebibyte body; unknown tags are refused. An answer is `mahbot-peer-answer`: `0x01` the
 //! status (1 taken, 2 refused, 3 throttled, 4 unreadable, 5 already taken, 6 refused by the
-//! product), `0x02` the delay, in the shared two-byte durable framing.
+//! product), `0x02` the delay, in the shared short field framing.
 
 use crate::peer::FORM;
 use crate::peer::MIN_THROTTLE_WAIT;
@@ -21,9 +21,6 @@ const MESSAGE_MAGIC: &[u8] = b"mahbot-peer-message";
 
 const ANSWER_MAGIC: &[u8] = b"mahbot-peer-answer";
 
-/// One field's header: its tag and a four-byte length.
-const FIELD_HEADER_BYTES: usize = 1 + 4;
-
 mod message_tag {
     pub const ID: u8 = 0x01;
     pub const COUNT: u8 = 0x02;
@@ -36,12 +33,12 @@ mod answer_tag {
     pub const RETRY_AFTER: u8 = 0x02;
 }
 
+const MESSAGE_OVERHEAD: usize =
+    MESSAGE_MAGIC.len() + FRAME_HEADER_BYTES + 4 * tlv::WIDE_HEADER_BYTES;
+
 // The magic, the form, the body length and every field around a full body fit the margin over the
 // cap the receiver reads.
-const _: () = assert!(
-    MESSAGE_MAGIC.len() + FRAME_HEADER_BYTES + (4 * FIELD_HEADER_BYTES) + 16 + 8 + 8
-        <= super::MAX_MESSAGE_BYTES - MAX_BODY_BYTES
-);
+const _: () = assert!(MESSAGE_OVERHEAD + 16 + 8 + 8 <= super::MAX_MESSAGE_BYTES - MAX_BODY_BYTES);
 
 pub(super) fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
     let body = message.body();
@@ -52,9 +49,7 @@ pub(super) fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError>
         });
     }
     let envelope = message.envelope();
-    let mut bytes = Vec::with_capacity(
-        MESSAGE_MAGIC.len() + FRAME_HEADER_BYTES + (4 * FIELD_HEADER_BYTES) + 32 + body.len(),
-    );
+    let mut bytes = Vec::with_capacity(MESSAGE_OVERHEAD + 16 + 8 + 8 + body.len());
     tlv::open_frame(&mut bytes, MESSAGE_MAGIC);
     tlv::put_wide(&mut bytes, message_tag::ID, envelope.id().as_bytes());
     tlv::put_wide(
