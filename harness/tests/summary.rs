@@ -43,7 +43,8 @@ fn every_slow_case_passes() {
 
 /// Each bound catches a different drift: the ratio fails when cases leave the standard run, the
 /// standard ceiling when cases accumulate there, the slow ceiling when the slow run becomes a
-/// parking place. Each ceiling sits above the count, so growth is a deliberate edit.
+/// parking place. Each ceiling is set at or just above the count, so growth past one is a
+/// deliberate edit.
 #[test]
 fn the_split_is_the_one_argued_here() {
     let standard = witnesses::standard().len();
