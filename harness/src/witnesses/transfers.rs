@@ -331,6 +331,19 @@ fn allow_files(duo: &Duo) -> Result<(), String> {
         .str_err()
 }
 
+/// A duo whose receiver takes files into `received`, with "put files on me" granted.
+async fn receiving_duo(sim: &Sim, beacon: &TestBeacon, received: &Received) -> Result<Duo, String> {
+    let duo = duo(
+        sim,
+        beacon,
+        Files::sending(),
+        Files::taking(received.sink()),
+    )
+    .await?;
+    allow_files(&duo)?;
+    Ok(duo)
+}
+
 fn offer(duo: &Duo, file: &Arc<Generated>) -> Result<Transfer, String> {
     transfer::send(
         duo.sending.transfers(),
@@ -444,6 +457,16 @@ fn incoming_state(duo: &Duo, name: &TransferName) -> Result<Option<TransferState
         .map(|each| each.state))
 }
 
+/// A wait failure that also reports what the receiving machine reads for `name`.
+fn reads<'a>(duo: &'a Duo, name: &'a TransferName) -> impl FnOnce(String) -> String + 'a {
+    move |why| {
+        format!(
+            "{why}: the receiving machine reads `{:?}`",
+            incoming_state(duo, name)
+        )
+    }
+}
+
 pub(crate) fn a_file_arrives_byte_exact() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
@@ -523,14 +546,7 @@ pub(crate) fn a_transfer_resumes_after_a_reconnect() -> Result<(), String> {
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         file.stall_every(1);
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         let transfer = offer(&duo, &file)?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             !received.unfinished().is_empty()
@@ -729,14 +745,7 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
     let file = Generated::new(FILE_NAME, LONG_BYTES);
     let name = file.name().clone();
     file.stall_every(1);
-    let duo = duo(
-        &sim,
-        &beacon,
-        Files::sending(),
-        Files::taking(received.sink()),
-    )
-    .await?;
-    allow_files(&duo)?;
+    let duo = receiving_duo(&sim, &beacon, &received).await?;
     let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
     let transfer = offer(&duo, &file)?;
     advance_until(&sim, BUDGET, Duration::from_millis(100), || {
@@ -756,12 +765,7 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
         incoming_state(&duo, &name) == Ok(Some(TransferState::Waiting))
     })
     .await
-    .map_err(|why| {
-        format!(
-            "{why}: the receiving machine reads `{:?}`",
-            incoming_state(&duo, &name)
-        )
-    })?;
+    .map_err(reads(&duo, &name))?;
     transfer.stop();
     advance_until(&sim, BUDGET, Duration::from_secs(1), || {
         transfer.state() == TransferState::Stopped
@@ -960,12 +964,7 @@ pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), 
                 )
         })
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         duo.arriving.managed.disconnect(&duo.sender.fingerprint())?;
         sim.link().silence(duo.receiver.addr());
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
@@ -992,12 +991,7 @@ pub(crate) fn a_dead_receiving_transfer_stays_visible_as_failed() -> Result<(), 
             },
         )
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         let arriving = incoming_state(&duo, &name)?;
         let dead = Some(TransferState::Failed {
             failure: TransferFailure::NoPair,
@@ -1035,12 +1029,7 @@ pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
             )
         })
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         sim.link().silence(duo.receiver.addr());
         duo.arriving.managed.disconnect(&from)?;
         advance_until(&sim, BUDGET, Duration::from_secs(5), || {
@@ -1268,12 +1257,7 @@ pub(crate) fn a_second_offer_of_a_running_name_is_answered_running() -> Result<(
             },
         )
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         let connection = wait_live(
             &sim,
             &duo.sending.managed.connections,
@@ -1592,12 +1576,7 @@ pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> R
             incoming_state(&duo, &name) == Ok(Some(TransferState::Waiting))
         })
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         if hashing.outcome_count(&from, &name) != 0 {
             return Err(format!(
                 "the sink was told how a transfer still waiting for its pair ended: {} times",
@@ -1810,23 +1789,13 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
             )
         })
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         transfer.stop();
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             incoming_state(&duo, &name) == Ok(Some(TransferState::Stopped))
         })
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         if transfer.state() != TransferState::Stopped {
             return Err(format!(
                 "the sending side's own handle reads `{:?}`, not stopped",
@@ -1939,12 +1908,7 @@ pub(crate) fn a_receiver_learns_the_senders_stop_while_its_sink_says_not_now() -
             || incoming_state(&duo, &name).is_ok_and(|state| state.is_some_and(|s| s.is_over())),
         )
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         let stored = hashing.held_bytes(&from, &name);
         if stored == 0 || stored >= LONG_BYTES {
             return Err(format!(
@@ -2160,10 +2124,7 @@ pub(crate) fn an_unknown_answer_status_is_not_understood() -> Result<(), String>
 pub(crate) fn a_peer_that_answers_resume_and_resets_is_abandoned() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let mut body = Vec::new();
-        body.extend_from_slice(&field(0x01, &[10]));
-        body.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
-        let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
+        let raw = raw_pair(&sim, &beacon, vec![answer_frame(&resume_body(0))]).await?;
         let transfer = raw.offer(&Generated::new("a-thrown-away.bin", FILE_BYTES))?;
         let state = drive_transfer_in(
             &sim,
@@ -2187,10 +2148,12 @@ pub(crate) fn a_peer_that_answers_resume_and_resets_is_abandoned() -> Result<(),
 pub(crate) fn a_resume_past_the_end_is_not_understood() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let mut body = Vec::new();
-        body.extend_from_slice(&field(0x01, &[10]));
-        body.extend_from_slice(&field(0x02, &(FILE_BYTES + 1).to_be_bytes()));
-        let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
+        let raw = raw_pair(
+            &sim,
+            &beacon,
+            vec![answer_frame(&resume_body(FILE_BYTES + 1))],
+        )
+        .await?;
         let transfer = raw.offer(&Generated::new("a-past-the-end.bin", FILE_BYTES))?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         failed(state, TransferFailure::NotUnderstood)
@@ -3287,14 +3250,7 @@ pub(crate) fn a_resume_is_rate_limited() -> Result<(), String> {
         let received = Received::open(sim.place("flaky"), Unfinished::Remove)?;
         let flaky = Generated::new("a-flaky.bin", LONG_BYTES);
         flaky.stall_every(1);
-        let flaky_duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&flaky_duo)?;
+        let flaky_duo = receiving_duo(&sim, &beacon, &received).await?;
         let transfer = offer(&flaky_duo, &flaky)?;
         for round in 0..2 {
             let before = place_bytes(&received)?;
@@ -3344,14 +3300,7 @@ pub(crate) fn the_unfinished_place_is_bounded() -> Result<(), String> {
         let received = Received::open(sim.place("received"), Unfinished::Keep)?;
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         file.stall_every(1);
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         let transfer = offer(&duo, &file)?;
         advance_until(&sim, BUDGET, Duration::from_millis(100), || {
             !received.unfinished().is_empty()
@@ -3976,6 +3925,16 @@ fn answer_frame(body: &[u8]) -> Vec<u8> {
     bytes
 }
 
+/// The answer fields for a running transfer holding `have` bytes.
+fn running_body(have: u64) -> Vec<u8> {
+    [field(0x01, &[2]), field(0x02, &have.to_be_bytes())].concat()
+}
+
+/// The answer fields for a resume holding `have` bytes.
+fn resume_body(have: u64) -> Vec<u8> {
+    [field(0x01, &[10]), field(0x02, &have.to_be_bytes())].concat()
+}
+
 /// A transport with no layer under it; `body` runs for every accepted connection.
 pub(super) fn raw_side<F, Fut>(
     machine: &Machine,
@@ -4130,8 +4089,7 @@ fn raw_slow_repeating_receiver(
                     let _ = send.finish();
                     continue;
                 }
-                let word =
-                    answer_frame(&[field(0x01, &[2]), field(0x02, &0u64.to_be_bytes())].concat());
+                let word = answer_frame(&running_body(0));
                 let answered = Arc::clone(&answered);
                 clock.schedule(after, move || {
                     tokio::spawn(async move {
@@ -4166,9 +4124,7 @@ fn raw_throttling_receiver(
                 }
                 if first {
                     first = false;
-                    let resume = answer_frame(
-                        &[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat(),
-                    );
+                    let resume = answer_frame(&resume_body(0));
                     if send.write_all(&resume).await.is_err() {
                         continue;
                     }
@@ -4193,8 +4149,7 @@ fn raw_split_answer_receiver(
             answer_exchange(&connection).await;
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                let resume =
-                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
+                let resume = answer_frame(&resume_body(0));
                 let (head, tail) = resume.split_at(resume.len() - 1);
                 let tail = tail.to_vec();
                 if send.write_all(head).await.is_err() {
@@ -4226,8 +4181,7 @@ fn raw_late_verdict(
             answer_exchange(&connection).await;
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                let resume =
-                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
+                let resume = answer_frame(&resume_body(0));
                 if send.write_all(&resume).await.is_err() {
                     continue;
                 }
@@ -4265,9 +4219,7 @@ fn raw_running_then_throttling_receiver(
                 }
                 if !answered {
                     answered = true;
-                    let running = answer_frame(
-                        &[field(0x01, &[2]), field(0x02, &0u64.to_be_bytes())].concat(),
-                    );
+                    let running = answer_frame(&running_body(0));
                     if send.write_all(&running).await.is_err() {
                         continue;
                     }
@@ -4291,8 +4243,7 @@ fn raw_late_store_failure(
             answer_exchange(&connection).await;
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                let resume =
-                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
+                let resume = answer_frame(&resume_body(0));
                 if send.write_all(&resume).await.is_err() {
                     continue;
                 }
@@ -4345,8 +4296,7 @@ fn raw_slow_drain(
             let mut held = Vec::new();
             while let Ok((mut send, mut recv)) = connection.accept_bi().await {
                 read_offer(&mut recv).await;
-                let resume =
-                    answer_frame(&[field(0x01, &[10]), field(0x02, &0u64.to_be_bytes())].concat());
+                let resume = answer_frame(&resume_body(0));
                 if send.write_all(&resume).await.is_err() {
                     continue;
                 }
@@ -4648,14 +4598,7 @@ pub(crate) fn a_directory_sink_receives_the_file() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
         ended(
@@ -4694,14 +4637,7 @@ pub(crate) fn a_name_that_is_not_a_bare_name_is_refused() -> Result<(), String> 
     block_on(async {
         let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         // A name a path could be read from is not a name: a separator, a drive designator,
         // and the two names a directory answers to itself.
         for name in [
@@ -4784,14 +4720,7 @@ pub(crate) fn a_full_unfinished_file_is_published_by_the_next_offer() -> Result<
         let received = Received::open(sim.place("received"), Unfinished::Keep)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let want = file.bytes(0, usize::try_from(FILE_BYTES).expect("four chunks"));
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         let from = duo.sender.fingerprint();
         if received
             .sink()
@@ -4853,14 +4782,7 @@ pub(crate) fn an_existing_name_is_never_replaced() -> Result<(), String> {
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let before = b"a file the product put there".to_vec();
         fs::write(received.dir().join(FILE_NAME), &before).map_err(io_error)?;
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         let allowed = allowed_transfers(&duo.receiver)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
@@ -4892,14 +4814,7 @@ pub(crate) fn a_repeat_of_a_published_file_is_already_complete() -> Result<(), S
     block_on(async {
         let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let want = file.bytes(0, usize::try_from(FILE_BYTES).expect("four chunks"));
         let first = offer(&duo, &file)?;
@@ -5014,14 +4929,7 @@ pub(crate) fn a_mismatched_digest_discards_the_file() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         let file = Generated::new(FILE_NAME, 2 * CHUNK);
         let mut offering = file.offering();
         let mut digest = *offering.digest.as_bytes();
@@ -5071,14 +4979,7 @@ pub(crate) fn two_peers_offering_one_name_do_not_overwrite() -> Result<(), Strin
         let (sim, beacon) = world()?;
         let received = Received::open(sim.place("received"), Unfinished::Remove)?;
         let first = Generated::new(FILE_NAME, FILE_BYTES);
-        let first_duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&first_duo)?;
+        let first_duo = receiving_duo(&sim, &beacon, &received).await?;
         let transfer = offer(&first_duo, &first)?;
         ended(
             drive_transfer(&sim, BUDGET, &transfer).await?,
@@ -5087,14 +4988,7 @@ pub(crate) fn two_peers_offering_one_name_do_not_overwrite() -> Result<(), Strin
         let published = first.bytes(0, usize::try_from(FILE_BYTES).expect("four chunks"));
         drop(first_duo);
         let other = Generated::new(FILE_NAME, FILE_BYTES + CHUNK);
-        let second_duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&second_duo)?;
+        let second_duo = receiving_duo(&sim, &beacon, &received).await?;
         let transfer = offer(&second_duo, &other)?;
         failed(
             drive_transfer(&sim, BUDGET, &transfer).await?,
@@ -5121,14 +5015,7 @@ pub(crate) fn a_name_that_appears_during_a_transfer_is_not_replaced() -> Result<
             let received = Received::open(place.clone(), policy)?;
             let file = Generated::new(FILE_NAME, FILE_BYTES);
             file.stall_every(1);
-            let duo = duo(
-                &sim,
-                &beacon,
-                Files::sending(),
-                Files::taking(received.sink()),
-            )
-            .await?;
-            allow_files(&duo)?;
+            let duo = receiving_duo(&sim, &beacon, &received).await?;
             let transfer = offer(&duo, &file)?;
             advance_until(&sim, BUDGET, Duration::from_millis(100), || {
                 !received.unfinished().is_empty()
@@ -5278,12 +5165,7 @@ pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String>
             || incoming_state(&duo, &name).is_ok_and(|state| state.is_some_and(|s| s.is_over())),
         )
         .await
-        .map_err(|why| {
-            format!(
-                "{why}: the receiving machine reads `{:?}`",
-                incoming_state(&duo, &name)
-            )
-        })?;
+        .map_err(reads(&duo, &name))?;
         let arriving = incoming_state(&duo, &name)?;
         let ended_without_a_pair = Some(TransferState::Failed {
             failure: TransferFailure::NoPair,
@@ -5701,10 +5583,7 @@ pub(crate) fn a_stop_during_a_dial_is_stopped() -> Result<(), String> {
 pub(crate) fn a_truncated_answer_is_a_lost_attempt() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let mut resume = Vec::new();
-        resume.extend_from_slice(&field(0x01, &[10]));
-        resume.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
-        let full = answer_frame(&resume);
+        let full = answer_frame(&resume_body(0));
         let cut = full[..29].to_vec();
         // Status 3 is `refused`; 0x04 is which step: 2 is the right.
         let mut refused = Vec::new();
@@ -5720,12 +5599,8 @@ pub(crate) fn a_truncated_answer_is_a_lost_attempt() -> Result<(), String> {
 pub(crate) fn a_peer_that_repeats_one_offset_is_abandoned() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let mut resume = Vec::new();
-        resume.extend_from_slice(&field(0x01, &[10]));
-        resume.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
-        let mut word = Vec::new();
-        word.extend_from_slice(&field(0x01, &[2]));
-        word.extend_from_slice(&field(0x02, &0u64.to_be_bytes()));
+        let resume = resume_body(0);
+        let word = running_body(0);
         let raw = raw_pair_with(&sim, &beacon, move |receiver| {
             raw_repeating_receiver(
                 receiver,
@@ -5946,8 +5821,7 @@ pub(crate) fn a_pair_that_answered_and_then_went_silent_ends_as_the_pair() -> Re
         let counted = Arc::clone(&offers);
         let clock = sim.clock().clone();
         let raw = raw_pair_with(&sim, &beacon, move |receiver| {
-            let running =
-                answer_frame(&[field(0x01, &[2]), field(0x02, &0u64.to_be_bytes())].concat());
+            let running = answer_frame(&running_body(0));
             raw_mostly_silent_receiver(
                 receiver,
                 &clock,
@@ -6169,14 +6043,7 @@ pub(crate) fn the_sink_directory_is_private() -> Result<(), String> {
                 return Err(format!("{what} has mode {mode:o}, not 0700"));
             }
         }
-        let duo = duo(
-            &sim,
-            &beacon,
-            Files::sending(),
-            Files::taking(received.sink()),
-        )
-        .await?;
-        allow_files(&duo)?;
+        let duo = receiving_duo(&sim, &beacon, &received).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
         ended(
