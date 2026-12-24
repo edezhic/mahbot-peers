@@ -1999,7 +1999,7 @@ const CAPABILITIES: &[Capability] = &[
     Capability::unproducible(
         "library.peer.transfer.ended_required",
         "a compile failure is not a runtime case: the rig can only run what compiles, so the absence of a method is decided by the compiler and by the consumer-view gate, not by a witness",
-        "In a scratch root, make a crate whose manifest depends on the published `mahbot-peers` by path, and give it one source file that imports `Sink`, `Held`, `Stored`, `Digest` and `TransferName` from `mahbot_peers::peer` and declares `struct S` with an `impl Sink for S` that answers what the sink holds, takes the bytes and names the digest it assembled, and has no `ended`. Running cargo check on that crate must fail with `E0046`, naming `ended` as the method the impl is missing. Adding `ended`, which records the outcome and answers `Settled::Done`, makes the same command pass, so the failure is about the missing method and nothing else.",
+        "In a scratch root, make a crate whose manifest depends on the published `mahbot-peers` by path, and give it one source file that imports `Sink`, `Held`, `Stored`, `Digest` and `TransferName` from `mahbot_peers::peer` and declares `struct S` with an `impl Sink for S` that answers what the sink holds (`held(peer, name, length, toward)`), takes the bytes and names the digest it assembled, and has no `ended`. Running cargo check on that crate must fail with `E0046`, naming `ended` as the method the impl is missing. Adding `ended`, which records the outcome and answers `Settled::Done`, makes the same command pass, so the failure is about the missing method and nothing else.",
     ),
     Capability::unproducible(
         "library.net.transfer_throughput",

@@ -344,7 +344,7 @@ impl Sink for Store {
         self.refusing_offer.load(Ordering::SeqCst)
     }
 
-    fn held(&self, peer: &PeerId, name: &TransferName, _length: u64) -> Held {
+    fn held(&self, peer: &PeerId, name: &TransferName, _length: u64, _toward: &Digest) -> Held {
         if self.panics.swap(false, Ordering::SeqCst) {
             panic!("the case's sink was told to panic");
         }

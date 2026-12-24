@@ -126,7 +126,16 @@ turns a transfer's name into a path in exactly one place — the sink it ships, 
 and that place accepts nothing but a bare file name; apart from that sink the crate reads and writes
 no file of a transfer's,
 and it never hashes a transferred file except there, because the receiving machine is what verifies the
-digest. Do not name the storage root as a sink's directory.
+digest. Do not name the storage root as a sink's directory. An unfinished partial is assembled under
+`.unfinished` and is locked while its sink receives into it and publishes it, so opening a sink over
+the same directory with `Unfinished::Remove` sweeps only dead partials and never one a live instance
+is receiving into. Where the platform cannot lock a partial, or the entry cannot be opened, the
+sweep cannot prove it dead and leaves it in place; receiving still works on such a filesystem.
+`Unfinished::Keep` keeps a partial so a later offer of the same content resumes;
+an offer of different content discards the stale partial and starts from zero, so a stale partial
+never blocks that name. A custom `Sink` is asked `held(peer, name, length, toward)` with the offered
+file's digest, so it can judge a partial against the offer itself; one that keeps its partial
+reports the other digest and answers `conflict` as before.
 
 The library's 1024 ceilings are safety backstops, not product policy: they bound what a product
 that sets no limits can make the machine do, and the product's real limits are its refusals. Per

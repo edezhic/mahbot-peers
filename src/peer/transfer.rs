@@ -300,8 +300,10 @@ pub trait Sink: Send + Sync {
     }
 
     /// `length` is the offered file's length, because a bound on the place is a bound on what an
-    /// offer would add; bytes the sink already holds count once.
-    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64) -> Held;
+    /// offer would add; bytes the sink already holds count once. `toward` is the offered file's
+    /// digest: a sink may discard a partial held toward another digest and answer what it holds
+    /// for this offer, while one that keeps it reports the other digest and answers `conflict`.
+    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64, toward: &Digest) -> Held;
 
     /// `toward` is the digest the whole file must have: the first write of a name is where the sink
     /// learns what the bytes are assembled toward.
@@ -849,6 +851,27 @@ impl fmt::Debug for Transfers {
         f.debug_struct("Transfers")
             .field("sink", &self.sink.is_some())
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for Transfers {
+    /// A transfer layer dropped while a transfer still holds bytes leaves its sink told
+    /// `unfinished`, so a sink's partial is not stranded locked by a layer that is gone.
+    fn drop(&mut self) {
+        let pending: Vec<(Fingerprint, TransferName)> = {
+            let remembered = match self.remembered.lock() {
+                Ok(remembered) => remembered,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            remembered
+                .iter()
+                .filter(|(_, authorised)| !authorised.told && authorised.wrote)
+                .map(|(key, _)| key.clone())
+                .collect()
+        };
+        for (peer, name) in pending {
+            self.tell(&peer, &name, TransferOutcome::Unfinished);
+        }
     }
 }
 
@@ -1908,7 +1931,8 @@ impl Transfers {
                 answer: TransferAnswer::RefusedByProduct,
             });
         }
-        let Some(held) = stream::caught_option(|| sink.held(peer, &offer.name, offer.length))
+        let Some(held) =
+            stream::caught_option(|| sink.held(peer, &offer.name, offer.length, &offer.digest))
         else {
             return Ok(Decided::Answered {
                 under: Some((pair, right)),

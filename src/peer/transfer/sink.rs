@@ -1,11 +1,12 @@
 //! The sink this crate ships; its public contract is on [`crate::peer::Directory`].
 
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
+use std::ffi::OsStr;
 use std::fmt;
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::fs::{self, File, OpenOptions, TryLockError};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use aws_lc_rs::digest::{Context, SHA256};
 
@@ -36,9 +37,12 @@ const _: () = assert!(
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Unfinished {
-    /// Keep it, so a later offer of that name with the same digest resumes from where it stopped.
+    /// Keep it, so a later offer of that name with the same digest resumes from where it stopped;
+    /// an offer of different content discards the stale partial and starts from zero.
     Keep,
-    /// Remove it, so the next offer starts from zero. The default.
+    /// Remove it, so the next offer starts from zero; opening the sink sweeps dead partials and
+    /// leaves a live instance's alone, and one it cannot lock or open is left too rather than
+    /// taken on trust. The default.
     #[default]
     Remove,
 }
@@ -125,10 +129,17 @@ impl Published {
     }
 }
 
+type PartialHandles = BTreeMap<(Fingerprint, TransferName), (PathBuf, Arc<File>)>;
+
 /// The one place a transfer's name becomes a path; nothing but a bare name gets here.
 /// A receive is assembled in `<dir>/.unfinished/` as `<key>.<digest>`, `key` being the SHA-256 of
 /// the peer's key and the name, so two peers offering one name never interleave and a restart can
-/// tell what it may resume.
+/// tell what it may resume. The partial is locked while this sink receives into it, so opening a
+/// sink over the same directory never sweeps a live instance's partial; a partial that cannot be
+/// locked (a filesystem without advisory locking) cannot be proven dead and is left in place, and
+/// receiving still works there. A partial held toward another digest is discarded on an offer of
+/// different content, so a stale partial never blocks that name, while one toward the offered
+/// digest still resumes.
 /// Publishing is a hard link that never replaces: FAT32 and exFAT cannot receive at all. The
 /// partial is flushed before the link and the directory after it; a link whose directory flush
 /// fails is removed rather than reported in place.
@@ -137,6 +148,7 @@ pub struct Directory {
     unfinished_dir: PathBuf,
     policy: Unfinished,
     published: Mutex<Published>,
+    writing: Mutex<PartialHandles>,
 }
 
 impl fmt::Debug for Directory {
@@ -173,6 +185,7 @@ impl Directory {
             unfinished_dir,
             policy,
             published: Mutex::new(Published::default()),
+            writing: Mutex::new(BTreeMap::new()),
         })
     }
 
@@ -187,7 +200,15 @@ impl Directory {
 
     /// The digest is in the file's name, so the key alone finds the partial — what lets a restart
     /// resume instead of conflict. The total rides the same walk: the bound is on what it adds.
-    fn place_of(&self, peer: &Fingerprint, name: &TransferName) -> Option<Place> {
+    /// With `toward`, a dead partial for `name` held toward another digest is discarded on the
+    /// way, so a stale partial never blocks a fresh offer; one a live instance holds stays and is
+    /// answered as a conflict.
+    fn place_of(
+        &self,
+        peer: &Fingerprint,
+        name: &TransferName,
+        toward: Option<&Digest>,
+    ) -> Option<Place> {
         let key = key(peer, name);
         let mut partial: Option<(PathBuf, Digest, u64)> = None;
         let mut bytes = 0u64;
@@ -196,19 +217,17 @@ impl Directory {
             let Some(length) = file_length(&path) else {
                 continue;
             };
-            bytes = bytes.saturating_add(length);
-            let text = entry.file_name();
-            let Some(text) = text.to_str() else {
-                continue;
-            };
-            let Some((each, digest)) = text.split_once('.') else {
-                continue;
-            };
-            if each != key {
-                continue;
+            let digest = partial_digest(&key, &entry.file_name());
+            if let (Some(toward), Some(digest)) = (toward, digest)
+                && digest != *toward
+            {
+                self.release_path(&path);
+                if discard_if_dead(&path).unwrap_or(false) {
+                    continue;
+                }
             }
-            let Some(digest) = hex::decode(digest).and_then(|bytes| Digest::from_slice(&bytes))
-            else {
+            bytes = bytes.saturating_add(length);
+            let Some(digest) = digest else {
                 continue;
             };
             // The first by name, so the answer does not depend on the directory's order.
@@ -220,30 +239,27 @@ impl Directory {
     }
 
     fn partial(&self, peer: &Fingerprint, name: &TransferName) -> Option<(PathBuf, Digest, u64)> {
-        self.place_of(peer, name)?.partial
+        self.place_of(peer, name, None)?.partial
     }
 
     /// A hard link fails when the target exists, so the final name appears only once the whole file
     /// is there. A [`Unfinished::Keep`] sink keeps the partial, so a later offer can publish it.
+    /// `file` is this sink's locked handle on `partial`, so the partial cannot be swept under it.
     fn put_in_place(
         &self,
         peer: &Fingerprint,
         name: Bare<'_>,
         partial: &Path,
+        file: &File,
         digest: Digest,
     ) -> bool {
-        let Some(length) = file_length(partial) else {
+        let Some(length) = file.metadata().ok().map(|metadata| metadata.len()) else {
             return false;
         };
-        // Durable before the name appears; write-opened, as a read-only handle cannot flush.
-        if OpenOptions::new()
-            .write(true)
-            .open(partial)
-            .and_then(|file| file.sync_all())
-            .is_err()
-        {
+        // Durable before the name appears.
+        if file.sync_all().is_err() {
             if self.policy == Unfinished::Remove {
-                discard(partial);
+                let _ = fs::remove_file(partial);
             }
             return false;
         }
@@ -257,7 +273,7 @@ impl Directory {
             published = false;
         }
         if published || self.policy == Unfinished::Remove {
-            discard(partial);
+            let _ = fs::remove_file(partial);
         }
         if published {
             self.published()
@@ -270,6 +286,43 @@ impl Directory {
         self.published
             .lock()
             .expect("a sink's published names are not poisoned")
+    }
+
+    fn writing(&self) -> MutexGuard<'_, PartialHandles> {
+        self.writing
+            .lock()
+            .expect("a sink's partial handles are not poisoned")
+    }
+
+    /// Drops this sink's handle on `name`'s partial, releasing its lock so another instance's
+    /// sweep can take it.
+    fn release_name(&self, peer: &Fingerprint, name: &TransferName) {
+        self.writing().remove(&(*peer, name.clone()));
+    }
+
+    /// Drops this sink's handle on the partial at `path`, releasing its lock.
+    fn release_path(&self, path: &Path) {
+        self.writing().retain(|_, (held, _)| held.as_path() != path);
+    }
+
+    /// The locked handle on `path`: reused from this sink's map, or taken now; `None` when another
+    /// live instance holds the partial or it cannot be opened.
+    fn take_partial(
+        &self,
+        peer: &Fingerprint,
+        name: &TransferName,
+        path: &Path,
+    ) -> Option<Arc<File>> {
+        if let Some((held, file)) = self.writing().remove(&(*peer, name.clone()))
+            && held == path
+        {
+            return Some(file);
+        }
+        let file = private::open_or_create_private(path).ok()?;
+        if lock_partial(&file) == PartialLock::Live {
+            return None;
+        }
+        Some(Arc::new(file))
     }
 
     /// A name moved, deleted or replaced is forgotten here, so both questions heal alike.
@@ -292,7 +345,7 @@ const NOTHING: Held = Held {
 };
 
 impl Sink for Directory {
-    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64) -> Held {
+    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64, toward: &Digest) -> Held {
         let Some(name) = bare(name) else {
             return NOTHING;
         };
@@ -315,7 +368,7 @@ impl Sink for Directory {
                 }
             };
         }
-        let Some(place) = self.place_of(peer, name.transfer()) else {
+        let Some(place) = self.place_of(peer, name.transfer(), Some(toward)) else {
             return NOTHING;
         };
         // A full place is still reported with what the name holds: conflict is answered first.
@@ -349,16 +402,19 @@ impl Sink for Directory {
             return Stored::Failed;
         };
         // From the handle, not the path: a partial discarded between check and open would land at
-        // offset 0 of a fresh file.
-        let Ok(mut file) =
-            private::open_or_create_private(&self.partial_path(peer, name.transfer(), toward))
-        else {
+        // offset 0 of a fresh file. The handle stays locked while this sink receives into the
+        // partial, so another instance opening the same directory leaves it alone.
+        let path = self.partial_path(peer, name.transfer(), toward);
+        let Some(file) = self.take_partial(peer, name.transfer(), &path) else {
             return Stored::Failed;
         };
+        self.writing()
+            .insert((*peer, name.transfer().clone()), (path, Arc::clone(&file)));
         if file.metadata().map(|metadata| metadata.len()).ok() != Some(offset) {
             return Stored::Failed;
         }
-        match file.write_all(bytes) {
+        let mut writer = &*file;
+        match writer.write_all(bytes) {
             Ok(()) => Stored::Accepted,
             Err(_) => Stored::Failed,
         }
@@ -370,25 +426,29 @@ impl Sink for Directory {
             return Some(known.digest);
         }
         let (path, toward, _) = self.partial(peer, name.transfer())?;
-        let digest = digest_of(&path)?;
+        // Keep the partial locked through the digest and the publish, so an open-time sweep cannot
+        // take it between the two.
+        let file = self.take_partial(peer, name.transfer(), &path)?;
+        let digest = digest_of(&file)?;
         if digest != toward {
             // Never publishable, so discarded rather than a conflict forever; the digest is still
             // answered, which makes it a mismatch and not a store failure.
-            discard(&path);
+            let _ = fs::remove_file(&path);
             return Some(digest);
         }
         // The one path a full file a crash left takes: such an offer is answered already complete.
-        self.put_in_place(peer, name, &path, digest)
+        self.put_in_place(peer, name, &path, &file, digest)
             .then_some(digest)
     }
 
     fn ended(&self, peer: &Fingerprint, name: &TransferName, outcome: TransferOutcome) -> Settled {
+        self.release_name(peer, name);
         // `assembled` carried out both verdicts; bytes are left only for a transfer with none.
         if outcome == TransferOutcome::Unfinished
             && self.policy == Unfinished::Remove
             && let Some((path, _, _)) = self.partial(peer, name)
         {
-            discard(&path);
+            let _ = discard_if_dead(&path);
         }
         Settled::Done
     }
@@ -450,6 +510,15 @@ fn key(peer: &Fingerprint, name: &TransferName) -> String {
     hex::encode(context.finish().as_ref())
 }
 
+/// The digest of a `<key>.<digest>` partial name, when the entry belongs to `key`.
+fn partial_digest(key: &str, file_name: &OsStr) -> Option<Digest> {
+    let (each, digest) = file_name.to_str()?.split_once('.')?;
+    if each != key {
+        return None;
+    }
+    Digest::from_slice(&hex::decode(digest)?)
+}
+
 fn file_length(path: &Path) -> Option<u64> {
     fs::symlink_metadata(path)
         .ok()
@@ -457,12 +526,13 @@ fn file_length(path: &Path) -> Option<u64> {
         .map(|metadata| metadata.len())
 }
 
-fn digest_of(path: &Path) -> Option<Digest> {
-    let mut file = File::open(path).ok()?;
+fn digest_of(file: &File) -> Option<Digest> {
+    let mut reader = file;
+    reader.seek(io::SeekFrom::Start(0)).ok()?;
     let mut context = Context::new(&SHA256);
     let mut buffer = vec![0u8; TRANSFER_CHUNK];
     loop {
-        match file.read(&mut buffer) {
+        match reader.read(&mut buffer) {
             Ok(0) => break,
             Ok(count) => context.update(&buffer[..count]),
             Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
@@ -472,19 +542,57 @@ fn digest_of(path: &Path) -> Option<Digest> {
     Digest::from_slice(context.finish().as_ref())
 }
 
-/// Remove a partial; one already gone counts as removed and a removal that fails is ignored,
-/// leaving the partial in place. Such a leftover is reported as held: a later offer for the same
-/// digest resumes it, one for a different digest is answered as a conflict, and it counts toward
-/// [`MAX_UNFINISHED_BYTES`] until removed.
-fn discard(path: &Path) {
-    let _ = fs::remove_file(path);
+/// Remove a partial unless another live instance holds its lock or the platform cannot lock it —
+/// a partial that cannot be proven dead is left in place, and an entry that cannot be opened is
+/// left the same way. `Ok(false)` reports it left, and one already gone counts as removed.
+fn discard_if_dead(path: &Path) -> io::Result<bool> {
+    let file = match OpenOptions::new().read(true).open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(true),
+        Err(_) => return Ok(false),
+    };
+    if lock_partial(&file) != PartialLock::Held {
+        return Ok(false);
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(true),
+        Err(error) => Err(error),
+    }
 }
 
-/// Only files are removed: a directory a product put in the place is left alone.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PartialLock {
+    /// This handle holds the exclusive lock.
+    Held,
+    /// Another live instance holds it.
+    Live,
+    /// The platform cannot lock this file, so nothing is proven either way.
+    Unavailable,
+}
+
+/// Takes the exclusive lock on a partial. Only [`PartialLock::Live`] stops a caller: receiving
+/// proceeds unlocked where locking is unavailable, while a discard leaves the partial in place.
+fn lock_partial(file: &File) -> PartialLock {
+    match file.try_lock() {
+        Ok(()) => PartialLock::Held,
+        Err(TryLockError::WouldBlock) => PartialLock::Live,
+        Err(TryLockError::Error(_)) => PartialLock::Unavailable,
+    }
+}
+
+/// Only files are removed: a directory a product put in the place is left alone, and a partial a
+/// live instance is receiving into (its lock is held) or that cannot be proven dead is skipped.
 fn sweep(dir: &Path) -> io::Result<()> {
     for entry in fs::read_dir(dir)? {
         let path = entry?.path();
-        if !fs::symlink_metadata(&path)?.file_type().is_dir() {
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            continue;
+        }
+        if metadata.is_file() {
+            discard_if_dead(&path)?;
+        } else {
             fs::remove_file(&path)?;
         }
     }

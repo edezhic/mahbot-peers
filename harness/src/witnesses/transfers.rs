@@ -860,6 +860,18 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
             received.names()
         ));
     }
+    // Opening another sink over the same directory with `Remove` sweeps dead partials only: the
+    // partial a live instance is receiving into is left alone.
+    let probe = Received::open(place.clone(), Unfinished::Remove)?;
+    if probe.unfinished() != received.unfinished() || unfinished_bytes(&probe)? != kept {
+        return Err(format!(
+            "opening another sink over the live partial changed the place from {:?} ({kept} \
+             bytes) to {:?}",
+            received.unfinished(),
+            probe.unfinished()
+        ));
+    }
+    drop(probe);
     let (sender, receiver) = restart_both(duo).await?;
     drop(received);
     let next = Received::open(place, policy)?;
@@ -922,6 +934,50 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
             "the unfinished place holds {:?} after the file arrived",
             next.unfinished()
         ));
+    }
+    if policy == Unfinished::Keep {
+        // A stale partial toward other content never blocks a fresh offer of the same name: it is
+        // discarded and the transfer starts from zero.
+        const STALE_NAME: &str = "a-stale-report.pdf";
+        let stale = Generated::new(STALE_NAME, FILE_BYTES);
+        let fresh = Generated::new(STALE_NAME, LONG_BYTES);
+        let sink = next.sink();
+        let ahead = stale.bytes(0, 1024);
+        if sink.write(&from, stale.name(), &stale.digest(), 0, &ahead) != Stored::Accepted {
+            return Err("the sink refused a stale partial".to_owned());
+        }
+        if sink.ended(&from, stale.name(), TransferOutcome::Unfinished) != Settled::Done {
+            return Err("the sink did not settle a stale partial".to_owned());
+        }
+        if next.unfinished().len() != 1 {
+            return Err(format!(
+                "the unfinished place holds {:?}, not the stale partial",
+                next.unfinished()
+            ));
+        }
+        let replacement = transfer::send(
+            sending.transfers(),
+            &sending.managed.connections,
+            &sending.managed.endpoint,
+            &to,
+            fresh.offering(),
+        )
+        .str_err()?;
+        let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &replacement).await?;
+        ended(state, TransferState::Finished { bytes: LONG_BYTES })?;
+        let want = fresh.bytes(0, usize::try_from(LONG_BYTES).expect("half a mebibyte"));
+        if next.read(STALE_NAME).as_deref() != Some(want.as_slice()) {
+            return Err(
+                "the offer of different content did not land byte-exact over the stale partial"
+                    .to_owned(),
+            );
+        }
+        if !next.unfinished().is_empty() {
+            return Err(format!(
+                "the unfinished place holds {:?} after the stale partial was replaced",
+                next.unfinished()
+            ));
+        }
     }
     Ok(())
 }
@@ -2897,9 +2953,9 @@ struct ResumableSink {
 }
 
 impl Sink for ResumableSink {
-    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64) -> Held {
+    fn held(&self, peer: &Fingerprint, name: &TransferName, length: u64, toward: &Digest) -> Held {
         if name == &self.resume {
-            self.inner.held(peer, name, length)
+            self.inner.held(peer, name, length, toward)
         } else {
             Held {
                 bytes: 0,
@@ -2933,7 +2989,13 @@ impl Sink for ResumableSink {
 struct TakenSink;
 
 impl Sink for TakenSink {
-    fn held(&self, _peer: &Fingerprint, _name: &TransferName, _length: u64) -> Held {
+    fn held(
+        &self,
+        _peer: &Fingerprint,
+        _name: &TransferName,
+        _length: u64,
+        _toward: &Digest,
+    ) -> Held {
         Held {
             bytes: 0,
             toward: None,
@@ -3079,7 +3141,13 @@ struct PartialSink {
 }
 
 impl Sink for PartialSink {
-    fn held(&self, _peer: &Fingerprint, _name: &TransferName, _length: u64) -> Held {
+    fn held(
+        &self,
+        _peer: &Fingerprint,
+        _name: &TransferName,
+        _length: u64,
+        _toward: &Digest,
+    ) -> Held {
         Held {
             bytes: 1,
             toward: Some(self.digest),
@@ -4790,8 +4858,8 @@ pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result
             }
             published.push((name, file.digest()));
         }
-        let (first, _) = &published[0];
-        let held = sink.held(&peer, first, SMALL_BYTES);
+        let (first, first_digest) = &published[0];
+        let held = sink.held(&peer, first, SMALL_BYTES, first_digest);
         if held.taken || held.bytes != 0 {
             return Err(format!(
                 "the sink does not accept `{first}`, the first of {} published names: it holds \
@@ -4812,7 +4880,11 @@ pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result
             TransferFailure::StoreFailed,
         )?;
         let fresh = Received::open(received.dir().to_owned(), Unfinished::Remove)?;
-        if !fresh.sink().held(&peer, first, SMALL_BYTES).taken {
+        if !fresh
+            .sink()
+            .held(&peer, first, SMALL_BYTES, first_digest)
+            .taken
+        {
             return Err(format!(
                 "a sink that has published nothing does not refuse `{first}` at the offer"
             ));
@@ -4820,7 +4892,7 @@ pub(crate) fn a_published_name_the_sink_forgot_is_refused_at_the_end() -> Result
         let (last, digest) = published
             .last()
             .expect("the loop published at least one file");
-        let held = sink.held(&peer, last, SMALL_BYTES);
+        let held = sink.held(&peer, last, SMALL_BYTES, digest);
         if held.taken || held.bytes != SMALL_BYTES || held.toward != Some(*digest) {
             return Err(format!(
                 "the sink forgot `{last}` as well as `{first}`: it holds {held:?}"

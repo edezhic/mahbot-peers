@@ -81,7 +81,8 @@ fn main() -> ExitCode {
         Ok(address) => address,
         Err(error) => return fail(format!("the bound address could not be read: {error}")),
     };
-    // `Unfinished::Keep` leaves an unfinished file in `.unfinished`, so the next offer resumes.
+    // `Unfinished::Keep` leaves an unfinished file in `.unfinished`, so an offer of the same file
+    // resumes; one of different content discards the stale partial and starts from zero.
     let sink = match Directory::open(&invocation.receive, Unfinished::Keep) {
         Ok(sink) => sink,
         Err(error) => return fail(error),
