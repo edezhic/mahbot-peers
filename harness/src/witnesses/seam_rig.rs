@@ -16,7 +16,7 @@ use crate::sim::within;
 
 use super::peer::Shown;
 use super::seam::person_name;
-use super::support::{StrErr, io_error, world};
+use super::support::{StrErr, io_error, record_pair, world};
 
 pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
     block_on(async {
@@ -24,9 +24,7 @@ pub(crate) fn startup_prunes_expired_attempts() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         let limits = mahbot_peers::peer::Limits::default()
             .with_max_failures(3)
             .with_attempt_lifetime(Duration::from_secs(1));
@@ -67,12 +65,8 @@ pub(crate) fn a_cadence_fault_does_not_stop_another_peer() -> Result<(), String>
             (two, one)
         };
         let store = machine.records();
-        store
-            .record_pairing(expiring.identity.public_key(), NOW)
-            .str_err()?;
-        store
-            .record_pairing(corrupt.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &expiring)?;
+        record_pair(&store, &corrupt)?;
         let assistant = Label::new(LEFT_ASSISTANT).str_err()?;
         let pair = Pair::new(expiring.fingerprint(), &assistant);
         machine
@@ -126,9 +120,7 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
         let after = sim.machine().map_err(io_error)?;
         let store = machine.records();
         for peer in [&before, &corrupt, &after] {
-            store
-                .record_pairing(peer.identity.public_key(), NOW)
-                .str_err()?;
+            record_pair(&store, peer)?;
         }
         let runner = Runner::start(
             &sim,
@@ -264,9 +256,7 @@ pub(crate) fn a_startup_prune_fault_is_reported() -> Result<(), String> {
             .with_max_failures(3)
             .with_attempt_lifetime(Duration::from_secs(1));
         let store = machine.records_with(limits)?;
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         sim.clock().advance(Duration::from_secs(10)).await;
         let lock = machine.storage().lock_record().map_err(io_error)?;

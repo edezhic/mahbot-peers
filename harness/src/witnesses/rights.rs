@@ -22,7 +22,9 @@ use crate::machine::Machine;
 use crate::sim::{Sim, within};
 
 use super::peer::NOW;
-use super::support::{StrErr, binding, field, io_error, main_binding, pair, pair_both};
+use super::support::{
+    StrErr, binding, field, io_error, main_binding, pair, pair_both, record_pair,
+};
 
 /// The product's guest declaration changes no decision the crate makes, so the crate keeps the
 /// name alone.
@@ -1105,10 +1107,7 @@ pub(crate) fn the_audit_discards_a_torn_tail() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let guest = label("guest")?;
-        machine
-            .records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&machine.records(), &peer)?;
         mahbot_peers::internals::peer::rights::on_acquaintance(
             &machine.rights()?,
             &pair(&peer, &guest),
@@ -1440,9 +1439,7 @@ pub(crate) fn a_right_for_an_unknown_capability_is_refused() -> Result<(), Strin
         let peer = sim.machine().map_err(io_error)?;
         let guest = label("guest")?;
         let store = main.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         let pair = pair(&peer, &guest);
         let rights = main.rights()?;
         mahbot_peers::internals::peer::rights::on_acquaintance(&rights, &pair, NOW).str_err()?;
@@ -1682,10 +1679,7 @@ pub(crate) fn the_audit_rechecks_privacy_on_every_append() -> Result<(), String>
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let egor = person("egor")?;
-        machine
-            .records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&machine.records(), &peer)?;
         let log = machine.audit()?;
         let audit_path = mahbot_peers::peer::paths::audit(machine.root.path());
         let moment = crate::messages::layer_moment(machine.clock.clone());
@@ -1762,10 +1756,7 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
                 header.len()
             ));
         }
-        machine
-            .records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&machine.records(), &peer)?;
         let at = NOW;
         mahbot_peers::internals::peer::rights::new(
             machine.records(),
@@ -1997,9 +1988,7 @@ pub(crate) fn a_full_log_makes_room_and_a_peer_keeps_to_its_own() -> Result<(), 
         let sim = Sim::new().map_err(io_error)?;
         let (main, laptop) = paired_machines(&sim)?;
         let other = sim.machine().map_err(io_error)?;
-        main.records()
-            .record_pairing(other.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&main.records(), &other)?;
         let guest = label("guest")?;
         let pair = pair(&laptop, &guest);
         let others = super::support::pair(&other, &guest);
@@ -2228,10 +2217,7 @@ pub(crate) fn a_torn_tail_past_the_cap_is_cut_before_the_cap_is_judged() -> Resu
         let sim = Sim::new().map_err(io_error)?;
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
-        machine
-            .records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&machine.records(), &peer)?;
         let rights = machine.rights()?;
         rights
             .grant(
@@ -2277,10 +2263,7 @@ pub(crate) fn an_append_cuts_a_torn_tail_left_by_another_process() -> Result<(),
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let egor = person("egor")?;
-        machine
-            .records()
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&machine.records(), &peer)?;
         let pair = pair(&peer, &label("admin")?);
         let log = machine.audit()?;
         let second = machine.audit()?;

@@ -15,7 +15,8 @@ use mahbot_peers::internals::peer::presence::open as open_presence;
 use mahbot_peers::internals::peer::refusal_step;
 pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
 use mahbot_peers::internals::peer::{
-    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Presence, Recovery, Route, StopCause,
+    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Presence, RecordStore, Recovery, Route,
+    StopCause,
 };
 use mahbot_peers::peer::Moment;
 use mahbot_peers::peer::{
@@ -57,36 +58,32 @@ pub(super) fn world() -> Result<(Sim, TestBeacon), String> {
     Ok((sim, beacon))
 }
 
+/// Record the pairing of `peer` in `store`.
+pub(super) fn record_pair(store: &RecordStore, peer: &Machine) -> Result<(), String> {
+    store
+        .record_pairing(peer.identity.public_key(), NOW)
+        .str_err()
+}
+
 /// Record the pairing on both machines, without an address in either record.
 pub(super) fn pair_without_address(left: &Machine, right: &Machine) -> Result<(), String> {
-    for (store, key) in [
-        (left.records(), right.identity.public_key()),
-        (right.records(), left.identity.public_key()),
-    ] {
-        store.record_pairing(key, NOW).str_err()?;
-    }
+    record_pair(&left.records(), right)?;
+    record_pair(&right.records(), left)?;
     Ok(())
 }
 
 /// Record the pairing and each machine's address in the other's record.
 pub(super) fn pair_both(left: &Machine, right: &Machine) -> Result<(), String> {
-    for (store, peer, key, address) in [
-        (
-            left.records(),
-            right.fingerprint(),
-            right.identity.public_key(),
-            right.addr(),
-        ),
-        (
-            right.records(),
-            left.fingerprint(),
-            left.identity.public_key(),
-            left.addr(),
-        ),
-    ] {
-        store.record_pairing(key, NOW).str_err()?;
-        store.record_address(&peer, address, NOW).str_err()?;
-    }
+    let left_store = left.records();
+    let right_store = right.records();
+    record_pair(&left_store, right)?;
+    left_store
+        .record_address(&right.fingerprint(), right.addr(), NOW)
+        .str_err()?;
+    record_pair(&right_store, left)?;
+    right_store
+        .record_address(&left.fingerprint(), left.addr(), NOW)
+        .str_err()?;
     Ok(())
 }
 

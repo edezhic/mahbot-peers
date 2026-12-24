@@ -29,8 +29,8 @@ use super::peer::NOW;
 use super::rights::{label, person};
 use super::support::{
     BUDGET, StrErr, carries, counted_dial, exchange_frame, io_error, keep_findable, moment_now,
-    pair, pair_both, pair_without_address, round_trip, send_via_beacon, snapshot, spawn_keeper,
-    world,
+    pair, pair_both, pair_without_address, record_pair, round_trip, send_via_beacon, snapshot,
+    spawn_keeper, world,
 };
 
 /// The accept loop is the case's own task: the library returns the future and the caller keeps
@@ -340,9 +340,7 @@ pub(crate) fn reconnect_stops_after_both_fail() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let silent = sim.link().attach_next();
         let silent_addr = silent.addr();
-        left_store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&left_store, &peer)?;
         left_store
             .record_address(&peer.fingerprint(), silent_addr, NOW)
             .str_err()?;
@@ -632,9 +630,7 @@ pub(crate) fn machine_restarts_over_the_same_root() -> Result<(), String> {
         let root = machine.root_id();
         let first = machine.addr();
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), peer.addr(), NOW)
             .str_err()?;
@@ -2405,9 +2401,7 @@ pub(crate) fn a_learned_address_reopens_a_stop() -> Result<(), String> {
         left.storage()
             .remove_record(&right.fingerprint())
             .map_err(io_error)?;
-        left.reopen_records()?
-            .record_pairing(right.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&left.reopen_records()?, &right)?;
         left_manager.disconnect(&right.fingerprint());
         sim.clock().advance(KEEPER_SETTLE + TRUST_POLL).await;
         let (state, _) = left_manager
@@ -2721,23 +2715,13 @@ pub(crate) fn pair_recovers_after_the_beacon_returns() -> Result<(), String> {
         let stale_for_right = sim.link().alloc_addr();
         sim.link().silence(stale_for_left);
         sim.link().silence(stale_for_right);
-        for (machine, peer, key, stale) in [
-            (
-                &left,
-                right.fingerprint(),
-                right.identity.public_key(),
-                stale_for_left,
-            ),
-            (
-                &right,
-                left.fingerprint(),
-                left.identity.public_key(),
-                stale_for_right,
-            ),
+        for (machine, peer, other, stale) in [
+            (&left, right.fingerprint(), &right, stale_for_left),
+            (&right, left.fingerprint(), &left, stale_for_right),
         ] {
             machine.storage().remove_record(&peer).map_err(io_error)?;
             let store = machine.reopen_records()?;
-            store.record_pairing(key, NOW).str_err()?;
+            record_pair(&store, other)?;
             store.record_address(&peer, stale, NOW).str_err()?;
         }
         beacon.close();
@@ -3436,9 +3420,7 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
         let left = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = left.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         let filtered = SocketAddr::from(([127, 0, 0, 1], 4433));
         {
             let registry = beacon.registry();
@@ -3493,9 +3475,7 @@ pub(crate) fn a_filtered_address_is_never_dialled() -> Result<(), String> {
 
         let second = sim.machine().map_err(io_error)?;
         let second_store = second.records();
-        second_store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&second_store, &peer)?;
         let stored = SocketAddr::from(([127, 0, 0, 1], 4444));
         second_store
             .record_address(&peer.fingerprint(), stored, NOW)
@@ -3537,9 +3517,7 @@ pub(crate) fn the_handshake_rate_sheds_a_flood_and_spares_another_source() -> Re
         let other = sim.machine().map_err(io_error)?;
         let target_store = target.records();
         for machine in [&source, &other] {
-            target_store
-                .record_pairing(machine.identity.public_key(), NOW)
-                .str_err()?;
+            record_pair(&target_store, machine)?;
             machine.trust(&target);
         }
         let _managed = Managed::start_without_beacon(&sim, &target, &target_store)?;

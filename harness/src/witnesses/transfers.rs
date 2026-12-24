@@ -36,7 +36,7 @@ use super::connection::{self, Managed};
 use super::rights::{label, paired_machines, person};
 use super::support::{
     StrErr, answer_exchange, binding, counted_dial, field, io_error, keep_findable, offer_frame,
-    pair, pair_both, pair_without_address, round_trip, spawn_keeper, wait_live, world,
+    pair, pair_both, pair_without_address, record_pair, round_trip, spawn_keeper, wait_live, world,
 };
 
 /// How long the connection, the layers and the transfer may take, in virtual time.
@@ -5346,10 +5346,7 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
             .root
             .remove_record(&duo.sender.fingerprint())
             .map_err(io_error)?;
-        duo.receiver
-            .records()
-            .record_pairing(duo.sender.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&duo.receiver.records(), &duo.sender)?;
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
@@ -5421,10 +5418,7 @@ pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
             .root
             .remove_record(&duo.sender.fingerprint())
             .map_err(io_error)?;
-        duo.receiver
-            .records()
-            .record_pairing(duo.sender.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&duo.receiver.records(), &duo.sender)?;
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();

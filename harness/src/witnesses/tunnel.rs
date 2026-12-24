@@ -36,8 +36,8 @@ use crate::raw::{Rogue, RogueBeacon};
 
 use super::connection::Managed;
 use super::support::{
-    StrErr, answer_version, io_error, pair_both, pair_without_address, rendered, spawn_keeper,
-    world,
+    StrErr, answer_version, io_error, pair_both, pair_without_address, record_pair, rendered,
+    spawn_keeper, world,
 };
 
 struct TunnelPair {
@@ -746,9 +746,7 @@ pub(crate) fn no_beacon() -> Result<(), String> {
         let left = sim.machine().map_err(io_error)?;
         let empty = sim.machine().map_err(io_error)?;
         let silent = sim.machine().map_err(io_error)?;
-        left.records()
-            .record_pairing(empty.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&left.records(), &empty)?;
         let managed = Managed::start_without_beacon(&sim, &left, &left.records())?;
         let nowhere = within(
             &sim,
@@ -770,9 +768,7 @@ pub(crate) fn no_beacon() -> Result<(), String> {
             }
         }
         let dead: SocketAddr = "198.51.100.77:1".parse().expect("a valid address");
-        left.records()
-            .record_pairing(silent.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&left.records(), &silent)?;
         left.records()
             .record_address(&silent.fingerprint(), dead, NOW)
             .str_err()?;
@@ -836,9 +832,7 @@ pub(crate) fn a_refusal_is_named() -> Result<(), String> {
             )?;
             let left = sim.machine().map_err(io_error)?;
             let peer = sim.machine().map_err(io_error)?;
-            left.records()
-                .record_pairing(peer.identity.public_key(), NOW)
-                .str_err()?;
+            record_pair(&left.records(), &peer)?;
             let endpoint = left.endpoint().str_err()?;
             let manager = Connections::new(
                 &left.identity,
@@ -1646,14 +1640,9 @@ pub(crate) fn a_mispaired_tunnel_proves_the_wrong_key() -> Result<(), String> {
         let other = machines.pop().ok_or("no second machine")?;
         let asked_for = machines.pop().ok_or("no first machine")?;
         for peer in [&asked_for, &other] {
-            left.records()
-                .record_pairing(peer.identity.public_key(), NOW)
-                .str_err()?;
+            record_pair(&left.records(), peer)?;
         }
-        other
-            .records()
-            .record_pairing(left.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&other.records(), &left)?;
         let client =
             |machine: &Machine| -> Result<mahbot_peers::internals::beacon::Beacon, String> {
                 Ok(mahbot_peers::internals::beacon::Beacon::new(

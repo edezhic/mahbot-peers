@@ -29,11 +29,11 @@ use crate::sim::{Sim, within};
 use super::connection::Managed;
 use super::rights::person;
 use super::support::{
-    BUDGET, StrErr, field, io_error, keep_findable, moment_now, pair_both, send_via_beacon,
-    signed_introduction, snapshot, world,
+    BUDGET, StrErr, field, io_error, keep_findable, moment_now, pair_both, record_pair,
+    send_via_beacon, signed_introduction, snapshot, world,
 };
 
-pub(super) const NOW: Timestamp = Timestamp::from_unix_seconds(1_000_000);
+pub(super) use crate::messages::NOW;
 
 fn write_grants(_: &PeerId) -> Option<Capability> {
     Some(Capability::WRITE)
@@ -309,9 +309,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let address = std::net::SocketAddr::from(([10, 0, 0, 7], 4444));
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), address, NOW)
             .str_err()?;
@@ -422,9 +420,7 @@ pub(crate) fn peer_record_refuses_other_readers() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         machine
             .storage()
             .set_record_mode(&peer.fingerprint(), 0o644)
@@ -453,9 +449,7 @@ pub(crate) fn peer_record_refuses_other_writers() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         machine
             .storage()
             .set_records_dir_mode(0o777)
@@ -582,9 +576,7 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
         let peer = sim.machine().map_err(io_error)?;
         let first = machine.records();
         let second = machine.reopen_records()?;
-        first
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&first, &peer)?;
         let address = SocketAddr::from(([10, 0, 0, 31], 4331));
         let wrong = SocketAddr::from(([10, 0, 0, 32], 4332));
         first
@@ -653,9 +645,7 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
         let worked = SocketAddr::from(([10, 0, 0, 51], 4_511));
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), worked, NOW)
             .str_err()?;
@@ -983,9 +973,7 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
         let peer = sim.machine().map_err(io_error)?;
         let address = SocketAddr::from(([10, 0, 0, 21], 4221));
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), address, NOW)
             .str_err()?;
@@ -1062,9 +1050,7 @@ pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
         let address = SocketAddr::from(([10, 0, 0, 11], 4111));
         let learned = NOW.plus(Duration::from_secs(30));
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), address, learned)
             .str_err()?;
@@ -1355,9 +1341,7 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         let storage = machine.storage();
         let written = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
@@ -1451,9 +1435,7 @@ pub(crate) fn peer_record_never_unpairs() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         store
             .record_address(
                 &peer.fingerprint(),
@@ -1485,9 +1467,7 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
         let peer = sim.machine().map_err(io_error)?;
         let fingerprint = machine.fingerprint();
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), peer.addr(), NOW)
             .str_err()?;
@@ -2145,9 +2125,7 @@ pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         let mut bytes = machine
             .storage()
             .read_record(&peer.fingerprint())
@@ -2232,9 +2210,7 @@ pub(crate) fn peer_record_refuses_a_symlinked_directory() -> Result<(), String> 
         let machine = sim.machine().map_err(io_error)?;
         let peer = sim.machine().map_err(io_error)?;
         let store = machine.records();
-        store
-            .record_pairing(peer.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &peer)?;
         machine
             .storage()
             .replace_records_dir_with_a_link()
@@ -2320,17 +2296,11 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         }
 
         // A recorded peer's attempt is durable and survives an unexpired prune.
-        store
-            .record_pairing(paired.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &paired)?;
         store.record_failure(&paired.fingerprint()).str_err()?;
-        store
-            .record_pairing(durable.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &durable)?;
         store.begin_attempt(&durable.fingerprint(), NOW).str_err()?;
-        store
-            .record_pairing(restarted.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &restarted)?;
         if !machine
             .storage()
             .record_exists(&durable.fingerprint())
@@ -2380,15 +2350,11 @@ pub(crate) fn peer_record_drops_expired_attempts() -> Result<(), String> {
         } else {
             (second, first)
         };
-        short
-            .record_pairing(unreadable.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&short, &unreadable)?;
         short
             .begin_attempt(&unreadable.fingerprint(), NOW)
             .str_err()?;
-        short
-            .record_pairing(doomed.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&short, &doomed)?;
         short.begin_attempt(&doomed.fingerprint(), NOW).str_err()?;
         let storage = machine.storage();
         storage
@@ -2421,9 +2387,7 @@ pub(crate) fn a_stranger_cannot_evict_a_known_peer_at_the_beacon() -> Result<(),
         let left = sim.machine().map_err(io_error)?;
         let known = sim.machine().map_err(io_error)?;
         let store = left.records();
-        store
-            .record_pairing(known.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &known)?;
         let presence = keep_findable(&sim, &beacon, &left).await?;
 
         let opening = initiate_opening(&known, &left, None, NOW)?;
@@ -2505,9 +2469,7 @@ pub(crate) fn a_sender_cannot_exceed_its_push_burst() -> Result<(), String> {
 
         let known = sim.machine().map_err(io_error)?;
         let store = recipient.records();
-        store
-            .record_pairing(known.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &known)?;
         let known_payload =
             coordination_payload(&[known.addr()]).ok_or("a known candidate did not encode")?;
         let strangers = usize::try_from(STRANGER_PUSH_BURST.div_ceil(SENDER_PUSH_BURST))
@@ -2775,11 +2737,7 @@ pub(crate) fn the_confirmation_names_the_asker_and_its_grant() -> Result<(), Str
         )?;
         pairing::registered(&scaffold.sim, &left_runner, &right_runner).await?;
         let right_id = scaffold.right.fingerprint();
-        scaffold
-            .left
-            .records()
-            .record_pairing(scaffold.right.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&scaffold.left.records(), &scaffold.right)?;
         left_runner
             .machine
             .rights()
@@ -2974,9 +2932,7 @@ pub(crate) fn a_freshly_paired_sender_is_held_as_known() -> Result<(), String> {
             signed_introduction(&sender, &recipient, payload)?,
         );
         let store = recipient.records();
-        store
-            .record_pairing(sender.identity.public_key(), NOW)
-            .str_err()?;
+        record_pair(&store, &sender)?;
         let opening = initiate_opening(&sender, &recipient, None, NOW)?;
         route_push(
             &presence,

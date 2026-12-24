@@ -34,10 +34,9 @@ use crate::raw::{RawClient, Rogue, RogueBeacon};
 use crate::root::detached_identity;
 use crate::sim::{Sim, within};
 
-use super::peer::NOW;
 use super::support::{
-    BUDGET, StrErr, holds_bytes, io_error, moment_now, open_session as session, register, rendered,
-    signed_introduction, snapshot, world,
+    BUDGET, StrErr, holds_bytes, io_error, moment_now, open_session as session, record_pair,
+    register, rendered, signed_introduction, snapshot, world,
 };
 
 pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
@@ -1892,9 +1891,7 @@ pub(crate) fn the_reader_cannot_be_pushed_faster_than_its_floor() -> Result<(), 
         let mut pushes = Vec::new();
         for _ in 0..senders {
             let sender = sim.machine().map_err(io_error)?;
-            store
-                .record_pairing(sender.identity.public_key(), NOW)
-                .str_err()?;
+            record_pair(&store, &sender)?;
             let payload =
                 coordination_payload(&[sender.addr()]).ok_or("a candidate did not encode")?;
             let introduction = signed_introduction(&sender, &recipient, payload)?;
