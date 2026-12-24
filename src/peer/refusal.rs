@@ -160,10 +160,9 @@ impl Step {
         }
     }
 
-    /// The wire carries a step and not the refusal, so for the rights refusals — the ones the wire
-    /// actually carries — this is the coarsest answer that holds for every one of them. A
-    /// connection refusal reads as `Step::Authenticate`, and a product holding the refusal asks
-    /// `Refusal::person_can_help` for the precise answer.
+    /// The wire carries a step and not the refusal, so this answer is coarse: `Authenticate` is
+    /// true even for refusals no person's act changes, such as `WrongKey` and `NoPath`. A product
+    /// holding the refusal asks `Refusal::person_can_help` for the precise answer.
     #[must_use]
     pub const fn person_can_help(self) -> bool {
         matches!(self, Self::Authenticate | Self::Right)
@@ -183,8 +182,9 @@ impl fmt::Display for Step {
 }
 
 impl Refusal {
-    /// Only a rights refusal is answered by `Step`; a connection reason reads as the authenticate
-    /// step, because no pair was reached to ask a right about.
+    /// A rights refusal is answered as the right step, a floor, folder or product decision as its
+    /// own, and every other refusal — a connection reason, because no pair was reached to ask a
+    /// right about — reads as the authenticate step.
     #[must_use]
     pub(crate) const fn wire_step(&self) -> Step {
         match self {
@@ -324,7 +324,7 @@ impl fmt::Display for Refusal {
             Self::Momentary { detail } => write!(f, "a fault of the moment: {detail}"),
             Self::Layer { detail } => write!(f, "a layer of this machine refused: {detail}"),
             Self::Failed { detail } => write!(f, "a fault no person's act changes: {detail}"),
-            Self::Nowhere => f.write_str("no beacon is configured and no address is remembered"),
+            Self::Nowhere => f.write_str(crate::peer::recovery::NOWHERE),
             Self::UnknownFolder => f.write_str("this machine exposes no folder by that name"),
             Self::Product => f.write_str("a product refused the request"),
         }
@@ -405,18 +405,12 @@ pub(crate) fn from_inbox(error: crate::peer::inbox::InboxError) -> Refusal {
 
 impl From<crate::peer::record::Untrusted> for Refusal {
     fn from(untrusted: crate::peer::record::Untrusted) -> Self {
-        use crate::peer::record::Untrusted;
-        match untrusted {
-            Untrusted::Withdrawn(_) => Self::TrustWithdrawn,
-            Untrusted::Closed(_) => Self::Closed,
-            Untrusted::NotPaired(_) => Self::NotPaired,
-        }
+        from_not_trusted(untrusted.into())
     }
 }
 
-/// The one split every layer error takes: a refusal it already holds is answered as itself, and its
-/// own error is a fault of the moment when the layer says a retry can mend it, or a layer decision
-/// when it cannot.
+/// The one split every layer error and a record error take: a fault of the moment when the error
+/// says a retry can mend it, or a layer decision when it cannot.
 fn split(deferrable: bool, can_help: bool, detail: &impl std::fmt::Display) -> Refusal {
     if deferrable {
         Refusal::Momentary {
@@ -521,19 +515,17 @@ impl From<crate::peer::record::RecordError> for Refusal {
         if matches!(error, RecordError::Unpaired { .. }) {
             return Self::NotPaired;
         }
-        let detail = error.to_string();
         if matches!(
             error,
             RecordError::Insecure { .. } | RecordError::Malformed { .. }
-        ) && error.person_can_help()
-        {
-            return Self::RecordUnusable { detail };
+        ) {
+            return Self::RecordUnusable {
+                detail: error.to_string(),
+            };
         }
-        if error.person_can_help() {
-            Self::Layer { detail }
-        } else {
-            Self::Failed { detail }
-        }
+        // The early return above guarantees a non-deferrable error, so the split cannot answer
+        // `Momentary`.
+        split(false, error.person_can_help(), &error)
     }
 }
 
@@ -556,22 +548,17 @@ impl From<crate::beacon::BeaconError> for Refusal {
                 spoken: *spoken,
                 theirs: *beacon,
             },
-            BeaconError::Refused(reason) => match reason {
-                BeaconRefusal::TunnelNotAsked => Self::Tunnel {
-                    reason: TunnelReason::NotAsked,
-                },
-                BeaconRefusal::TunnelFull => Self::Tunnel {
-                    reason: TunnelReason::AtCapacity,
-                },
-                BeaconRefusal::TunnelCarried => Self::Momentary {
-                    detail: crate::peer::recovery::CARRIED.to_owned(),
-                },
-                BeaconRefusal::Slow => Self::Momentary {
-                    detail: error.to_string(),
-                },
-                _ => Self::Failed {
-                    detail: error.to_string(),
-                },
+            BeaconError::Refused(BeaconRefusal::TunnelNotAsked) => Self::Tunnel {
+                reason: TunnelReason::NotAsked,
+            },
+            BeaconError::Refused(BeaconRefusal::TunnelFull) => Self::Tunnel {
+                reason: TunnelReason::AtCapacity,
+            },
+            BeaconError::Refused(BeaconRefusal::TunnelCarried) => Self::Momentary {
+                detail: crate::peer::recovery::CARRIED.to_owned(),
+            },
+            BeaconError::Refused(BeaconRefusal::Slow) => Self::Momentary {
+                detail: error.to_string(),
             },
             _ => Self::Failed {
                 detail: error.to_string(),

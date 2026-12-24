@@ -96,8 +96,8 @@ pub enum ConnectFailure {
 /// apart.
 pub(crate) const CARRIED: &str = "the beacon already carries this pair, so this request had nothing to pair with; the pair's own tunnel is live or being made";
 
-/// The one sentence for a pair with nowhere to dial, so the two places that say it cannot drift.
-const NOWHERE: &str = "no beacon is configured and no address is remembered";
+/// The one sentence for a pair with nowhere to dial, so the places that word it cannot drift apart.
+pub(crate) const NOWHERE: &str = "no beacon is configured and no address is remembered";
 
 impl fmt::Display for ConnectFailure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -385,7 +385,8 @@ impl Recovery {
         };
     }
 
-    /// The episode is spent at once; `reached` is what clears it once the peer is updated.
+    /// The episode is spent at once. `reached` never changes the episode state: what reopens a
+    /// spent one is `restarted`, `wake`, `settled`, `located` or `trust_restored`.
     pub(crate) fn spent(&mut self, now: Instant, failure: ConnectFailure, recheck: Duration) {
         let dials = match self {
             Self::Dialling { .. } | Self::Waiting { .. } => RECOVERY_DIALS,
@@ -500,8 +501,9 @@ impl Recovery {
         }
     }
 
-    /// A person's answer to whatever stopped the last keeper: the stop is cleared and the episode
-    /// starts over.
+    /// A new keeper took over from the last one: the stop is cleared and the episode starts over.
+    /// The product makes the new keeper by re-spawning the single-shot runner, which a person's act
+    /// such as restoring trust or changing the beacon configuration commonly triggers.
     pub(crate) fn restarted(&mut self, now: Instant) {
         *self = Self::waiting(now, 0, None);
     }
