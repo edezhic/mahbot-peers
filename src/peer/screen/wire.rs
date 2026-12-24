@@ -32,8 +32,6 @@ pub(super) const FRAME_CAP: usize = 128;
 /// The longest magic a viewer reads before it knows which frame it has; the end's fills it exactly.
 pub(super) const MAGIC_BYTES: usize = END_MAGIC.len();
 
-const MAX_BODY: usize = super::MAX_FRAME_BYTES;
-
 // A request's magic must fit whole in the `stream::PREFIX_BYTES` prefix the inbox reads.
 const _: () = assert!(REQUEST_MAGIC.len() < stream::PREFIX_BYTES);
 
@@ -295,7 +293,7 @@ pub(super) fn body_length(header: &[u8], magic: &[u8]) -> Option<usize> {
         return None;
     }
     let length = stream::body_length(header, magic.len() + stream::FRAME_HEADER_BYTES)?;
-    (length <= MAX_BODY).then_some(length)
+    (length <= super::MAX_FRAME_BYTES).then_some(length)
 }
 
 fn put_u32(body: &mut Vec<u8>, tag: u8, value: u32) {

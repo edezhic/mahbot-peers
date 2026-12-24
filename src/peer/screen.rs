@@ -1,8 +1,9 @@
 //! A viewer asks, the watched machine clamps, and whole frames travel until one side ends the view.
 //! The right "see the screen" is decided on the watched machine, in one order: authenticate,
 //! the library's supply check (a capability with no supply is refused before the right is read),
-//! right, the floor, then the capture supply's per-peer and per-view decision. Each view is its
-//! own handle with a library-minted [`ViewId`], up to 1024 live views per peer per direction.
+//! right, the floor, then the capture supply's `available()` pre-flight and its per-peer and
+//! per-view decision. Each view is its own handle with a library-minted [`ViewId`], up to 1024
+//! live views per peer per direction.
 //! Nothing is stored: a frame exists from the capture to the sink and nowhere else.
 //! At most one frame is outstanding per view — the viewer's acknowledgement lets the next be
 //! captured — and the cap is smaller than one stream's window, so a view never starves the pair's
@@ -78,15 +79,16 @@ pub const SCREEN_START_WINDOW: Duration = Duration::from_secs(60);
 /// own ending.
 const SCREEN_GRACE: Duration = Duration::from_secs(5);
 
-/// How long the viewer listens for an end word before it offers a held frame to its sink again.
+/// How long the viewer listens for an end word when a sink holds a frame or an acknowledgement
+/// failed.
 const SCREEN_POLL: Duration = Duration::from_millis(100);
 
 /// Slower than a sink's retry: a supply producing a frame, or a person being asked, is not to be
 /// asked ten times a second.
 const SCREEN_ASK: Duration = Duration::from_secs(1);
 
-/// Past it a picture that wrote nothing is dropped; one already begun is finished, or the view ends
-/// as [`ViewOutcome::Unsent`].
+/// The budget for a frame's header: past it a picture whose header wrote nothing is dropped, and
+/// a header already begun ends the view as [`ViewOutcome::Unsent`].
 const SCREEN_SEND: Duration = Duration::from_secs(1);
 
 const SCREEN_WORD: Duration = Duration::from_secs(5);
@@ -627,7 +629,7 @@ struct Reservation {
 impl Drop for Reservation {
     fn drop(&mut self) {
         if self.armed {
-            self.views.release_pending(self.key);
+            self.views.table().release(self.key);
         }
     }
 }
@@ -849,7 +851,7 @@ impl Views {
     /// view and nothing else: the right stays, and the pair keeps it.
     #[must_use]
     pub fn stop(&self, peer: &Fingerprint, view: ViewId, by: PersonName) -> bool {
-        let found = {
+        let (shared, pair) = {
             let table = self.table();
             let Some(shared) = table.live.get(&view) else {
                 return false;
@@ -862,7 +864,6 @@ impl Views {
             };
             (Arc::clone(shared), pair.clone())
         };
-        let (shared, pair) = found;
         let first = shared.stop();
         self.conclude(&shared, ViewOutcome::StoppedByWatch);
         shared.wake().raise();
@@ -920,10 +921,6 @@ impl Views {
             );
         }));
         Ok(view)
-    }
-
-    fn release_pending(&self, key: (PeerId, Direction)) {
-        self.table().release(key);
     }
 
     /// Ask the watched machine for a view on the pair's connection, and answer its answer.
@@ -1062,7 +1059,7 @@ impl Views {
             outcome: None,
         };
         // The person is told the view started before the viewer is told it was allowed.
-        self.announce_start(&shared);
+        self.announce(|watcher| watcher.started(&shared.running()));
         // The answer is written without finishing the stream: the frames and the end follow.
         if !stream::write_whole(
             &*self.runtime,
@@ -1098,29 +1095,22 @@ impl Views {
         Ok(())
     }
 
-    /// Tell the watched machine's person that a view of its screen started.
-    fn announce_start(&self, shared: &Shared) {
+    /// Tell the watched machine's person that a view of its screen started or ended.
+    fn announce(&self, tell: impl FnOnce(&dyn Watcher)) {
         if let Some(watcher) = &self.watcher {
             // A product's notice is not a decision: a panic in it must not take the service down.
-            stream::caught(|| watcher.started(&shared.running()), ());
+            stream::caught(|| tell(watcher.as_ref()), ());
         }
     }
 
-    /// Tell the watched machine's person that a view of its screen ended.
-    fn announce_end(&self, shared: &Shared) {
-        if let Some(watcher) = &self.watcher {
-            stream::caught(|| watcher.ended(&shared.peer, shared.id), ());
-        }
-    }
-
-    /// End the view with `outcome`, unless something else ended it first, and answer what it ended
-    /// with.
+    /// End the view with `outcome`, unless something else ended it first, and answer whether this
+    /// call ended it.
     fn conclude(&self, shared: &Shared, outcome: ViewOutcome) -> bool {
         if !shared.finish(outcome) {
             return false;
         }
         if matches!(shared.side, Side::Watched { .. }) {
-            self.announce_end(shared);
+            self.announce(|watcher| watcher.ended(&shared.peer, shared.id));
         }
         true
     }
@@ -1164,18 +1154,18 @@ impl Views {
             return Ok(Claimed::refused(Answer::TooManyViews));
         }
         let Some(id) = ViewId::mint() else {
-            self.release_pending(key);
+            self.table().release(key);
             return Ok(Claimed::refused(Answer::Failed));
         };
         if !self.table().hold_id(id) {
-            self.release_pending(key);
+            self.table().release(key);
             return Ok(Claimed::refused(Answer::Failed));
         }
         // The product's decision sees the peer and the view it is being asked about, before the
         // view is admitted; a panic in the supply refuses rather than grants.
         if stream::caught(|| capture.refuses(&peer, id), true) {
             self.table().release_id(id);
-            self.release_pending(key);
+            self.table().release(key);
             if let Err(error) =
                 self.rights
                     .audit_product_refusal(now, &pair, right.capability(), None)
@@ -1203,7 +1193,7 @@ impl Views {
         });
         if let Err(error) = recorded {
             self.table().release_id(id);
-            self.release_pending(key);
+            self.table().release(key);
             if error.deferrable() {
                 return Err(error.into());
             }
@@ -1282,14 +1272,11 @@ impl Views {
                         Err(ending) => return ending,
                     }
                 }
-                Captured::Waiting => {
-                    // A person is being asked: the stall bound does not run while that is so.
-                    quiet = self.runtime.now();
-                    if let Err(ending) = self.wait(shared, recv, SCREEN_ASK, Awaiting::Pace).await {
-                        return ending;
+                Captured::Waiting | Captured::NotNow => {
+                    if matches!(captured, Captured::Waiting) {
+                        // A person is being asked: the stall bound does not run while that is so.
+                        quiet = self.runtime.now();
                     }
-                }
-                Captured::NotNow => {
                     if let Err(ending) = self.wait(shared, recv, SCREEN_ASK, Awaiting::Pace).await {
                         return ending;
                     }
@@ -1417,13 +1404,8 @@ impl Views {
             };
             match timeout(&*self.runtime, remaining, stream::either(cadence, read)).await {
                 None => break,
-                Some(Wake::Cadence) => {
-                    if let Some(ending) = ended(shared) {
-                        return Err(ending);
-                    }
-                }
+                Some(Wake::Cadence | Wake::Data) => {}
                 Some(Wake::Ack) => return Ok(()),
-                Some(Wake::Data) => {}
                 Some(Wake::Closed) => return Err(Ending::Silence),
             }
         }
@@ -1433,7 +1415,8 @@ impl Views {
         Ok(())
     }
 
-    /// Write one whole frame, answering whether any of it was written.
+    /// Write one whole frame, answering whether any of it was written: `false` only when nothing
+    /// was, and a partial frame is an ending.
     async fn send_frame(
         &self,
         traffic: &Traffic,
@@ -1659,11 +1642,7 @@ impl Views {
                         begun: !bytes.is_empty(),
                     });
                 }
-                Raced::Signal => {
-                    if stop.is_some_and(Shared::stopped) {
-                        return Err(Unread::Stopped);
-                    }
-                }
+                Raced::Signal => {}
                 Raced::Done(true) => return Ok(()),
                 Raced::Done(false) => {
                     return Err(Unread::Ended {
@@ -1778,11 +1757,7 @@ impl Views {
             };
             match self.race(remaining, stop, whole).await {
                 Raced::Late => return unfinished(written),
-                Raced::Signal => {
-                    if stop.is_some_and(Shared::stopped) {
-                        return unfinished(written);
-                    }
-                }
+                Raced::Signal => {}
                 Raced::Done(wrote) => return wrote,
             }
         }
