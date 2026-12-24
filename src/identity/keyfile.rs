@@ -223,17 +223,10 @@ fn read(path: &Path) -> Result<Option<Identity>, KeyFileError> {
     let found = length.map_or(bytes.len(), |length| {
         usize::try_from(length).unwrap_or(usize::MAX)
     });
-    let decoded = decode(&bytes);
+    let decoded = decode(&bytes, found);
     // The container carries the seed, so this buffer is wiped as soon as it has been read.
     bytes.zeroize();
-    match decoded {
-        Decoded::Key(identity) => Ok(Some(identity)),
-        Decoded::Mismatched => Err(malformed(Malformed::Mismatched)),
-        Decoded::Truncated => Err(malformed(Malformed::Truncated { bytes: found })),
-        Decoded::DamagedKey => Err(malformed(Malformed::DamagedKey)),
-        Decoded::Version(version) => Err(malformed(Malformed::Unsupported { version })),
-        Decoded::Foreign => Err(malformed(Malformed::NotAKey { bytes: found })),
-    }
+    decoded.map(Some).map_err(malformed)
 }
 
 /// The one place a key file is spelled, so the reader and the writer cannot disagree about it.
@@ -249,33 +242,25 @@ fn encode(identity: &Identity) -> Vec<u8> {
     bytes
 }
 
-enum Decoded {
-    Key(Identity),
-    Mismatched,
-    Truncated,
-    DamagedKey,
-    Version(u8),
-    Foreign,
-}
-
-fn decode(bytes: &[u8]) -> Decoded {
+/// `found` is the file's length, reported in the refusals that carry it.
+fn decode(bytes: &[u8], found: usize) -> Result<Identity, Malformed> {
     let Some(rest) = bytes.strip_prefix(MAGIC) else {
-        return Decoded::Foreign;
+        return Err(Malformed::NotAKey { bytes: found });
     };
     let Some((version, rest)) = rest.split_first() else {
-        return Decoded::Foreign;
+        return Err(Malformed::NotAKey { bytes: found });
     };
     if *version != VERSION {
-        return Decoded::Version(*version);
+        return Err(Malformed::Unsupported { version: *version });
     }
     if rest.len() < SECRETS + PUBLIC_KEY_LEN {
-        return Decoded::Truncated;
+        return Err(Malformed::Truncated { bytes: found });
     }
     if rest.len() > SECRETS + PUBLIC_KEY_LEN {
-        return Decoded::Foreign;
+        return Err(Malformed::NotAKey { bytes: found });
     }
     let Some(public) = PublicKey::from_bytes(&rest[SECRETS..]) else {
-        return Decoded::DamagedKey;
+        return Err(Malformed::DamagedKey);
     };
     // The length checks above make these exact, and `from_parts` wipes them whatever the answer.
     let mut seed: [u8; SEED_LEN] = rest[..SEED_LEN]
@@ -287,10 +272,7 @@ fn decode(bytes: &[u8]) -> Decoded {
     let mut mlkem: [u8; MLKEM_SECRET_LEN] = rest[SEED_LEN + X25519_KEY_LEN..SECRETS]
         .try_into()
         .expect("the key file's length was checked");
-    match Identity::from_parts(&mut seed, &mut x25519, &mut mlkem, &public) {
-        Some(identity) => Decoded::Key(identity),
-        None => Decoded::Mismatched,
-    }
+    Identity::from_parts(&mut seed, &mut x25519, &mut mlkem, &public).ok_or(Malformed::Mismatched)
 }
 
 fn create(root: &Path) -> Result<Identity, KeyFileError> {
