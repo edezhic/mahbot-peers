@@ -202,28 +202,22 @@ struct Live {
 }
 
 struct ProjectionState {
-    /// What the peer last said, with the instant this machine received it.
-    held: ReceivedProjection,
+    /// What the peer last said; `at` is unused here because it is only set on a local snapshot and
+    /// never on the wire.
+    held: Projection,
+    /// The instant this machine received `held`.
+    received_at: Instant,
     /// The sequence of the last projection this machine sent on this connection.
     sent_seq: u64,
     /// What this machine last sent, so a signal that changed nothing opens no stream.
     last_sent: Projection,
 }
 
-struct ReceivedProjection {
-    seq: u64,
-    received_at: Instant,
-    entries: Vec<HeldRight>,
-}
-
 impl ProjectionState {
     fn new(theirs: Projection, ours: &Projection, now: Instant) -> Self {
         Self {
-            held: ReceivedProjection {
-                seq: theirs.seq,
-                received_at: now,
-                entries: theirs.entries,
-            },
+            held: theirs,
+            received_at: now,
             sent_seq: ours.seq,
             last_sent: ours.clone(),
         }
@@ -232,7 +226,7 @@ impl ProjectionState {
     /// The entries as this machine shows them now: a live term counts down on this machine's own
     /// clock and reads ended the instant it reaches zero.
     fn view(&self, now: Instant) -> Vec<HeldRight> {
-        let elapsed = now.saturating_duration_since(self.held.received_at);
+        let elapsed = now.saturating_duration_since(self.received_at);
         self.held
             .entries
             .iter()
@@ -1004,11 +998,8 @@ impl Connections {
         if projection.seq <= state.held.seq {
             return;
         }
-        state.held = ReceivedProjection {
-            seq: projection.seq,
-            received_at: now,
-            entries: projection.entries,
-        };
+        state.held = projection;
+        state.received_at = now;
     }
 
     /// Push the current projection over the pair's live connection, when its granted set differs
