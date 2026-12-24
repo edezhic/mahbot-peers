@@ -1667,10 +1667,6 @@ impl Transfers {
 
     /// Answer one offer on `send`/`recv`, whose first bytes are `prefix`. The connection's
     /// presented key was checked by the inbox that called this.
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one offer is parsed, judged, remembered and answered in one place"
-    )]
     pub(crate) async fn receive(
         &self,
         peer: Fingerprint,
@@ -1698,12 +1694,10 @@ impl Transfers {
             Frame::Quiet | Frame::Gone | Frame::Broken => None,
         };
         let Some(offer) = offered else {
-            answer(&*self.runtime, send, &TransferAnswer::Malformed).await;
-            return Ok(());
+            return answer(&*self.runtime, send, &TransferAnswer::Malformed).await;
         };
         if offer.length > MAX_TRANSFER_BYTES {
-            answer(&*self.runtime, send, &TransferAnswer::TooLarge).await;
-            return Ok(());
+            return answer(&*self.runtime, send, &TransferAnswer::TooLarge).await;
         }
         let now = self.moment.now();
         self.expire(now);
@@ -1715,14 +1709,12 @@ impl Transfers {
                 .remembered()
                 .get(&key)
                 .map_or(0, |authorised| authorised.state.moved());
-            answer(&*self.runtime, send, &TransferAnswer::Running { have }).await;
-            return Ok(());
+            return answer(&*self.runtime, send, &TransferAnswer::Running { have }).await;
         };
         // A transfer this machine's person stopped stays stopped until the wait bound frees
         // the name; one the *sending* side stopped is not this machine's decision.
         if self.stopped(&key) {
-            answer(&*self.runtime, send, &TransferAnswer::Stopped).await;
-            return Ok(());
+            return answer(&*self.runtime, send, &TransferAnswer::Stopped).await;
         }
         match self.judge(&peer, now, &offer, &key)? {
             Decided::Go(run) => {
@@ -1730,7 +1722,7 @@ impl Transfers {
                 // decision, taken before the first byte moves, so two offers arriving together
                 // cannot both take the last place.
                 if !self.occupy(&key, &offer, &run, now) {
-                    answer(
+                    return answer(
                         &*self.runtime,
                         send,
                         &TransferAnswer::Limit {
@@ -1739,7 +1731,6 @@ impl Transfers {
                         },
                     )
                     .await;
-                    return Ok(());
                 }
                 // Recorded before the first byte moves: a name that turns out complete or in
                 // conflict leaves no entry, and an entry the log cannot take means it is not run.
@@ -1747,7 +1738,7 @@ impl Transfers {
                     && let Err(error) = self.record(&run.pair, &run.right, &offer, now)
                 {
                     self.forget(&key);
-                    answer(&*self.runtime, send, &TransferAnswer::NotRecorded).await;
+                    let _ = answer(&*self.runtime, send, &TransferAnswer::NotRecorded).await;
                     return Err(TransferError::Audit(error));
                 }
                 let have = run.have;
@@ -1769,7 +1760,7 @@ impl Transfers {
                     .read_bytes(&offer, &*sink, &mut send, &mut recv, &key, &run, now)
                     .await
                 {
-                    answer(&*self.runtime, send, &verdict).await;
+                    let _ = answer(&*self.runtime, send, &verdict).await;
                 }
                 Ok(())
             }
@@ -1807,7 +1798,7 @@ impl Transfers {
             let state = state_of(&owed, offer.length);
             self.remember(key, pair, right, offer, state, now);
         }
-        answer(&*self.runtime, send, &owed).await;
+        let _ = answer(&*self.runtime, send, &owed).await;
     }
 
     #[expect(
@@ -2338,7 +2329,12 @@ async fn last_look(
     }
 }
 
-async fn answer(runtime: &dyn Runtime, send: SendStream, answer: &TransferAnswer) {
+/// Write one transfer answer back; always `Ok(())`, so a caller can tail-return the call.
+async fn answer(
+    runtime: &dyn Runtime,
+    send: SendStream,
+    answer: &TransferAnswer,
+) -> Result<(), TransferError> {
     stream::write_reply(
         runtime,
         send,
@@ -2346,6 +2342,7 @@ async fn answer(runtime: &dyn Runtime, send: SendStream, answer: &TransferAnswer
         TRANSFER_ANSWER_BUDGET,
     )
     .await;
+    Ok(())
 }
 
 /// Read one whole frame, its magic first: the bytes an earlier look left, then the body its

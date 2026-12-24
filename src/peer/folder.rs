@@ -1270,7 +1270,9 @@ impl Folders {
     }
 
     /// Write one answer back, finishing the stream only when the write succeeds.
-    async fn answer(&self, send: SendStream, answer: &wire::Answer) {
+    ///
+    /// Always answers `Ok(())`; the `Result` exists only so a caller can tail-return it.
+    async fn answer(&self, send: SendStream, answer: &wire::Answer) -> Result<(), FolderError> {
         stream::write_reply(
             &*self.runtime,
             send,
@@ -1278,6 +1280,7 @@ impl Folders {
             FOLDER_ANSWER_BUDGET,
         )
         .await;
+        Ok(())
     }
 
     /// Append an operation's audit row before its effect, answering Unauthorised if it fails.
@@ -1288,7 +1291,7 @@ impl Folders {
         send: SendStream,
     ) -> Result<SendStream, FolderError> {
         if let Err(error) = self.rights.audit().append(&Entry { at: now, act }) {
-            self.answer(send, &wire::Answer::Unauthorised).await;
+            let _ = self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Audit(error));
         }
         Ok(send)
@@ -1932,9 +1935,9 @@ impl Folders {
                 .admit(&peer, now, FOLDER_START_WINDOW, MAX_FOLDER_STARTS)
         {
             let retry_after = retry_after.clamp(MIN_THROTTLE_WAIT, FOLDER_THROTTLE_CAP);
-            self.answer(send, &wire::Answer::SlowDown { retry_after })
+            return self
+                .answer(send, &wire::Answer::SlowDown { retry_after })
                 .await;
-            return Ok(());
         }
         let request = match read_request(
             &*self.runtime,
@@ -1946,8 +1949,7 @@ impl Folders {
         {
             Ok(request) => request,
             Err(FolderError::Malformed) => {
-                self.answer(send, &wire::Answer::Malformed).await;
-                return Ok(());
+                return self.answer(send, &wire::Answer::Malformed).await;
             }
             Err(_) => return Ok(()),
         };
@@ -1986,10 +1988,7 @@ impl Folders {
             wire::Request::Watch { folder } => {
                 self.watch_op(peer, traffic, now, folder, send, recv).await
             }
-            wire::Request::FetchStart { .. } => {
-                self.answer(send, &wire::Answer::Malformed).await;
-                Ok(())
-            }
+            wire::Request::FetchStart { .. } => self.answer(send, &wire::Answer::Malformed).await,
         }
     }
 
@@ -2009,14 +2008,12 @@ impl Folders {
         let mut entries = match folder_listing(backing) {
             Ok(entries) => entries,
             Err(answer) => {
-                self.answer(send, &answer).await;
-                return Ok(());
+                return self.answer(send, &answer).await;
             }
         };
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         let Ok(listing) = wire::encode_listing(&entries) else {
-            self.answer(send, &wire::Answer::TooLarge).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::TooLarge).await;
         };
         let count = u64::try_from(entries.len()).unwrap_or(u64::MAX);
         let act = Act::FolderListed {
@@ -2042,27 +2039,29 @@ impl Folders {
         match admission {
             Ok(Admission::Allowed { pair, right, .. }) => Ok(Some((pair, right, send))),
             Ok(Admission::Unbound) => {
-                self.answer(
-                    send,
-                    &wire::Answer::Refused {
-                        step: Step::Authenticate,
-                    },
-                )
-                .await;
+                let _ = self
+                    .answer(
+                        send,
+                        &wire::Answer::Refused {
+                            step: Step::Authenticate,
+                        },
+                    )
+                    .await;
                 Ok(None)
             }
             Ok(Admission::Refused(refusal)) => {
-                self.answer(
-                    send,
-                    &wire::Answer::Refused {
-                        step: refusal.wire_step(),
-                    },
-                )
-                .await;
+                let _ = self
+                    .answer(
+                        send,
+                        &wire::Answer::Refused {
+                            step: refusal.wire_step(),
+                        },
+                    )
+                    .await;
                 Ok(None)
             }
             Err(error) => {
-                self.answer(send, &wire::Answer::Unauthorised).await;
+                let _ = self.answer(send, &wire::Answer::Unauthorised).await;
                 Err(FolderError::Rights(error))
             }
         }
@@ -2154,11 +2153,10 @@ impl Folders {
             self.rights
                 .audit_product_refusal(now, pair, right.capability(), folder.cloned())
         {
-            self.answer(send, &wire::Answer::Unauthorised).await;
+            let _ = self.answer(send, &wire::Answer::Unauthorised).await;
             return Err(FolderError::Rights(error));
         }
-        self.answer(send, &wire::Answer::RefusedByProduct).await;
-        Ok(())
+        self.answer(send, &wire::Answer::RefusedByProduct).await
     }
 
     /// Audit and answer a refusal for a folder this machine does not expose.
@@ -2177,8 +2175,7 @@ impl Folders {
             folder: Some(folder.clone()),
         };
         let send = self.audit_row(now, act, send).await?;
-        self.answer(send, &wire::Answer::UnknownFolder).await;
-        Ok(())
+        self.answer(send, &wire::Answer::UnknownFolder).await
     }
 
     /// Serve a request for this machine's folder names: names only, no folder.
@@ -2239,12 +2236,10 @@ impl Folders {
         };
         let want_usize = usize::try_from(want).unwrap_or(0);
         if want_usize == 0 {
-            self.answer(send, &wire::Answer::Malformed).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::Malformed).await;
         }
         if want_usize > MAX_FILE_READ_BYTES {
-            self.answer(send, &wire::Answer::TooLarge).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::TooLarge).await;
         }
         let mut bytes = Vec::with_capacity(want_usize);
         let mut buffer = vec![0u8; TRANSFER_CHUNK];
@@ -2269,8 +2264,7 @@ impl Folders {
                 }
                 Read::NotNow => {
                     if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
-                        self.answer(send, &wire::Answer::StoreFailed).await;
-                        return Ok(());
+                        return self.answer(send, &wire::Answer::StoreFailed).await;
                     }
                     sleep(&*self.runtime, FOLDER_POLL).await;
                 }
@@ -2280,8 +2274,7 @@ impl Folders {
                         .await;
                 }
                 Read::Bytes(_) | Read::Failed => {
-                    self.answer(send, &wire::Answer::StoreFailed).await;
-                    return Ok(());
+                    return self.answer(send, &wire::Answer::StoreFailed).await;
                 }
             }
         }
@@ -2291,8 +2284,7 @@ impl Folders {
             } else {
                 wire::Answer::StoreFailed
             };
-            self.answer(send, &answer).await;
-            return Ok(());
+            return self.answer(send, &answer).await;
         }
         let act = Act::FileRead {
             pair,
@@ -2305,8 +2297,7 @@ impl Folders {
             expires_at: right.expires_at(),
         };
         let send = self.audit_row(now, act, send).await?;
-        self.answer(send, &wire::Answer::Read { bytes, eof }).await;
-        Ok(())
+        self.answer(send, &wire::Answer::Read { bytes, eof }).await
     }
 
     #[expect(
@@ -2343,25 +2334,21 @@ impl Folders {
             return Ok(());
         };
         if length > MAX_TRANSFER_BYTES {
-            self.answer(send, &wire::Answer::TooLarge).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::TooLarge).await;
         }
         let Some(held) = stream::caught_option(|| folder.held(&name, length, replace)) else {
-            self.answer(send, &wire::Answer::StoreFailed).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::StoreFailed).await;
         };
         if held.taken || held.conflicts_with(&digest) {
-            self.answer(send, &wire::Answer::Conflict).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::Conflict).await;
         }
         if held.full {
-            self.answer(send, &wire::Answer::Limit { retry_after: None })
+            return self
+                .answer(send, &wire::Answer::Limit { retry_after: None })
                 .await;
-            return Ok(());
         }
         if held.bytes > length {
-            self.answer(send, &wire::Answer::Malformed).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::Malformed).await;
         }
         let act = if replace {
             Act::FileReplaced {
@@ -2426,8 +2413,7 @@ impl Folders {
                     Stored::NotNow => {
                         if self.runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
                             let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
-                            self.answer(send, &wire::Answer::StoreFailed).await;
-                            return Ok(());
+                            return self.answer(send, &wire::Answer::StoreFailed).await;
                         }
                         sleep(&*self.runtime, FOLDER_POLL).await;
                     }
@@ -2439,8 +2425,7 @@ impl Folders {
                     }
                     Stored::Failed => {
                         let _ = settle_folder(folder, &name, TransferOutcome::Unfinished);
-                        self.answer(send, &wire::Answer::StoreFailed).await;
-                        return Ok(());
+                        return self.answer(send, &wire::Answer::StoreFailed).await;
                     }
                 }
             }
@@ -2467,8 +2452,7 @@ impl Folders {
         if matches!(&verdict, wire::Answer::Complete) {
             self.notify_change(&folder_name, name, ChangeKind::Changed);
         }
-        self.answer(send, &verdict).await;
-        Ok(())
+        self.answer(send, &verdict).await
     }
 
     async fn delete_op(
@@ -2488,12 +2472,10 @@ impl Folders {
         match stream::caught_option(|| folder.holds(&name)) {
             Some(true) => {}
             Some(false) => {
-                self.answer(send, &wire::Answer::Missing).await;
-                return Ok(());
+                return self.answer(send, &wire::Answer::Missing).await;
             }
             None => {
-                self.answer(send, &wire::Answer::StoreFailed).await;
-                return Ok(());
+                return self.answer(send, &wire::Answer::StoreFailed).await;
             }
         }
         let act = Act::FileDeleted {
@@ -2506,8 +2488,7 @@ impl Folders {
         };
         let send = self.audit_row(now, act, send).await?;
         let Some(done) = stream::caught_option(|| folder.remove(&name)) else {
-            self.answer(send, &wire::Answer::StoreFailed).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::StoreFailed).await;
         };
         let answer = match done {
             FolderDone::Refused => {
@@ -2523,8 +2504,7 @@ impl Folders {
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
         };
-        self.answer(send, &answer).await;
-        Ok(())
+        self.answer(send, &answer).await
     }
 
     async fn rename_op(
@@ -2545,24 +2525,20 @@ impl Folders {
         match stream::caught_option(|| folder.holds(&from)) {
             Some(true) => {}
             Some(false) => {
-                self.answer(send, &wire::Answer::Missing).await;
-                return Ok(());
+                return self.answer(send, &wire::Answer::Missing).await;
             }
             None => {
-                self.answer(send, &wire::Answer::StoreFailed).await;
-                return Ok(());
+                return self.answer(send, &wire::Answer::StoreFailed).await;
             }
         }
         if from != to {
             match stream::caught_option(|| folder.holds(&to)) {
                 Some(true) => {
-                    self.answer(send, &wire::Answer::Conflict).await;
-                    return Ok(());
+                    return self.answer(send, &wire::Answer::Conflict).await;
                 }
                 Some(false) => {}
                 None => {
-                    self.answer(send, &wire::Answer::StoreFailed).await;
-                    return Ok(());
+                    return self.answer(send, &wire::Answer::StoreFailed).await;
                 }
             }
         }
@@ -2577,8 +2553,7 @@ impl Folders {
         };
         let send = self.audit_row(now, act, send).await?;
         let Some(done) = stream::caught_option(|| folder.rename(&from, &to)) else {
-            self.answer(send, &wire::Answer::StoreFailed).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::StoreFailed).await;
         };
         let answer = match done {
             FolderDone::Refused => {
@@ -2594,8 +2569,7 @@ impl Folders {
             FolderDone::Conflict => wire::Answer::Conflict,
             FolderDone::Failed => wire::Answer::StoreFailed,
         };
-        self.answer(send, &answer).await;
-        Ok(())
+        self.answer(send, &answer).await
     }
 
     #[expect(
@@ -2621,17 +2595,14 @@ impl Folders {
         let entries = match folder_listing(folder) {
             Ok(entries) => entries,
             Err(answer) => {
-                self.answer(send, &answer).await;
-                return Ok(());
+                return self.answer(send, &answer).await;
             }
         };
         let Some(entry) = entries.into_iter().find(|entry| entry.name == name) else {
-            self.answer(send, &wire::Answer::Missing).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::Missing).await;
         };
         if entry.size > MAX_TRANSFER_BYTES {
-            self.answer(send, &wire::Answer::TooLarge).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::TooLarge).await;
         }
         let act = Act::FileFetched {
             pair: pair.clone(),
@@ -2661,18 +2632,15 @@ impl Folders {
         {
             Ok(request) => request,
             Err(FolderError::Malformed) => {
-                self.answer(send, &wire::Answer::Malformed).await;
-                return Ok(());
+                return self.answer(send, &wire::Answer::Malformed).await;
             }
             Err(_) => return Ok(()),
         };
         let wire::Request::FetchStart { offset } = request else {
-            self.answer(send, &wire::Answer::Malformed).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::Malformed).await;
         };
         if offset > entry.size {
-            self.answer(send, &wire::Answer::Malformed).await;
-            return Ok(());
+            return self.answer(send, &wire::Answer::Malformed).await;
         }
         let mut pos = offset;
         let mut buffer = vec![0u8; TRANSFER_CHUNK];
@@ -2743,14 +2711,14 @@ impl Folders {
             watches.reserve(key.clone())
         };
         if !reserved {
-            self.answer(
-                send,
-                &wire::Answer::Limit {
-                    retry_after: Some(MIN_THROTTLE_WAIT),
-                },
-            )
-            .await;
-            return Ok(());
+            return self
+                .answer(
+                    send,
+                    &wire::Answer::Limit {
+                        retry_after: Some(MIN_THROTTLE_WAIT),
+                    },
+                )
+                .await;
         }
         let act = Act::FolderWatched {
             pair: pair.clone(),
