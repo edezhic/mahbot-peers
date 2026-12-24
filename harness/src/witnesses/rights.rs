@@ -1154,18 +1154,47 @@ pub(crate) fn the_audit_is_private_to_the_account() -> Result<(), String> {
         let path = mahbot_peers::peer::paths::audit(machine.root.path());
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644))
             .map_err(io_error)?;
-        let error = match machine.storage().audit() {
-            Ok(_) => return Err("a log another account can read was opened".to_owned()),
-            Err(error) => error,
+        let log = machine.storage().audit().str_err()?;
+        let damage = mahbot_peers::internals::peer::audit::damage(&log);
+        let error = match damage.into_iter().next() {
+            Some(error) => error,
+            None => {
+                return Err("a log another account can read was opened without a report".to_owned());
+            }
         };
         match &error {
             AuditError::Insecure { path: named, .. } if named.as_path() == path.as_path() => {}
             other => {
-                return Err(format!("the open refused as `{other}`, not as insecure"));
+                return Err(format!("the open reported `{other}`, not insecure"));
             }
         }
         if !error.to_string().contains(&path.display().to_string()) {
-            return Err(format!("the refusal does not name the file: {error}"));
+            return Err(format!("the report does not name the file: {error}"));
+        }
+        if !matches!(log.entries(), Err(AuditError::Insecure { .. })) {
+            return Err("a log another account can read was read as entries".to_owned());
+        }
+        std::fs::remove_file(&path).map_err(io_error)?;
+        std::fs::create_dir(&path).map_err(io_error)?;
+        let directory_log = machine.storage().audit().str_err()?;
+        let reports = mahbot_peers::internals::peer::audit::damage(&directory_log);
+        let said = reports.first().map(ToString::to_string).unwrap_or_default();
+        if !said.contains("is not a regular file") || !said.contains("deleting this file") {
+            return Err(format!(
+                "a directory at audit.log was reported as `{said}`, not as a non-regular file \
+                 with its deletion repair"
+            ));
+        }
+        let read = directory_log
+            .entries()
+            .err()
+            .map(|error| error.to_string())
+            .unwrap_or_default();
+        if !read.contains("is not a regular file") || !read.contains("deleting this file") {
+            return Err(format!(
+                "reading a directory at audit.log answered `{read}`, not as a non-regular file \
+                 with its deletion repair"
+            ));
         }
         Ok(())
     })
@@ -1447,7 +1476,11 @@ pub(crate) fn a_right_for_an_unknown_capability_is_refused() -> Result<(), Strin
         let storage = main.storage();
         let path = mahbot_peers::peer::paths::record(main.root.path(), &peer.fingerprint());
         let planted = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
-        match main.root.records_typed() {
+        let store = main.root.records_typed().str_err()?;
+        if store.get(&peer.fingerprint()).is_some() {
+            return Err("the malformed record was loaded into the store".to_owned());
+        }
+        match store.reread(&peer.fingerprint()) {
             Err(RecordError::Malformed {
                 path: refused,
                 reason: RecordMalformed::Field { tag: 0x09, detail },
@@ -1774,26 +1807,30 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
             return Err("the log's header is shorter than its magic".to_owned());
         }
         storage.write_audit(&wrong).map_err(io_error)?;
-        match storage.audit() {
-            Err(AuditError::Malformed { path, detail }) => {
-                if path.file_name().and_then(|name| name.to_str()) != Some("audit.log") {
-                    return Err(format!(
-                        "a log of another version was refused without naming its path: {}",
-                        path.display()
-                    ));
-                }
-                if !detail.contains("the version byte is 4; this build writes 3") {
-                    return Err(format!(
-                        "a log of another version was refused as `{detail}`, not as that version"
-                    ));
-                }
-            }
-            Ok(_) => return Err("a log of another version was opened".to_owned()),
-            Err(other) => {
+        let wrong_log = storage.audit().str_err()?;
+        let reports = mahbot_peers::internals::peer::audit::damage(&wrong_log);
+        let (path, found, detail) = match reports.as_slice() {
+            [error @ AuditError::Version { path, found }] => (path, *found, error.to_string()),
+            other => {
                 return Err(format!(
-                    "a log of another version refused as `{other}`, not as malformed"
+                    "a log of another version was reported as `{other:?}`, not as that version"
                 ));
             }
+        };
+        if path.file_name().and_then(|name| name.to_str()) != Some("audit.log") {
+            return Err(format!(
+                "a log of another version was refused without naming its path: {}",
+                path.display()
+            ));
+        }
+        if found != 4
+            || !detail.contains("the version byte is 4; this build writes 3")
+            || !detail.contains("the build that wrote it opens it")
+            || detail.contains("deleting this file")
+        {
+            return Err(format!(
+                "a log of another version was refused as `{detail}`, not as that version"
+            ));
         }
         if storage.read_audit().map_err(io_error)? != wrong {
             return Err("the log of another version was rewritten".to_owned());
@@ -1801,31 +1838,88 @@ pub(crate) fn the_audit_repairs_a_torn_header() -> Result<(), String> {
         let mut short = b"mahbot-peer-audit".to_vec();
         short.push(wrong[version_at]);
         storage.write_audit(&short).map_err(io_error)?;
-        match storage.audit() {
-            Err(AuditError::Malformed { detail, .. }) => {
-                if !detail.contains("the version byte is 4; this build writes 3") {
+        let short_log = storage.audit().str_err()?;
+        let reports = mahbot_peers::internals::peer::audit::damage(&short_log);
+        match reports.as_slice() {
+            [error @ AuditError::Version { found, .. }] => {
+                let detail = error.to_string();
+                if *found != 4 || !detail.contains("the version byte is 4; this build writes 3") {
                     return Err(format!(
                         "a short header of another version was refused as `{detail}`, not as that \
                          version"
                     ));
                 }
             }
-            Ok(_) => return Err("a short header of another version was opened".to_owned()),
-            Err(other) => {
+            other => {
                 return Err(format!(
-                    "a short header of another version refused as `{other}`, not as malformed"
+                    "a short header of another version was reported as `{other:?}`, not as that \
+                     version"
                 ));
             }
         }
+        if storage.read_audit().map_err(io_error)? != short {
+            return Err("the short header of another version was rewritten".to_owned());
+        }
         storage.write_audit(b"garbage").map_err(io_error)?;
-        match storage.audit() {
-            Err(AuditError::Malformed { .. }) => {}
-            Ok(_) => return Err("a file that is not the log's header was opened".to_owned()),
-            Err(other) => {
+        let garbage_log = storage.audit().str_err()?;
+        let reports = mahbot_peers::internals::peer::audit::damage(&garbage_log);
+        match reports.as_slice() {
+            [error @ AuditError::Malformed { path, detail }] => {
+                if path.file_name().and_then(|name| name.to_str()) != Some("audit.log") {
+                    return Err(format!(
+                        "a file that is not the log's header was refused without naming its path: {}",
+                        path.display()
+                    ));
+                }
+                if !detail.contains("shorter than the log's header")
+                    || !error
+                        .to_string()
+                        .contains("the repair is deleting this file")
+                {
+                    return Err(format!(
+                        "a file that is not the log's header was refused without its repair: \
+                         {error}"
+                    ));
+                }
+            }
+            other => {
                 return Err(format!(
-                    "a file that is not the log's header refused as `{other}`, not as malformed"
+                    "a file that is not the log's header was reported as `{other:?}`, not as \
+                    malformed"
                 ));
             }
+        }
+        let runner = crate::runner::Runner::bare(
+            &sim,
+            None,
+            &machine,
+            Some(binding("left-account", "left-instance", &label("left")?)?),
+        )?;
+        runner.run();
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        let trouble = runner
+            .state()
+            .trouble
+            .ok_or("a damaged audit did not stop the machine from opening or was not reported")?;
+        let said = trouble.to_string();
+        if !said.contains("audit.log") || !said.contains("the repair is deleting this file") {
+            return Err(format!(
+                "a damaged audit was reported as `{said}`, not naming the file and its repair"
+            ));
+        }
+        machine.storage().remove_audit().map_err(io_error)?;
+        sim.clock().advance(Duration::from_secs(35)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        if let Some(trouble) = runner.state().trouble
+            && trouble.to_string().contains("audit.log")
+        {
+            return Err(format!(
+                "deleting the damaged audit left its report behind: {trouble}"
+            ));
         }
         Ok(())
     })

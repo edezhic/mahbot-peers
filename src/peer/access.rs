@@ -599,6 +599,13 @@ impl fmt::Debug for Fact {
 }
 
 impl Fact {
+    pub(crate) fn version_of(bytes: &[u8]) -> Option<u8> {
+        bytes
+            .strip_prefix(FACT_MAGIC)
+            .and_then(<[u8]>::first)
+            .copied()
+    }
+
     pub fn encode(&self) -> Result<Vec<u8>, FactError> {
         let mut bytes = Vec::with_capacity(32);
         bytes.extend_from_slice(FACT_MAGIC);

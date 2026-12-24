@@ -27,10 +27,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Account, BeaconConfig, Binding, Capability, Confirmation, Directory, Incoming, Instance, Label,
-    Machine, MachineConfig, MachineState, Moment, NoFloor, Opening, Outcome, Pair, PairError,
-    PairedPeer, Peer, PeerState, Person, PersonName, Recovery, Refusal, Source, Timestamp,
-    Transfer, TransferName, Unfinished,
+    Account, AuditError, BeaconConfig, Binding, Capability, Confirmation, Directory, Incoming,
+    Instance, Label, Machine, MachineConfig, MachineState, Moment, NoFloor, Opening, Outcome, Pair,
+    PairError, PairedPeer, Peer, PeerState, Person, PersonName, Recovery, Refusal, Source,
+    Timestamp, Transfer, TransferName, Unfinished,
 };
 use quinn::{Runtime, TokioRuntime};
 use socket2::{Domain, Protocol, Socket, Type};
@@ -864,35 +864,42 @@ fn status_block(
     text
 }
 
+fn read_audit<T>(result: Result<T, AuditError>, complained: &mut bool) -> Option<T> {
+    match result {
+        Ok(value) => Some(value),
+        Err(error) => {
+            if !*complained {
+                *complained = true;
+                println!(
+                    "audit: the log could not be read: {}",
+                    console::escaped(&error)
+                );
+            }
+            None
+        }
+    }
+}
+
 /// `rows` is the total-ever count of audit rows already accounted for — printed plus the baseline
 /// the first tick deliberately skips — so compaction cannot make a row print twice or vanish.
 fn tail_audit(machine: &Machine, rows: &mut Option<u64>) {
     let audit = machine.audit();
-    let Ok(before) = audit.removed() else {
+    let mut complained = false;
+    let Some(before) = read_audit(audit.removed(), &mut complained) else {
         return;
     };
-    let read = || match audit.entries() {
-        Ok(entries) => Some(entries),
-        Err(error) => {
-            println!(
-                "audit: the log could not be read: {}",
-                console::escaped(error)
-            );
-            None
-        }
-    };
-    let Some(mut entries) = read() else {
+    let Some(mut entries) = read_audit(audit.entries(), &mut complained) else {
         return;
     };
-    let Ok(mut removed) = audit.removed() else {
+    let Some(mut removed) = read_audit(audit.removed(), &mut complained) else {
         return;
     };
     if before != removed {
         // Compaction landed between the two reads; one fresh snapshot is accepted as it stands.
-        let Some(fresh) = read() else {
+        let Some(fresh) = read_audit(audit.entries(), &mut complained) else {
             return;
         };
-        let Ok(after) = audit.removed() else {
+        let Some(after) = read_audit(audit.removed(), &mut complained) else {
             return;
         };
         entries = fresh;

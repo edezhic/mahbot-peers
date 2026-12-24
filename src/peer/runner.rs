@@ -367,8 +367,9 @@ pub struct Machine {
 pub struct MachineState {
     pub registration: Option<Registration>,
     pub peers: Vec<PairedPeer>,
-    /// What this machine's own work could not do; a single record it could not read is on the peer
-    /// it belongs to.
+    /// What this machine's own work could not do; a record it could not read is also on the peer
+    /// it belongs to. A damaged audit or badly named record file has no peer of its own and is
+    /// reported here, naming the file and its repair, until the file is gone.
     pub trouble: Option<Refusal>,
     pub unread: Option<Refusal>,
 }
@@ -451,6 +452,8 @@ struct Inner {
     runtime: Arc<dyn Runtime>,
     moment: Arc<dyn Moment>,
     peers: Mutex<BTreeMap<Fingerprint, Weak<Peer>>>,
+    /// What this machine's own work could not do, including damaged durable files with no peer of
+    /// their own; kept across cadence rounds until the file is gone.
     trouble: Arc<Mutex<Option<Refusal>>>,
     stopped: AtomicBool,
     // One accept loop and one cadence per endpoint: a second concurrent run answers at once.
@@ -481,31 +484,61 @@ impl Drop for Machine {
     }
 }
 
-impl Inner {
-    fn trouble(&self) -> Option<Refusal> {
-        self.trouble
-            .lock()
-            .expect("the trouble slot is not poisoned")
-            .clone()
-    }
-}
-
 fn cadence_trouble(record: Option<RecordError>, expired: Option<RightsError>) -> Option<Refusal> {
     record
         .map(Refusal::from)
         .or_else(|| expired.map(Refusal::from))
 }
 
+fn join_trouble(previous: Option<Refusal>, error: Refusal) -> Refusal {
+    let Some(previous) = previous else {
+        return error;
+    };
+    let detail = |refusal: Refusal| match refusal {
+        Refusal::Layer { detail } => detail,
+        other => other.to_string(),
+    };
+    Refusal::Layer {
+        detail: format!("{}; {}", detail(previous), detail(error)),
+    }
+}
+
+fn audit_damage(audit: &AuditLog) -> impl Iterator<Item = Refusal> + '_ {
+    audit
+        .damage()
+        .into_iter()
+        .map(|error| Refusal::from(RightsError::Audit(error)))
+}
+
+fn join_reports(
+    mut failed: Option<Refusal>,
+    reports: impl IntoIterator<Item = Refusal>,
+) -> Option<Refusal> {
+    for report in reports {
+        failed = Some(join_trouble(failed, report));
+    }
+    failed
+}
+
+/// A damaged durable file with no peer of its own: a badly named record or the audit. Each report
+/// names the file and its repair, and is re-read so deleting the file clears it. The peers are
+/// returned so the cadence sweeps their action memories without listing the directory twice.
+fn file_damage(store: &RecordStore, audit: &AuditLog) -> (Vec<Fingerprint>, Option<Refusal>) {
+    let (peers, failed) = match store.listing() {
+        Ok(listing) => (
+            listing.peers,
+            join_reports(None, listing.malformed.into_iter().map(Refusal::from)),
+        ),
+        Err(error) => (Vec::new(), Some(Refusal::from(error))),
+    };
+    (peers, join_reports(failed, audit_damage(audit)))
+}
+
 /// A startup fault is shown in the machine's state rather than dropped: the cadence's first round
 /// may be thirty seconds away. A later startup fault is joined to the earlier one, never hidden.
 fn note_startup_fault(trouble: &Mutex<Option<Refusal>>, error: Refusal) {
     let mut slot = trouble.lock().expect("the trouble slot is not poisoned");
-    *slot = Some(match slot.take() {
-        None => error,
-        Some(previous) => Refusal::Layer {
-            detail: format!("{previous}; {error}"),
-        },
-    });
+    *slot = Some(join_trouble(slot.take(), error));
 }
 
 fn sweep_trouble(failures: Vec<crate::private::SweepFailure>) -> Option<Refusal> {
@@ -768,6 +801,10 @@ impl Machine {
             }
             note_startup_fault(&trouble, Refusal::from(error));
         }
+        let (_, reports) = file_damage(&store, &audit);
+        if let Some(reports) = reports {
+            note_startup_fault(&trouble, reports);
+        }
         let catalogue = Arc::new(config.tools.clone());
         let Layers {
             messages,
@@ -895,7 +932,12 @@ impl Machine {
                 .as_ref()
                 .map(|presence| presence.state()),
             peers,
-            trouble: self.inner.trouble(),
+            trouble: self
+                .inner
+                .trouble
+                .lock()
+                .expect("the trouble slot is not poisoned")
+                .clone(),
             unread,
         }
     }
@@ -966,6 +1008,7 @@ impl Machine {
             let runtime = Arc::clone(&inner.runtime);
             let moment = Arc::clone(&inner.moment);
             let store = inner.store.clone();
+            let audit = inner.audit.clone();
             let rights = Arc::clone(&inner.rights);
             let messages = Arc::clone(&inner.messages);
             let actions = Arc::clone(&inner.actions);
@@ -989,18 +1032,13 @@ impl Machine {
                     // A transfer whose pair never came back would otherwise wait for ever, with its
                     // sink's unfinished bytes and its name held.
                     transfers.sweep();
-                    match store.listed() {
-                        Ok(listed) => {
-                            for peer in &listed {
-                                if let Err(error) = actions.sweep(peer) {
-                                    failed.get_or_insert_with(|| Refusal::from(error));
-                                }
-                            }
-                        }
-                        Err(error) => {
+                    let (peers, reports) = file_damage(&store, &audit);
+                    for peer in &peers {
+                        if let Err(error) = actions.sweep(peer) {
                             failed.get_or_insert_with(|| Refusal::from(error));
                         }
                     }
+                    failed = join_reports(failed, reports);
                     *trouble.lock().expect("the trouble slot is not poisoned") = failed;
                 }
             };

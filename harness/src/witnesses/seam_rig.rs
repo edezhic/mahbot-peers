@@ -116,6 +116,15 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
         for peer in [&before, &corrupt, &after] {
             record_pair(&store, peer)?;
         }
+        machine
+            .storage()
+            .write_record(&corrupt.fingerprint(), b"not a record")
+            .map_err(io_error)?;
+        let bad_name = format!("peers/{}.record", "AB".repeat(32));
+        machine
+            .root
+            .write(&bad_name, b"not a record")
+            .map_err(io_error)?;
         let runner = Runner::bare(
             &sim,
             Some(&beacon),
@@ -123,11 +132,23 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             Some(binding(LEFT_ASSISTANT)?),
         )?;
         runner.run();
-        machine
-            .storage()
-            .write_record(&corrupt.fingerprint(), b"not a record")
-            .map_err(io_error)?;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
         let state = runner.state();
+        let bad_path = machine.root.path().join(&bad_name);
+        let trouble = state
+            .trouble
+            .as_ref()
+            .ok_or("the badly named record was not reported at open")?
+            .to_string();
+        if !trouble.contains(&bad_path.display().to_string())
+            || !trouble.contains("the repair is deleting this file")
+        {
+            return Err(format!(
+                "the badly named record reads `{trouble}`, not its file and repair"
+            ));
+        }
         let shown = |peer: &crate::machine::Machine| {
             state
                 .peers
@@ -145,9 +166,57 @@ pub(crate) fn an_unreadable_record_does_not_hide_other_peers() -> Result<(), Str
             }
         }
         match shown(&corrupt) {
-            Some(paired) if paired.trouble.is_some() => Ok(()),
+            Some(paired) if paired.trouble.is_some() => {}
+            other => {
+                return Err(format!(
+                    "the unreadable record reads {other:?}, not a peer with its own trouble"
+                ));
+            }
+        }
+        if runner.machine.peer(&before.fingerprint()).is_err() {
+            return Err(
+                "an intact peer was refused after opening beside a damaged record".to_owned(),
+            );
+        }
+        runner
+            .machine
+            .send(&before.fingerprint(), b"still here")
+            .map_err(|error| {
+                format!("an intact peer could not queue a message beside a damaged record: {error}")
+            })?;
+        let pending = runner
+            .machine
+            .messages()
+            .pending(&before.fingerprint())
+            .map_err(|error| format!("the intact peer's queue could not be read: {error}"))?;
+        if pending.len() != 1 {
+            return Err(format!(
+                "the intact peer queued {} messages, not one",
+                pending.len()
+            ));
+        }
+        std::fs::remove_file(&bad_path).map_err(io_error)?;
+        sim.clock().advance(Duration::from_secs(35)).await;
+        for _ in 0..10 {
+            tokio::task::yield_now().await;
+        }
+        if let Some(trouble) = runner.state().trouble
+            && trouble
+                .to_string()
+                .contains(&bad_path.display().to_string())
+        {
+            return Err(format!(
+                "deleting the badly named record left its report behind: {trouble}"
+            ));
+        }
+        match runner.machine.peer(&corrupt.fingerprint()) {
+            Err(Refusal::RecordUnusable { detail })
+                if detail.contains("the repair is deleting this file") =>
+            {
+                Ok(())
+            }
             other => Err(format!(
-                "the unreadable record reads {other:?}, not a peer with its own trouble"
+                "the damaged peer answered {other:?}, not a damaged record with its repair"
             )),
         }
     })

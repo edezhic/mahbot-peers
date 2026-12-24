@@ -409,7 +409,8 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
             .storage()
             .write_record(&peer.fingerprint(), &doctored)
             .map_err(io_error)?;
-        match machine.storage().records_typed() {
+        let store = machine.storage().records_typed().str_err()?;
+        match store.reread(&peer.fingerprint()) {
             Err(RecordError::Malformed {
                 reason: RecordMalformed::Field { tag: 0x0e, detail },
                 ..
@@ -433,10 +434,14 @@ pub(crate) fn peer_record_refuses_other_readers() -> Result<(), String> {
             .storage()
             .set_record_mode(&peer.fingerprint(), 0o644)
             .map_err(io_error)?;
-        match machine.reopen_records() {
-            Err(error) if error.contains("not private") => {}
+        let store = machine.reopen_records()?;
+        match store.reread(&peer.fingerprint()) {
+            Err(error) if error.to_string().contains("not private") => {}
             Err(error) => return Err(format!("the insecure record reads `{error}`")),
             Ok(_) => return Err("a record readable by others was accepted".to_owned()),
+        }
+        if store.get(&peer.fingerprint()).is_some() {
+            return Err("an insecure record was loaded into the store".to_owned());
         }
         machine
             .storage()
@@ -1295,29 +1300,60 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
         ];
         for (what, bytes, expected) in cases {
             crate::root::write_private(&path, &bytes).map_err(io_error)?;
-            let Err(error) = RecordStore::open(root.path(), Limits::default()) else {
+            let store = RecordStore::open(root.path(), Limits::default())
+                .map_err(|error| format!("{what} stopped the store from opening: {error}"))?;
+            if store.get(&peer).is_some() {
+                return Err(format!("{what} was loaded into the store"));
+            }
+            let Err(error) = store.reread(&peer) else {
                 return Err(format!("{what} was read as a record"));
             };
             match &error {
                 RecordError::Malformed { reason, .. } if expected(reason) => {}
                 _ => return Err(format!("{what} was refused as `{error}`")),
             }
-            if !error.to_string().contains(&path.display().to_string()) {
+            let said = error.to_string();
+            if !said.contains(&path.display().to_string()) {
                 return Err(format!(
-                    "{what} was refused without naming the file: {error}"
+                    "{what} was refused without naming the file: {said}"
                 ));
+            }
+            let repair = match error {
+                RecordError::Malformed {
+                    reason: RecordMalformed::Version { .. },
+                    ..
+                } => "the build that wrote it opens it",
+                _ => "the repair is deleting this file",
+            };
+            if !said.contains(repair) {
+                return Err(format!("{what} was refused without `{repair}`: {said}"));
             }
         }
         std::fs::remove_file(&path).map_err(io_error)?;
         let upper = path.with_file_name(format!("{}.record", "AB".repeat(32)));
         crate::root::write_private(&upper, b"not a record").map_err(io_error)?;
-        match RecordStore::open(root.path(), Limits::default()) {
-            Err(RecordError::Malformed {
-                reason: RecordMalformed::Name { .. },
-                ..
-            }) => {}
-            Err(error) => return Err(format!("an uppercase name was refused as `{error}`")),
-            Ok(_) => return Err("an uppercase name was read as a record".to_owned()),
+        let store = RecordStore::open(root.path(), Limits::default()).map_err(|error| {
+            format!("an uppercase name stopped the store from opening: {error}")
+        })?;
+        let malformed = mahbot_peers::internals::peer::record_malformed(&store).str_err()?;
+        match malformed.as_slice() {
+            [
+                RecordError::Malformed {
+                    path: refused,
+                    reason: RecordMalformed::Name { .. },
+                },
+            ] if refused == &upper => {
+                if !malformed[0]
+                    .to_string()
+                    .contains("the repair is deleting this file")
+                {
+                    return Err(format!(
+                        "an uppercase name was refused without its repair: {}",
+                        malformed[0]
+                    ));
+                }
+            }
+            other => return Err(format!("an uppercase name was reported as `{other:?}`")),
         }
         Ok(())
     })
@@ -1325,7 +1361,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
 
 pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
-        let (_sim, machine, peer, _store) = recorded_pair()?;
+        let (sim, machine, peer, _store) = recorded_pair()?;
         let storage = machine.storage();
         let written = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
@@ -1372,7 +1408,7 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
                 "a record carrying a claim of another version",
                 &nested,
                 format!(
-                    "field 0x07 the fact's version byte is {other_version}; this build writes \
+                    "the embedded fact's version byte is {other_version}; this build writes \
                      {FACT_VERSION}"
                 ),
             ),
@@ -1385,7 +1421,11 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
             storage
                 .write_record(&peer.fingerprint(), planted)
                 .map_err(io_error)?;
-            match machine.root.records_typed() {
+            let store = machine.root.records_typed().str_err()?;
+            if store.get(&peer.fingerprint()).is_some() {
+                return Err(format!("{what} was loaded into the store"));
+            }
+            match store.reread(&peer.fingerprint()) {
                 Err(RecordError::Malformed {
                     path: refused,
                     reason,
@@ -1393,6 +1433,16 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
                     let said = reason.to_string();
                     if !said.contains(named.as_str()) {
                         return Err(format!("{what} was refused as `{said}`, not `{named}`"));
+                    }
+                    if what.contains("another version")
+                        && (RecordError::Malformed {
+                            path: refused.clone(),
+                            reason: reason.clone(),
+                        })
+                        .to_string()
+                        .contains("the repair is deleting this file")
+                    {
+                        return Err(format!("{what} was refused with a deletion repair: {said}"));
                     }
                     if refused != path {
                         return Err(format!(
@@ -1408,6 +1458,30 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
             if storage.read_record(&peer.fingerprint()).map_err(io_error)? != *planted {
                 return Err(format!("the refusal of {what} rewrote the file"));
             }
+        }
+        storage
+            .write_record(&peer.fingerprint(), &newer)
+            .map_err(io_error)?;
+        let runner =
+            crate::runner::Runner::bare(&sim, None, &machine, Some(pairing::binding("left")?))?;
+        let state = runner.state();
+        let shown = state
+            .peers
+            .iter()
+            .find(|paired| paired.peer == peer.fingerprint())
+            .ok_or("the machine did not open with the wrong-version record listed")?;
+        let trouble = shown
+            .trouble
+            .as_ref()
+            .ok_or("the wrong-version record was listed without its refusal")?;
+        let said = trouble.to_string();
+        if !said.contains("the version byte is 3; this build writes 2")
+            || !said.contains("the build that wrote it opens it")
+            || said.contains("the repair is deleting this file")
+        {
+            return Err(format!(
+                "the wrong-version record was reported as `{said}`, not as its version"
+            ));
         }
         Ok(())
     })

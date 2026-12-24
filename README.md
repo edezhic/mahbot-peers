@@ -192,6 +192,24 @@ included), never read as an empty queue or memory. A peer that never used the qu
 memory has no marker and is never reported damaged. A peer record is capped at 10 MiB: a write that
 would take it past that ceiling is refused as too large and leaves the file as it was.
 
+One damaged record file is isolated to that file: opening the machine skips it, every other peer
+keeps working, and the damaged peer is listed in `MachineState.peers` with its own trouble until a
+person deletes the record file, which is left in place and never rewritten. A `.record` file whose
+name is not a peer id is reported beside the peers rather than hiding them, and a record or audit
+file of another version is not damage: it is refused by version, the build that wrote it opens it,
+and it does not stop the machine from opening. The audit is the same: a malformed, unreadable,
+read-only or insecure log does not stop the machine from opening or peers from working, is left in
+place, and is reported in `MachineState.trouble` with the file named and its repair (deleting a
+file this build cannot frame, a link or a non-regular file, making an unreadable or read-only file
+usable by this account or deleting it, and the access repair for a file another account can
+reach). Where an act's audit row is required before the act, a log that cannot record it refuses
+the act; best-effort rows such as drops and version refusals are left unrecorded rather than
+stopping the machine. An incomplete header or tail repaired by truncation stays the silent
+torn-write repair it was, not damage. These reports stay until the file is gone: a peer's own
+trouble is re-read on every state read, and the audit and badly named record reports on the
+machine's thirty-second cadence, so deleting a damaged file clears its report without a restart; no
+new durable file is introduced.
+
 An interrupted publish leaves a temporary beside its destination: `.identity.key.`, `.audit.` and
 `.peer.` in the root or `peers/`, and `.messages.<peer hex>.` or `.actions.<peer hex>.` in the
 per-peer directories, each followed by six random ASCII alphanumeric characters. Opening the
@@ -237,8 +255,8 @@ file — each carry their own version, and the binding fact inside a record carr
 separate from the peer protocol; a file of another version is a person's to mend by
 running the build that wrote it, while a file at this version's number but in a shape this build does
 not write is damaged and the repair is deleting what the refusal names — for a message queue or
-action memory, that peer's whole store, journal and lock included. Raising a version is the
-owner's decision; no migration or rollback to an older build is offered. The messages queue and the
+action memory, that peer's whole store, journal and lock included. Raising a version is the owner's
+decision; no migration or rollback to an older build is offered. The messages queue and the
 audit log carry the bumped versions of this release, so a file written by an older build is refused
 by version and removed by the product or the person. Three numbers stay retired and are never
 reused: the screen answer's statuses 3 and 7 and the audit's act code 8.

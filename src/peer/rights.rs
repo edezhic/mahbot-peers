@@ -955,6 +955,7 @@ impl Rights {
             let record = match self.records.reread(&peer) {
                 Ok(Some(record)) => record,
                 Ok(None) => continue,
+                Err(error) if error.is_file_fault() => continue,
                 Err(error) => {
                     if first_error.is_none() {
                         first_error = Some(RightsError::Record(error));
@@ -971,6 +972,7 @@ impl Rights {
                 match self.note_ending(&pair, right.capability(), now) {
                     Ok(true) => ended += 1,
                     Ok(false) => {}
+                    Err(error) if error.is_file_fault() => {}
                     Err(error) => {
                         if first_error.is_none() {
                             first_error = Some(error);
@@ -1196,6 +1198,16 @@ pub enum RightsError {
 }
 
 impl RightsError {
+    /// A fault of one record or audit file (damage or another version) is isolated to that file
+    /// and reported by the machine's damage scan, not treated as a fault of this sweep.
+    fn is_file_fault(&self) -> bool {
+        match self {
+            Self::Record(error) => error.is_file_fault(),
+            Self::Audit(error) => error.is_file_fault(),
+            _ => false,
+        }
+    }
+
     /// The name and the rule are `RecordError::deferrable`'s: the two refusals this layer carries
     /// defer exactly when the refusal inside them does. Every decision it makes itself is
     /// not deferrable.

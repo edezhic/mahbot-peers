@@ -25,6 +25,9 @@ pub struct Insecurity {
     fact: String,
     repair: Option<Repair>,
     verdict: Verdict,
+    /// A link or a non-regular file at a path the crate expects a private file at: the path itself
+    /// is the fault, so deletion is the repair.
+    remove_path: bool,
 }
 
 /// Every cause is a finding except an access list the platform would not read, which has none: a
@@ -41,6 +44,7 @@ impl Insecurity {
             fact: cause.to_string(),
             repair: cause.repair(),
             verdict: cause.verdict(),
+            remove_path: cause.remove_path(),
         }
     }
 
@@ -85,6 +89,21 @@ impl Insecurity {
             Some(command) => write!(f, "; {command}"),
             None => Ok(()),
         }
+    }
+
+    /// The file-error form with the removal repair for a path that is itself the fault: a link or
+    /// a non-regular file at a path this crate expects a private file at is deleted. Ownership or
+    /// access-list faults on a directory are not file-path faults and never advise deleting it.
+    pub(crate) fn write_file_finding(
+        &self,
+        f: &mut fmt::Formatter<'_>,
+        path: &Path,
+    ) -> fmt::Result {
+        self.write_finding(f, path)?;
+        if self.remove_path {
+            f.write_str("; the repair is deleting this file")?;
+        }
+        Ok(())
     }
 
     /// The quoting is the shell of the platform that produced the refusal, decided by the cause
@@ -256,6 +275,10 @@ impl Cause {
             Self::UnreadableAccess { .. } => Verdict::Unjudged,
             _ => Verdict::Reachable,
         }
+    }
+
+    fn remove_path(&self) -> bool {
+        matches!(self, Self::Link | Self::NotRegularFile)
     }
 
     fn repair(&self) -> Option<Repair> {

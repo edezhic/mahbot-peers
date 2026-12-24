@@ -12,7 +12,7 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use crate::durable;
 use crate::identity::access::Insecurity;
@@ -603,7 +603,7 @@ impl Header {
             .ok_or_else(|| malformed("the file does not open with the log magic"))?;
         let version = rest[0];
         if version != VERSION {
-            return Err(malformed(&version_detail(version)));
+            return Err(version_fault(path, version));
         }
         let generation = u64::from_be_bytes(at::<8>(bytes, 18));
         let person_removed = u64::from_be_bytes(at::<8>(bytes, 26));
@@ -643,7 +643,9 @@ impl Header {
 
 /// The one wording of the fact, whether the header that carries the byte is whole or short.
 fn version_detail(found: u8) -> String {
-    format!("the version byte is {found}; this build writes {VERSION}")
+    format!(
+        "the version byte is {found}; this build writes {VERSION}; the build that wrote it opens it"
+    )
 }
 
 /// Only called on a slice `Header::decode` has already found to be a whole header long.
@@ -658,6 +660,7 @@ struct Cache {
     generation: u64,
     length: u64,
     boundary: [u8; 8],
+    modified: Option<SystemTime>,
     person: u64,
     peer: u64,
 }
@@ -668,6 +671,7 @@ impl Cache {
             generation: header.generation,
             length: HEADER_BYTES,
             boundary: [0; 8],
+            modified: None,
             person: 0,
             peer: 0,
         }
@@ -736,6 +740,8 @@ impl AuditLog {
     }
 
     /// A log that is already there states its own budgets, and those are what this handle uses.
+    /// A damaged or insecure log is isolated: the handle opens over it, leaves the file untouched,
+    /// and reports the damage through [`Self::damage`] until the person removes it.
     pub(crate) fn open_with(root: &Path, budgets: Budgets) -> Result<Self, AuditError> {
         if !root.is_dir() {
             return Err(AuditError::RootMissing {
@@ -750,16 +756,95 @@ impl AuditLog {
             unflushed: Arc::new(AtomicBool::new(false)),
             sweep_failures: Arc::new(Mutex::new(Vec::new())),
         };
-        let _held = log.hold(false)?;
-        let mut file = log.ensure()?;
-        let header = log.header_of(&mut file)?;
-        log.scan(&mut file, &header)?;
-        // The exclusive lock is held, so no other writer can be creating a temporary right now.
-        let failures = private::sweep_temps(root, ".audit.");
+        let held = match log.hold(false) {
+            Ok(held) => held,
+            Err(error) if error.is_file_fault() => None,
+            Err(error) => return Err(error),
+        };
+        if held.is_some() {
+            let opened = log.ensure().and_then(|mut file| {
+                let header = log.header_of(&mut file)?;
+                log.scan(&mut file, &header).map(|_| ())
+            });
+            match opened {
+                Ok(()) => {}
+                Err(error) if error.is_file_fault() => {}
+                Err(error) => return Err(error),
+            }
+        }
+        // With the exclusive lock held, no other writer can be creating a temporary right now.
+        // Without a usable lock, leftovers are reported rather than removed under a live writer.
+        let failures = if held.is_some() {
+            private::sweep_temps(root, ".audit.")
+        } else {
+            private::temp_candidates(root, ".audit.").map_or_else(
+                |source| vec![private::SweepFailure::scan(root, &source)],
+                |candidates| {
+                    candidates
+                        .into_iter()
+                        .map(|path| {
+                            private::SweepFailure::other(format!(
+                                "the leftover temporary file {} was not swept because the audit \
+                                 lock is unusable",
+                                path.display()
+                            ))
+                        })
+                        .collect()
+                },
+            )
+        };
         *log.sweep_failures
             .lock()
             .expect("the sweep failures are not poisoned") = failures;
         Ok(log)
+    }
+
+    /// Every fault of this log's own files that a person must act on, naming the file and the
+    /// repair. The file is re-read on each call, so deleting or repairing it clears the report.
+    pub(crate) fn damage(&self) -> Vec<AuditError> {
+        let mut reports = Vec::new();
+        if let Err(error) = self.check_file() {
+            reports.push(error);
+        }
+        if let Err(error) = self.check_lock() {
+            reports.push(error);
+        }
+        reports
+    }
+
+    fn check_lock(&self) -> Result<(), AuditError> {
+        private::repair_private(&self.lock)
+            .map(|_| ())
+            .map_err(|error| opened_error(&self.lock, error))
+    }
+
+    fn read_log(&self) -> Result<Option<Vec<u8>>, AuditError> {
+        self.read_opened(private::open_private(&self.path))
+    }
+
+    fn read_log_writable(&self) -> Result<Option<Vec<u8>>, AuditError> {
+        self.read_opened(private::repair_private(&self.path))
+    }
+
+    fn read_opened(
+        &self,
+        opening: Result<Option<File>, private::PrivateFileError>,
+    ) -> Result<Option<Vec<u8>>, AuditError> {
+        let Some(file) = opening.map_err(|error| opened_error(&self.path, error))? else {
+            return Ok(None);
+        };
+        capped(file, READ_LIMIT, &self.path).map(Some)
+    }
+
+    /// A torn header or tail is the silent repair this log already performs, not damage: only a
+    /// file that cannot be framed, is over the read cap, or is not private is reported. The whole
+    /// file is walked rather than trusted to the append cache, so corruption inside an otherwise
+    /// unchanged length is still found.
+    fn check_file(&self) -> Result<(), AuditError> {
+        let Some(bytes) = self.read_log_writable()? else {
+            return Ok(());
+        };
+        walk_all(&bytes, self.budgets, &self.path, |_, _, _| {})
     }
 
     pub(crate) fn take_sweep_failures(&self) -> Vec<private::SweepFailure> {
@@ -776,9 +861,9 @@ impl AuditLog {
     /// append after a failed root flush repeats it. Room is always made: the entry's own part gives
     /// way first, and a log over its cap is brought back under it.
     pub(crate) fn append(&self, entry: &Entry) -> Result<(), AuditError> {
-        let body = encode_entry(entry).map_err(|detail| malformed_fault(&self.path, detail))?;
+        let body = encode_entry(entry).map_err(|detail| unencodable_fault(&self.path, detail))?;
         if body.len() > MAX_ENTRY_BYTES as usize {
-            return Err(too_large_fault(
+            return Err(entry_too_large_fault(
                 &self.path,
                 body.len() as u64,
                 u64::from(MAX_ENTRY_BYTES),
@@ -828,6 +913,7 @@ impl AuditLog {
         let after = Cache {
             length: cache.length + frame,
             boundary: self.boundary(&mut file, cache.length + frame)?,
+            modified: self.modified(&file)?,
             ..cache
         };
         self.remember(match part {
@@ -846,20 +932,13 @@ impl AuditLog {
     /// A log that is not there is an empty one.
     pub fn entries(&self) -> Result<Vec<Entry>, AuditError> {
         let _held = self.hold(true)?;
-        let Some(file) =
-            private::open_private(&self.path).map_err(|error| opened_error(&self.path, error))?
-        else {
+        let Some(bytes) = self.read_log()? else {
             return Ok(Vec::new());
         };
-        let bytes = capped(file, READ_LIMIT, &self.path)?;
-        Header::decode(&bytes, &self.path)?;
         let mut entries = Vec::new();
-        walk_frames(
-            &bytes[HEADER_LEN..],
-            HEADER_BYTES,
-            &self.path,
-            |entry, _, _| entries.push(entry.clone()),
-        )?;
+        walk_all(&bytes, self.budgets, &self.path, |entry, _, _| {
+            entries.push(entry.clone());
+        })?;
         Ok(entries)
     }
 
@@ -872,7 +951,7 @@ impl AuditLog {
         else {
             return Ok(Removed::default());
         };
-        let header = read_header(&file, &self.path)?;
+        let header = read_header(&file, &self.path, self.budgets)?;
         Ok(Removed {
             person: header.person_removed,
             peer: header.peer_removed,
@@ -934,7 +1013,7 @@ impl AuditLog {
         if length < HEADER_BYTES {
             self.whole_header(file, length)?;
         }
-        read_header(file, &self.path)
+        read_header(file, &self.path, self.budgets)
     }
 
     fn whole_header(&self, file: &mut File, length: u64) -> Result<(), AuditError> {
@@ -945,17 +1024,7 @@ impl AuditLog {
         file.read_exact(&mut there)
             .map_err(|source| unreadable_fault(&self.path, source))?;
         if !header.starts_with(&there) {
-            // A short file with the magic and another build's version is that fact, not a
-            // truncated start.
-            if let Some(&version) = there.strip_prefix(MAGIC).and_then(<[u8]>::first)
-                && version != VERSION
-            {
-                return Err(malformed_fault(&self.path, version_detail(version)));
-            }
-            return Err(malformed_fault(
-                &self.path,
-                "the file is shorter than the log's header and is not its start",
-            ));
+            return Err(short_header_fault(&self.path, &there));
         }
         file.set_len(0)
             .map_err(|source| io_fault(&self.path, source))?;
@@ -990,6 +1059,7 @@ impl AuditLog {
         let describes = cache.generation == header.generation
             && cache.length <= length
             && length <= header.cap()
+            && cache.modified == self.modified(file)?
             && self.boundary(file, cache.length)? == cache.boundary;
         Ok(describes.then_some(cache))
     }
@@ -1001,7 +1071,7 @@ impl AuditLog {
         // A log longer than one torn entry past its cap is not a torn write: it is refused
         // rather than walked, so a hostile file cannot make this allocate.
         if length > READ_LIMIT {
-            return Err(too_large_fault(&self.path, length, READ_LIMIT));
+            return Err(log_too_large_fault(&self.path, length, READ_LIMIT));
         }
         if let Some(start) = self.cached(file, header, length)? {
             if let Ok((cache, None)) = self.walk(file, length, start) {
@@ -1009,12 +1079,13 @@ impl AuditLog {
             }
             self.forget();
         }
-        let (cache, torn) = self.walk(file, length, Cache::start(header))?;
+        let (mut cache, torn) = self.walk(file, length, Cache::start(header))?;
         if let Some(whole) = torn {
             file.set_len(whole)
                 .map_err(|source| io_fault(&self.path, source))?;
             file.sync_all()
                 .map_err(|source| io_fault(&self.path, source))?;
+            cache.modified = self.modified(file)?;
         }
         Ok(self.remembered(cache))
     }
@@ -1049,6 +1120,7 @@ impl AuditLog {
             generation: start.generation,
             length: whole,
             boundary: self.boundary(file, whole)?,
+            modified: self.modified(file)?,
             person,
             peer,
         };
@@ -1071,7 +1143,7 @@ impl AuditLog {
     ) -> Result<(), AuditError> {
         let length = self.length(&file)?;
         if length > READ_LIMIT {
-            return Err(too_large_fault(&self.path, length, READ_LIMIT));
+            return Err(log_too_large_fault(&self.path, length, READ_LIMIT));
         }
         let mut bytes = Vec::with_capacity(usize::try_from(length).unwrap_or(0));
         file.seek(SeekFrom::Start(0))
@@ -1124,6 +1196,12 @@ impl AuditLog {
     fn length(&self, file: &File) -> Result<u64, AuditError> {
         file.metadata()
             .map(|metadata| metadata.len())
+            .map_err(|source| io_fault(&self.path, source))
+    }
+
+    fn modified(&self, file: &File) -> Result<Option<SystemTime>, AuditError> {
+        file.metadata()
+            .map(|metadata| metadata.modified().ok())
             .map_err(|source| io_fault(&self.path, source))
     }
 
@@ -1275,8 +1353,44 @@ fn malformed_fault(path: &Path, detail: impl Into<String>) -> AuditError {
     }
 }
 
-fn too_large_fault(path: &Path, bytes: u64, cap: u64) -> AuditError {
+fn version_fault(path: &Path, found: u8) -> AuditError {
+    AuditError::Version {
+        path: path.to_owned(),
+        found,
+    }
+}
+
+fn unencodable_fault(path: &Path, detail: impl Into<String>) -> AuditError {
+    AuditError::Unencodable {
+        path: path.to_owned(),
+        detail: detail.into(),
+    }
+}
+
+/// A short file that is not a prefix of a fresh header: another build's version is named as that
+/// fact, and anything else is corruption rather than a truncated create.
+fn short_header_fault(path: &Path, bytes: &[u8]) -> AuditError {
+    if let Some(&version) = bytes.strip_prefix(MAGIC).and_then(<[u8]>::first)
+        && version != VERSION
+    {
+        return version_fault(path, version);
+    }
+    malformed_fault(
+        path,
+        "the file is shorter than the log's header and is not its start",
+    )
+}
+
+fn entry_too_large_fault(path: &Path, bytes: u64, cap: u64) -> AuditError {
     AuditError::TooLarge {
+        path: path.to_owned(),
+        bytes,
+        cap,
+    }
+}
+
+fn log_too_large_fault(path: &Path, bytes: u64, cap: u64) -> AuditError {
+    AuditError::LogTooLarge {
         path: path.to_owned(),
         bytes,
         cap,
@@ -1289,7 +1403,7 @@ fn capped(file: File, cap: u64, path: &Path) -> Result<Vec<u8>, AuditError> {
     let (bytes, length) =
         private::read_capped(file, cap + 1).map_err(|source| unreadable_fault(path, source))?;
     if length.is_some_and(|length| length > cap) || bytes.len() as u64 > cap {
-        return Err(too_large_fault(
+        return Err(log_too_large_fault(
             path,
             length.unwrap_or(bytes.len() as u64),
             cap,
@@ -1319,12 +1433,39 @@ fn created_error(path: &Path, error: private::PrivateFileError) -> AuditError {
     }
 }
 
-fn read_header(file: &File, path: &Path) -> Result<Header, AuditError> {
+fn read_header(file: &File, path: &Path, budgets: Budgets) -> Result<Header, AuditError> {
     let mut bytes = Vec::with_capacity(HEADER_LEN);
     file.take(HEADER_BYTES)
         .read_to_end(&mut bytes)
         .map_err(|source| unreadable_fault(path, source))?;
-    Header::decode(&bytes, path)
+    header_from(&bytes, budgets, path)
+}
+
+/// A short file that is the start of a fresh header is an interrupted create, read as an empty
+/// log until the next open writes the whole header.
+fn header_from(bytes: &[u8], budgets: Budgets, path: &Path) -> Result<Header, AuditError> {
+    if bytes.len() < HEADER_LEN {
+        let fresh = Header::fresh(budgets);
+        if fresh.encode().starts_with(bytes) {
+            return Ok(fresh);
+        }
+        return Err(short_header_fault(path, bytes));
+    }
+    Header::decode(bytes, path)
+}
+
+fn walk_all(
+    bytes: &[u8],
+    budgets: Budgets,
+    path: &Path,
+    on_frame: impl FnMut(&Entry, u64, u64),
+) -> Result<(), AuditError> {
+    header_from(bytes, budgets, path)?;
+    if bytes.len() <= HEADER_LEN {
+        return Ok(());
+    }
+    walk_frames(&bytes[HEADER_LEN..], HEADER_BYTES, path, on_frame)?;
+    Ok(())
 }
 
 /// Only the last frame may be incomplete; a malformed frame with complete frames after it is
@@ -2428,16 +2569,31 @@ pub enum AuditError {
         path: PathBuf,
         detail: String,
     },
+    /// The log was written by another build: refused by version, naming both, and never rewritten.
+    Version {
+        path: PathBuf,
+        found: u8,
+    },
+    /// The entry itself cannot be encoded: a fault of the row, not of the log's file.
+    Unencodable {
+        path: PathBuf,
+        detail: String,
+    },
     Io {
         path: PathBuf,
         source: io::Error,
     },
-    /// A size limit was exceeded, with `cap` naming the bound: an encoded entry over
-    /// `MAX_ENTRY_BYTES`, or a log over the read cap (`MAX_FILE_BYTES + MAX_ENTRY_BYTES + 4`).
-    /// This build's own writes fit: every part's budget holds one whole entry, and a
-    /// `MessagesDropped` row is chunked to the records that fit. It remains for an entry whose
-    /// fixed parts or a crafted input exceed the budget, or a file longer than the read cap.
+    /// An encoded entry over `MAX_ENTRY_BYTES`, with `cap` naming that bound. This build's own
+    /// writes fit: every part's budget holds one whole entry, and a `MessagesDropped` row is
+    /// chunked to the records that fit. It remains for an entry whose fixed parts or a crafted
+    /// input exceed the budget.
     TooLarge {
+        path: PathBuf,
+        bytes: u64,
+        cap: u64,
+    },
+    /// The log file is longer than the read cap (`MAX_FILE_BYTES + MAX_ENTRY_BYTES + 4`).
+    LogTooLarge {
         path: PathBuf,
         bytes: u64,
         cap: u64,
@@ -2445,6 +2601,24 @@ pub enum AuditError {
 }
 
 impl AuditError {
+    /// Whether this is a fault of the audit's own files rather than a fault of the moment or a
+    /// write: such a fault is isolated to the audit and reported for that file alone. A wrong
+    /// version is isolated the same way; an entry over its own bound is not a file fault.
+    #[must_use]
+    pub(crate) const fn is_file_fault(&self) -> bool {
+        match self {
+            Self::Malformed { .. }
+            | Self::Version { .. }
+            | Self::Unreadable { .. }
+            | Self::Insecure { .. }
+            | Self::LogTooLarge { .. } => true,
+            Self::RootMissing { .. }
+            | Self::Unencodable { .. }
+            | Self::Io { .. }
+            | Self::TooLarge { .. } => false,
+        }
+    }
+
     /// The name and the rule are `RecordError::deferrable`'s: what this machine could not reach
     /// this instant is retried, and a state somebody must change is not. An access list the
     /// platform refused to read is the one `Insecure` that is a fault of the moment.
@@ -2453,7 +2627,12 @@ impl AuditError {
         match self {
             Self::Unreadable { .. } | Self::Io { .. } => true,
             Self::Insecure { reason, .. } => !reason.person_can_help(),
-            Self::RootMissing { .. } | Self::Malformed { .. } | Self::TooLarge { .. } => false,
+            Self::RootMissing { .. }
+            | Self::Malformed { .. }
+            | Self::Version { .. }
+            | Self::Unencodable { .. }
+            | Self::TooLarge { .. }
+            | Self::LogTooLarge { .. } => false,
         }
     }
 }
@@ -2466,23 +2645,51 @@ impl fmt::Display for AuditError {
                 "{} does not exist: the storage root is never created here",
                 path.display()
             ),
-            Self::Unreadable { path, source } => {
-                write!(f, "{} cannot be read: {source}", path.display())
-            }
-            Self::Insecure { path, reason } => reason.write_finding(f, path),
-            Self::Malformed { path, detail } => {
+            Self::Unreadable { path, source } if source.kind() == io::ErrorKind::IsADirectory => {
                 write!(
                     f,
-                    "{} cannot be framed as an audit log: {detail}",
+                    "{} is not a regular file; the repair is deleting this file",
                     path.display()
                 )
             }
+            Self::Unreadable { path, source } => {
+                write!(
+                    f,
+                    "{} cannot be read or written: {source}; the repair, if it persists, is making \
+                     the file readable and writable by this account or deleting this file",
+                    path.display()
+                )
+            }
+            Self::Insecure { path, reason } => reason.write_file_finding(f, path),
+            Self::Malformed { path, detail } => write!(
+                f,
+                "{} cannot be framed as an audit log: {detail}; the repair is deleting this file",
+                path.display()
+            ),
+            Self::Version { path, found } => write!(
+                f,
+                "{} cannot be framed as an audit log: {}",
+                path.display(),
+                version_detail(*found)
+            ),
+            Self::Unencodable { path, detail } => write!(
+                f,
+                "{}: this entry cannot be recorded: {detail}",
+                path.display()
+            ),
             Self::Io { path, source } => {
                 write!(f, "{} cannot be written: {source}", path.display())
             }
             Self::TooLarge { path, bytes, cap } => write!(
                 f,
-                "{} needs {bytes} bytes, more than the {cap} it may have",
+                "{}: this entry would be {bytes} bytes, more than the {cap} it may have; it was \
+                 not recorded",
+                path.display()
+            ),
+            Self::LogTooLarge { path, bytes, cap } => write!(
+                f,
+                "{} needs {bytes} bytes, more than the {cap} it may have; the repair is deleting \
+                 this file",
                 path.display()
             ),
         }
@@ -2496,7 +2703,10 @@ impl std::error::Error for AuditError {
             Self::RootMissing { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
-            | Self::TooLarge { .. } => None,
+            | Self::Version { .. }
+            | Self::Unencodable { .. }
+            | Self::TooLarge { .. }
+            | Self::LogTooLarge { .. } => None,
         }
     }
 }
@@ -2508,7 +2718,7 @@ impl AuditError {
     pub fn person_can_help(&self) -> bool {
         match self {
             Self::Insecure { reason, .. } => reason.person_can_help(),
-            Self::RootMissing { .. } => false,
+            Self::RootMissing { .. } | Self::Unencodable { .. } => false,
             other => !other.deferrable(),
         }
     }

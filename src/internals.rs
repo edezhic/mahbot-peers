@@ -150,6 +150,13 @@ pub mod peer {
         crate::peer::transfer::TRANSFER_ANSWER_BUDGET;
     pub use crate::peer::*;
 
+    /// `.record` files whose name is not a peer id, as the store's listing reports them.
+    pub fn record_malformed(
+        store: &RecordStore,
+    ) -> Result<Vec<crate::peer::record::RecordError>, crate::peer::record::RecordError> {
+        store.listing().map(|listing| listing.malformed)
+    }
+
     /// The machine runner starts presence from its run future; a case starts it directly.
     pub mod presence {
         use crate::beacon::{Beacon, Introduction};
@@ -455,6 +462,13 @@ pub mod peer {
             peer: u64,
         ) -> Result<AuditLog, AuditError> {
             AuditLog::open_with(root, Budgets { person, peer })
+        }
+
+        /// The faults the open handle holds for the log's own files, as the machine's report sees
+        /// them.
+        #[must_use]
+        pub fn damage(log: &AuditLog) -> Vec<AuditError> {
+            log.damage()
         }
     }
 

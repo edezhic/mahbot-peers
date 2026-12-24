@@ -25,7 +25,7 @@ use crate::durable;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
-    Binding, Capability, Claim, Fact, FactError, Label, Pair, Right, Standing,
+    Binding, Capability, Claim, FACT_VERSION, Fact, FactError, Label, Pair, Right, Standing,
 };
 use crate::peer::store::{self, Fault, LOCK_ATTEMPTS, Lock, Locking, ONE_ATTEMPT};
 use crate::peer::tlv;
@@ -618,7 +618,8 @@ impl fmt::Debug for RecordStore {
 
 impl RecordStore {
     /// The root must exist and is never created: a mistyped or deleted root fails loudly rather
-    /// than opening as a machine which knows nobody.
+    /// than opening as a machine which knows nobody. A damaged record file is isolated: the store
+    /// opens over every record it can read and reports the rest where they are read.
     pub fn open(root: &Path, limits: Limits) -> Result<Self, RecordError> {
         if !root.is_dir() {
             return Err(RecordError::RootMissing {
@@ -705,9 +706,13 @@ impl RecordStore {
     }
 
     /// A caller that reads each record on its own cannot be blinded by the first record it cannot
-    /// parse.
-    pub(crate) fn listed(&self) -> Result<Vec<PeerId>, RecordError> {
+    /// parse, and a badly named record file is reported beside the peers rather than hiding them.
+    pub(crate) fn listing(&self) -> Result<Listing, RecordError> {
         list(&self.inner.dir)
+    }
+
+    pub(crate) fn listed(&self) -> Result<Vec<PeerId>, RecordError> {
+        self.listing().map(|listing| listing.peers)
     }
 
     #[must_use]
@@ -1506,6 +1511,11 @@ pub enum RecordMalformed {
     Version {
         found: u8,
     },
+    /// A record whose embedded fact was written by another build is refused by that version,
+    /// naming both.
+    FactVersion {
+        found: u8,
+    },
     Field {
         tag: u8,
         detail: String,
@@ -1526,6 +1536,17 @@ pub enum RecordMalformed {
 }
 
 impl RecordError {
+    /// Whether this is a fault of one peer's record file rather than a fault of the directory or
+    /// the moment: such a file is isolated and reported for that file alone. A write that would
+    /// exceed the record cap is not a file fault.
+    #[must_use]
+    pub(crate) const fn is_file_fault(&self) -> bool {
+        matches!(
+            self,
+            Self::Malformed { .. } | Self::Unreadable { .. } | Self::Insecure { .. }
+        )
+    }
+
     /// This is the crate's one rule about what a retry may outlast, and a caller with a retry
     /// loop asks it rather than classifying faults itself. `RootMissing` is deliberately not
     /// here: a caller that retried it would retry a mistyped root for ever.
@@ -1560,7 +1581,8 @@ impl fmt::Display for RecordError {
             Self::Unreadable { path, source } => {
                 write!(
                     f,
-                    "{}: the peer record cannot be read: {source}",
+                    "{}: the peer record cannot be read: {source}; the repair, if it persists, is \
+                     making the file readable by this account or deleting this file",
                     path.display()
                 )
             }
@@ -1575,9 +1597,16 @@ impl fmt::Display for RecordError {
                 "{peer}'s record was not written: another writer holds this machine's records at \
                  this instant, and the call is worth making again"
             ),
-            Self::Insecure { path, reason } => reason.write_finding(f, path),
+            Self::Insecure { path, reason } => reason.write_file_finding(f, path),
             Self::Malformed { path, reason } => {
-                write!(f, "{} is not a peer record: {reason}", path.display())
+                write!(f, "{} is not a peer record: {reason}", path.display())?;
+                if !matches!(
+                    reason,
+                    RecordMalformed::Version { .. } | RecordMalformed::FactVersion { .. }
+                ) {
+                    f.write_str("; the repair is deleting this file")?;
+                }
+                Ok(())
             }
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::TooLarge { path, bytes } => write!(
@@ -1649,7 +1678,15 @@ impl fmt::Display for RecordMalformed {
             Self::Version { found } => {
                 write!(
                     f,
-                    "the version byte is {found}; this build writes {VERSION}"
+                    "the version byte is {found}; this build writes {VERSION}; the build that wrote \
+                     it opens it"
+                )
+            }
+            Self::FactVersion { found } => {
+                write!(
+                    f,
+                    "the embedded fact's version byte is {found}; this build writes \
+                     {FACT_VERSION}; the build that wrote it opens it"
                 )
             }
             Self::Field { tag, detail } => write!(f, "field {tag:#04x} {detail}"),
@@ -1671,22 +1708,31 @@ impl fmt::Display for RecordMalformed {
     }
 }
 
+pub(crate) struct Listing {
+    pub(crate) peers: Vec<PeerId>,
+    /// `.record` files whose name is not a peer id, reported without hiding the valid peers.
+    pub(crate) malformed: Vec<RecordError>,
+}
+
+/// One damaged or wrong-version record is isolated to that file: the store opens over every
+/// record it can read and leaves the rest to be reported where they are read.
 fn load(dir: &Path) -> Result<BTreeMap<PeerId, PeerRecord>, RecordError> {
     let mut records = BTreeMap::new();
-    for key in list(dir)? {
-        if let Some(record) = read_file(&store::path_in(dir, &key, RECORD_EXTENSION), &key)? {
+    for key in list(dir)?.peers {
+        if let Ok(Some(record)) = read_file(&store::path_in(dir, &key, RECORD_EXTENSION), &key) {
             records.insert(key, record);
         }
     }
     Ok(records)
 }
 
-fn list(dir: &Path) -> Result<Vec<PeerId>, RecordError> {
+fn list(dir: &Path) -> Result<Listing, RecordError> {
     let io_fault = |source| RecordError::Io {
         path: dir.to_owned(),
         source,
     };
     let mut peers = Vec::new();
+    let mut malformed = Vec::new();
     let entries = fs::read_dir(dir).map_err(io_fault)?;
     for entry in entries {
         let path = entry.map_err(io_fault)?.path();
@@ -1700,18 +1746,22 @@ fn list(dir: &Path) -> Result<Vec<PeerId>, RecordError> {
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let key = Fingerprint::from_hex(&name);
-        let Some(key) = key else {
-            return Err(RecordError::Malformed {
-                path,
-                reason: RecordMalformed::Name { name },
-            });
-        };
-        peers.push(key);
+        match Fingerprint::from_hex(&name) {
+            Some(key) => peers.push(key),
+            None => malformed.push((path, name)),
+        }
     }
     // Key order, not the directory's: a product's peer list must not reorder between two reads.
     peers.sort_unstable();
-    Ok(peers)
+    malformed.sort_by(|a, b| a.0.cmp(&b.0));
+    let malformed = malformed
+        .into_iter()
+        .map(|(path, name)| RecordError::Malformed {
+            path,
+            reason: RecordMalformed::Name { name },
+        })
+        .collect();
+    Ok(Listing { peers, malformed })
 }
 
 fn faulted(fault: Fault) -> RecordError {
@@ -1979,11 +2029,13 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
                 record.last_withdrawn_at = Some(Timestamp::from_unix_seconds(read_u64(tag, body)?));
             }
             tag::BINDING => {
-                record.binding =
-                    Some(Binding::decode_body(body).map_err(|detail| malformed(tag, detail))?);
+                record.binding = Some(
+                    Binding::decode_body(body)
+                        .map_err(|detail| fact_malformed(tag, body, detail))?,
+                );
             }
             tag::CLAIM => {
-                Fact::decode_stored(body).map_err(|detail| malformed(tag, detail))?;
+                Fact::decode_stored(body).map_err(|detail| fact_malformed(tag, body, detail))?;
                 record.claim = Some(body.to_vec());
             }
             tag::DEFAULT => read_default(&mut record, tag, body, &mut seen_defaults)?,
@@ -2145,6 +2197,13 @@ fn malformed(tag: u8, detail: impl Into<String>) -> RecordMalformed {
     RecordMalformed::Field {
         tag,
         detail: detail.into(),
+    }
+}
+
+fn fact_malformed(tag: u8, body: &[u8], detail: String) -> RecordMalformed {
+    match Fact::version_of(body) {
+        Some(found) if found != FACT_VERSION => RecordMalformed::FactVersion { found },
+        _ => malformed(tag, detail),
     }
 }
 
