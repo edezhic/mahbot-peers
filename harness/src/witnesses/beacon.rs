@@ -951,59 +951,65 @@ pub(crate) fn abandoned_tunnel_wait_releases_at_once() -> Result<(), String> {
     })
 }
 
+/// The observed address every Registry-level tunnel test uses.
+fn observed() -> SocketAddr {
+    "192.0.2.1:1".parse().expect("a valid address")
+}
+
+/// A tunnel request from `from` to `to` on `connection`, at the observed address and instant the
+/// Registry-level tunnel tests use.
+fn tunnel_request(
+    registry: &mut Registry,
+    connection: ConnectionId,
+    from: Handle,
+    to: Handle,
+) -> Action {
+    registry.handle(
+        connection,
+        observed(),
+        Duration::ZERO,
+        Request::Tunnel { from, to },
+    )
+}
+
 /// An older wait task waking after a newer request on the same connection and pair cannot take the
 /// newer request's place.
 pub(crate) fn stale_tunnel_wait_cannot_steal_a_newer_wait() -> Result<(), String> {
     block_on(async {
         let first = detached_identity().map_err(io_error)?;
         let second = detached_identity().map_err(io_error)?;
-        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
-        let now = Duration::ZERO;
         let mut registry = Registry::new();
         let first_handle = tunnel_handles_for(&first.fingerprint(), 0)[0];
         let second_handle = tunnel_handles_for(&second.fingerprint(), 0)[0];
         let key = tunnel_key(first_handle, second_handle);
-        let request = |from: Handle, to: Handle| Request::Tunnel { from, to };
-        let first_token = match registry.handle(
-            ConnectionId(1),
-            observed,
-            now,
-            request(first_handle, second_handle),
-        ) {
-            Action::Wait { token, .. } => token,
-            other => {
-                return Err(format!(
-                    "the first request for a peer was answered {other:?}, not held"
-                ));
-            }
-        };
-        let carried = match registry.handle(
-            ConnectionId(2),
-            observed,
-            now,
-            request(second_handle, first_handle),
-        ) {
-            Action::Pair { carried, .. } => carried,
-            other => {
-                return Err(format!(
-                    "the peer's matching request was answered {other:?}, not paired"
-                ));
-            }
-        };
+        let first_token =
+            match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
+                Action::Wait { token, .. } => token,
+                other => {
+                    return Err(format!(
+                        "the first request for a peer was answered {other:?}, not held"
+                    ));
+                }
+            };
+        let carried =
+            match tunnel_request(&mut registry, ConnectionId(2), second_handle, first_handle) {
+                Action::Pair { carried, .. } => carried,
+                other => {
+                    return Err(format!(
+                        "the peer's matching request was answered {other:?}, not paired"
+                    ));
+                }
+            };
         registry.tunnel_ended(key, carried);
-        let second_token = match registry.handle(
-            ConnectionId(1),
-            observed,
-            now,
-            request(first_handle, second_handle),
-        ) {
-            Action::Wait { token, .. } => token,
-            other => {
-                return Err(format!(
-                    "a request after the carried tunnel ended was answered {other:?}, not held"
-                ));
-            }
-        };
+        let second_token =
+            match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
+                Action::Wait { token, .. } => token,
+                other => {
+                    return Err(format!(
+                        "a request after the carried tunnel ended was answered {other:?}, not held"
+                    ));
+                }
+            };
         if second_token == first_token {
             return Err("a newer wait reused the older wait's token".to_owned());
         }
@@ -1022,7 +1028,6 @@ pub(crate) fn stale_tunnel_wait_cannot_steal_a_newer_wait() -> Result<(), String
 
 pub(crate) fn tunnel_capacity() -> Result<(), String> {
     block_on(async {
-        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
         let now = Duration::ZERO;
         let handle = |n: u64| {
             let mut bytes = [0u8; HANDLE_LEN];
@@ -1036,15 +1041,7 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
             let index_u64 = u64::try_from(index).expect("a tunnel index fits a u64");
             let peer_handle = handle(index_u64 + 1);
             let peer = ConnectionId(1_000 + index_u64);
-            match registry.handle(
-                peer,
-                observed,
-                now,
-                Request::Tunnel {
-                    from: peer_handle,
-                    to: caller_handle,
-                },
-            ) {
+            match tunnel_request(&mut registry, peer, peer_handle, caller_handle) {
                 Action::Wait { .. } => {}
                 other => {
                     return Err(format!(
@@ -1052,15 +1049,7 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                     ));
                 }
             }
-            match registry.handle(
-                caller,
-                observed,
-                now,
-                Request::Tunnel {
-                    from: caller_handle,
-                    to: peer_handle,
-                },
-            ) {
+            match tunnel_request(&mut registry, caller, caller_handle, peer_handle) {
                 Action::Pair { .. } => {}
                 other => {
                     return Err(format!(
@@ -1078,15 +1067,7 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         }
         let extra_handle = handle(100_000);
         let extra = ConnectionId(10_000);
-        match registry.handle(
-            extra,
-            observed,
-            now,
-            Request::Tunnel {
-                from: extra_handle,
-                to: caller_handle,
-            },
-        ) {
+        match tunnel_request(&mut registry, extra, extra_handle, caller_handle) {
             Action::Wait { .. } => {}
             other => {
                 return Err(format!(
@@ -1094,15 +1075,7 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 ));
             }
         }
-        match registry.handle(
-            caller,
-            observed,
-            now,
-            Request::Tunnel {
-                from: caller_handle,
-                to: extra_handle,
-            },
-        ) {
+        match tunnel_request(&mut registry, caller, caller_handle, extra_handle) {
             Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
             other => {
                 return Err(format!(
@@ -1118,14 +1091,11 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         let other_caller_handle = handle(100_001);
         let other_peer = ConnectionId(10_002);
         let other_peer_handle = handle(100_002);
-        match registry.handle(
+        match tunnel_request(
+            &mut registry,
             other_peer,
-            observed,
-            now,
-            Request::Tunnel {
-                from: other_peer_handle,
-                to: other_caller_handle,
-            },
+            other_peer_handle,
+            other_caller_handle,
         ) {
             Action::Wait { .. } => {}
             other => {
@@ -1134,14 +1104,11 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
                 ));
             }
         }
-        match registry.handle(
+        match tunnel_request(
+            &mut registry,
             other_caller,
-            observed,
-            now,
-            Request::Tunnel {
-                from: other_caller_handle,
-                to: other_peer_handle,
-            },
+            other_caller_handle,
+            other_peer_handle,
         ) {
             Action::Pair { .. } => {}
             other => {
@@ -1160,15 +1127,7 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         for index in 0..MAX_PENDING_PER_CONNECTION {
             let index_u64 = u64::try_from(index).expect("a pending index fits a u64");
             let peer_handle = handle(200_001 + index_u64);
-            match pending_registry.handle(
-                asker,
-                observed,
-                now,
-                Request::Tunnel {
-                    from: asker_handle,
-                    to: peer_handle,
-                },
-            ) {
+            match tunnel_request(&mut pending_registry, asker, asker_handle, peer_handle) {
                 Action::Wait { .. } => {}
                 other => {
                     return Err(format!(
@@ -1185,14 +1144,11 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
             ));
         }
         let extra_peer_handle = handle(300_000);
-        match pending_registry.handle(
+        match tunnel_request(
+            &mut pending_registry,
             asker,
-            observed,
-            now,
-            Request::Tunnel {
-                from: asker_handle,
-                to: extra_peer_handle,
-            },
+            asker_handle,
+            extra_peer_handle,
         ) {
             Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
             other => {
@@ -1204,14 +1160,11 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         }
         let other_asker = ConnectionId(20_001);
         let other_asker_handle = handle(300_001);
-        match pending_registry.handle(
+        match tunnel_request(
+            &mut pending_registry,
             other_asker,
-            observed,
-            now,
-            Request::Tunnel {
-                from: other_asker_handle,
-                to: extra_peer_handle,
-            },
+            other_asker_handle,
+            extra_peer_handle,
         ) {
             Action::Wait { .. } => {}
             other => {
@@ -1237,29 +1190,13 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
             let peer_handle = handle(next_handle + 1);
             next_handle += 2;
             connection += 2;
-            match registry.handle(
-                peer,
-                observed,
-                now,
-                Request::Tunnel {
-                    from: peer_handle,
-                    to: holder_handle,
-                },
-            ) {
+            match tunnel_request(&mut registry, peer, peer_handle, holder_handle) {
                 Action::Wait { .. } => {}
                 other => {
                     return Err(format!("a party's peer was answered {other:?}, not held"));
                 }
             }
-            match registry.handle(
-                holder,
-                observed,
-                now,
-                Request::Tunnel {
-                    from: holder_handle,
-                    to: peer_handle,
-                },
-            ) {
+            match tunnel_request(&mut registry, holder, holder_handle, peer_handle) {
                 Action::Pair { .. } => {}
                 other => {
                     return Err(format!(
@@ -1276,26 +1213,20 @@ pub(crate) fn tunnel_capacity() -> Result<(), String> {
         }
         let fresh_holder_handle = handle(next_handle);
         let fresh_peer_handle = handle(next_handle + 1);
-        match registry.handle(
+        match tunnel_request(
+            &mut registry,
             ConnectionId(connection),
-            observed,
-            now,
-            Request::Tunnel {
-                from: fresh_holder_handle,
-                to: fresh_peer_handle,
-            },
+            fresh_holder_handle,
+            fresh_peer_handle,
         ) {
             Action::Wait { .. } => {}
             other => return Err(format!("a full beacon answered {other:?}, not held")),
         }
-        match registry.handle(
+        match tunnel_request(
+            &mut registry,
             ConnectionId(connection + 1),
-            observed,
-            now,
-            Request::Tunnel {
-                from: fresh_peer_handle,
-                to: fresh_holder_handle,
-            },
+            fresh_peer_handle,
+            fresh_holder_handle,
         ) {
             Action::Reply(Response::Refused(Refusal::TunnelFull)) => {}
             other => {
@@ -1314,18 +1245,11 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
     block_on(async {
         let first = detached_identity().map_err(io_error)?;
         let second = detached_identity().map_err(io_error)?;
-        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
         let now = Duration::ZERO;
         let mut registry = Registry::new();
         let first_handle = handle_of(&first.fingerprint(), 0);
         let second_handle = handle_of(&second.fingerprint(), 0);
-        let request = |from: Handle, to: Handle| Request::Tunnel { from, to };
-        match registry.handle(
-            ConnectionId(1),
-            observed,
-            now,
-            request(first_handle, second_handle),
-        ) {
+        match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
             Action::Wait { .. } => {}
             other => {
                 return Err(format!(
@@ -1333,12 +1257,7 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
                 ));
             }
         }
-        match registry.handle(
-            ConnectionId(2),
-            observed,
-            now,
-            request(second_handle, first_handle),
-        ) {
+        match tunnel_request(&mut registry, ConnectionId(2), second_handle, first_handle) {
             Action::Pair { .. } => {}
             other => {
                 return Err(format!(
@@ -1350,7 +1269,7 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
             (first_handle, second_handle, ConnectionId(3)),
             (second_handle, first_handle, ConnectionId(4)),
         ] {
-            match registry.handle(id, observed, now, request(from, to)) {
+            match tunnel_request(&mut registry, id, from, to) {
                 Action::Reply(Response::Refused(Refusal::TunnelCarried)) => {}
                 other => {
                     return Err(format!(
@@ -1385,12 +1304,7 @@ pub(crate) fn tunnel_carried() -> Result<(), String> {
                 second: ConnectionId(2),
             },
         );
-        match registry.handle(
-            ConnectionId(5),
-            observed,
-            now,
-            request(first_handle, second_handle),
-        ) {
+        match tunnel_request(&mut registry, ConnectionId(5), first_handle, second_handle) {
             Action::Wait { .. } => {}
             other => {
                 return Err(format!(
@@ -1406,18 +1320,11 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
     block_on(async {
         let first = detached_identity().map_err(io_error)?;
         let second = detached_identity().map_err(io_error)?;
-        let observed: SocketAddr = "192.0.2.1:1".parse().expect("a valid address");
         let now = Duration::ZERO;
         let mut registry = Registry::new();
         let first_handle = handle_of(&first.fingerprint(), 0);
         let second_handle = handle_of(&second.fingerprint(), 0);
-        let request = |from: Handle, to: Handle| Request::Tunnel { from, to };
-        match registry.handle(
-            ConnectionId(1),
-            observed,
-            now,
-            request(first_handle, second_handle),
-        ) {
+        match tunnel_request(&mut registry, ConnectionId(1), first_handle, second_handle) {
             Action::Wait { .. } => {}
             other => {
                 return Err(format!(
@@ -1426,12 +1333,7 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
             }
         }
         registry.disconnect(ConnectionId(1));
-        match registry.handle(
-            ConnectionId(2),
-            observed,
-            now,
-            request(second_handle, first_handle),
-        ) {
+        match tunnel_request(&mut registry, ConnectionId(2), second_handle, first_handle) {
             Action::Wait { .. } => {}
             other => {
                 return Err(format!(
@@ -1445,12 +1347,7 @@ pub(crate) fn tunnel_abandoned() -> Result<(), String> {
                 "a request whose machine went away was paired: {render:?}"
             ));
         }
-        match registry.handle(
-            ConnectionId(3),
-            observed,
-            now,
-            request(first_handle, second_handle),
-        ) {
+        match tunnel_request(&mut registry, ConnectionId(3), first_handle, second_handle) {
             Action::Pair { .. } => {}
             other => {
                 return Err(format!(
