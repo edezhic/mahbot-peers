@@ -331,7 +331,9 @@ fn fixed<const N: usize>(
     bytes.and_then(|bytes| bytes.try_into().ok()).ok_or(error)
 }
 
-/// A confirmation does, because the peer's person may still be comparing the same string.
+/// Whether a held flight must wait for the attempt to end instead of ageing out after
+/// `PAIR_FLIGHT_TIMEOUT`: a confirmation does, because the peer's person may still be comparing
+/// the same string.
 pub(crate) fn waits_for_the_attempt(payload: &[u8]) -> bool {
     matches!(Message::parse(payload), Ok(message) if message.kind() == Kind::Confirm)
 }
@@ -724,8 +726,8 @@ impl Ceremony {
         }
     }
 
-    /// A rejection is terminal here: it counts one failure, and the other side counts nothing when
-    /// it hears it.
+    /// A rejection is terminal here: it counts one failure even when its confirmation cannot be
+    /// sent, and the other side counts nothing when it hears it.
     pub fn confirm(&mut self, accepted: bool) -> Result<Turn, PairError> {
         if self.state != State::AwaitConfirmation {
             return Err(PairError::OutOfOrder);
@@ -955,7 +957,8 @@ where
     ))
     .await;
     if outcome.is_err() {
-        // The ceremony ended without a comparison: it counts against nobody.
+        // An error clears the attempt without adding a failure, even after a comparison (a person
+        // timing out, or a failed accepting-side confirmation send).
         let _ = store.end_attempt(&peer);
     }
     outcome
@@ -1123,7 +1126,13 @@ where
         };
         let answer = ceremony.confirm(accepted)?;
         if let Some(bytes) = answer.send {
-            flight.send(ceremony, &bytes).await?;
+            if matches!(&answer.outcome, Some(Outcome::Rejected { .. })) {
+                // The local rejection stands and counts its failure even when the peer cannot be
+                // told: the confirmation is sent best-effort and its error swallowed on purpose.
+                let _ = flight.send(ceremony, &bytes).await;
+            } else {
+                flight.send(ceremony, &bytes).await?;
+            }
         }
         if let Some(outcome) = answer.outcome {
             return flight.finish(ceremony, outcome).await.map(Some);

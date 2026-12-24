@@ -20,6 +20,7 @@ use mahbot_peers::internals::peer::{
 
 use crate::beacon::TestBeacon;
 use crate::clock::{MockClock, block_on};
+use crate::link::Link;
 use crate::machine::Machine;
 use crate::messages::FixedMoment;
 use crate::pairing;
@@ -50,6 +51,7 @@ pub(super) struct Shown {
     seen: Arc<Mutex<Vec<Confirmation>>>,
     accept: bool,
     slow: Option<(MockClock, Duration)>,
+    cut: Option<(Link, SocketAddr, SocketAddr)>,
 }
 
 impl Shown {
@@ -58,12 +60,23 @@ impl Shown {
             seen: Arc::new(Mutex::new(Vec::new())),
             accept: true,
             slow: None,
+            cut: None,
         }
     }
 
     pub(super) fn rejecting() -> Self {
         Self {
             accept: false,
+            ..Self::accepting()
+        }
+    }
+
+    /// Rejects the comparison after blocking datagrams from `from` to `to`, so the rejection's
+    /// confirmation flight never gets its beacon answer and the send fails.
+    pub(super) fn rejecting_cut(from: SocketAddr, to: SocketAddr, link: &Link) -> Self {
+        Self {
+            accept: false,
+            cut: Some((link.clone(), from, to)),
             ..Self::accepting()
         }
     }
@@ -105,6 +118,9 @@ impl Person for Shown {
                 clock.advance(step.min(STEP)).await;
                 tokio::task::yield_now().await;
             }
+        }
+        if let Some((link, from, to)) = &self.cut {
+            link.blocks(*from, *to);
         }
         self.accept
     }
@@ -1727,17 +1743,35 @@ pub(crate) fn pairing_closes_after_three_rejections() -> Result<(), String> {
         let left_presence = keep_findable(&sim, &beacon, &left).await?;
         let right_presence = keep_findable(&sim, &beacon, &right).await?;
         for attempt in 1..=3 {
-            let (left_outcome, _) = pair_together(
+            // The second rejection's confirmation send fails: the beacon's answer is cut off, so
+            // the local rejection must still count its failure.
+            let cut = attempt == 2;
+            let (left_outcome, right_outcome) = pair_together(
                 &sim,
                 Pairing {
-                    left_person: Shown::rejecting(),
+                    left_person: if cut {
+                        Shown::rejecting_cut(beacon.address(), left.addr(), sim.link())
+                    } else {
+                        Shown::rejecting()
+                    },
                     right_person: Shown::accepting(),
                     ..Pairing::new(&left, &right, &left_presence, &right_presence)
                 },
             )
             .await?;
+            if cut {
+                sim.link().unblocks(beacon.address(), left.addr());
+                if !matches!(right_outcome, Ok(Outcome::PeerRejected { .. })) {
+                    return Err(format!(
+                        "the peer heard the rejection but ended {right_outcome:?}"
+                    ));
+                }
+            }
             if !matches!(left_outcome, Ok(Outcome::Rejected { .. })) {
                 return Err(format!("attempt {attempt} ended {left_outcome:?}"));
+            }
+            if attempt < 3 && left_store.is_closed(&right.fingerprint()) {
+                return Err(format!("the pair closed after only {attempt} rejections"));
             }
         }
         if !left_store.is_closed(&right.fingerprint()) {
