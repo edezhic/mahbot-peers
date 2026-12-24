@@ -2,7 +2,7 @@
 //!
 //! The handle is a capability, not a directory name: it exposes no filesystem path, no ambient
 //! fallback and no operation that reaches another machine's root. Storage belongs to exactly one
-//! root, and asking it for another by id is refused, naming both ids.
+//! root, and the root's id is only displayed and compared.
 
 use std::fmt;
 use std::io;

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use mahbot_peers::identity::Identity;
-use mahbot_peers::internals::beacon::Frame;
+use mahbot_peers::internals::beacon::{Frame, Request, Response, SERVER_NAME, client_config};
 use quinn::{Connection, Endpoint};
 
 use crate::beacon::TestBeacon;
@@ -39,8 +39,7 @@ impl RawClient {
 
     /// The Initial goes out and is never taken further: a peer that walked away mid-handshake.
     pub fn start(machine: &Machine, beacon: &TestBeacon) -> Result<quinn::Connecting, String> {
-        let config = mahbot_peers::internals::beacon::client_config(beacon.key())
-            .map_err(|error| error.to_string())?;
+        let config = client_config(beacon.key()).map_err(|error| error.to_string())?;
         Self::start_with(machine, beacon.address(), config)
     }
 
@@ -51,11 +50,7 @@ impl RawClient {
     ) -> Result<quinn::Connecting, String> {
         let endpoint = machine.endpoint().map_err(|error| error.to_string())?;
         endpoint
-            .connect_with(
-                config,
-                address,
-                mahbot_peers::internals::beacon::SERVER_NAME,
-            )
+            .connect_with(config, address, SERVER_NAME)
             .map_err(|error| error.to_string())
     }
 
@@ -186,12 +181,8 @@ impl Rogue {
                     let Ok(frame) = Frame::read(&mut recv).await else {
                         continue;
                     };
-                    if !matches!(
-                        mahbot_peers::internals::beacon::Request::decode(&frame),
-                        Ok(mahbot_peers::internals::beacon::Request::Tunnel { .. })
-                    ) {
-                        let answer =
-                            mahbot_peers::internals::beacon::Response::Address(None).encode();
+                    if !matches!(Request::decode(&frame), Ok(Request::Tunnel { .. })) {
+                        let answer = Response::Address(None).encode();
                         let _ = send.write_all(&answer).await;
                         let _ = send.finish();
                         continue;
@@ -214,7 +205,7 @@ impl Rogue {
                             .push((mine, send, recv));
                         continue;
                     };
-                    let ready = mahbot_peers::internals::beacon::Response::Tunneled.encode();
+                    let ready = Response::Tunneled.encode();
                     if send.write_all(&ready).await.is_err()
                         || their_send.write_all(&ready).await.is_err()
                     {

@@ -724,8 +724,7 @@ pub(crate) async fn send_via_beacon(
     to: &Machine,
     payload: &[u8],
 ) -> Result<(), String> {
-    let client = beacon.client(from)?;
-    let session = within(sim, BUDGET, client.connect()).await?.str_err()?;
+    let session = open_session(sim, beacon, from).await?;
     let blob = Introduction::sealed(
         &from.identity,
         to.fingerprint(),

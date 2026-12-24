@@ -106,11 +106,7 @@ impl Capture for Reel {
             }
         }
         let index = self.captures.fetch_add(1, Ordering::SeqCst);
-        self.script
-            .get(index)
-            .or_else(|| self.script.last())
-            .cloned()
-            .unwrap_or(Captured::NotNow)
+        self.script[index.min(self.script.len() - 1)].clone()
     }
 }
 

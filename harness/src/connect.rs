@@ -190,10 +190,6 @@ pub async fn connect_by(
     budget: Duration,
 ) -> Result<Pair, ConnectError> {
     to.start_accepting().await?;
-    drive(from, to, budget).await
-}
-
-async fn drive(from: &Machine, to: &Machine, budget: Duration) -> Result<Pair, ConnectError> {
     let client_endpoint = from.endpoint()?;
     let attempt = attempt(from, to, &client_endpoint);
     from.clock

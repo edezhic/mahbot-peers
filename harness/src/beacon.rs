@@ -118,13 +118,13 @@ impl TestBeacon {
 
     /// Aborted rather than awaited; [`Self::stop_and_drain`] is the binary's whole stop.
     pub fn close(&self) {
-        self.halt(true);
+        self.halt();
     }
 
     /// Whether the transport drained within the beacon's shutdown bound, the binary's exit status.
     pub async fn stop_and_drain(&self) -> Result<bool, String> {
         let task = self
-            .teardown(true)
+            .teardown()
             .ok_or_else(|| "the beacon is not running".to_owned())?;
         let _abort = AbortOnDrop(task.abort_handle());
         task.await.map_err(|error| error.to_string())
@@ -182,17 +182,16 @@ impl TestBeacon {
         Ok(())
     }
 
-    fn halt(&self, notify: bool) {
-        if let Some(task) = self.teardown(notify) {
+    fn halt(&self) {
+        if let Some(task) = self.teardown() {
             task.abort();
         }
     }
 
-    fn teardown(&self, notify: bool) -> Option<tokio::task::JoinHandle<bool>> {
+    fn teardown(&self) -> Option<tokio::task::JoinHandle<bool>> {
         // A poisoned slot means an earlier panic is unwinding; a second would abort the process.
         if let Ok(mut slot) = self.endpoint.lock()
             && let Some(endpoint) = slot.take()
-            && notify
         {
             server::close(&endpoint);
         }
@@ -221,6 +220,6 @@ impl Drop for AbortOnDrop {
 
 impl Drop for TestBeacon {
     fn drop(&mut self) {
-        self.halt(true);
+        self.halt();
     }
 }

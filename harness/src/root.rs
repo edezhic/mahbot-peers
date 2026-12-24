@@ -8,6 +8,9 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
+
 use mahbot_peers::identity::{Identity, PeerId};
 use mahbot_peers::internals::keyfile;
 use mahbot_peers::internals::peer::RecordStore;
@@ -106,7 +109,6 @@ impl Root {
     /// The record's own module names the file, so this works on a record the store would refuse.
     #[cfg(unix)]
     pub(crate) fn set_record_mode(&self, peer: &PeerId, mode: u32) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.resolve(&self.record_name(peer)?)?;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
@@ -152,13 +154,11 @@ impl Root {
 
     #[cfg(unix)]
     pub(crate) fn records_dir_mode(&self) -> io::Result<u32> {
-        use std::os::unix::fs::PermissionsExt;
         Ok(fs::metadata(self.records_dir()?)?.permissions().mode() & 0o777)
     }
 
     #[cfg(unix)]
     pub(crate) fn set_records_dir_mode(&self, mode: u32) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(self.records_dir()?, fs::Permissions::from_mode(mode))
     }
 
@@ -174,7 +174,6 @@ impl Root {
     /// a Windows host answers it the same is unverified, so those cases are unix-only.
     #[cfg(unix)]
     pub(crate) fn hide_records_dir(&self) -> io::Result<Hidden<'_>> {
-        use std::os::unix::fs::PermissionsExt;
         let dir = self.records_dir()?;
         fs::rename(&dir, dir.with_file_name(RECORDS_ELSEWHERE))?;
         // The guard exists before the placeholder does, so a failed write puts the directory back.
@@ -279,19 +278,16 @@ impl Root {
 
     #[cfg(unix)]
     fn store_dir_mode(&self, store: &Store) -> io::Result<u32> {
-        use std::os::unix::fs::PermissionsExt;
         Ok(fs::metadata(self.store_dir(store)?)?.permissions().mode() & 0o777)
     }
 
     #[cfg(unix)]
     fn set_store_dir_mode(&self, store: &Store, mode: u32) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(self.store_dir(store)?, fs::Permissions::from_mode(mode))
     }
 
     #[cfg(unix)]
     fn set_store_file_mode(&self, store: &Store, peer: &PeerId, mode: u32) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.resolve(&self.store_name(store, peer)?)?;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
@@ -432,7 +428,6 @@ impl Root {
     }
     #[cfg(unix)]
     pub(crate) fn set_audit_mode(&self, mode: u32) -> io::Result<()> {
-        use std::os::unix::fs::PermissionsExt;
         let path = self.resolve(&self.audit_name()?)?;
         fs::set_permissions(path, fs::Permissions::from_mode(mode))
     }
@@ -527,8 +522,9 @@ pub struct Hidden<'a> {
 
 impl Hidden<'_> {
     pub fn restore(mut self) -> io::Result<()> {
+        self.root.restore_records_dir()?;
         self.restored = true;
-        self.root.restore_records_dir()
+        Ok(())
     }
 }
 
@@ -561,7 +557,6 @@ pub(crate) fn write_private(path: &Path, bytes: &[u8]) -> io::Result<()> {
 fn make_private(dir: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
     }
     #[cfg(not(unix))]
