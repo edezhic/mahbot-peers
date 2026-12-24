@@ -296,12 +296,11 @@ struct Watch {
     /// does not have.
     route: Route,
     link: Option<Arc<tunnel::Socket>>,
-    /// How many messages, actions, listings, transfers or views this connection has carried an
-    /// accepted answer for.
+    /// How many accepted answers this connection has carried.
     taken: AtomicU64,
     /// The frames up to the end of the last round; `None` before one ran.
     quiet: Mutex<Option<Frames>>,
-    /// How many offer, action, listing, transfer or view rounds are in flight now.
+    /// How many service rounds are in flight now.
     rounds: AtomicU32,
     life: Mutex<Life>,
     /// Whether the keeper has folded this connection's death into the pair's recovery; a connection
@@ -324,9 +323,9 @@ struct Life {
 
 impl Life {
     fn sample(&mut self, connection: &Connection, now: Instant) {
-        let sent = connection.stats().udp_rx.datagrams;
-        if sent > self.datagrams {
-            self.datagrams = sent;
+        let received = connection.stats().udp_rx.datagrams;
+        if received > self.datagrams {
+            self.datagrams = received;
             self.at = now;
         }
     }
@@ -417,8 +416,8 @@ impl Frames {
     }
 }
 
-/// One pair's live connection, as the message, action, listing, transfer and screen layers see it:
-/// a handle that knows whether it is still the pair's.
+/// One pair's live connection, as the service layers see it: a handle that knows whether it is
+/// still the pair's.
 #[derive(Clone)]
 pub struct Traffic {
     connection: Connection,
@@ -483,7 +482,7 @@ impl Traffic {
             .watch
             .quiet
             .lock()
-            .expect("the offer round is not poisoned") =
+            .expect("the round's frame mark is not poisoned") =
             Some(self.watch.carried_from.delta(Frames::of(&self.connection)));
         self.watch.rounds.fetch_sub(1, Ordering::SeqCst);
     }
@@ -794,7 +793,8 @@ impl Connections {
             .expect("the declared addresses are not poisoned") = declared.addresses().to_vec();
     }
 
-    /// The addresses the product declared this machine has, as they were handed in.
+    /// The addresses the product declared this machine has: unspecified addresses dropped,
+    /// deduplicated and capped at [`traverse::MAX_CANDIDATES`].
     fn declared(&self) -> Vec<SocketAddr> {
         self.declared
             .lock()
@@ -863,12 +863,8 @@ impl Connections {
         // Reading the state is asking about the pair: a product that shows it keeps the episode.
         self.touch(peer, now);
         self.release(now);
-        let route = {
-            let pairs = self.pairs();
-            live_route(&pairs, peer)
-        };
-        if route.is_some() {
-            return (Recovery::Connected, route);
+        if let Some(route) = self.route(peer) {
+            return (Recovery::Connected, Some(route));
         }
         self.settle_stale(peer);
         (self.policy(peer), None)
@@ -912,14 +908,12 @@ impl Connections {
         // a dial still in flight.
         self.settle_stale(peer);
         let now = self.runtime.now();
-        let mut retry = self.retry();
-        let watched = retry
-            .entry(*peer)
-            .or_insert_with(|| Watched::unwatched(now));
         // A person's act is news, so a stop's cause is asked about at once rather than after a
         // round.
-        watched.checked = None;
-        watched.wake(now);
+        self.adjust(*peer, now, |watched| {
+            watched.checked = None;
+            watched.wake(now);
+        });
     }
 
     /// Something wants `peer` up now — a message waiting, a transfer starting — so a waiting or
@@ -946,8 +940,7 @@ impl Connections {
         live_route(&pairs, peer)
     }
 
-    /// The pair's live connection as the message, action, listing, transfer and screen layers take
-    /// it.
+    /// The pair's live connection as the service layers take it.
     #[must_use]
     pub fn traffic(&self, peer: &PeerId) -> Option<Traffic> {
         let pairs = self.pairs();
@@ -1081,12 +1074,8 @@ impl Connections {
         &self,
         endpoint: &Endpoint,
         peer: &Fingerprint,
-        standing: RecordRead,
+        record: PeerRecord,
     ) -> Result<Connection, ConnectFailure> {
-        let record = match standing.dialled(*peer) {
-            Ok(record) => record,
-            Err(failure) => return Err(failure),
-        };
         let declared = self.declared();
         let local = local_address(endpoint);
         // One read of the record answers everything the order below asks it: the addresses and
@@ -1099,33 +1088,28 @@ impl Connections {
             local,
         );
         let mut attempt = Dialled::default();
-        let dialled = self
+        let answer = match self
             .dial_known(endpoint, peer, &remembered.fresh, &mut attempt)
-            .await;
-        let answer = match dialled {
+            .await
+            // An accept may have connected the pair while this dial was trying its known addresses.
+            .or_else(|| self.live(peer))
+        {
             Some(connection) => Ok(connection),
             None => {
-                if let Some(connection) = self.live(peer) {
-                    // An accept may have connected the pair while this dial was trying its known
-                    // addresses.
-                    Ok(connection)
-                } else {
-                    // Boxed because the punch is the dial's largest state, not because it is
-                    // optional.
-                    match Box::pin(self.punch(
-                        endpoint,
-                        peer,
-                        &remembered,
-                        &declared,
-                        local,
-                        &mut attempt,
-                    ))
-                    .await
-                    {
-                        Ok(connection) => Ok(connection),
-                        // The fallback: the beacon carries the pair when no direct address does.
-                        Err(failure) => self.tunnel_stage(peer, failure, &mut attempt).await,
-                    }
+                // Boxed because the punch is the dial's largest state, not because it is optional.
+                match Box::pin(self.punch(
+                    endpoint,
+                    peer,
+                    &remembered,
+                    &declared,
+                    local,
+                    &mut attempt,
+                ))
+                .await
+                {
+                    Ok(connection) => Ok(connection),
+                    // The fallback: the beacon carries the pair when no direct address does.
+                    Err(failure) => self.tunnel_stage(peer, failure, &mut attempt).await,
                 }
             }
         };
@@ -1219,7 +1203,8 @@ impl Connections {
         (lookup, introduced)
     }
 
-    /// The third step: the beacon, the punch it asks for, and the failures it can answer with.
+    /// The second stage of the dial order: the beacon, the punch it asks for, and the failures it
+    /// can answer with.
     async fn punch(
         &self,
         endpoint: &Endpoint,
@@ -1595,11 +1580,7 @@ impl Connections {
                 self.note_version(peer, theirs, attempt);
                 connection.close(0u32.into(), VERSION_CAUSE.as_bytes());
                 link.close(TUNNEL_CLOSED_CAUSE);
-                return Err(ConnectFailure::Version {
-                    peer: *peer,
-                    spoken: PROTOCOL_VERSION,
-                    theirs,
-                });
+                return Err(version_failure(peer, theirs));
             }
             // Nothing was read, so nothing is assumed: a peer that does not answer the exchange is
             // not adopted.
@@ -1824,26 +1805,20 @@ impl Connections {
                 return StopCause::Nowhere;
             }
             let (state, _) = self.ensure(endpoint, peer).await;
-            match state {
+            let wait = match state {
                 // A dial is running — this call's, or one another caller took — and the round waits
                 // for it.
-                Recovery::Dialling { .. } | Recovery::Connected | Recovery::Unwatched => {
-                    self.pause_or_punch(peer, generation, TRUST_POLL).await;
-                }
+                Recovery::Dialling { .. } | Recovery::Connected | Recovery::Unwatched => TRUST_POLL,
+                // One timer, and it is the sooner of the policy's moment and the round that
+                // watches for a payload.
                 Recovery::Waiting { until, .. } | Recovery::Exhausted { until, .. } => {
-                    // One timer, and it is the sooner of the policy's moment and the round that
-                    // watches for a payload.
-                    self.pause_or_punch(
-                        peer,
-                        generation,
-                        until.saturating_duration_since(self.runtime.now()),
-                    )
-                    .await;
+                    until.saturating_duration_since(self.runtime.now())
                 }
                 // A stop is answered here rather than dialled through; the keeper's own rounds
                 // re-ask its cause.
                 Recovery::Stopped { cause } => return cause,
-            }
+            };
+            self.pause_or_punch(peer, generation, wait).await;
         }
     }
 
@@ -1890,8 +1865,8 @@ impl Connections {
         // where it is.
         let standing = self.standing(peer);
         let reachable = self.somewhere_to_dial(peer, endpoint);
-        match &standing {
-            RecordRead::Trusted(_) => {
+        let record = match standing {
+            RecordRead::Trusted(record) => {
                 // A stop whose cause has gone is not a stop: a person restored trust, or an address
                 // arrived.
                 self.transition(*peer, |state| {
@@ -1900,6 +1875,7 @@ impl Connections {
                         state.located(now);
                     }
                 });
+                record
             }
             RecordRead::Deferred { .. } => {
                 // `standing` already folded the deferral into the state, so nothing is written
@@ -1909,14 +1885,14 @@ impl Connections {
             RecordRead::Unreadable(error) => {
                 // A refusal is a decision and not a network state that passes: nothing will dial it
                 // again by itself.
-                self.refused(peer, unreadable(error));
+                self.refused(peer, unreadable(&error));
                 return self.answer(peer, None);
             }
             RecordRead::Refused(cause) => {
-                self.refused(peer, cause.clone());
+                self.refused(peer, cause);
                 return self.answer(peer, None);
             }
-        }
+        };
         // Beginning the dial and marking it in flight are one step under the one lock.
         let started = {
             let now = self.runtime.now();
@@ -1946,7 +1922,7 @@ impl Connections {
             peer: *peer,
             token,
         };
-        let outcome = Box::pin(self.try_peer(endpoint, peer, standing)).await;
+        let outcome = Box::pin(self.try_peer(endpoint, peer, record)).await;
         // A dial that lost the tie-break to a connection the pair already holds carried nothing.
         let Err(failure) = outcome else {
             self.fold(&dialing, |watched| watched.state.adopted());
@@ -2069,15 +2045,12 @@ impl Connections {
     /// Give a dial's claim back and fold its outcome into the policy, under one lock.
     fn fold(&self, dialing: &Dialling<'_>, change: impl FnOnce(&mut Watched)) {
         let now = self.runtime.now();
-        let mut retry = self.retry();
-        let watched = retry
-            .entry(dialing.peer)
-            .or_insert_with(|| Watched::unwatched(now));
-        if watched.dialing == Some(dialing.token) {
-            watched.dialing = None;
-        }
-        watched.touched = now;
-        change(watched);
+        self.adjust(dialing.peer, now, |watched| {
+            if watched.dialing == Some(dialing.token) {
+                watched.dialing = None;
+            }
+            change(watched);
+        });
     }
 
     /// The answer one call to the manager gives: the policy's state, and the failure this call has
@@ -2377,15 +2350,12 @@ impl Connections {
         // A dial nobody finished is settled first: the state a payload re-arms must not be one in
         // flight.
         self.settle_stale(peer);
-        let mut retry = self.retry();
-        let watched = retry
-            .entry(*peer)
-            .or_insert_with(|| Watched::unwatched(now));
-        watched.touched = now;
-        watched.rearmed = Some(now);
-        // Replaying coordination may bring a wait forward, but only inside the episode: a used-up
-        // episode keeps its slow re-check, so replay cannot re-arm faster than recovery pacing.
-        watched.state.hurry(now);
+        self.adjust(*peer, now, |watched| {
+            watched.rearmed = Some(now);
+            // Replaying coordination may bring a wait forward, but only inside the episode: a used-up
+            // episode keeps its slow re-check, so replay cannot re-arm faster than recovery pacing.
+            watched.state.hurry(now);
+        });
     }
 
     /// Wait one round, or until a coordination payload from `peer` arrives, whichever is first.
@@ -2599,11 +2569,7 @@ impl Connections {
         if self.live(peer).is_some() {
             return;
         }
-        let failure = ConnectFailure::Version {
-            peer: *peer,
-            spoken: PROTOCOL_VERSION,
-            theirs,
-        };
+        let failure = version_failure(peer, theirs);
         let now = self.runtime.now();
         self.adjust(*peer, now, |watched| {
             watched.noted(now, failure, self.recheck);
@@ -2632,11 +2598,7 @@ impl Connections {
 
     /// Spend the pair's episode on a version refusal, unless it holds a connection.
     fn spend_version(&self, peer: &PeerId, theirs: u8) -> ConnectFailure {
-        let failure = ConnectFailure::Version {
-            peer: *peer,
-            spoken: PROTOCOL_VERSION,
-            theirs,
-        };
+        let failure = version_failure(peer, theirs);
         if self.live(peer).is_none() {
             let now = self.runtime.now();
             self.adjust(*peer, now, |watched| {
@@ -2774,16 +2736,11 @@ impl Connections {
         let keep_new = keep_new
             && (connection.close_reason().is_none()
                 || existing.connection.close_reason().is_some());
+        let newcomer = Live::new(connection, started_by, now, carriage, theirs, ours);
         let (kept, dropped) = if keep_new {
-            (
-                Live::new(connection, started_by, now, carriage, theirs, ours),
-                existing,
-            )
+            (newcomer, existing)
         } else {
-            (
-                existing,
-                Live::new(connection, started_by, now, carriage, theirs, ours),
-            )
+            (existing, newcomer)
         };
         // A connection that has already closed keeps the reason it ended with.
         if dropped.connection.close_reason().is_none() {
@@ -3077,7 +3034,10 @@ fn carried(connection: &Connection, watch: &Watch) -> bool {
     if watch.rounds.load(Ordering::SeqCst) > 0 {
         return false;
     }
-    let quiet = *watch.quiet.lock().expect("the offer round is not poisoned");
+    let quiet = *watch
+        .quiet
+        .lock()
+        .expect("the round's frame mark is not poisoned");
     Frames::of(connection).beyond(watch.carried_from, quiet.unwrap_or_default())
 }
 
@@ -3256,13 +3216,13 @@ impl Remembered {
     /// every unproved candidate passes: a stored address that now fails it is dropped when read.
     fn of(
         record: &PeerRecord,
-        beacon: bool,
+        has_beacon: bool,
         now: Timestamp,
         declared: &[SocketAddr],
         local: Option<SocketAddr>,
     ) -> Self {
         let accepted = accepted_addresses(record, declared, local);
-        let (fresh, stale) = if beacon {
+        let (fresh, stale) = if has_beacon {
             accepted.partition(|address| {
                 let at = record.moment_of(*address);
                 now.unix_seconds().saturating_sub(at.unix_seconds()) < ADDRESS_FRESH.as_secs()
@@ -3293,6 +3253,15 @@ fn local_address(endpoint: &Endpoint) -> Option<SocketAddr> {
         .local_addr()
         .ok()
         .filter(|address| !address.ip().is_unspecified())
+}
+
+/// The refusal a connection from another build answers with.
+fn version_failure(peer: &PeerId, theirs: u8) -> ConnectFailure {
+    ConnectFailure::Version {
+        peer: *peer,
+        spoken: PROTOCOL_VERSION,
+        theirs,
+    }
 }
 
 /// The refusal a punch answers when it has nothing to dial: the beacon had no address for the peer
