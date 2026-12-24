@@ -1191,8 +1191,8 @@ impl Locked<'_> {
             (record, true)
         } else {
             map.remove(&peer);
-            // A missing file takes no write and keeps no fact: a held fact has no file left to be
-            // published into.
+            // A missing file discards its held facts unless this write creates it: `Create` keeps
+            // them to be published with the new record.
             if absent != Absent::Create {
                 self.store.discard(&peer);
             }
@@ -1919,10 +1919,8 @@ fn decode(bytes: &[u8], expected: &PeerId) -> Result<PeerRecord, RecordMalformed
                 record.disproved = read_addresses(tag, body)?;
             }
             tag::FAILURES => {
-                let [failures] = body else {
-                    return Err(malformed(tag, "is not one byte"));
-                };
-                record.failures = *failures;
+                record.failures =
+                    tlv::one_byte(body).ok_or_else(|| malformed(tag, "is not one byte"))?;
             }
             tag::ATTEMPT => {
                 record.attempt = Some(read_attempt(tag, body)?);
@@ -2166,10 +2164,7 @@ fn read_right(record: &mut PeerRecord, tag: u8, body: &[u8]) -> Result<(), Recor
 }
 
 fn read_u64(tag: u8, body: &[u8]) -> Result<u64, RecordMalformed> {
-    let bytes: [u8; 8] = body
-        .try_into()
-        .map_err(|_| malformed(tag, "is not eight bytes"))?;
-    Ok(u64::from_be_bytes(bytes))
+    tlv::u64_of(tag, body).map_err(|error| malformed(error.tag, error.detail))
 }
 
 impl RecordError {

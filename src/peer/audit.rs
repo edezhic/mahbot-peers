@@ -139,7 +139,8 @@ mod code {
     pub const FOLDER_WATCHED: u8 = 26;
 }
 
-/// A closed set of reason bytes. `RECORD_UNUSABLE` is only ever read back, never written.
+/// A closed set of reason bytes. No live decision writes `RECORD_UNUSABLE`; the encoder arm keeps
+/// the mapping total.
 mod refusal_code {
     pub const NOT_AUTHENTICATED: u8 = 1;
     pub const NOT_PAIRED: u8 = 2;
@@ -745,16 +746,14 @@ impl AuditLog {
     /// log over its cap is brought back under it.
     pub(crate) fn append(&self, entry: &Entry) -> Result<(), AuditError> {
         let body = encode_entry(entry).map_err(|detail| malformed_fault(&self.path, detail))?;
-        let length = u32::try_from(body.len()).map_err(|_| {
-            too_large_fault(&self.path, body.len() as u64, u64::from(MAX_ENTRY_BYTES))
-        })?;
-        if length > MAX_ENTRY_BYTES {
+        if body.len() > MAX_ENTRY_BYTES as usize {
             return Err(too_large_fault(
                 &self.path,
-                u64::from(length),
+                body.len() as u64,
                 u64::from(MAX_ENTRY_BYTES),
             ));
         }
+        let length = u32::try_from(body.len()).expect("checked against MAX_ENTRY_BYTES");
         let mut framed = Vec::with_capacity(body.len() + 4);
         framed.extend_from_slice(&length.to_be_bytes());
         framed.extend_from_slice(&body);
@@ -777,7 +776,8 @@ impl AuditLog {
             self.compact(file, &header, &short)?;
             // The compaction published a new file and forgot the cache: the file that is there is
             // opened and walked from its header. The entry always fits afterwards: a part's budget
-            // holds one whole entry, and a compaction frees a quarter of the part it shortens.
+            // holds one whole entry, and a compaction frees a quarter of the part it shortens, or
+            // just what the entry needs when a charged peer's own history is too short for that.
             file = self.ensure()?;
             let header = self.header_of(&mut file)?;
             cache = self.scan(&mut file, &header)?;
@@ -949,8 +949,8 @@ impl AuditLog {
         Ok(describes.then_some(cache))
     }
 
-    /// Only a walk that began at the header cuts a torn tail back, refuses, or decides a
-    /// compaction.
+    /// A cached open still refuses a log longer than `READ_LIMIT`; only a walk that began at the
+    /// header cuts a torn tail back or decides a compaction.
     fn scan(&self, file: &mut File, header: &Header) -> Result<Cache, AuditError> {
         let length = self.length(file)?;
         // A log longer than one torn entry past its cap is not a torn write: it is refused
@@ -1363,7 +1363,7 @@ impl Fields {
         let mut fields = Self::default();
         let mut seen = tlv::Seen::default();
         for field in tlv::Fields::new(body) {
-            let (tag, body) = field.map_err(|error| field_detail(error.tag, error.detail))?;
+            let (tag, body) = field.map_err(field_error)?;
             // Every act field is written at most once, so a repeat is not a later value that
             // wins.
             if !seen.first(tag) {
@@ -1477,24 +1477,21 @@ impl Fields {
     }
 
     fn pair(&self) -> Result<Pair, String> {
-        let peer = self.peer.ok_or("the act names no machine")?;
-        let assistant = self.assistant.clone().ok_or("the act names no assistant")?;
+        let peer = act_named(self.peer, "machine")?;
+        let assistant = act_named(self.assistant.clone(), "assistant")?;
         Ok(Pair::from_parts(peer, assistant))
     }
 
     fn capability(&self) -> Result<Capability, String> {
-        self.capability
-            .ok_or_else(|| "the act names no capability".to_owned())
+        act_named(self.capability, "capability")
     }
 
     fn person(&self) -> Result<PersonName, String> {
-        self.person
-            .clone()
-            .ok_or_else(|| "the act names no person".to_owned())
+        act_named(self.person.clone(), "person")
     }
 
     fn at(&self) -> Result<Timestamp, String> {
-        self.at.ok_or_else(|| "the act names no moment".to_owned())
+        act_named(self.at, "moment")
     }
 }
 
@@ -1507,10 +1504,7 @@ fn field_error(error: tlv::FieldError) -> String {
 }
 
 fn one_byte(tag: u8, body: &[u8]) -> Result<u8, String> {
-    let [byte] = body else {
-        return Err(field_detail(tag, "is not one byte"));
-    };
-    Ok(*byte)
+    tlv::one_byte(body).ok_or_else(|| field_detail(tag, "is not one byte"))
 }
 
 fn read_peer(tag: u8, body: &[u8]) -> Result<Fingerprint, String> {
@@ -2390,9 +2384,11 @@ pub enum AuditError {
         path: PathBuf,
         source: io::Error,
     },
-    /// An encoded entry exceeds `MAX_ENTRY_BYTES`. This build's own writes fit: every part's
-    /// budget holds one whole entry, and a `MessagesDropped` row is chunked to the records that
-    /// fit. It remains for an entry whose fixed parts or a crafted input exceed the budget.
+    /// A size limit was exceeded, with `cap` naming the bound: an encoded entry over
+    /// `MAX_ENTRY_BYTES`, or a log over the read cap (`MAX_FILE_BYTES + MAX_ENTRY_BYTES + 4`).
+    /// This build's own writes fit: every part's budget holds one whole entry, and a
+    /// `MessagesDropped` row is chunked to the records that fit. It remains for an entry whose
+    /// fixed parts or a crafted input exceed the budget, or a file longer than the read cap.
     TooLarge {
         path: PathBuf,
         bytes: u64,
