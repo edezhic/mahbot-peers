@@ -467,7 +467,10 @@ fn digest_of(path: &Path) -> Option<Digest> {
     Digest::from_slice(context.finish().as_ref())
 }
 
-/// One already gone counts as removed; a name whose bytes could not be discarded is a conflict.
+/// Remove a partial; one already gone counts as removed and a removal that fails is ignored,
+/// leaving the partial in place. Such a leftover is reported as held: a later offer for the same
+/// digest resumes it, one for a different digest is answered as a conflict, and it counts toward
+/// [`MAX_UNFINISHED_BYTES`] until removed.
 fn discard(path: &Path) {
     let _ = fs::remove_file(path);
 }
