@@ -427,6 +427,21 @@ async fn until(sim: &Sim, transfer: &Transfer, done: impl FnMut() -> bool) -> Re
         .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))
 }
 
+/// Waits up to [`BUDGET`] for the sink's unfinished place to hold part of the transfer.
+async fn partial_landed(sim: &Sim, received: &Received, transfer: &Transfer) -> Result<(), String> {
+    advance_until(sim, BUDGET, Duration::from_millis(100), || {
+        !received.unfinished().is_empty()
+    })
+    .await
+    .map_err(|why| {
+        format!(
+            "{why}: the unfinished place holds {:?} and the transfer reads `{:?}`",
+            received.unfinished(),
+            transfer.state()
+        )
+    })
+}
+
 /// Waits up to [`BUDGET`] for the sink to hold a byte of `name`, stepping by `step_millis`.
 async fn begun(
     sim: &Sim,
@@ -458,6 +473,25 @@ async fn drive_to_limit(sim: &Sim, transfer: &Transfer) -> Result<TransferState,
         transfer,
     )
     .await
+}
+
+/// Drives the transfer in `budget` to `failure`, checking it was ended by [`TRANSFER_STALL`].
+async fn abandoned_after_stall(
+    sim: &Sim,
+    transfer: &Transfer,
+    budget: Duration,
+    failure: TransferFailure,
+    reason: &str,
+) -> Result<(), String> {
+    let state = drive_transfer_in(sim, budget, Duration::from_secs(1), transfer).await?;
+    failed(state, failure)?;
+    let spent = sim.clock().elapsed();
+    if spent < TRANSFER_STALL {
+        return Err(format!(
+            "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} {reason}"
+        ));
+    }
+    Ok(())
 }
 
 fn moved(transfer: &Transfer) -> u64 {
@@ -602,17 +636,7 @@ pub(crate) fn a_transfer_resumes_after_a_reconnect() -> Result<(), String> {
         file.stall_every(1);
         let duo = receiving_duo(&sim, &beacon, &received).await?;
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            !received.unfinished().is_empty()
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the unfinished place holds {:?} and the transfer reads `{:?}`",
-                received.unfinished(),
-                transfer.state()
-            )
-        })?;
+        partial_landed(&sim, &received, &transfer).await?;
         sim.link().silence(duo.receiver.addr());
         duo.disconnect()?;
         until(&sim, &transfer, || {
@@ -789,17 +813,7 @@ async fn restart_with_a_partial(policy: Unfinished) -> Result<(), String> {
     let duo = receiving_duo(&sim, &beacon, &received).await?;
     let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
     let transfer = offer(&duo, &file)?;
-    advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-        !received.unfinished().is_empty()
-    })
-    .await
-    .map_err(|why| {
-        format!(
-            "{why}: the unfinished place holds {:?} and the transfer reads `{:?}`",
-            received.unfinished(),
-            transfer.state()
-        )
-    })?;
+    partial_landed(&sim, &received, &transfer).await?;
     sim.link().silence(duo.receiver.addr());
     duo.arriving.managed.disconnect(&from)?;
     advance_until(&sim, BUDGET, Duration::from_secs(1), || {
@@ -2116,21 +2130,14 @@ pub(crate) fn a_peer_that_answers_resume_and_resets_is_abandoned() -> Result<(),
         let (sim, beacon) = world()?;
         let raw = raw_pair(&sim, &beacon, vec![answer_frame(&resume_body(0))]).await?;
         let transfer = raw.offer(&Generated::new("a-thrown-away.bin", FILE_BYTES))?;
-        let state = drive_transfer_in(
+        abandoned_after_stall(
             &sim,
-            TRANSFER_STALL + BUDGET,
-            Duration::from_secs(1),
             &transfer,
+            TRANSFER_STALL + BUDGET,
+            TransferFailure::NoProgress,
+            "bound that is the only thing it could have been ended by",
         )
         .await?;
-        failed(state, TransferFailure::NoProgress)?;
-        let spent = sim.clock().elapsed();
-        if spent < TRANSFER_STALL {
-            return Err(format!(
-                "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} bound that \
-                 is the only thing it could have been ended by"
-            ));
-        }
         Ok(())
     })
 }
@@ -3249,17 +3256,7 @@ pub(crate) fn the_unfinished_place_is_bounded() -> Result<(), String> {
         file.stall_every(1);
         let duo = receiving_duo(&sim, &beacon, &received).await?;
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            !received.unfinished().is_empty()
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the place holds {:?} and the transfer reads `{:?}`",
-                received.unfinished(),
-                transfer.state()
-            )
-        })?;
+        partial_landed(&sim, &received, &transfer).await?;
         sim.link().silence(duo.receiver.addr());
         duo.arriving.managed.disconnect(&duo.sender.fingerprint())?;
         advance_until(&sim, BUDGET, Duration::from_secs(1), || {
@@ -4959,17 +4956,7 @@ pub(crate) fn a_name_that_appears_during_a_transfer_is_not_replaced() -> Result<
             file.stall_every(1);
             let duo = receiving_duo(&sim, &beacon, &received).await?;
             let transfer = offer(&duo, &file)?;
-            advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-                !received.unfinished().is_empty()
-            })
-            .await
-            .map_err(|why| {
-                format!(
-                    "{why}: the unfinished place holds {:?} and the transfer reads `{:?}`",
-                    received.unfinished(),
-                    transfer.state()
-                )
-            })?;
+            partial_landed(&sim, &received, &transfer).await?;
             let other = b"a file another writer put there".to_vec();
             fs::write(place.join(FILE_NAME), &other).map_err(io_error)?;
             file.stall_every(0);
@@ -5503,21 +5490,14 @@ pub(crate) fn a_peer_that_repeats_one_offset_is_abandoned() -> Result<(), String
         })
         .await?;
         let transfer = raw.offer(&Generated::new("one-offset.bin", FILE_BYTES))?;
-        let state = drive_transfer_in(
+        abandoned_after_stall(
             &sim,
-            TRANSFER_STALL + BUDGET,
-            Duration::from_secs(1),
             &transfer,
+            TRANSFER_STALL + BUDGET,
+            TransferFailure::NoProgress,
+            "bound that a repeated offset may not hold off",
         )
         .await?;
-        failed(state, TransferFailure::NoProgress)?;
-        let spent = sim.clock().elapsed();
-        if spent < TRANSFER_STALL {
-            return Err(format!(
-                "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} bound that \
-                 a repeated offset may not hold off"
-            ));
-        }
         Ok(())
     })
 }
@@ -5532,21 +5512,14 @@ pub(crate) fn an_offer_answered_with_nothing_new_is_abandoned() -> Result<(), St
         })
         .await?;
         let transfer = raw.offer(&Generated::new("one-hanging-offer.bin", FILE_BYTES))?;
-        let state = drive_transfer_in(
+        abandoned_after_stall(
             &sim,
-            TRANSFER_STALL + BUDGET,
-            Duration::from_secs(1),
             &transfer,
+            TRANSFER_STALL + BUDGET,
+            TransferFailure::NoProgress,
+            "bound that nothing moving may not hold off",
         )
         .await?;
-        failed(state, TransferFailure::NoProgress)?;
-        let spent = sim.clock().elapsed();
-        if spent < TRANSFER_STALL {
-            return Err(format!(
-                "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} bound that \
-                 nothing moving may not hold off"
-            ));
-        }
         let offers = answered.load(Ordering::SeqCst);
         let allowed =
             usize::try_from(SILENT_OFFERS).expect("a silent-offer bound is a small count");
@@ -5764,21 +5737,14 @@ pub(crate) fn a_store_that_spends_its_whole_bound_is_heard() -> Result<(), Strin
             "a-slow-store.bin",
             2 * MAX_STREAM_BYTES as u64,
         ))?;
-        let state = drive_transfer_in(
+        abandoned_after_stall(
             &sim,
-            TRANSFER_STALL + BUDGET,
-            Duration::from_secs(1),
             &transfer,
+            TRANSFER_STALL + BUDGET,
+            TransferFailure::StoreFailed,
+            "the receiving machine's sink spends before it answers",
         )
         .await?;
-        failed(state, TransferFailure::StoreFailed)?;
-        let spent = sim.clock().elapsed();
-        if spent < TRANSFER_STALL {
-            return Err(format!(
-                "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} the \
-                 receiving machine's sink spends before it answers"
-            ));
-        }
         Ok(())
     })
 }
@@ -5796,21 +5762,14 @@ pub(crate) fn a_write_the_stream_accepts_is_not_progress() -> Result<(), String>
             "a-slow-drain.bin",
             MAX_BUFFERED_BYTES as u64 + MAX_STREAM_BYTES as u64,
         ))?;
-        let state = drive_transfer_in(
+        abandoned_after_stall(
             &sim,
-            TRANSFER_STALL + Duration::from_secs(30),
-            Duration::from_secs(1),
             &transfer,
+            TRANSFER_STALL + Duration::from_secs(30),
+            TransferFailure::NoProgress,
+            "bound that bytes the stream accepted may not hold off",
         )
         .await?;
-        failed(state, TransferFailure::NoProgress)?;
-        let spent = sim.clock().elapsed();
-        if spent < TRANSFER_STALL {
-            return Err(format!(
-                "the transfer was over after {spent:?}, before the {TRANSFER_STALL:?} bound that \
-                 bytes the stream accepted may not hold off"
-            ));
-        }
         Ok(())
     })
 }
