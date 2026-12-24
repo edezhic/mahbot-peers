@@ -1840,6 +1840,8 @@ impl Transfers {
         });
         let resumed = remembered.is_some();
         let (pair, right) = if let Some(authorised) = remembered {
+            // A resume is charged to its own rate here, before the binding is re-checked: the walk
+            // of the record and of the unfinished place is the work the rate bounds.
             if let Some(retry_after) =
                 self.resumes
                     .admit(peer, now, TRANSFER_START_WINDOW, MAX_TRANSFER_RESUMES)
@@ -1877,8 +1879,6 @@ impl Transfers {
                     },
                 });
             }
-            // A resume is charged to its own rate here, before the binding is re-checked: the walk
-            // of the record and of the unfinished place is the work the rate bounds.
             if Self::running_elsewhere(&self.remembered(), key) >= MAX_RUNNING_TRANSFERS {
                 return Ok(Decided::Answered {
                     under: None,
@@ -1952,6 +1952,9 @@ impl Transfers {
                 // this machine's own limit; more bytes than the file has toward *this* digest is an
                 // offer this build cannot believe; every byte toward it is the one case only the
                 // sink can settle; anything less is a resume.
+                // The sink holds every byte and cannot say what it assembled; the crate has no
+                // evidence either way, so this is "the receiver could not store it" and not a
+                // digest mismatch.
                 None => TransferAnswer::StoreFailed,
             }
         };
@@ -1990,8 +1993,6 @@ impl Transfers {
         })
     }
 
-    // The sink holds every byte and cannot say what it assembled; the crate has no evidence either
-    // way, so this is "the receiver could not store it" and not a digest mismatch.
     fn remember(
         &self,
         key: &(Fingerprint, TransferName),

@@ -24,7 +24,7 @@ pub(crate) use wire::REQUEST_MAGIC;
 use std::collections::{BTreeMap, VecDeque};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use quinn::{Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt, WriteError};
@@ -1173,13 +1173,17 @@ impl Folders {
         }
     }
 
+    /// The one lock over the live watches and their reservations.
+    fn watches(&self) -> MutexGuard<'_, WatchTable> {
+        self.watches
+            .lock()
+            .expect("the folder watches are not poisoned")
+    }
+
     /// Fill one live watch without a stream; the ceiling witness uses it to reach the bound.
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn seed_live_watch(&self, peer: PeerId, folder: FolderName, pair: Pair) -> bool {
-        let mut table = self
-            .watches
-            .lock()
-            .expect("the folder watches are not poisoned");
+        let mut table = self.watches();
         table.seed((peer, folder), Arc::new(WatchState::new(pair)))
     }
 
@@ -1199,10 +1203,7 @@ impl Folders {
 
     /// Push `change` to every open watch of a folder this machine exposes.
     fn notify(&self, folder: &FolderName, change: &FolderChange) {
-        let watches = self
-            .watches
-            .lock()
-            .expect("the folder watches are not poisoned");
+        let watches = self.watches();
         let Some(peers) = watches.live.get(folder) else {
             return;
         };
@@ -1218,13 +1219,15 @@ impl Folders {
         }
     }
 
+    /// Push one change of `name` in a folder this machine exposes.
+    fn notify_change(&self, folder: &FolderName, name: FolderPath, kind: ChangeKind) {
+        self.notify(folder, &FolderChange { name, kind });
+    }
+
     /// Start the one shared watch cadence if it is not already running.
     fn ensure_driver(self: &Arc<Self>) {
         let spawn = {
-            let mut table = self
-                .watches
-                .lock()
-                .expect("the folder watches are not poisoned");
+            let mut table = self.watches();
             if table.driving || table.live.is_empty() {
                 false
             } else {
@@ -1246,10 +1249,7 @@ impl Folders {
             &*self.runtime,
             TRUST_POLL,
             || {
-                let mut table = self
-                    .watches
-                    .lock()
-                    .expect("the folder watches are not poisoned");
+                let mut table = self.watches();
                 if table.live.is_empty() {
                     table.driving = false;
                     return None;
@@ -1833,6 +1833,11 @@ impl Folders {
         let mut buffer = vec![0u8; TRANSFER_CHUNK];
         let mut last = runtime.now();
         let mut wrote = false;
+        let settle_unfinished = |wrote: bool| {
+            if wrote {
+                let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
+            }
+        };
         // An empty file enters the loop once to store its zero-byte body.
         while (length == 0 && !wrote) || pos < length {
             let count = if length == 0 {
@@ -1847,25 +1852,19 @@ impl Folders {
                     Some(Err(ReadError::Reset(code)))
                         if code == VarInt::from_u32(FOLDER_FAILED_CODE) =>
                     {
-                        if wrote {
-                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
-                        }
+                        settle_unfinished(wrote);
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         return Err(FolderError::StoreFailed);
                     }
                     Some(Err(ReadError::Reset(code)))
                         if code == VarInt::from_u32(FOLDER_REFUSED_CODE) =>
                     {
-                        if wrote {
-                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
-                        }
+                        settle_unfinished(wrote);
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         return Err(FolderError::RefusedByProduct);
                     }
                     Some(Ok(None | Some(_)) | Err(_)) | None => {
-                        if wrote {
-                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
-                        }
+                        settle_unfinished(wrote);
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         return Err(FolderError::Lost);
                     }
@@ -1875,9 +1874,7 @@ impl Folders {
                 match stream::stored_of(|| sink.write(peer, name, &digest, pos, &buffer[..count])) {
                     Stored::Accepted => break,
                     Stored::Refused => {
-                        if wrote {
-                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
-                        }
+                        settle_unfinished(wrote);
                         let audit = self
                             .rights
                             .audit_local_take_refusal(peer, Some(folder.clone()))
@@ -1887,17 +1884,13 @@ impl Folders {
                         return Err(FolderError::RefusedByProduct);
                     }
                     Stored::Failed => {
-                        if wrote {
-                            let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
-                        }
+                        settle_unfinished(wrote);
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                         return Err(FolderError::StoreFailed);
                     }
                     Stored::NotNow => {
                         if runtime.now().saturating_duration_since(last) >= FOLDER_STALL {
-                            if wrote {
-                                let _ = settle_sink(sink, peer, name, TransferOutcome::Unfinished);
-                            }
+                            settle_unfinished(wrote);
                             let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
                             return Err(FolderError::StoreFailed);
                         }
@@ -2502,13 +2495,7 @@ impl Folders {
             verdict
         };
         if matches!(&verdict, wire::Answer::Complete) {
-            self.notify(
-                &folder_name,
-                &FolderChange {
-                    name: name.clone(),
-                    kind: ChangeKind::Changed,
-                },
-            );
+            self.notify_change(&folder_name, name, ChangeKind::Changed);
         }
         self.answer(send, &verdict).await;
         Ok(())
@@ -2559,13 +2546,7 @@ impl Folders {
                     .await;
             }
             FolderDone::Done => {
-                self.notify(
-                    &folder_name,
-                    &FolderChange {
-                        name,
-                        kind: ChangeKind::Removed,
-                    },
-                );
+                self.notify_change(&folder_name, name, ChangeKind::Removed);
                 wire::Answer::Complete
             }
             FolderDone::Missing => wire::Answer::Missing,
@@ -2636,13 +2617,7 @@ impl Folders {
                     .await;
             }
             FolderDone::Done => {
-                self.notify(
-                    &folder_name,
-                    &FolderChange {
-                        name: from,
-                        kind: ChangeKind::Renamed { to },
-                    },
-                );
+                self.notify_change(&folder_name, from, ChangeKind::Renamed { to });
                 wire::Answer::Complete
             }
             FolderDone::Missing => wire::Answer::Missing,
@@ -2776,11 +2751,6 @@ impl Folders {
         Ok(())
     }
 
-    #[expect(
-        clippy::too_many_lines,
-        reason = "one watch is the right and the row, the queue bound, and the loop that re-reads \
-                  the right, drains changes and ends with one reason"
-    )]
     async fn watch_op(
         self: &Arc<Self>,
         peer: PeerId,
@@ -2799,10 +2769,7 @@ impl Folders {
         let key = (peer, folder.clone());
         let state = Arc::new(WatchState::new(pair.clone()));
         let reserved = {
-            let mut watches = self
-                .watches
-                .lock()
-                .expect("the folder watches are not poisoned");
+            let mut watches = self.watches();
             watches.reserve(key.clone())
         };
         if !reserved {
@@ -2838,10 +2805,7 @@ impl Folders {
         // ends on its next round, so a product that stopped and immediately re-watched is not
         // refused.
         {
-            let mut watches = self
-                .watches
-                .lock()
-                .expect("the folder watches are not poisoned");
+            let mut watches = self.watches();
             watches.commit(key.clone(), Arc::clone(&state));
         }
         self.ensure_driver();
@@ -2897,19 +2861,11 @@ impl Folders {
     }
 
     fn release_watch(&self, key: &(PeerId, FolderName)) {
-        let mut watches = self
-            .watches
-            .lock()
-            .expect("the folder watches are not poisoned");
-        watches.release(key);
+        self.watches().release(key);
     }
 
     fn forget_watch(&self, key: &(PeerId, FolderName), state: &Arc<WatchState>) {
-        let mut watches = self
-            .watches
-            .lock()
-            .expect("the folder watches are not poisoned");
-        watches.forget(key, state);
+        self.watches().forget(key, state);
     }
 }
 
