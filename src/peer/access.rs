@@ -603,15 +603,9 @@ impl Fact {
         let mut bytes = Vec::with_capacity(32);
         bytes.extend_from_slice(FACT_MAGIC);
         bytes.push(FACT_VERSION);
-        let mut body = Vec::new();
-        self.account.label().encode_into(&mut body);
-        put_fact_field(&mut bytes, fact_tag::ACCOUNT, &body)?;
-        let mut body = Vec::new();
-        self.instance.label().encode_into(&mut body);
-        put_fact_field(&mut bytes, fact_tag::INSTANCE, &body)?;
-        let mut body = Vec::new();
-        self.assistant.encode_into(&mut body);
-        put_fact_field(&mut bytes, fact_tag::ASSISTANT, &body)?;
+        put_label_field(&mut bytes, fact_tag::ACCOUNT, self.account.label())?;
+        put_label_field(&mut bytes, fact_tag::INSTANCE, self.instance.label())?;
+        put_label_field(&mut bytes, fact_tag::ASSISTANT, &self.assistant)?;
         put_fact_field(
             &mut bytes,
             fact_tag::DECIDED_AT,
@@ -634,20 +628,14 @@ impl Fact {
         let mut assistant = None;
         let mut decided_at = None;
         for field in tlv::Fields::new(rest) {
-            let (tag, body) = field.map_err(|error| FactError::Field {
-                tag: error.tag,
-                detail: error.detail.to_owned(),
-            })?;
+            let (tag, body) = field.map_err(field_fault)?;
             match tag {
                 fact_tag::ACCOUNT => account = Some(Account::from_label(read_label(tag, body)?)),
                 fact_tag::INSTANCE => instance = Some(Instance::from_label(read_label(tag, body)?)),
                 fact_tag::ASSISTANT => assistant = Some(read_label(tag, body)?),
                 fact_tag::DECIDED_AT => {
-                    let seconds: [u8; 8] = body.try_into().map_err(|_| FactError::Field {
-                        tag,
-                        detail: "is not eight bytes".to_owned(),
-                    })?;
-                    decided_at = Some(Timestamp::from_unix_seconds(u64::from_be_bytes(seconds)));
+                    let seconds = tlv::u64_of(tag, body).map_err(field_fault)?;
+                    decided_at = Some(Timestamp::from_unix_seconds(seconds));
                 }
                 _ => {
                     return Err(FactError::Field {
@@ -712,6 +700,20 @@ fn put_fact_field(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) -> Result<(), FactE
         tag,
         detail: format!("is {} bytes long", error.len),
     })
+}
+
+/// Append one fact field holding a label's encoded bytes.
+fn put_label_field(bytes: &mut Vec<u8>, tag: u8, label: &Label) -> Result<(), FactError> {
+    let mut body = Vec::new();
+    label.encode_into(&mut body);
+    put_fact_field(bytes, tag, &body)
+}
+
+fn field_fault(error: tlv::FieldError) -> FactError {
+    FactError::Field {
+        tag: error.tag,
+        detail: error.detail.to_owned(),
+    }
 }
 
 /// A value with bytes after it is not this build's shape of the field, so it is refused.
