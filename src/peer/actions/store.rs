@@ -232,8 +232,14 @@ impl fmt::Debug for ActionStore {
 impl ActionStore {
     /// Open the memories under `root`, creating `actions/` on the first start.
     pub(crate) fn open(root: &Path) -> Result<Self, ActionError> {
+        let files = Arc::new(
+            store::Files::open(root, NAME, encode(&Memory::default(), 1, None)).map_err(fault)?,
+        );
+        if let Some((journal, lock)) = files.first_missing().map_err(fault)? {
+            return Err(ActionError::Missing { journal, lock });
+        }
         Ok(Self {
-            files: Arc::new(store::Files::open(root, NAME).map_err(fault)?),
+            files,
             memories: Mutex::new(Memories::default()),
         })
     }
@@ -273,6 +279,10 @@ impl ActionStore {
         now: Timestamp,
         since: Option<Timestamp>,
     ) -> Result<(), ActionError> {
+        if !self.files.present(peer).map_err(fault)? {
+            self.memories().by_peer.remove(peer);
+            return Ok(());
+        }
         let _held = self.lock(peer)?;
         let mut memories = self.memories();
         let cached = self.recall(&mut memories, peer, now, since)?;
@@ -353,6 +363,10 @@ impl ActionStore {
         now: Timestamp,
         since: Timestamp,
     ) -> Result<(), ActionError> {
+        if !self.files.present(peer).map_err(fault)? {
+            self.memories().by_peer.remove(peer);
+            return Ok(());
+        }
         {
             let mut memories = self.memories();
             let cached = self.recall(&mut memories, peer, now, Some(since))?;
@@ -399,7 +413,7 @@ impl ActionStore {
     }
 
     fn lock(&self, peer: &PeerId) -> Result<store::Held<'_>, ActionError> {
-        self.files.lock(peer).map_err(fault)
+        self.files.lock(peer).map_err(lock_fault)
     }
 
     /// Read the header and any records appended since the last look; a rewritten file is read
@@ -409,6 +423,9 @@ impl ActionStore {
         let Some(mut file) =
             private::open_private(&path).map_err(|error| file_fault(&path, error))?
         else {
+            if let Some((journal, lock)) = self.files.missing(peer).map_err(fault)? {
+                return Err(ActionError::Missing { journal, lock });
+            }
             cached.reset();
             return Ok(());
         };
@@ -726,6 +743,12 @@ fn read_entry(bytes: &[u8]) -> Result<(ActionId, Timestamp), ActionMalformed> {
     ))
 }
 
+pub(super) fn state_in(root: &Path) -> io::Result<usize> {
+    store::state_in(&dir_in(root), NAME, HEADER_LEN, |bytes| {
+        header(bytes).is_ok()
+    })
+}
+
 pub(super) fn dir_in(root: &Path) -> PathBuf {
     root.join(NAME)
 }
@@ -770,6 +793,13 @@ fn fault(fault: Fault) -> ActionError {
         Fault::Io { path, source } => ActionError::Io { path, source },
         Fault::Insecure { path, reason } => ActionError::Insecure { path, reason },
         Fault::Busy(peer) => ActionError::Busy { peer },
+    }
+}
+
+fn lock_fault(error: store::LockFault) -> ActionError {
+    match error {
+        store::LockFault::Fault(inner) => fault(inner),
+        store::LockFault::Missing { journal, lock } => ActionError::Missing { journal, lock },
     }
 }
 

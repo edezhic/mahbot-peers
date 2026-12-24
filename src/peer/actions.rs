@@ -462,7 +462,8 @@ impl fmt::Debug for Actions {
 
 impl Actions {
     /// Open the action layer over `root`. The root must exist and is never created: a mistyped root
-    /// must fail loudly, not answer an empty memory. `actions/` is created on the first start.
+    /// must fail loudly, not answer an empty memory. `actions/` is created on the first start, and
+    /// a peer whose journal is missing beside its lock marker is refused as [`ActionError::Missing`].
     #[expect(
         clippy::too_many_arguments,
         reason = "one supply per product surface, named at the one call site that wires them"
@@ -612,6 +613,11 @@ impl Actions {
     #[must_use]
     pub(crate) fn dir_in(root: &Path) -> PathBuf {
         store::dir_in(root)
+    }
+
+    /// How many action memory files under `root` carry records, for the missing-key probe.
+    pub(crate) fn state_in(root: &Path) -> io::Result<usize> {
+        store::state_in(root)
     }
 
     /// The path of `peer`'s memory under `root`; [`crate::peer::paths::action_memory`] names it.
@@ -1024,6 +1030,12 @@ pub enum ActionError {
         path: PathBuf,
         reason: ActionMalformed,
     },
+    /// The memory was created, its journal disappeared and its lock marker remains: damage, not a
+    /// fresh memory.
+    Missing {
+        journal: PathBuf,
+        lock: PathBuf,
+    },
     Refused(Refusal),
     Body {
         bytes: usize,
@@ -1078,6 +1090,7 @@ impl ActionError {
             Self::Rights(error) => error.deferrable(),
             Self::Insecure { reason, .. } => !reason.person_can_help(),
             Self::Malformed { .. }
+            | Self::Missing { .. }
             | Self::RootMissing { .. }
             | Self::Body { .. }
             | Self::ToolName(..)
@@ -1102,9 +1115,21 @@ impl fmt::Display for ActionError {
             Self::Insecure { path, reason } => reason.write_finding(f, path),
             Self::Malformed { path, reason } => write!(
                 f,
-                "{} is not an action memory: {reason}; deleting it forgets the operation identifiers \
-                 it remembers, so a caller repeating one of them would run a second time",
+                "{} is not an action memory: {reason}; deleting the whole store (the journal and \
+                 its lock) forgets the operation identifiers it remembers, so a caller repeating \
+                 one of them would run a second time",
                 path.display()
+            ),
+            Self::Missing { journal, lock } => write!(
+                f,
+                "the action memory at {} was created and its journal disappeared while its lock \
+                 {} remains; delete the whole store (both {} and {}) to start empty, which forgets \
+                 the operation identifiers it remembered so a caller repeating one of them would \
+                 run a second time, or restore the journal",
+                journal.display(),
+                lock.display(),
+                journal.display(),
+                lock.display()
             ),
             Self::Refused(refusal) => refusal.fmt(f),
             Self::Body { bytes, limit } => {
@@ -1156,6 +1181,7 @@ impl std::error::Error for ActionError {
             Self::RootMissing { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
+            | Self::Missing { .. }
             | Self::Refused(_)
             | Self::Body { .. }
             | Self::NotSent { .. }
@@ -1198,6 +1224,7 @@ impl ActionError {
             Self::Rights(error) => error.person_can_help(),
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
+            Self::Missing { .. } => true,
             Self::ToolName(reason) => reason.person_can_help(),
             Self::Frame { .. }
             | Self::NotSent { .. }

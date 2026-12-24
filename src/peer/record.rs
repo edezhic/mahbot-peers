@@ -1084,6 +1084,11 @@ impl RecordStore {
         root.join(PEERS_DIR)
     }
 
+    /// How many peer record files under `root` carry bytes, for the missing-key probe.
+    pub(crate) fn state_in(root: &Path) -> io::Result<usize> {
+        store::state_in(&Self::dir_in(root), RECORD_EXTENSION, 0, |_| false)
+    }
+
     #[must_use]
     pub(crate) fn path_for(root: &Path, peer: &PeerId) -> PathBuf {
         store::path_in(&Self::dir_in(root), peer, RECORD_EXTENSION)

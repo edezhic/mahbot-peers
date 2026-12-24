@@ -4,8 +4,9 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
+use std::io;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -13,7 +14,7 @@ use std::time::Duration;
 use quinn::{AsyncUdpSocket, Endpoint, Runtime};
 
 use crate::identity::access::RootRefusal;
-use crate::identity::{Fingerprint, Identity};
+use crate::identity::{Fingerprint, Identity, KeyFileError};
 use crate::net::Transport;
 use crate::peer::access::{Binding, Capability, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
@@ -260,7 +261,7 @@ impl fmt::Debug for MachineConfig {
 #[derive(Debug)]
 #[non_exhaustive]
 pub enum MachineError {
-    Identity(crate::identity::keyfile::KeyFileError),
+    Identity(KeyFileError),
     Root(RootRefusal),
     Limits(LimitsError),
     Record(RecordError),
@@ -293,11 +294,11 @@ impl fmt::Display for MachineError {
 
 impl std::error::Error for MachineError {}
 
-impl From<crate::identity::keyfile::KeyFileError> for MachineError {
-    fn from(error: crate::identity::keyfile::KeyFileError) -> Self {
+impl From<KeyFileError> for MachineError {
+    fn from(error: KeyFileError) -> Self {
         // The root is judged at the start of the key step, before the key file is read or minted.
         match error {
-            crate::identity::keyfile::KeyFileError::Root(refusal) => Self::Root(refusal),
+            KeyFileError::Root(refusal) => Self::Root(refusal),
             other => Self::Identity(other),
         }
     }
@@ -641,6 +642,45 @@ fn open_layers(
     })
 }
 
+fn identity_state(root: &Path) -> Result<Vec<String>, KeyFileError> {
+    let mut found = Vec::new();
+    let records_dir = RecordStore::dir_in(root);
+    let records = probe(RecordStore::state_in(root), records_dir.clone())?;
+    note_state(&mut found, records, "peer record(s) under", &records_dir);
+    let audit_path = AuditLog::path_in(root);
+    let audit = probe(AuditLog::state_in(root), audit_path.clone())?;
+    if audit {
+        found.push(format!("audit entries in {}", audit_path.display()));
+    }
+    let messages_dir = Messages::dir_in(root);
+    let messages = probe(Messages::state_in(root), messages_dir.clone())?;
+    note_state(
+        &mut found,
+        messages,
+        "message queue file(s) with records under",
+        &messages_dir,
+    );
+    let actions_dir = Actions::dir_in(root);
+    let actions = probe(Actions::state_in(root), actions_dir.clone())?;
+    note_state(
+        &mut found,
+        actions,
+        "action memory file(s) with records under",
+        &actions_dir,
+    );
+    Ok(found)
+}
+
+fn probe<T>(result: io::Result<T>, path: PathBuf) -> Result<T, KeyFileError> {
+    result.map_err(|source| KeyFileError::Io { path, source })
+}
+
+fn note_state(found: &mut Vec<String>, count: usize, what: &str, path: &Path) {
+    if count > 0 {
+        found.push(format!("{count} {what} {}", path.display()));
+    }
+}
+
 impl Machine {
     /// Builds the machine runner over `config` and answers the handle the product keeps: the only
     /// way into a machine. Every check that reads nothing but the configuration — catalogue,
@@ -654,7 +694,22 @@ impl Machine {
         config.limits.validate()?;
         config.transport.validate()?;
         validate_folders(&config.folders, &config.fetch_sinks)?;
-        let identity = crate::identity::keyfile::load_or_create(&config.root)?;
+        let identity = if let Some(identity) = crate::identity::keyfile::load(&config.root)? {
+            identity
+        } else {
+            let found = identity_state(&config.root)?;
+            if found.is_empty() {
+                crate::identity::keyfile::create(&config.root)?
+            } else if let Some(identity) = crate::identity::keyfile::load(&config.root)? {
+                identity
+            } else {
+                return Err(KeyFileError::StateWithoutKey {
+                    root: config.root.clone(),
+                    found,
+                }
+                .into());
+            }
+        };
         let store = RecordStore::open(&config.root, config.limits)?;
         let trouble = Arc::new(Mutex::new(None));
         let now = config.moment.now();

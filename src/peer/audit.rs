@@ -715,6 +715,13 @@ impl AuditLog {
         root.join(FILE_NAME)
     }
 
+    pub(crate) fn state_in(root: &Path) -> Result<bool, io::Error> {
+        let path = Self::path_in(root);
+        store::file_state(&path, HEADER_LEN, &|bytes| {
+            Header::decode(bytes, &path).is_ok()
+        })
+    }
+
     #[must_use]
     pub(crate) fn lock_in(root: &Path) -> PathBuf {
         root.join(LOCK_NAME)

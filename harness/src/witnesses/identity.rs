@@ -10,10 +10,15 @@ use mahbot_peers::internals::identity::{
     ENCRYPTION_SECRET_LEN, Identity, PUBLIC_KEY_LEN, PublicKey, SEED_LEN,
 };
 use mahbot_peers::internals::keyfile::{self, KeyFileError, Malformed};
+use mahbot_peers::internals::peer::audit::{self, PEER_BUDGET, PERSON_BUDGET};
 use mahbot_peers::peer::paths;
+use mahbot_peers::peer::{Limits, Machine, MachineError, Transport};
 
+use crate::clock::block_on;
 use crate::root;
-use crate::witnesses::support::{StrErr, temp_root};
+use crate::runner::{Runner, Supplies};
+use crate::sim::Sim;
+use crate::witnesses::support::{StrErr, io_error, temp_root};
 
 /// The key file's permanent length: the magic, one version byte, the signing seed, the encryption
 /// secret and the composite public key.
@@ -112,6 +117,132 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     }
     if missing.exists() {
         return Err("the library created a storage root of its own".to_owned());
+    }
+    let sim = Sim::new().map_err(io_error)?;
+    let template = sim.machine().map_err(io_error)?;
+    let open = |root: &Path| {
+        block_on(async {
+            let config = Runner::config(
+                &sim,
+                None,
+                &template,
+                root.to_owned(),
+                Supplies::default(),
+                None,
+                None,
+                Limits::default(),
+                Transport::default(),
+                sim.clock().runtime(),
+            );
+            Machine::open(config)
+        })
+    };
+    let state_root = temp_root()?;
+    let peer = "1".repeat(64);
+    for (dir, name, bytes) in [
+        (
+            "peers",
+            format!("{peer}.record"),
+            b"a peer record".as_slice(),
+        ),
+        (
+            "messages",
+            format!("{peer}.messages"),
+            b"a queued message".as_slice(),
+        ),
+        (
+            "actions",
+            format!("{peer}.actions"),
+            b"a remembered action".as_slice(),
+        ),
+    ] {
+        fs::create_dir_all(state_root.path().join(dir)).str_err()?;
+        fs::write(state_root.path().join(dir).join(name), bytes).str_err()?;
+    }
+    fs::write(state_root.path().join("audit.log"), b"an audit entry").str_err()?;
+    let refusal = match open(state_root.path()) {
+        Err(error) => error,
+        Ok(_) => {
+            return Err(
+                "a root whose key was missing over existing state opened as a new machine"
+                    .to_owned(),
+            );
+        }
+    };
+    let found = match &refusal {
+        MachineError::Identity(KeyFileError::StateWithoutKey { root, found })
+            if *root == state_root.path() && found.len() == 4 =>
+        {
+            found.clone()
+        }
+        other => {
+            return Err(format!(
+                "a missing key over existing state was refused as {other:?}, not as \
+                 identity-owned state without its key"
+            ));
+        }
+    };
+    let message = refusal.to_string();
+    let key_name = paths::identity(state_root.path()).display().to_string();
+    if !message.contains(&key_name)
+        || !message.contains(&found.join("; "))
+        || !message.contains("restore")
+        || !message.contains("clear")
+    {
+        return Err(format!(
+            "the missing-key refusal does not name the key, the found state and the next step: \
+             `{message}`"
+        ));
+    }
+    if paths::identity(state_root.path()).exists() {
+        return Err("a missing key over existing state still minted a second identity".to_owned());
+    }
+    let fresh = temp_root()?;
+    fs::write(fresh.path().join("empty"), b"").str_err()?;
+    for dir in ["peers", "messages", "actions"] {
+        fs::create_dir_all(fresh.path().join(dir)).str_err()?;
+    }
+    for lock in ["peers/lock", "audit.lock"] {
+        root::write_private(&fresh.path().join(lock), b"").str_err()?;
+    }
+    for temp in ["messages/.messages.leftover", "actions/.actions.leftover"] {
+        root::write_private(&fresh.path().join(temp), b"temporary").str_err()?;
+    }
+    let peer = "1".repeat(64);
+    let mut queue_header = b"mahbot-peer-messages".to_vec();
+    queue_header.push(3);
+    queue_header.extend_from_slice(&1u64.to_be_bytes());
+    queue_header.extend_from_slice(&1u64.to_be_bytes());
+    queue_header.extend_from_slice(&0u64.to_be_bytes());
+    queue_header.extend_from_slice(&0u64.to_be_bytes());
+    root::write_private(
+        &fresh
+            .path()
+            .join("messages")
+            .join(format!("{peer}.messages")),
+        &queue_header,
+    )
+    .str_err()?;
+    let mut action_header = b"mahbot-peer-actions".to_vec();
+    action_header.push(2);
+    action_header.extend_from_slice(&1u64.to_be_bytes());
+    root::write_private(
+        &fresh.path().join("actions").join(format!("{peer}.actions")),
+        &action_header,
+    )
+    .str_err()?;
+    root::write_private(
+        &fresh.path().join("audit.log"),
+        &audit::empty(PERSON_BUDGET, PEER_BUDGET),
+    )
+    .str_err()?;
+    if let Err(error) = open(fresh.path()) {
+        return Err(format!(
+            "a root with no key and no identity-owned state did not mint a fresh machine: {error}"
+        ));
+    }
+    if !paths::identity(fresh.path()).exists() {
+        return Err("a fresh root did not mint its identity key".to_owned());
     }
     Ok(())
 }

@@ -401,8 +401,12 @@ impl fmt::Debug for MessageStore {
 
 impl MessageStore {
     pub(crate) fn open(root: &Path) -> Result<Self, MessageError> {
+        let files = Arc::new(store::Files::open(root, NAME, header(1, 1, 0, 0)).map_err(fault)?);
+        if let Some((journal, lock)) = files.first_missing().map_err(fault)? {
+            return Err(MessageError::Missing { journal, lock });
+        }
         Ok(Self {
-            files: Arc::new(store::Files::open(root, NAME).map_err(fault)?),
+            files,
             inflight: Arc::new(Mutex::new(BTreeSet::new())),
             queues: Arc::new(Mutex::new(Queues::default())),
             limits: Arc::new(QueueLimits::new(
@@ -411,6 +415,13 @@ impl MessageStore {
                 TOMBSTONE_COMPACT_RECORDS,
             )),
         })
+    }
+
+    pub(crate) fn check_stores(&self) -> Result<(), MessageError> {
+        if let Some((journal, lock)) = self.files.first_missing().map_err(fault)? {
+            return Err(MessageError::Missing { journal, lock });
+        }
+        Ok(())
     }
 
     #[cfg_attr(not(feature = "internals"), allow(dead_code))]
@@ -548,6 +559,10 @@ impl MessageStore {
         id: &EnvelopeId,
         receipt: Option<Timestamp>,
     ) -> Result<(), MessageError> {
+        if !self.files.present(peer).map_err(fault)? {
+            self.forget_cached(peer);
+            return Ok(());
+        }
         let _held = self.lock(peer)?;
         self.with_cached(peer, |cached| {
             let Some(index) = cached
@@ -716,6 +731,10 @@ impl MessageStore {
         keep: impl Fn(&Queued) -> bool,
         record: impl FnOnce(&[Envelope]),
     ) -> Result<usize, MessageError> {
+        if !self.files.present(peer).map_err(fault)? {
+            self.forget_cached(peer);
+            return Ok(0);
+        }
         // The snapshot takes the file lock, then gives it back before the audit log is written: a
         // log that will not take its lock must not keep bodies on disk.
         let dropped: Vec<Envelope> = {
@@ -760,6 +779,10 @@ impl MessageStore {
     /// Forget taken identifiers and receipts past retention and the oldest beyond their counts.
     /// The high-water count is not lowered: past the retention the same message is delivered again.
     pub(crate) fn expire(&self, peer: &PeerId, now: Timestamp) -> Result<(), MessageError> {
+        if !self.files.present(peer).map_err(fault)? {
+            self.forget_cached(peer);
+            return Ok(());
+        }
         let _held = self.lock(peer)?;
         self.with_cached(peer, |cached| {
             let before = (cached.file.taken.len(), cached.file.receipts.len());
@@ -834,6 +857,9 @@ impl MessageStore {
         let Some(mut file) =
             private::open_private(&path).map_err(|error| file_fault(&path, error))?
         else {
+            if let Some((journal, lock)) = self.files.missing(peer).map_err(fault)? {
+                return Err(MessageError::Missing { journal, lock });
+            }
             cached.reset();
             return Ok(());
         };
@@ -1204,7 +1230,7 @@ impl MessageStore {
     }
 
     fn lock(&self, peer: &PeerId) -> Result<store::Held<'_>, MessageError> {
-        self.files.lock(peer).map_err(fault)
+        self.files.lock(peer).map_err(lock_fault)
     }
 
     fn queues(&self) -> std::sync::MutexGuard<'_, Queues> {
@@ -1216,6 +1242,10 @@ impl MessageStore {
     fn cache(&self, peer: &PeerId) -> Arc<Mutex<Cached>> {
         let mut queues = self.queues();
         slot(&mut queues, peer, &self.limits)
+    }
+
+    fn forget_cached(&self, peer: &PeerId) {
+        self.queues().by_peer.remove(peer);
     }
 
     fn claim(&self, peer: &PeerId, id: EnvelopeId) -> Option<Claimed<'_>> {
@@ -1658,6 +1688,13 @@ fn fault(fault: Fault) -> MessageError {
     }
 }
 
+fn lock_fault(error: store::LockFault) -> MessageError {
+    match error {
+        store::LockFault::Fault(inner) => fault(inner),
+        store::LockFault::Missing { journal, lock } => MessageError::Missing { journal, lock },
+    }
+}
+
 fn file_fault(path: &Path, error: PrivateFileError) -> MessageError {
     match error {
         PrivateFileError::Io(source) => MessageError::Io {
@@ -1701,6 +1738,12 @@ fn malformed_at(path: &Path, reason: MessageMalformed) -> MessageError {
         path: path.to_owned(),
         reason,
     }
+}
+
+pub(super) fn state_in(root: &Path) -> io::Result<usize> {
+    store::state_in(&dir_in(root), NAME, HEADER_LEN, |bytes| {
+        parse_header(bytes).is_ok_and(|(_, _, _, records)| records == 0)
+    })
 }
 
 pub(super) fn dir_in(root: &Path) -> PathBuf {

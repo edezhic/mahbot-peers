@@ -119,6 +119,10 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
                 bytes: 5_000,
                 limit: 4_096,
             },
+            MessageError::Missing {
+                journal: path(),
+                lock: path(),
+            },
             MessageError::Busy { peer },
             MessageError::Delivery { peer },
             MessageError::Record(record()),
@@ -165,6 +169,10 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
                     entries: 65_537,
                     limit: 65_536,
                 },
+            },
+            ActionError::Missing {
+                journal: path(),
+                lock: path(),
             },
             ActionError::Refused(refused()),
             ActionError::Body {
@@ -293,6 +301,23 @@ pub(crate) fn a_failure_answers_as_the_refusal_it_converts_to() -> Result<(), St
         ],
         RightsError::person_can_help,
     )?;
+
+    for refusal in [
+        Refusal::from(MessageError::Missing {
+            journal: path(),
+            lock: path(),
+        }),
+        Refusal::from(ActionError::Missing {
+            journal: path(),
+            lock: path(),
+        }),
+    ] {
+        if !matches!(refusal, Refusal::Layer { .. }) {
+            return Err(format!(
+                "a missing journal is answered as `{refusal}`, not as a layer fault"
+            ));
+        }
+    }
 
     for (what, answer) in [
         ("a missing storage root", record().person_can_help()),

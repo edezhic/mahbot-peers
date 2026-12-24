@@ -388,7 +388,8 @@ pub(crate) struct Offering {
 
 impl Messages {
     /// Open the message layer over `root`. The root must exist and is never created: a bad root
-    /// must fail loudly, not answer an empty queue. `messages/` is created on the first start.
+    /// must fail loudly, not answer an empty queue. `messages/` is created on the first start, and
+    /// a peer whose journal is missing beside its lock marker is refused as [`MessageError::Missing`].
     pub(crate) fn open(
         root: &Path,
         records: RecordStore,
@@ -500,7 +501,7 @@ impl Messages {
     /// cannot be swept does not stop the rest, and the first failure is returned.
     pub fn sweep(&self) -> Result<Sweep, MessageError> {
         let mut total = Sweep::default();
-        let mut first = None;
+        let mut first = self.store.check_stores().err();
         for peer in self.store.peers()? {
             match self.sweep_peer(&peer) {
                 Ok(sweep) => {
@@ -606,6 +607,11 @@ impl Messages {
     #[must_use]
     pub(crate) fn dir_in(root: &Path) -> PathBuf {
         store::dir_in(root)
+    }
+
+    /// How many message queue files under `root` carry records, for the missing-key probe.
+    pub(crate) fn state_in(root: &Path) -> io::Result<usize> {
+        store::state_in(root)
     }
 
     /// The path of `peer`'s queue under `root`; [`crate::peer::paths::message_queue`] names it.
@@ -869,6 +875,12 @@ pub enum MessageError {
         path: PathBuf,
         reason: MessageMalformed,
     },
+    /// The queue was created, its journal disappeared and its lock marker remains: damage, not a
+    /// fresh queue.
+    Missing {
+        journal: PathBuf,
+        lock: PathBuf,
+    },
     /// The queue would be larger than its bound.
     TooLarge {
         path: PathBuf,
@@ -915,6 +927,7 @@ impl MessageError {
             Self::Rights(error) => error.deferrable(),
             Self::Insecure { reason, .. } => !reason.person_can_help(),
             Self::Malformed { .. }
+            | Self::Missing { .. }
             | Self::TooLarge { .. }
             | Self::Full { .. }
             | Self::RootMissing { .. }
@@ -957,8 +970,23 @@ impl fmt::Display for MessageError {
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
             Self::Insecure { path, reason } => reason.write_finding(f, path),
             Self::Malformed { path, reason } => {
-                write!(f, "{} is not a message queue: {reason}", path.display())
+                write!(
+                    f,
+                    "{} is not a message queue: {reason}; deleting the whole store (the journal \
+                     and its lock) forgets its queued messages and taken identifiers",
+                    path.display()
+                )
             }
+            Self::Missing { journal, lock } => write!(
+                f,
+                "the message queue at {} was created and its journal disappeared while its lock \
+                 {} remains; delete the whole store (both {} and {}) to forget its queued \
+                 messages and taken identifiers, or restore the journal",
+                journal.display(),
+                lock.display(),
+                journal.display(),
+                lock.display()
+            ),
             Self::TooLarge { path, bytes } => write!(
                 f,
                 "{}: the queue would be {bytes} bytes, more than the queue allows; it was not written",
@@ -1000,6 +1028,7 @@ impl std::error::Error for MessageError {
             Self::RootMissing { .. }
             | Self::Insecure { .. }
             | Self::Malformed { .. }
+            | Self::Missing { .. }
             | Self::TooLarge { .. }
             | Self::Full { .. }
             | Self::Refused(_)
@@ -1081,6 +1110,7 @@ impl MessageError {
             Self::Rights(error) => error.person_can_help(),
             Self::Insecure { reason, .. } => reason.person_can_help(),
             Self::Malformed { reason, .. } => reason.person_can_help(),
+            Self::Missing { .. } => true,
             Self::Frame { .. }
             | Self::Delivery { .. }
             | Self::Random

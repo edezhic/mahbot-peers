@@ -4,6 +4,12 @@
 //! composite public key they must expand to. Fixed length, never rewritten: bytes after it, another
 //! version, or secrets that do not expand to the key beside them are refused. A publish flushes the
 //! root after the rename, so the key's entry is durable before the identity is returned.
+//!
+//! `Machine::open` refuses to mint when the key is missing while the root still holds
+//! identity-owned state (`StateWithoutKey`): deleting the key file alone over existing state is
+//! refused, restoring it recovers the machine, and clearing the identity-owned state as well
+//! starts a new one. `load_or_create` mints whenever the key is absent and is for roots that
+//! hold nothing else, such as the beacon's.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -41,17 +47,23 @@ pub fn file_in(root: &Path) -> PathBuf {
     root.join(FILE_NAME)
 }
 
-/// The root and the directory that holds it are judged before anything is created: a root another
-/// account can write is one where that account can delete the key.
-pub(crate) fn load_or_create(root: &Path) -> Result<Identity, KeyFileError> {
+/// Read the root's key when it is there; the caller decides whether an absent key may mint one.
+pub(crate) fn load(root: &Path) -> Result<Option<Identity>, KeyFileError> {
     if !root.is_dir() {
         return Err(KeyFileError::RootMissing {
             path: root.to_owned(),
         });
     }
     access::judge_root(root).map_err(KeyFileError::Root)?;
-    let path = file_in(root);
-    match read(&path)? {
+    read(&file_in(root))
+}
+
+/// Load the root's key or mint the first one when it is absent. Callers that may have other
+/// identity-owned state under the root probe it first; `Machine::open` does, so a lost key never
+/// silently becomes a new machine there.
+#[cfg_attr(not(feature = "internals"), allow(dead_code))]
+pub(crate) fn load_or_create(root: &Path) -> Result<Identity, KeyFileError> {
+    match load(root)? {
         Some(identity) => Ok(identity),
         None => create(root),
     }
@@ -72,8 +84,10 @@ pub enum KeyFileError {
     RootNotPrivate { root: PathBuf, reason: Insecurity },
     /// Access is read first: a file both reachable and malformed is refused as [`Self::Insecure`].
     Malformed { path: PathBuf, reason: Malformed },
-    /// `path` is the key file's, even when the failure was reading the temporary file a create
-    /// writes beside it.
+    /// The key file is missing while the root holds identity-owned state; no key was minted.
+    StateWithoutKey { root: PathBuf, found: Vec<String> },
+    /// `path` is the key file's, or a state path the missing-key probe could not read, or the
+    /// temporary file a create writes beside it.
     Io { path: PathBuf, source: io::Error },
 }
 
@@ -175,6 +189,14 @@ impl fmt::Display for KeyFileError {
                     path.display()
                 ),
             },
+            Self::StateWithoutKey { root, found } => write!(
+                f,
+                "{} is missing while the storage root {} holds identity-owned state ({}); no key \
+                 was minted; restore the key file, or clear that state to start a new machine",
+                file_in(root).display(),
+                root.display(),
+                found.join("; ")
+            ),
             Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
         }
     }
@@ -188,7 +210,8 @@ impl std::error::Error for KeyFileError {
             | Self::Root(_)
             | Self::Insecure { .. }
             | Self::RootNotPrivate { .. }
-            | Self::Malformed { .. } => None,
+            | Self::Malformed { .. }
+            | Self::StateWithoutKey { .. } => None,
         }
     }
 }
@@ -277,7 +300,8 @@ fn decode(bytes: &[u8], found: usize) -> Result<Identity, Malformed> {
     Identity::from_parts(&mut seed, &mut x25519, &mut mlkem, &public).ok_or(Malformed::Mismatched)
 }
 
-fn create(root: &Path) -> Result<Identity, KeyFileError> {
+/// Mint the key for a root [`load`] has already judged and found empty of identity-owned state.
+pub(crate) fn create(root: &Path) -> Result<Identity, KeyFileError> {
     let path = file_in(root);
     let io_error = |source| KeyFileError::Io {
         path: path.clone(),
@@ -337,7 +361,7 @@ impl KeyFileError {
                 reason.person_can_help()
             }
             Self::Root(refusal) => refusal.person_can_help(),
-            Self::Malformed { .. } => true,
+            Self::Malformed { .. } | Self::StateWithoutKey { .. } => true,
         }
     }
 }

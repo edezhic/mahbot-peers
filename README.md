@@ -113,11 +113,16 @@ fingerprint alone through the beacon, which serves key material sealed under a k
 fingerprint, and the looker-up checks the served key's digest against the fingerprint before sealing
 anything to it.
 
-It mints the machine's key only when the root has none, and never a second one. It never invents an
-account name or label, and never executes a message, an action body or a file: an action goes to your
-`Executor`, a file's bytes to your `Sink`, and a message body is opaque. It turns a transfer's name
-into a path in exactly one place — the sink it ships, `peer::Directory` — and that place accepts
-nothing but a bare file name; apart from that sink the crate reads and writes no file of a transfer's,
+It mints the machine's key only when the root has none, and never a second one. If the key is
+missing while the root still holds state that belongs to an identity — a peer record, an audit
+entry, a queued message, a remembered action identifier or a recorded pairing attempt — opening the
+machine is refused, naming what was found: restore the key, or clear that state to start a new
+machine. Empty files, empty directories, lock files and leftover temporary files are not state. It
+never invents an account name or label, and never executes a message, an action body or a file: an
+action goes to your `Executor`, a file's bytes to your `Sink`, and a message body is opaque. It
+turns a transfer's name into a path in exactly one place — the sink it ships, `peer::Directory` —
+and that place accepts nothing but a bare file name; apart from that sink the crate reads and writes
+no file of a transfer's,
 and it never hashes a transferred file except there, because the receiving machine is what verifies the
 digest. Do not name the storage root as a sink's directory.
 
@@ -167,7 +172,11 @@ all and the catalogue lives in memory. A received file is neither the crate's fo
 root; the shipped sink keeps it in the directory you named, and what a crash left in `.unfinished`
 beside it. A message queue is one append-only journal per peer, rewritten when its churn room or
 dead-record threshold is crossed, so an enqueue or a take appends one record and updates the
-header's record count rather than rewriting the file.
+header's record count rather than rewriting the file. A per-peer queue or action memory is marked
+by its journal or its lock file; a journal missing beside an existing marker is damage, reported at
+open with the repair of deleting that peer's whole store (journal and lock included), never read as
+an empty queue or memory. A peer that never used the queue or action memory has no marker and is
+never reported damaged.
 
 Once a call reports that a durable change happened, the change survives a sudden power loss: the
 crate flushes the file, then the directory holding its entry — after a create, a rename, a hard
@@ -202,7 +211,8 @@ The five durable files — `identity.key`, the record, the audit, the messages f
 file — each carry their own version, and the binding fact inside a record carries one of its own
 separate from the peer protocol; a file of another version is a person's to mend by
 running the build that wrote it, while a file at this version's number but in a shape this build does
-not write is damaged and the repair is deleting the file the refusal names. Raising a version is the
+not write is damaged and the repair is deleting what the refusal names — for a message queue or
+action memory, that peer's whole store, journal and lock included. Raising a version is the
 owner's decision; no migration or rollback to an older build is offered. The messages queue and the
 audit log carry the bumped versions of this release, so a file written by an older build is refused
 by version and removed by the product or the person. Three numbers stay retired and are never
@@ -566,9 +576,11 @@ systemctl is-active mahbot-beacon
 ```
 
 Deleting `/var/lib/mahbot-beacon/identity.key` is the deliberate act that makes a new beacon — the
-same act as deleting a machine's `identity.key` — and it breaks every pin the product holds. The key
-root itself stays where it is with its owner and mode; it may be empty. There is no migration across
-a key-format change: the new binary cannot read an old key file, so the key must be deleted.
+beacon root holds nothing but the key, so deleting the key is enough — and it breaks every pin the
+product holds. A machine whose root still holds identity-owned state is refused when its key alone
+is deleted; making a new machine means clearing that state as well. The key root itself stays where
+it is with its owner and mode; it may be empty. There is no migration across a key-format change:
+the new binary cannot read an old key file, so the key must be deleted.
 
 1. Stop the unit on the host (`systemctl stop mahbot-beacon`) and delete only the key file:
    `rm /var/lib/mahbot-beacon/identity.key`.

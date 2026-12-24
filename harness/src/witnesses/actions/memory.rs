@@ -1,6 +1,7 @@
 //! The action memory: one execution per identifier, the week it is kept, the journal that refuses
 //! rather than forgets, and the file's own privacy and format.
 
+use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -19,7 +20,9 @@ use crate::messages::Messaging;
 use crate::sim::{within, within_by};
 
 use super::super::rights::{label, person};
-use super::super::support::{StrErr, field, holds_bytes, io_error, messaging_pair, pair, world};
+use super::super::support::{
+    StrErr, field, holds_bytes, io_error, messaging_pair, pair, single_ending, world,
+};
 use super::{
     LONG, NOW, PROMPT, RUN_STEP, Ready, id, ran_with, ready, request, wait_for_executions,
 };
@@ -229,6 +232,61 @@ pub(crate) fn an_action_remembers_across_the_receivers_restart() -> Result<(), S
                 "the restarted machine's code was handed {ran} actions, not none"
             ));
         }
+        let peer = ready.laptop.fingerprint();
+        let journal = mahbot_peers::peer::paths::action_memory(ready.main.root.path(), &peer);
+        let lock = mahbot_peers::peer::paths::action_lock(ready.main.root.path(), &peer);
+        fs::remove_file(&journal).map_err(io_error)?;
+        let open_refusal = match Messaging::open(&sim, &ready.main, Arc::new(NoFloor)) {
+            Err(error) => error,
+            Ok(_) => {
+                return Err(
+                    "a missing action journal beside its lock opened as an empty memory".to_owned(),
+                );
+            }
+        };
+        let journal_name = journal.display().to_string();
+        let lock_name = lock.display().to_string();
+        if !open_refusal.contains(&journal_name)
+            || !open_refusal.contains(&lock_name)
+            || !open_refusal.contains("delete")
+            || !open_refusal.contains("second time")
+        {
+            return Err(format!(
+                "the open refusal for a missing action journal does not name the store, the repair \
+                 and its cost: `{open_refusal}`"
+            ));
+        }
+        let actions = Arc::clone(&ready.laptop_messages.actions);
+        let connections = Arc::clone(&ready.laptop_managed.connections);
+        let endpoint = ready.laptop_managed.endpoint.clone();
+        let target = ready.main.fingerprint();
+        let asked = tokio::spawn(async move {
+            actions::request(&actions, &connections, &endpoint, &target, id(2), b"echo")
+                .await
+                .str_err()
+        });
+        let ending = single_ending(&sim, &ready.main_messages, LONG).await?;
+        let Err(text) = ending else {
+            return Err("a missing action journal did not end the service".to_owned());
+        };
+        if !text.contains(&journal_name)
+            || !text.contains(&lock_name)
+            || !text.contains("delete")
+            || !text.contains("second time")
+        {
+            return Err(format!(
+                "the service ending for a missing action journal does not name the store and the \
+                 repair: `{text}`"
+            ));
+        }
+        if ready.main_messages.executions.count() != 0 {
+            return Err(
+                "an action whose journal was missing was handed to the executor".to_owned(),
+            );
+        }
+        asked.abort();
+        fs::remove_file(&lock).map_err(io_error)?;
+        Messaging::open(&sim, &ready.main, Arc::new(NoFloor))?;
         Ok(())
     })
 }
@@ -931,9 +989,11 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                     if !said.contains(named) {
                         return Err(format!("{what} was refused as `{said}`, not `{named}`"));
                     }
-                    // The refusal carries what the repair costs: deleting the file forgets the
-                    // identifiers it remembers.
-                    if !said.contains("deleting it forgets the operation identifiers") {
+                    // The refusal carries what the repair costs: deleting the whole store forgets
+                    // the identifiers it remembers.
+                    if !said.contains("deleting the whole store")
+                        || !said.contains("forgets the operation identifiers")
+                    {
                         return Err(format!(
                             "{what} was refused without saying what deleting it costs: {said}"
                         ));
@@ -1006,7 +1066,8 @@ pub(crate) fn an_action_file_of_another_version_is_refused() -> Result<(), Strin
                     || !said.contains(&format!(
                         "the file is {over} bytes, more than {MAX_ACTIONS_BYTES}"
                     ))
-                    || !said.contains("deleting it forgets the operation identifiers")
+                    || !said.contains("deleting the whole store")
+                    || !said.contains("forgets the operation identifiers")
                     || !error.person_can_help()
                 {
                     return Err(format!(

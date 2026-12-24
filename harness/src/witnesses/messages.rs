@@ -1042,17 +1042,54 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
             Duration::from_secs(120),
         )
         .await?;
+        let peer = connected.main.fingerprint();
+        let journal = mahbot_peers::peer::paths::message_queue(connected.laptop.root.path(), &peer);
+        let lock = mahbot_peers::peer::paths::message_lock(connected.laptop.root.path(), &peer);
         connected
             .laptop
             .storage()
-            .remove_message(&connected.main.fingerprint())
+            .remove_message(&peer)
             .map_err(io_error)?;
-        let second = messages::send(
-            &connected.laptop_messages.messages,
-            &connected.main.fingerprint(),
-            b"the second",
-        )
-        .str_err()?;
+        let open_refusal = match Messaging::open(&sim, &connected.laptop, Arc::new(NoFloor)) {
+            Err(error) => error,
+            Ok(_) => {
+                return Err(
+                    "a missing message journal beside its lock opened as an empty queue".to_owned(),
+                );
+            }
+        };
+        let journal_name = journal.display().to_string();
+        let lock_name = lock.display().to_string();
+        if !open_refusal.contains(&journal_name)
+            || !open_refusal.contains(&lock_name)
+            || !open_refusal.contains("delete")
+        {
+            return Err(format!(
+                "the open refusal for a missing message journal does not name the store and the \
+                 repair: `{open_refusal}`"
+            ));
+        }
+        let send_refusal =
+            match messages::send(&connected.laptop_messages.messages, &peer, b"the second") {
+                Err(error) => error.to_string(),
+                Ok(_) => {
+                    return Err(
+                        "a missing message journal was read as an empty queue on send".to_owned(),
+                    );
+                }
+            };
+        if !send_refusal.contains(&journal_name)
+            || !send_refusal.contains(&lock_name)
+            || !send_refusal.contains("delete")
+        {
+            return Err(format!(
+                "the send refusal for a missing message journal does not name the store and the \
+                 repair: `{send_refusal}`"
+            ));
+        }
+        std::fs::remove_file(&lock).map_err(io_error)?;
+        let second =
+            messages::send(&connected.laptop_messages.messages, &peer, b"the second").str_err()?;
         if second.count() != 1 || second.id() == first.id() {
             return Err(format!(
                 "a queue that was lost did not count again from one: count {}, identifier {}",
