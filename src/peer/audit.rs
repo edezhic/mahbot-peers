@@ -699,6 +699,8 @@ pub struct AuditLog {
     /// A create or compaction whose root flush failed; the next append flushes the root before it
     /// writes the row it acknowledges.
     unflushed: Arc<AtomicBool>,
+    /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
+    sweep_failures: Arc<Mutex<Vec<private::SweepFailure>>>,
 }
 
 impl PartialEq for AuditLog {
@@ -746,12 +748,27 @@ impl AuditLog {
             budgets,
             cache: Arc::new(Mutex::new(None)),
             unflushed: Arc::new(AtomicBool::new(false)),
+            sweep_failures: Arc::new(Mutex::new(Vec::new())),
         };
         let _held = log.hold(false)?;
         let mut file = log.ensure()?;
         let header = log.header_of(&mut file)?;
         log.scan(&mut file, &header)?;
+        // The exclusive lock is held, so no other writer can be creating a temporary right now.
+        let failures = private::sweep_temps(root, ".audit.");
+        *log.sweep_failures
+            .lock()
+            .expect("the sweep failures are not poisoned") = failures;
         Ok(log)
+    }
+
+    pub(crate) fn take_sweep_failures(&self) -> Vec<private::SweepFailure> {
+        std::mem::take(
+            &mut *self
+                .sweep_failures
+                .lock()
+                .expect("the sweep failures are not poisoned"),
+        )
     }
 
     /// The entry is flushed before the call returns, so it is durable before the caller goes on to

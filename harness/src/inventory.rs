@@ -1868,8 +1868,8 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::unproducible(
         "library.peer.record.crash_mid_publish",
-        "the suite starts no process, so it cannot kill one at the instant between the write and the rename, and cannot observe a directory flush; every publish flushes the file before the rename and the record's directory after it, so a crash leaves the previous record or the new one",
-        "in a scratch root, run a process that rewrites one peer record in a loop and kill it with SIGKILL at a random instant; reopen the store — the record is the previous one or the new one, never a partial file, and a leftover `.peer.` temporary file is ignored because it is not a `*.record`",
+        "the suite starts no process, so it cannot kill one at the instant between the write and the rename, and cannot observe a directory flush; every publish flushes the file before the rename and the record's directory after it, so a crash leaves the previous record or the new one, and the leftover temporary is swept when the store next opens",
+        "in a scratch root, run a process that rewrites one peer record in a loop and kill it with SIGKILL at a random instant; reopen the store — the record is the previous one or the new one, never a partial file, and the leftover `.peer.` temporary is swept by the open under the record lock (or left when another live instance holds it), never read as a record",
     ),
     Capability::unproducible(
         "library.peer.record.windows_dacl",

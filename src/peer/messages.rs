@@ -422,6 +422,10 @@ impl Messages {
         })
     }
 
+    pub(crate) fn take_sweep_failures(&self) -> Vec<crate::private::SweepFailure> {
+        self.store.take_sweep_failures()
+    }
+
     /// Compose a message for `peer` and queue it. The record is re-read first, so a forgotten,
     /// untrusted or closed peer is refused before anything is written; the queue appends it.
     pub(crate) fn send(&self, peer: &Fingerprint, body: &[u8]) -> Result<Envelope, MessageError> {

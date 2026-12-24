@@ -205,32 +205,67 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     for lock in ["peers/lock", "audit.lock"] {
         root::write_private(&fresh.path().join(lock), b"").str_err()?;
     }
-    for temp in ["messages/.messages.leftover", "actions/.actions.leftover"] {
-        root::write_private(&fresh.path().join(temp), b"temporary").str_err()?;
-    }
     let peer = "1".repeat(64);
+    let live_peer = "2".repeat(64);
+    let orphan = "3".repeat(64);
     let mut queue_header = b"mahbot-peer-messages".to_vec();
     queue_header.push(3);
     queue_header.extend_from_slice(&1u64.to_be_bytes());
     queue_header.extend_from_slice(&1u64.to_be_bytes());
     queue_header.extend_from_slice(&0u64.to_be_bytes());
     queue_header.extend_from_slice(&0u64.to_be_bytes());
-    root::write_private(
-        &fresh
-            .path()
-            .join("messages")
-            .join(format!("{peer}.messages")),
-        &queue_header,
-    )
-    .str_err()?;
     let mut action_header = b"mahbot-peer-actions".to_vec();
     action_header.push(2);
     action_header.extend_from_slice(&1u64.to_be_bytes());
-    root::write_private(
-        &fresh.path().join("actions").join(format!("{peer}.actions")),
-        &action_header,
-    )
-    .str_err()?;
+    for name in [&peer, &live_peer] {
+        root::write_private(
+            &fresh
+                .path()
+                .join("messages")
+                .join(format!("{name}.messages")),
+            &queue_header,
+        )
+        .str_err()?;
+        root::write_private(
+            &fresh.path().join("actions").join(format!("{name}.actions")),
+            &action_header,
+        )
+        .str_err()?;
+    }
+    for dir in ["messages", "actions"] {
+        root::write_private(&fresh.path().join(dir).join(format!("{peer}.lock")), b"").str_err()?;
+    }
+    let hold = |name: &str| -> Result<fs::File, String> {
+        root::write_private(&fresh.path().join(name), b"").str_err()?;
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .open(fresh.path().join(name))
+            .str_err()?;
+        file.lock().str_err()?;
+        Ok(file)
+    };
+    let live_message_lock = hold(&format!("messages/{live_peer}.lock"))?;
+    let live_action_lock = hold(&format!("actions/{live_peer}.lock"))?;
+    let creation_message_lock = hold("messages/lock")?;
+    let creation_action_lock = hold("actions/lock")?;
+    let always_swept = [
+        "peers/.peer.a1B2c3".to_owned(),
+        ".audit.a1B2c3".to_owned(),
+        format!("messages/.messages.{peer}.a1B2c3"),
+        format!("actions/.actions.{peer}.d4E5f6"),
+    ];
+    let left_for_live_writers = [
+        format!("messages/.messages.{live_peer}.a1B2c3"),
+        format!("actions/.actions.{live_peer}.d4E5f6"),
+        format!("messages/.messages.{orphan}.a1B2c3"),
+        format!("actions/.actions.{orphan}.d4E5f6"),
+    ];
+    for temp in always_swept.iter().chain(&left_for_live_writers) {
+        root::write_private(&fresh.path().join(temp), b"temporary").str_err()?;
+    }
+    let identity_temp = ".identity.key.a1B2c3";
+    root::write_private(&fresh.path().join(identity_temp), b"temporary").str_err()?;
     root::write_private(
         &fresh.path().join("audit.log"),
         &audit::empty(PERSON_BUDGET, PEER_BUDGET),
@@ -243,6 +278,37 @@ pub(crate) fn key_file_is_one_identity_per_root() -> Result<(), String> {
     }
     if !paths::identity(fresh.path()).exists() {
         return Err("a fresh root did not mint its identity key".to_owned());
+    }
+    for temp in &always_swept {
+        if fresh.path().join(temp).exists() {
+            return Err(format!("the open left its {temp} temporary behind"));
+        }
+    }
+    for temp in &left_for_live_writers {
+        if !fresh.path().join(temp).exists() {
+            return Err(format!(
+                "the open swept {temp} while its writer still held the lock"
+            ));
+        }
+    }
+    if !fresh.path().join(identity_temp).exists() {
+        return Err("the identity temporary was swept before its key existed".to_owned());
+    }
+    drop(live_message_lock);
+    drop(live_action_lock);
+    drop(creation_message_lock);
+    drop(creation_action_lock);
+    if let Err(error) = open(fresh.path()) {
+        return Err(format!("a second open of the fresh root failed: {error}"));
+    }
+    for temp in left_for_live_writers
+        .iter()
+        .map(String::as_str)
+        .chain([identity_temp])
+    {
+        if fresh.path().join(temp).exists() {
+            return Err(format!("the temporary {temp} survived the next open"));
+        }
     }
     Ok(())
 }

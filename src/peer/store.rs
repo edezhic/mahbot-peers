@@ -1,17 +1,23 @@
 //! One spelling for the per-peer private files a layer keeps under a root.
 //!
-//! A directory under the root, one file per peer named by its hex, one lock file beside it,
-//! and one writer in this process; only the name and the bytes differ, so each layer keeps
+//! A directory under the root, one file per peer named by its hex, one per-peer lock file beside
+//! it, and one writer in this process; only the name and the bytes differ, so each layer keeps
 //! its own format. A fresh per-peer store publishes a valid empty journal before its per-peer lock
 //! marker, so a marker without its journal is damage while a crash before the marker leaves an
-//! empty store.
+//! empty store; the directory's `lock` guards that creation.
 //!
 //! A self-update can leave two processes on one root. The locks keep every write whole: nothing
 //! durable is lost, a pairing is never dropped, an action never runs twice, a message is never
 //! taken twice or lost from the queue, and the key is never replaced. Not promised: that a live
 //! connection survives, that the machine is continuously findable, that the two do not displace
 //! each other's beacon registration, or that both accept at once.
+//!
+//! A layer's temporary carries the peer it belongs to: the opening sweep removes it under that
+//! peer's lock when the journal exists, and under the directory's creation lock when it does not,
+//! so a live writer is never disturbed and a fresh store's interrupted creation is swept.
 
+use std::collections::BTreeMap;
+use std::fmt;
 use std::fs::{self, File, TryLockError};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -23,7 +29,8 @@ use crate::identity::PeerId;
 use crate::identity::access::Insecurity;
 use crate::private::{self, PrivateFileError};
 
-/// `<64 hex>.lock` per peer, or one `lock` for a directory whose files a removal takes away.
+/// `<64 hex>.lock` per peer, or one `lock` for a directory whose files a removal takes away and
+/// whose fresh-peer journal creation it guards.
 const LOCK: &str = "lock";
 
 pub(crate) enum Fault {
@@ -31,6 +38,24 @@ pub(crate) enum Fault {
     Io { path: PathBuf, source: io::Error },
     Insecure { path: PathBuf, reason: Insecurity },
     Busy(PeerId),
+}
+
+impl fmt::Display for Fault {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RootMissing(path) => write!(
+                f,
+                "{}: the storage root does not exist or is not a directory; it is never created",
+                path.display()
+            ),
+            Self::Io { path, source } => write!(f, "{}: {source}", path.display()),
+            Self::Insecure { path, reason } => reason.write_finding(f, path),
+            Self::Busy(peer) => write!(
+                f,
+                "another writer holds the store for {peer} this instant; try again"
+            ),
+        }
+    }
 }
 
 /// A lock can also discover that the journal its marker belongs to is gone: damage, not a fresh
@@ -118,8 +143,12 @@ impl Files {
     }
 
     fn create_empty(&self, peer: &PeerId) -> Result<(), Fault> {
+        let lock_path = shared_lock_in(&self.dir);
+        let Some(_lock) = Lock::take(&lock_path, LOCK_ATTEMPTS)? else {
+            return Err(Fault::Busy(*peer));
+        };
         let journal = self.path(peer);
-        let prefix = format!(".{}.", self.name);
+        let prefix = self.temp_prefix(peer);
         private::create_private(&journal, &prefix, &self.empty)
             .map_err(|error| mapped(error, &journal))
     }
@@ -163,8 +192,91 @@ impl Files {
 
     pub(crate) fn publish(&self, peer: &PeerId, bytes: &[u8]) -> Result<(), Fault> {
         let path = self.path(peer);
-        let prefix = format!(".{}.", self.name);
+        let prefix = self.temp_prefix(peer);
         private::replace_private(&path, &prefix, bytes).map_err(|error| mapped(error, &path))
+    }
+
+    /// The prefix a layer's temporary carries, with the peer whose journal it belongs to.
+    pub(crate) fn temp_prefix(&self, peer: &PeerId) -> String {
+        format!(".{}.{}.", self.name, hex::encode(peer.as_bytes()))
+    }
+
+    /// Sweep leftover peer-scoped temporaries under the lock that guards the write they belong
+    /// to. A busy lock means a live writer, so the temporary is left alone.
+    pub(crate) fn sweep_temps(&self) -> Vec<private::SweepFailure> {
+        let entries = match private::regular_files(&self.dir) {
+            Ok(entries) => entries,
+            Err(source) => return vec![private::SweepFailure::scan(&self.dir, &source)],
+        };
+        let prefix = format!(".{}.", self.name);
+        let mut by_peer: BTreeMap<PeerId, Vec<PathBuf>> = BTreeMap::new();
+        for (path, name) in entries {
+            let Some(rest) = name.strip_prefix(&prefix) else {
+                continue;
+            };
+            let Some((hex, suffix)) = rest.split_once('.') else {
+                continue;
+            };
+            if private::temp_suffix(suffix)
+                && let Some(peer) = PeerId::from_hex(hex)
+            {
+                by_peer.entry(peer).or_default().push(path);
+            }
+        }
+        let mut failures = Vec::new();
+        for (peer, paths) in by_peer {
+            failures.extend(self.sweep_peer_temps(peer, paths));
+        }
+        failures
+    }
+
+    fn sweep_peer_temps(&self, peer: PeerId, paths: Vec<PathBuf>) -> Vec<private::SweepFailure> {
+        let journal = self.path(&peer);
+        let journal_exists = match exists(&journal) {
+            Ok(exists) => exists,
+            Err(fault) => return vec![self.sweep_fault(&fault)],
+        };
+        if journal_exists {
+            return self.sweep_under(&self.lock_path(&peer), paths);
+        }
+        // Without its journal, only a fresh store's creation owns the temporary; it holds the
+        // directory's creation lock while it writes and publishes the journal.
+        let creation_lock = shared_lock_in(&self.dir);
+        let lock = match Lock::take_present(&creation_lock, ONE_ATTEMPT) {
+            Ok(Some(lock)) => lock,
+            Ok(None) => return Vec::new(),
+            Err(fault) => return vec![self.sweep_fault(&fault)],
+        };
+        match exists(&journal) {
+            Ok(true) => {
+                drop(lock);
+                self.sweep_under(&self.lock_path(&peer), paths)
+            }
+            Ok(false) => {
+                let failures = private::remove_all(paths);
+                drop(lock);
+                failures
+            }
+            Err(fault) => {
+                drop(lock);
+                vec![self.sweep_fault(&fault)]
+            }
+        }
+    }
+
+    fn sweep_under(&self, lock_path: &Path, paths: Vec<PathBuf>) -> Vec<private::SweepFailure> {
+        match Lock::take_present(lock_path, ONE_ATTEMPT) {
+            Ok(Some(_lock)) => private::remove_all(paths),
+            Ok(None) => Vec::new(),
+            Err(fault) => vec![self.sweep_fault(&fault)],
+        }
+    }
+
+    fn sweep_fault(&self, fault: &Fault) -> private::SweepFailure {
+        private::SweepFailure::other(format!(
+            "the leftover temporary file(s) in {} could not be swept: {fault}",
+            self.dir.display()
+        ))
     }
 }
 
@@ -180,6 +292,14 @@ pub(crate) struct Lock {
 }
 
 impl Lock {
+    /// Take the lock only when its marker already exists, so a sweep never creates one.
+    pub(crate) fn take_present(path: &Path, attempts: u32) -> Result<Option<Self>, Fault> {
+        if !exists(path)? {
+            return Ok(None);
+        }
+        Self::take(path, attempts)
+    }
+
     /// The bound is a count, not a duration: a synchronous call has no timer to pause on. Each
     /// attempt yields the processor, so the holder can finish its publish between two.
     pub(crate) fn take(path: &Path, attempts: u32) -> Result<Option<Self>, Fault> {

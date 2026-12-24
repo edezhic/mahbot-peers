@@ -219,6 +219,8 @@ struct Memories {
 pub(crate) struct ActionStore {
     files: Arc<store::Files>,
     memories: Mutex<Memories>,
+    /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
+    sweep_failures: Mutex<Vec<private::SweepFailure>>,
 }
 
 impl fmt::Debug for ActionStore {
@@ -238,10 +240,21 @@ impl ActionStore {
         if let Some((journal, lock)) = files.first_missing().map_err(fault)? {
             return Err(ActionError::Missing { journal, lock });
         }
+        let sweep_failures = files.sweep_temps();
         Ok(Self {
             files,
             memories: Mutex::new(Memories::default()),
+            sweep_failures: Mutex::new(sweep_failures),
         })
+    }
+
+    pub(crate) fn take_sweep_failures(&self) -> Vec<private::SweepFailure> {
+        std::mem::take(
+            &mut *self
+                .sweep_failures
+                .lock()
+                .expect("the sweep failures are not poisoned"),
+        )
     }
 
     /// Remember one identifier as executed; expired entries and those before `since` go first.

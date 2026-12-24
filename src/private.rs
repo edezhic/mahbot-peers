@@ -5,12 +5,16 @@
 //! created in place, never published by a rename: two racing processes would hold two files at
 //! one path, each locking the other's.
 
-use std::fs::{File, OpenOptions};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::durable;
 use crate::identity::access::{self, Insecurity, Opening};
+
+/// The number of random alphanumeric characters `tempfile` appends to a private temporary.
+const TEMP_SUFFIX_LEN: usize = 6;
 
 pub(crate) enum PrivateFileError {
     Io(io::Error),
@@ -86,6 +90,7 @@ pub(crate) fn private_temp(
     })?;
     let temp = tempfile::Builder::new()
         .prefix(prefix)
+        .rand_bytes(TEMP_SUFFIX_LEN)
         .make_in(dir, access::create_private_file)
         .map_err(PrivateFileError::Io)?;
     checked_file(temp.as_file())?;
@@ -159,4 +164,124 @@ pub(crate) fn replace_private(
         .persist(path)
         .map_err(|error| PrivateFileError::Io(error.error))?;
     durable::sync_parent(path).map_err(PrivateFileError::Io)
+}
+
+/// A leftover temporary file or directory the opening sweep could not examine or remove; the
+/// opener reports it as startup trouble.
+#[derive(Debug)]
+pub(crate) struct SweepFailure {
+    detail: String,
+}
+
+impl SweepFailure {
+    pub(crate) fn file(path: &Path, source: &io::Error) -> Self {
+        Self {
+            detail: format!(
+                "the leftover temporary file {} could not be removed: {source}",
+                path.display()
+            ),
+        }
+    }
+
+    pub(crate) fn scan(dir: &Path, source: &io::Error) -> Self {
+        Self {
+            detail: format!(
+                "the directory {} could not be read for leftover temporary files: {source}",
+                dir.display()
+            ),
+        }
+    }
+
+    pub(crate) fn other(detail: String) -> Self {
+        Self { detail }
+    }
+}
+
+impl fmt::Display for SweepFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+/// tempfile's suffix on a private temporary: six ASCII alphanumeric characters.
+pub(crate) fn temp_suffix(suffix: &str) -> bool {
+    suffix.len() == TEMP_SUFFIX_LEN && suffix.bytes().all(|byte| byte.is_ascii_alphanumeric())
+}
+
+/// The name tempfile gives a private temporary under `prefix`.
+fn is_temp_name(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix).is_some_and(temp_suffix)
+}
+
+/// The regular files in `dir`, with their UTF-8 names; a missing directory has none.
+pub(crate) fn regular_files(dir: &Path) -> io::Result<Vec<(PathBuf, String)>> {
+    let mut found = Vec::new();
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(found),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error),
+        };
+        if !file_type.is_file() {
+            continue;
+        }
+        let path = entry.path();
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        found.push((path, name.to_owned()));
+    }
+    Ok(found)
+}
+
+/// The regular files in `dir` whose names are `prefix` plus tempfile's six-character suffix.
+pub(crate) fn temp_candidates(dir: &Path, prefix: &str) -> io::Result<Vec<PathBuf>> {
+    Ok(regular_files(dir)?
+        .into_iter()
+        .filter(|(_, name)| is_temp_name(name, prefix))
+        .map(|(path, _)| path)
+        .collect())
+}
+
+/// Remove a leftover temporary file; anything no longer a regular file is left alone.
+fn remove_temp(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_file() => {}
+        Ok(_) => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    }
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+    }
+}
+
+pub(crate) fn remove_all(paths: impl IntoIterator<Item = PathBuf>) -> Vec<SweepFailure> {
+    paths
+        .into_iter()
+        .filter_map(|path| match remove_temp(&path) {
+            Ok(()) => None,
+            Err(source) => Some(SweepFailure::file(&path, &source)),
+        })
+        .collect()
+}
+
+pub(crate) fn sweep_temps(dir: &Path, prefix: &str) -> Vec<SweepFailure> {
+    match temp_candidates(dir, prefix) {
+        Ok(candidates) => remove_all(candidates),
+        Err(source) => vec![SweepFailure::scan(dir, &source)],
+    }
 }

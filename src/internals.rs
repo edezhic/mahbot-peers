@@ -66,6 +66,22 @@ pub mod keyfile {
     ) -> Result<crate::identity::Identity, crate::identity::keyfile::KeyFileError> {
         crate::identity::keyfile::load_or_create(root)
     }
+
+    /// The same load-or-create, with the leftover temporaries the sweep could not remove.
+    pub fn load_or_create_reporting(
+        root: &std::path::Path,
+    ) -> Result<(crate::identity::Identity, Vec<String>), crate::identity::keyfile::KeyFileError>
+    {
+        crate::identity::keyfile::load_or_create_with_sweep(root).map(|(identity, failures)| {
+            (
+                identity,
+                failures
+                    .into_iter()
+                    .map(|failure| failure.to_string())
+                    .collect(),
+            )
+        })
+    }
 }
 /// The transport's builder takes an identity and a policy a product cannot name.
 pub mod net {

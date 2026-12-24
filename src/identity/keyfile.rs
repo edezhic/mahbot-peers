@@ -47,15 +47,24 @@ pub fn file_in(root: &Path) -> PathBuf {
     root.join(FILE_NAME)
 }
 
-/// Read the root's key when it is there; the caller decides whether an absent key may mint one.
-pub(crate) fn load(root: &Path) -> Result<Option<Identity>, KeyFileError> {
+/// Read the root's key when it is there, sweeping its leftover temporaries once the key exists.
+/// Before it exists, a temporary may belong to a live creator and is left for the next open.
+pub(crate) fn load(
+    root: &Path,
+) -> Result<(Option<Identity>, Vec<private::SweepFailure>), KeyFileError> {
     if !root.is_dir() {
         return Err(KeyFileError::RootMissing {
             path: root.to_owned(),
         });
     }
     access::judge_root(root).map_err(KeyFileError::Root)?;
-    read(&file_in(root))
+    let identity = read(&file_in(root))?;
+    let failures = if identity.is_some() {
+        private::sweep_temps(root, ".identity.key.")
+    } else {
+        Vec::new()
+    };
+    Ok((identity, failures))
 }
 
 /// Load the root's key or mint the first one when it is absent. Callers that may have other
@@ -63,9 +72,16 @@ pub(crate) fn load(root: &Path) -> Result<Option<Identity>, KeyFileError> {
 /// silently becomes a new machine there.
 #[cfg_attr(not(feature = "internals"), allow(dead_code))]
 pub(crate) fn load_or_create(root: &Path) -> Result<Identity, KeyFileError> {
+    load_or_create_with_sweep(root).map(|(identity, _)| identity)
+}
+
+/// The same load-or-create, reporting leftover key temporaries the sweep could not remove.
+pub(crate) fn load_or_create_with_sweep(
+    root: &Path,
+) -> Result<(Identity, Vec<private::SweepFailure>), KeyFileError> {
     match load(root)? {
-        Some(identity) => Ok(identity),
-        None => create(root),
+        (Some(identity), failures) => Ok((identity, failures)),
+        (None, _) => Ok((create(root)?, Vec::new())),
     }
 }
 

@@ -495,6 +495,10 @@ impl Actions {
         })
     }
 
+    pub(crate) fn take_sweep_failures(&self) -> Vec<crate::private::SweepFailure> {
+        self.store.take_sweep_failures()
+    }
+
     /// Whether this layer was handed an executor; the tools layer is opened from the same answer.
     pub(crate) const fn serves_work(&self) -> bool {
         self.executor.is_some()

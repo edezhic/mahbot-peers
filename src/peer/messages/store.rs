@@ -389,6 +389,8 @@ pub(crate) struct MessageStore {
     inflight: Arc<Mutex<BTreeSet<(PeerId, EnvelopeId)>>>,
     queues: Arc<Mutex<Queues>>,
     limits: Arc<QueueLimits>,
+    /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
+    sweep_failures: Mutex<Vec<private::SweepFailure>>,
 }
 
 impl fmt::Debug for MessageStore {
@@ -405,6 +407,7 @@ impl MessageStore {
         if let Some((journal, lock)) = files.first_missing().map_err(fault)? {
             return Err(MessageError::Missing { journal, lock });
         }
+        let sweep_failures = files.sweep_temps();
         Ok(Self {
             files,
             inflight: Arc::new(Mutex::new(BTreeSet::new())),
@@ -414,7 +417,17 @@ impl MessageStore {
                 MAX_QUEUE_FILE_BYTES,
                 TOMBSTONE_COMPACT_RECORDS,
             )),
+            sweep_failures: Mutex::new(sweep_failures),
         })
+    }
+
+    pub(crate) fn take_sweep_failures(&self) -> Vec<private::SweepFailure> {
+        std::mem::take(
+            &mut *self
+                .sweep_failures
+                .lock()
+                .expect("the sweep failures are not poisoned"),
+        )
     }
 
     pub(crate) fn check_stores(&self) -> Result<(), MessageError> {
@@ -1142,7 +1155,7 @@ impl MessageStore {
             };
             Some(file)
         };
-        let prefix = format!(".{NAME}.");
+        let prefix = self.files.temp_prefix(peer);
         let mut temp =
             private::private_temp(&path, &prefix).map_err(|error| file_fault(&path, error))?;
         let mut total = 0u64;

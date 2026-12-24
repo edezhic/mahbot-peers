@@ -496,13 +496,28 @@ fn cadence_trouble(record: Option<RecordError>, expired: Option<RightsError>) ->
         .or_else(|| expired.map(Refusal::from))
 }
 
-/// A fault of the moment is shown in the machine's state rather than dropped: the cadence's first
-/// round may be thirty seconds away.
+/// A startup fault is shown in the machine's state rather than dropped: the cadence's first round
+/// may be thirty seconds away. A later startup fault is joined to the earlier one, never hidden.
 fn note_startup_fault(trouble: &Mutex<Option<Refusal>>, error: Refusal) {
-    trouble
-        .lock()
-        .expect("the trouble slot is not poisoned")
-        .get_or_insert(error);
+    let mut slot = trouble.lock().expect("the trouble slot is not poisoned");
+    *slot = Some(match slot.take() {
+        None => error,
+        Some(previous) => Refusal::Layer {
+            detail: format!("{previous}; {error}"),
+        },
+    });
+}
+
+fn sweep_trouble(failures: Vec<crate::private::SweepFailure>) -> Option<Refusal> {
+    if failures.is_empty() {
+        return None;
+    }
+    let detail = failures
+        .into_iter()
+        .map(|failure| failure.to_string())
+        .collect::<Vec<_>>()
+        .join("; ");
+    Some(Refusal::Layer { detail })
 }
 
 struct Layers {
@@ -694,24 +709,34 @@ impl Machine {
         config.limits.validate()?;
         config.transport.validate()?;
         validate_folders(&config.folders, &config.fetch_sinks)?;
-        let identity = if let Some(identity) = crate::identity::keyfile::load(&config.root)? {
-            identity
-        } else {
-            let found = identity_state(&config.root)?;
-            if found.is_empty() {
-                crate::identity::keyfile::create(&config.root)?
-            } else if let Some(identity) = crate::identity::keyfile::load(&config.root)? {
+        let trouble = Arc::new(Mutex::new(None));
+        let mut sweep_failures = Vec::new();
+        let identity =
+            if let (Some(identity), failures) = crate::identity::keyfile::load(&config.root)? {
+                sweep_failures.extend(failures);
                 identity
             } else {
-                return Err(KeyFileError::StateWithoutKey {
-                    root: config.root.clone(),
-                    found,
+                let found = identity_state(&config.root)?;
+                if found.is_empty() {
+                    crate::identity::keyfile::create(&config.root)?
+                } else {
+                    match crate::identity::keyfile::load(&config.root)? {
+                        (Some(identity), failures) => {
+                            sweep_failures.extend(failures);
+                            identity
+                        }
+                        (None, _) => {
+                            return Err(KeyFileError::StateWithoutKey {
+                                root: config.root.clone(),
+                                found,
+                            }
+                            .into());
+                        }
+                    }
                 }
-                .into());
-            }
-        };
+            };
         let store = RecordStore::open(&config.root, config.limits)?;
-        let trouble = Arc::new(Mutex::new(None));
+        sweep_failures.extend(store.take_sweep_failures());
         let now = config.moment.now();
         if let Err(error) = store.prune_expired(now) {
             if error.deferrable() {
@@ -721,6 +746,7 @@ impl Machine {
             }
         }
         let audit = AuditLog::open(&config.root)?;
+        sweep_failures.extend(audit.take_sweep_failures());
         let supplies = Supplies {
             write: config.deliveries.is_some(),
             take_files: !config.folders.is_empty(),
@@ -753,6 +779,11 @@ impl Machine {
             streams,
             inbox,
         } = open_layers(&config, &store, &audit, catalogue, supplies)?;
+        sweep_failures.extend(messages.take_sweep_failures());
+        sweep_failures.extend(actions.take_sweep_failures());
+        if let Some(sweep) = sweep_trouble(sweep_failures) {
+            note_startup_fault(&trouble, sweep);
+        }
         let endpoint = config.transport.endpoint(
             Arc::clone(&config.socket),
             Arc::clone(&config.runtime),

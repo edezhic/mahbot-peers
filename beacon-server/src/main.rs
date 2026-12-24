@@ -73,7 +73,10 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
     println!("serving {} connections", capacity.connections());
     // The key is configuration, not state: a restart must keep the same identity or every pin
     // breaks.
-    let identity = keyfile::load_or_create(&config.root)?;
+    let (identity, sweep_failures) = keyfile::load_or_create_reporting(&config.root)?;
+    for failure in &sweep_failures {
+        eprintln!("mahbot-beacon-server: {failure}");
+    }
     println!("identity {}", identity.fingerprint());
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

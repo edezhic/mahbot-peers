@@ -1449,7 +1449,20 @@ pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
             .str_err()?;
         let attempt = store.begin_attempt(&peer.fingerprint(), NOW).str_err()?;
         drop(store);
+        let leftover = "peers/.peer.a1B2c3";
+        let held = machine.root.lock_record().str_err()?;
+        machine.root.write(leftover, b"partial record").str_err()?;
         machine.restart().await?;
+        if machine.root.read(leftover).is_err() {
+            return Err(
+                "a record temporary was swept while a live writer held the record lock".to_owned(),
+            );
+        }
+        drop(held);
+        drop(machine.root.records()?);
+        if machine.root.read(leftover).is_ok() {
+            return Err("the leftover record temporary survived the open".to_owned());
+        }
         if machine.fingerprint() != fingerprint {
             return Err("a restart changed the machine's identity".to_owned());
         }

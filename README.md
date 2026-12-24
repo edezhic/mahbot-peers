@@ -117,9 +117,11 @@ It mints the machine's key only when the root has none, and never a second one. 
 missing while the root still holds state that belongs to an identity — a peer record, an audit
 entry, a queued message, a remembered action identifier or a recorded pairing attempt — opening the
 machine is refused, naming what was found: restore the key, or clear that state to start a new
-machine. Empty files, empty directories, lock files and leftover temporary files are not state. It
-never invents an account name or label, and never executes a message, an action body or a file: an
-action goes to your `Executor`, a file's bytes to your `Sink`, and a message body is opaque. It
+machine. Empty files, empty directories, lock files and leftover temporary files are not state; a
+leftover of this crate's own interrupted write is swept when the machine opens, under the lock that
+guards that write. It never invents an account name or label, and never executes a message, an
+action body or a file: an action goes to your `Executor`, a file's bytes to your `Sink`, and a
+message body is opaque. It
 turns a transfer's name into a path in exactly one place — the sink it ships, `peer::Directory` —
 and that place accepts nothing but a bare file name; apart from that sink the crate reads and writes
 no file of a transfer's,
@@ -161,22 +163,35 @@ One root is one machine, and two roots are two peers even on one machine. The ro
 and is never created. Everything the crate keeps durably is under it: `identity.key`
 (`peer::paths::identity`), `peers/<64 hex>.record` with the one lock `peers/lock`, `audit.log` with
 `audit.lock` — the log is replaced by a compaction, so a descriptor of it is not a lock — `messages/`
-and `actions/`. Those five formats are permanent and private to the account the product runs as: the
-rule is "no account but the owner can create, remove or rename anything inside", and it judges the
-directory holding the root and every directory the crate creates, the sink's unfinished place
-included. The root itself must belong to that account, while the directory holding it need not, and may
-be sticky so a scratch root under `/tmp` passes. Reading by others is not a refusal, because a read bit
-takes no pair away. Every file and directory is created with that protection rather than hardened
-after it, Windows included. A transfer, a view and a catalogue add no format: a view keeps nothing at
-all and the catalogue lives in memory. A received file is neither the crate's format nor under the
-root; the shipped sink keeps it in the directory you named, and what a crash left in `.unfinished`
-beside it. A message queue is one append-only journal per peer, rewritten when its churn room or
-dead-record threshold is crossed, so an enqueue or a take appends one record and updates the
+and `actions/`, each with a directory `lock` guarding a fresh peer's journal creation and a
+`<64 hex>.lock` per peer. Those five formats are permanent and private to the account the product
+runs as: the rule is "no account but the owner can create, remove or rename anything inside", and
+it judges the directory holding the root and every directory the crate creates, the sink's
+unfinished place included. The root itself must belong to that account, while the directory holding
+it need not, and may be sticky so a scratch root under `/tmp` passes. Reading by others is not a
+refusal, because a read bit takes no pair away. Every file and directory is created with that
+protection rather than hardened after it, Windows included. A transfer, a view and a catalogue add
+no format: a view keeps nothing at all and the catalogue lives in memory. A received file is neither
+the crate's format nor under the root; the shipped sink keeps it in the directory you named, and
+what a crash left in `.unfinished` beside it. A message queue is one append-only journal per peer,
+rewritten when its churn room or dead-record threshold is crossed, so an enqueue or a take appends
+one record and updates the
 header's record count rather than rewriting the file. A per-peer queue or action memory is marked
-by its journal or its lock file; a journal missing beside an existing marker is damage, reported at
-open with the repair of deleting that peer's whole store (journal and lock included), never read as
-an empty queue or memory. A peer that never used the queue or action memory has no marker and is
-never reported damaged.
+by its journal or its per-peer lock file; a journal missing beside an existing per-peer marker is
+damage, reported at open with the repair of deleting that peer's whole store (journal and lock
+included), never read as an empty queue or memory. A peer that never used the queue or action
+memory has no marker and is never reported damaged.
+
+An interrupted publish leaves a temporary beside its destination: `.identity.key.`, `.audit.` and
+`.peer.` in the root or `peers/`, and `.messages.<peer hex>.` or `.actions.<peer hex>.` in the
+per-peer directories, each followed by six random ASCII alphanumeric characters. Opening the
+machine sweeps those leftovers under the lock that guards the write they belong to: a busy lock, a
+temporary whose durable file does not exist yet and whose write's lock the opener does not hold,
+and a key temporary beside a root with no key yet are left for a later open. Only regular files are
+candidates, never a directory or a link. A removal that fails does not block the open: it is
+reported as startup trouble in `MachineState.trouble` and writes no audit row. This build sweeps
+only the naming above; a leftover an older build wrote under a peer-less name is not removed. The
+beacon's key root is swept the same way when it opens, and a failure there is printed to stderr.
 
 Once a call reports that a durable change happened, the change survives a sudden power loss: the
 crate flushes the file, then the directory holding its entry — after a create, a rename, a hard

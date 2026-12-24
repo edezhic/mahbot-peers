@@ -34,7 +34,8 @@ use crate::tls::PeerPolicy;
 
 const PEERS_DIR: &str = "peers";
 
-/// A file in `peers/` without it is ignored; one with it must be a record.
+/// A file in `peers/` without it is ignored as a record; a leftover `.peer.` temporary is swept
+/// when the store opens.
 const RECORD_EXTENSION: &str = "record";
 
 const MAGIC: &[u8] = b"mahbot-peer-record";
@@ -581,6 +582,8 @@ struct Inner {
     next_pending: AtomicU64,
     /// One change signal per peer, shared by every layer's `Rights` over this store.
     changes: Arc<crate::peer::held::Changes>,
+    /// Leftover temporaries the open could not remove; the machine reports them as startup trouble.
+    sweep_failures: Mutex<Vec<private::SweepFailure>>,
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -623,6 +626,7 @@ impl RecordStore {
         }
         let dir = Self::dir_in(root);
         private::create_private_dir(&dir).map_err(|error| file_fault(&dir, error))?;
+        let sweep_failures = sweep_temps(&dir);
         let records = load(&dir)?;
         Ok(Self {
             inner: Arc::new(Inner {
@@ -633,12 +637,23 @@ impl RecordStore {
                 pending: Mutex::new(BTreeMap::new()),
                 next_pending: AtomicU64::new(1),
                 changes: Arc::new(crate::peer::held::Changes::default()),
+                sweep_failures: Mutex::new(sweep_failures),
             }),
         })
     }
 
     pub(crate) fn changes(&self) -> Arc<crate::peer::held::Changes> {
         Arc::clone(&self.inner.changes)
+    }
+
+    pub(crate) fn take_sweep_failures(&self) -> Vec<private::SweepFailure> {
+        std::mem::take(
+            &mut *self
+                .inner
+                .sweep_failures
+                .lock()
+                .expect("the sweep failures are not poisoned"),
+        )
     }
 
     /// Only an expired attempt goes, and each file is re-read so an attempt another process
@@ -1744,6 +1759,27 @@ fn read_file(path: &Path, expected: &PeerId) -> Result<Option<PeerRecord>, Recor
         }));
     }
     decode(&bytes, expected).map(Some).map_err(malformed_record)
+}
+
+/// Sweep the directory's leftover temporaries under the one lock that guards every record write;
+/// a busy lock means another live instance is writing, so nothing is removed.
+fn sweep_temps(dir: &Path) -> Vec<private::SweepFailure> {
+    let candidates = match private::temp_candidates(dir, ".peer.") {
+        Ok(candidates) => candidates,
+        Err(source) => return vec![private::SweepFailure::scan(dir, &source)],
+    };
+    if candidates.is_empty() {
+        return Vec::new();
+    }
+    let lock_path = store::shared_lock_in(dir);
+    match Lock::take(&lock_path, ONE_ATTEMPT) {
+        Ok(Some(_lock)) => private::remove_all(candidates),
+        Ok(None) => Vec::new(),
+        Err(fault) => vec![private::SweepFailure::other(format!(
+            "the leftover record temporary file(s) in {} could not be swept: {fault}",
+            dir.display()
+        ))],
+    }
 }
 
 /// A private temporary file beside the destination, flushed, published by one rename.
