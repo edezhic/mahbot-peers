@@ -421,7 +421,7 @@ pub enum Executed {
     Ran {
         result: Vec<u8>,
     },
-    /// It did not run; nothing is remembered for a decline.
+    /// It did not run; not remembered unless another writer holds the memory.
     Declined,
 }
 
@@ -560,54 +560,49 @@ impl Actions {
             let _round = traffic.round();
             offer(&*self.runtime, traffic.connection(), &action, deadline).await
         };
-        match offered {
+        let answer = match offered {
             // The frame may be whole and unanswered, so the mark is a trace, not the answer.
-            Offered::NoAnswer => {
-                self.trace(*peer, id, now, since)?;
-                Ok(ActionAnswer::Unknown)
-            }
+            Offered::NoAnswer => ActionAnswer::Unknown,
             // The request may not have left this machine: this layer keeps no mark for it.
-            Offered::NotSent => Err(ActionError::NotSent { peer: *peer }),
-            // An `Unknown` answer takes the same durable trace as a lost one: it may have run.
-            Offered::Answer(answer) => {
-                if matches!(answer, ActionAnswer::Unknown) {
-                    self.trace(*peer, id, now, since)?;
-                }
-                // Only an answer meaning the receiver accepted the operation is the pair's traffic.
-                if matches!(
-                    answer,
-                    ActionAnswer::Ran { .. }
-                        | ActionAnswer::RanNotCarried
-                        | ActionAnswer::AlreadyExecuted
-                ) {
-                    traffic.took();
-                }
-                Ok(answer)
-            }
+            Offered::NotSent => return Err(ActionError::NotSent { peer: *peer }),
+            Offered::Answer(answer) => answer,
+        };
+        // An `Unknown` answer takes the same durable trace as a lost one: it may have run.
+        if matches!(answer, ActionAnswer::Unknown) {
+            self.trace(*peer, id, now, since)?;
         }
+        // Only an answer meaning the receiver accepted the operation is the pair's traffic.
+        if matches!(
+            answer,
+            ActionAnswer::Ran { .. } | ActionAnswer::RanNotCarried | ActionAnswer::AlreadyExecuted
+        ) {
+            traffic.took();
+        }
+        Ok(answer)
     }
 
     /// The identifiers sent to `peer` and never heard back of; expired marks are not returned.
     pub fn unknown(&self, peer: &Fingerprint) -> Result<Vec<ActionMark>, ActionError> {
-        let since = self
-            .rights
-            .records()
-            .reread(peer)?
-            .and_then(|record| record.last_withdrawn_at());
+        let since = self.last_withdrawal(peer)?;
         self.store.unknown(peer, self.moment.now(), since)
     }
 
-    /// Drop the memory a trust withdrawal made moot; the machine runner calls it on its cadence.
+    /// Drop the memory a trust withdrawal made moot; the machine runner calls it on its cadence,
+    /// and the inbox reader calls it on its own sweep.
     pub fn sweep(&self, peer: &Fingerprint) -> Result<(), ActionError> {
-        let Some(since) = self
-            .rights
-            .records()
-            .reread(peer)?
-            .and_then(|record| record.last_withdrawn_at())
-        else {
+        let Some(since) = self.last_withdrawal(peer)? else {
             return Ok(());
         };
         self.store.sweep(peer, self.moment.now(), since)
+    }
+
+    /// `peer`'s last trust withdrawal, read from its record as it stands now.
+    fn last_withdrawal(&self, peer: &Fingerprint) -> Result<Option<Timestamp>, ActionError> {
+        Ok(self
+            .rights
+            .records()
+            .reread(peer)?
+            .and_then(|record| record.last_withdrawn_at()))
     }
 
     pub(crate) fn now(&self) -> Timestamp {
@@ -824,7 +819,8 @@ impl Actions {
                 Ok(())
             }
             Some(Ok(Executed::Declined)) => {
-                // A decline executed nothing, so the identifier is released before the reply.
+                // A decline executed nothing, so the identifier is released before the reply,
+                // unless another writer holds the memory.
                 self.release_then_answer(peer, id, since, ActionAnswer::NotRun, send)
                     .await
             }

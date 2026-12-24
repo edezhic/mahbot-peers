@@ -802,10 +802,7 @@ fn fault(fault: Fault) -> ActionError {
 
 fn file_fault(path: &Path, error: PrivateFileError) -> ActionError {
     match error {
-        PrivateFileError::Io(source) => ActionError::Io {
-            path: path.to_owned(),
-            source,
-        },
+        PrivateFileError::Io(source) => io_fault(path, source),
         PrivateFileError::Insecure(reason) => ActionError::Insecure {
             path: path.to_owned(),
             reason,
