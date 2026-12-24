@@ -1,12 +1,7 @@
-//! What the beacon remembers is its content maps — registrations (handle → address, live
-//! connection, expiry, sealed key material), tunnel requests waiting for the other machine, and the
-//! tunnels being carried — plus the rate and capacity bookkeeping that bounds them: a bounded
-//! per-connection introduction bucket (rate-limit bookkeeping only, never pending introduction
-//! content), the served-connection capacity its shares derive from, and a wrapping token
-//! distinguishing successive waits. Nothing else — no payload, no pending introduction, no bytes:
-//! the beacon never holds what it relays, and a tunnel is a pair of streams carrying the pair's own
-//! encrypted connection. It knows nobody behind a handle; its shares are per connection and its
-//! capacity is global. `is_empty()` reports only the content maps.
+//! What the beacon remembers is its content maps and the rate and capacity bookkeeping that bounds
+//! them. Nothing else — no payload, no pending introduction, no bytes: the beacon never holds what
+//! it relays, and a tunnel is a pair of streams carrying the pair's own encrypted connection. It
+//! knows nobody behind a handle; its shares are per connection and its capacity is global.
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -127,6 +122,8 @@ pub struct Registry {
     entries: HashMap<Handle, Entry>,
     waiting: HashMap<(Handle, Handle), Waiting>,
     carried: HashMap<(Handle, Handle), Carried>,
+    /// One bounded bucket per connection, oldest evicted at the cap, so per-sender introduction
+    /// bookkeeping cannot grow with the connections a caller opens.
     introductions: Bounded<ConnectionId, Duration>,
     served: usize,
     next_wait: u64,
@@ -177,12 +174,6 @@ impl Registry {
         (self.served / PENDING_SHARE).max(1)
     }
 
-    /// One bounded bucket per connection, oldest evicted at the cap, so per-sender introduction
-    /// bookkeeping cannot grow with the connections a caller opens.
-    fn admit_introduction(&mut self, connection: ConnectionId, now: Duration) -> bool {
-        self.introductions.take(connection, now)
-    }
-
     /// The address is never taken from the request: there is no field for it.
     pub fn handle(
         &mut self,
@@ -214,7 +205,7 @@ impl Registry {
                 let Some(target) = self.entries.get(&to).map(|entry| entry.connection) else {
                     return Action::Reply(Response::UnknownPeer(to));
                 };
-                if !self.admit_introduction(connection, now) {
+                if !self.introductions.take(connection, now) {
                     return Action::Reply(Response::UnknownPeer(to));
                 }
                 Action::Deliver {
@@ -376,11 +367,7 @@ impl Registry {
     /// `false` means the peer asked and the tunnel is already carried, the connection went away,
     /// or a newer request on the same pair has taken this wait's place.
     pub fn give_up(&mut self, key: (Handle, Handle), connection: ConnectionId, token: u64) -> bool {
-        if self.still_waiting(key, connection, token) {
-            self.waiting.remove(&key);
-            return true;
-        }
-        false
+        self.still_waiting(key, connection, token) && self.waiting.remove(&key).is_some()
     }
 
     /// Exact, so a task whose tunnel ended after [`Self::disconnect`] cannot free a newer one.

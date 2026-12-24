@@ -470,8 +470,7 @@ async fn run(
     print!("{printed}");
     let display = tokio::spawn(tick(Arc::clone(&machine), Arc::clone(&sending), printed));
     let mut operator = Operator::new();
-    let mut failure = None;
-    {
+    let outcome = {
         let mut client = Client {
             machine: &machine,
             operator: &mut operator,
@@ -482,30 +481,24 @@ async fn run(
         loop {
             let line = match client.operator.line().await {
                 Ok(Some(line)) => line,
-                Ok(None) => break,
-                Err(reason) => {
-                    failure = Some(reason);
-                    break;
-                }
+                Ok(None) => break Ok(()),
+                Err(reason) => break Err(reason),
             };
             match console::parse(&line) {
                 Ok(Some(command)) => {
                     if !client.run_command(command).await {
-                        break;
+                        break Ok(());
                     }
                 }
                 Ok(None) => {}
                 Err(error) => println!("{error}"),
             }
         }
-    }
+    };
     display.abort();
     running.abort();
     drop(machine);
-    match failure {
-        Some(reason) => Err(reason),
-        None => Ok(()),
-    }
+    outcome
 }
 
 struct Shown {

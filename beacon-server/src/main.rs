@@ -108,10 +108,15 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             );
             std::process::exit(1);
         });
-        let drained =
-            BeaconServer::new(endpoint, runtime, Arc::new(SystemClock::new()), registry, capacity)
-                .run()
-                .await;
+        let drained = BeaconServer::new(
+            endpoint,
+            runtime,
+            Arc::new(SystemClock(Instant::now())),
+            registry,
+            capacity,
+        )
+        .run()
+        .await;
         // Exit rather than return: the stop task still waits for a second signal.
         if drained {
             let _ = writeln!(std::io::stdout(), "stopped");
@@ -181,20 +186,11 @@ impl Stop {
     }
 }
 
-struct SystemClock {
-    origin: Instant,
-}
-
-impl SystemClock {
-    fn new() -> Self {
-        Self {
-            origin: Instant::now(),
-        }
-    }
-}
+/// Wall clock for the beacon's liveness bookkeeping, anchored when the server starts.
+struct SystemClock(Instant);
 
 impl Clock for SystemClock {
     fn now(&self) -> Duration {
-        self.origin.elapsed()
+        self.0.elapsed()
     }
 }

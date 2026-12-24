@@ -241,24 +241,10 @@ impl Request {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let (kind, body) = match self {
-            Self::Register { handle, key } => {
-                let mut body = Vec::with_capacity(HANDLE_LEN + 4 + key.len());
-                body.extend_from_slice(handle.as_bytes());
-                body.extend_from_slice(&u32::try_from(key.len()).unwrap_or(u32::MAX).to_be_bytes());
-                body.extend_from_slice(key);
-                (kind::REGISTER, body)
-            }
+            Self::Register { handle, key } => (kind::REGISTER, with_blob(handle.as_bytes(), key)),
             Self::Lookup(handle) => (kind::LOOKUP, handle.as_bytes().to_vec()),
             Self::ObservedAddress => (kind::OBSERVED_ADDRESS, Vec::new()),
-            Self::Introduce { to, blob } => {
-                let mut body = Vec::with_capacity(HANDLE_LEN + 4 + blob.len());
-                body.extend_from_slice(to.as_bytes());
-                body.extend_from_slice(
-                    &u32::try_from(blob.len()).unwrap_or(u32::MAX).to_be_bytes(),
-                );
-                body.extend_from_slice(blob);
-                (kind::INTRODUCE, body)
-            }
+            Self::Introduce { to, blob } => (kind::INTRODUCE, with_blob(to.as_bytes(), blob)),
             Self::Tunnel { from, to } => {
                 let mut body = Vec::with_capacity(2 * HANDLE_LEN);
                 body.extend_from_slice(from.as_bytes());
@@ -418,10 +404,7 @@ impl Push {
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let Self::Introduction { blob } = self;
-        let mut body = Vec::with_capacity(4 + blob.len());
-        body.extend_from_slice(&u32::try_from(blob.len()).unwrap_or(u32::MAX).to_be_bytes());
-        body.extend_from_slice(blob);
-        Frame::new(PROTOCOL_VERSION, kind::INTRODUCTION, body).encode()
+        Frame::new(PROTOCOL_VERSION, kind::INTRODUCTION, with_blob(&[], blob)).encode()
     }
 
     pub fn decode(frame: &Frame) -> Result<Self, BeaconError> {
@@ -548,6 +531,15 @@ impl<'a> Reader<'a> {
             Err(BeaconError::Malformed)
         }
     }
+}
+
+/// `prefix` (a handle, or empty for a push) followed by a length-prefixed blob.
+fn with_blob(prefix: &[u8], blob: &[u8]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(prefix.len() + 4 + blob.len());
+    body.extend_from_slice(prefix);
+    body.extend_from_slice(&u32::try_from(blob.len()).unwrap_or(u32::MAX).to_be_bytes());
+    body.extend_from_slice(blob);
+    body
 }
 
 fn encode_found(found: Option<&Found>) -> Vec<u8> {

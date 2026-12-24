@@ -13,12 +13,10 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::Poll;
 use std::time::Duration;
 
-use mahbot_peers::internals::beacon::Handle;
-use mahbot_peers::internals::beacon::timeout;
-use mahbot_peers::internals::beacon::wire;
 use mahbot_peers::internals::beacon::{
-    BeaconError, FULL_CODE, FULL_REASON, Frame, Refusal, Request, Response, TUNNEL_EXPIRED_CODE,
-    TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, TUNNEL_STREAM_WINDOW, sleep,
+    BeaconError, FULL_CODE, FULL_REASON, Frame, Handle, Refusal, Request, Response,
+    TUNNEL_EXPIRED_CODE, TUNNEL_LIMIT_CODE, TUNNEL_PEER_GONE_CODE, TUNNEL_STREAM_WINDOW, sleep,
+    timeout, wire,
 };
 use mahbot_peers::internals::net::InFlight;
 use mahbot_peers::internals::peer::{ACCEPT_IN_FLIGHT, handshake_rate};
@@ -344,24 +342,21 @@ async fn wait(
     recv: RecvStream,
 ) {
     let stopped = send.stopped();
-    let mut ours = Some((send, recv));
-    let published = {
+    let unpublished = {
         let mut pending = lock(&shared.pending);
         match pending.entry(key) {
             // A peer's request that published first owns the pair.
-            Entry::Occupied(_) => false,
+            Entry::Occupied(_) => Some((send, recv)),
             Entry::Vacant(slot) => {
-                let (send, recv) = ours.take().expect("the streams are published once");
                 slot.insert((id, token, send, recv));
-                true
+                None
             }
         }
     };
-    if !published {
+    if let Some((mut send, _recv)) = unpublished {
         // Another stream already holds the pair's place: this wait cannot be served, and its
         // waiting entry must not linger to block the connection's retry.
         lock(&shared.registry).give_up(key, id, token);
-        let (mut send, _recv) = ours.take().expect("unpublished streams are this task's");
         refuse_not_asked(shared, &mut send).await;
         return;
     }
@@ -586,19 +581,19 @@ async fn copy(
                 return;
             }
         };
-        let read = u64::try_from(read).unwrap_or(u64::MAX);
+        let bytes = u64::try_from(read).unwrap_or(u64::MAX);
         lock(hold).charge(runtime.now());
-        if read > budget.remaining {
+        if bytes > budget.remaining {
             // The quota is spent: reset both ends so neither side waits for bytes that will not
             // come.
             let _ = to.reset(quinn::VarInt::from_u32(TUNNEL_LIMIT_CODE));
             let _ = from.stop(quinn::VarInt::from_u32(TUNNEL_LIMIT_CODE));
             return;
         }
-        budget.remaining -= read;
+        budget.remaining -= bytes;
         budget.refill(runtime.now(), rate);
-        if budget.credit < read {
-            let short = read - budget.credit;
+        if budget.credit < bytes {
+            let short = bytes - budget.credit;
             let wait = Duration::from_nanos(
                 u64::try_from(u128::from(short) * 1_000_000_000 / u128::from(rate))
                     .unwrap_or(u64::MAX),
@@ -607,13 +602,9 @@ async fn copy(
             budget.credit = 0;
             budget.last = runtime.now();
         } else {
-            budget.credit -= read;
+            budget.credit -= bytes;
         }
-        if to
-            .write_all(&buffer[..usize::try_from(read).unwrap_or(0)])
-            .await
-            .is_err()
-        {
+        if to.write_all(&buffer[..read]).await.is_err() {
             let _ = from.stop(quinn::VarInt::from_u32(TUNNEL_PEER_GONE_CODE));
             return;
         }
