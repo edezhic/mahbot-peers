@@ -15,14 +15,14 @@ use mahbot_peers::internals::peer::{
     MESSAGE_WINDOW, Message, MessageError, MessageMalformed, NoFloor, Pair, Question, QueueState,
     RECOVERY_DIALS, Refusal, RefusedReason, Speaker, TAKEN_RETENTION, Timestamp,
 };
-use mahbot_peers::peer::MAX_TAKEN;
+use mahbot_peers::peer::{MAX_TAKEN, MIN_THROTTLE_WAIT};
 use quinn::Connection;
 
 use crate::beacon::TestBeacon;
 use crate::clock::block_on;
 use crate::connect::TrustSet;
 use crate::machine::Machine;
-use crate::messages::{Messaging, NOW, wait_for, wait_for_refused};
+use crate::messages::{Messaging, NOW, wait_for, wait_for_refused, wait_throttled};
 use crate::sim::{Sim, within};
 
 use super::connection::Managed;
@@ -1961,7 +1961,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
 pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
-        let connected = ready(&sim, &beacon, false, Arc::new(NoFloor)).await?;
+        let connected = ready(&sim, &beacon, true, Arc::new(NoFloor)).await?;
         let admin = label("admin")?;
         let bound = pair(&connected.laptop, &admin);
         let rights = connected.main.rights()?;
@@ -2017,6 +2017,35 @@ pub(crate) fn a_flood_is_throttled_and_the_sender_is_told() -> Result<(), String
                     MAX_OFFERS_PER_WINDOW + 1
                 ));
             }
+        }
+        // The sender's own projection of that throttle: a relative wait within the receiver's
+        // window, counted down as time passes rather than an instant.
+        connected.serve_laptop();
+        let first = wait_throttled(
+            &sim,
+            &connected.laptop_messages.messages,
+            &connected.main.fingerprint(),
+            LONG,
+        )
+        .await?;
+        if !(MIN_THROTTLE_WAIT..=MESSAGE_WINDOW).contains(&first) {
+            return Err(format!(
+                "the sender's queue reported a wait of {first:?}, outside \
+                 {MIN_THROTTLE_WAIT:?}..={MESSAGE_WINDOW:?}"
+            ));
+        }
+        sim.clock().advance(Duration::from_secs(2)).await;
+        let later = wait_throttled(
+            &sim,
+            &connected.laptop_messages.messages,
+            &connected.main.fingerprint(),
+            LONG,
+        )
+        .await?;
+        if later >= first {
+            return Err(format!(
+                "the sender's queue wait did not count down: {first:?} became {later:?}"
+            ));
         }
         let entries = connected.laptop.audit()?.entries().str_err()?;
         if entries

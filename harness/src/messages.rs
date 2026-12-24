@@ -334,21 +334,23 @@ async fn wait_until(
     }
 }
 
-pub async fn wait_empty(
+async fn wait_queue<T>(
     sim: &Sim,
     messages: &Messages,
     peer: &mahbot_peers::identity::PeerId,
     budget: Duration,
-) -> Result<(), String> {
+    wanted: impl Fn(&QueueState) -> Option<T>,
+    what: &str,
+) -> Result<T, String> {
     let mut spent = Duration::ZERO;
     loop {
         let state = messages.state(peer).map_err(|error| error.to_string())?;
-        if state == QueueState::Empty {
-            return Ok(());
+        if let Some(value) = wanted(&state) {
+            return Ok(value);
         }
         if spent >= budget {
             return Err(format!(
-                "the queue was `{state:?}` after {budget:?} of virtual time, not empty"
+                "the queue was `{state:?}` after {budget:?} of virtual time, not {what}"
             ));
         }
         for _ in 0..WAIT_YIELDS {
@@ -358,4 +360,41 @@ pub async fn wait_empty(
         sim.clock().advance(step).await;
         spent += step;
     }
+}
+
+pub async fn wait_empty(
+    sim: &Sim,
+    messages: &Messages,
+    peer: &mahbot_peers::identity::PeerId,
+    budget: Duration,
+) -> Result<(), String> {
+    wait_queue(
+        sim,
+        messages,
+        peer,
+        budget,
+        |state| (*state == QueueState::Empty).then_some(()),
+        "empty",
+    )
+    .await
+}
+
+pub async fn wait_throttled(
+    sim: &Sim,
+    messages: &Messages,
+    peer: &mahbot_peers::identity::PeerId,
+    budget: Duration,
+) -> Result<Duration, String> {
+    wait_queue(
+        sim,
+        messages,
+        peer,
+        budget,
+        |state| match state {
+            QueueState::Throttled { retry_after } => Some(*retry_after),
+            _ => None,
+        },
+        "throttled",
+    )
+    .await
 }

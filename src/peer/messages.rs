@@ -341,7 +341,9 @@ pub enum QueueState {
     WaitingForPair,
     Untrusted,
     Throttled {
-        until: Timestamp,
+        /// How long until the receiver's window turns, at least `MIN_THROTTLE_WAIT`; a relative
+        /// wait, counted down to the moment `state` is called.
+        retry_after: Duration,
     },
     /// There is something queued and it may be offered now; the receiver may still refuse it.
     Ready,
@@ -480,7 +482,9 @@ impl Messages {
         }
         Ok(match writing {
             Writing::Allowed(_) => match self.throttled_until(peer) {
-                Some(until) if until > now => QueueState::Throttled { until },
+                Some(until) if until > now => QueueState::Throttled {
+                    retry_after: until.remaining(now),
+                },
                 _ => QueueState::Ready,
             },
             Writing::Unbound => QueueState::WaitingForPair,
