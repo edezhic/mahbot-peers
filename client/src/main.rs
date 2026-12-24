@@ -236,28 +236,14 @@ fn check_directory(role: &str, dir: &Path) -> Result<(), String> {
     }
 }
 
-enum Origin {
-    CommandLine,
-    Published,
-}
-
-impl std::fmt::Display for Origin {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::CommandLine => f.write_str("the command line"),
-            Self::Published => f.write_str(document::DOCUMENT_URL),
-        }
-    }
-}
-
-fn resolve(invocation: &Invocation) -> Result<(BeaconConfig, Origin), String> {
+fn resolve(invocation: &Invocation) -> Result<(BeaconConfig, &'static str), String> {
     if let Some(beacon) = invocation.beacon {
-        return Ok((beacon, Origin::CommandLine));
+        return Ok((beacon, "the command line"));
     }
     let published = fetch_document()?;
     Ok((
         BeaconConfig::new(published.address, published.fingerprint),
-        Origin::Published,
+        document::DOCUMENT_URL,
     ))
 }
 
@@ -413,7 +399,7 @@ impl Person for &mut Operator {
 async fn run(
     invocation: Invocation,
     beacon: BeaconConfig,
-    origin: Origin,
+    origin: &'static str,
     socket: UdpSocket,
     sink: Directory,
 ) -> Result<(), String> {
@@ -787,11 +773,8 @@ fn start_loops(shown: &[Shown], running: &Arc<Mutex<BTreeSet<Fingerprint>>>) {
             continue;
         }
         let id = shown.peer.peer;
-        {
-            let mut running = loops(running);
-            if !running.insert(id) {
-                continue;
-            }
+        if !loops(running).insert(id) {
+            continue;
         }
         println!("peer {id}: loop started");
         let set = Arc::clone(running);
@@ -814,16 +797,14 @@ fn started(list: &Mutex<Vec<Transfer>>) -> MutexGuard<'_, Vec<Transfer>> {
 
 fn finish_transfers(sending: &Mutex<Vec<Transfer>>) {
     let mut sending = started(sending);
-    let mut index = 0;
-    while index < sending.len() {
-        let state = sending[index].state();
+    sending.retain(|transfer| {
+        let state = transfer.state();
         if !state.is_over() {
-            index += 1;
-            continue;
+            return true;
         }
-        let transfer = sending.remove(index);
         println!("{}", console::transfer("sending", transfer.name(), &state));
-    }
+        false
+    });
 }
 
 fn incoming(machine: &Machine, shown: &[Shown]) -> Vec<Incoming> {
@@ -861,10 +842,7 @@ fn status_block(
             lines.push(console::transfer("receiving", &each.name, &each.state));
         }
     }
-    for trouble in [state.trouble.as_ref(), state.unread.as_ref()]
-        .into_iter()
-        .flatten()
-    {
+    for trouble in state.trouble.iter().chain(state.unread.iter()) {
         lines.push(console::trouble_line(None, trouble));
     }
     for each in shown {

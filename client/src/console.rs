@@ -1,6 +1,7 @@
 //! The operator's vocabulary: the commands, the message printer and the rendering the display and
-//! the `peers` command are built from. Nothing here reads a clock, opens a socket or waits on one:
-//! every function is a pure reading of the library's state or a write to the process's own output.
+//! the `peers` command are built from. Nothing here reads a clock of its own, opens a socket or
+//! waits on one: every function reads the library's state — `peer_detail` through `rights`, which
+//! stamps its answer from the machine's moment — or writes to the process's own output.
 
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
@@ -301,10 +302,7 @@ pub fn peer_line(peer: &PairedPeer, state: Option<&PeerState>) -> String {
         peer.peer,
         assistant(peer.assistant.as_ref()),
         route(state.and_then(|state| state.route)),
-        state.map_or_else(
-            || recovery(&Recovery::Idle),
-            |state| recovery(&state.recovery)
-        ),
+        recovery(state.map_or(&Recovery::Idle, |state| &state.recovery)),
         state.map_or(0, |state| state.waiting),
         state.map_or_else(
             || "none".to_owned(),
