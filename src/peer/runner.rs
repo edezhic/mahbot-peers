@@ -152,8 +152,8 @@ impl MachineConfig {
         self
     }
 
-    /// Machine-wide, fixed for the process's life and in memory only, so two processes on one root
-    /// may serve different catalogues.
+    /// Machine-wide, fixed at `Machine::open` and in memory only, so two processes on one root may
+    /// serve different catalogues.
     #[must_use]
     pub fn tools(mut self, tools: Catalogue) -> Self {
         self.tools = tools;
@@ -704,20 +704,17 @@ impl Machine {
             &identity,
             Arc::new(store.clone()),
         )?;
-        let beacon = config.beacon.map(|beacon| {
-            crate::beacon::Beacon::new(
-                endpoint.clone(),
-                Arc::clone(&config.runtime),
-                beacon.address,
-                beacon.pinned,
-                identity.clone(),
-            )
-        });
         // Built, not started: the registration belongs to the run future, so a machine that is not
         // running is not findable at the beacon.
-        let presence = beacon.map(|beacon| {
+        let presence = config.beacon.map(|beacon| {
             Arc::new(Presence::build(
-                beacon,
+                crate::beacon::Beacon::new(
+                    endpoint.clone(),
+                    Arc::clone(&config.runtime),
+                    beacon.address,
+                    beacon.pinned,
+                    identity.clone(),
+                ),
                 store.clone(),
                 Arc::clone(&config.moment),
             ))
@@ -984,17 +981,15 @@ impl Machine {
         .await?;
         if let Outcome::Paired { peer, .. } | Outcome::AlreadyPaired { peer } = &outcome
             && let Some(binding) = self.inner.binding.clone()
+            && self.inner.store.binding(peer).is_none()
         {
-            let peer_id = *peer;
-            if self.inner.store.binding(&peer_id).is_none() {
-                crate::peer::pair::retry_record(
-                    &*self.inner.runtime,
-                    || self.inner.rights.bind(&peer_id, binding.clone()),
-                    RightsError::deferrable,
-                )
-                .await
-                .map_err(PairError::Rights)?;
-            }
+            crate::peer::pair::retry_record(
+                &*self.inner.runtime,
+                || self.inner.rights.bind(peer, binding.clone()),
+                RightsError::deferrable,
+            )
+            .await
+            .map_err(PairError::Rights)?;
         }
         Ok(outcome)
     }

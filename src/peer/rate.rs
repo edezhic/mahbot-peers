@@ -102,23 +102,20 @@ impl<K: Ord + Copy, T: Time> Bounded<K, T> {
     }
 
     fn entry(&mut self, key: K, now: T) -> &mut (Bucket<T>, T) {
-        if !self.buckets.contains_key(&key) {
-            if self.buckets.len() >= self.capacity {
-                let oldest = self
-                    .buckets
-                    .iter()
-                    .min_by_key(|(_, (_, at))| *at)
-                    .map(|(key, _)| *key);
-                if let Some(oldest) = oldest {
-                    self.buckets.remove(&oldest);
-                }
+        if !self.buckets.contains_key(&key) && self.buckets.len() >= self.capacity {
+            let oldest = self
+                .buckets
+                .iter()
+                .min_by_key(|(_, (_, at))| *at)
+                .map(|(key, _)| *key);
+            if let Some(oldest) = oldest {
+                self.buckets.remove(&oldest);
             }
-            self.buckets
-                .insert(key, (Bucket::new(self.burst, self.per_second, now), now));
         }
+        let (burst, per_second) = (self.burst, self.per_second);
         self.buckets
-            .get_mut(&key)
-            .expect("the bucket was inserted above")
+            .entry(key)
+            .or_insert_with(|| (Bucket::new(burst, per_second, now), now))
     }
 
     pub(crate) fn ready(&mut self, key: K, now: T) -> bool {

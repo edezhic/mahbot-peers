@@ -128,9 +128,8 @@ fn handle_in(domain: &[u8], fingerprint: &Fingerprint, epoch: u64) -> Handle {
     input.extend_from_slice(domain);
     input.extend_from_slice(&epoch.to_be_bytes());
     input.extend_from_slice(fingerprint.as_bytes());
-    let mut digest = [0u8; HANDLE_LEN];
-    digest.copy_from_slice(digest::digest(&digest::SHA256, &input).as_ref());
-    Handle(digest)
+    let digest = digest::digest(&digest::SHA256, &input);
+    Handle::from_bytes(digest.as_ref()).expect("SHA-256 is one handle long")
 }
 
 /// The handle a fingerprint has at a moment, in whole Unix seconds.
@@ -157,11 +156,8 @@ pub fn tunnel_handles_for(fingerprint: &Fingerprint, unix_seconds: u64) -> [Hand
 
 fn around_epoch(domain: &[u8], fingerprint: &Fingerprint, unix_seconds: u64) -> [Handle; 3] {
     let epoch = unix_seconds / HANDLE_EPOCH_SECS;
-    [
-        handle_in(domain, fingerprint, epoch),
-        handle_in(domain, fingerprint, epoch.saturating_sub(1)),
-        handle_in(domain, fingerprint, epoch.saturating_add(1)),
-    ]
+    [epoch, epoch.saturating_sub(1), epoch.saturating_add(1)]
+        .map(|epoch| handle_in(domain, fingerprint, epoch))
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -351,22 +347,19 @@ impl Introduction {
         rest = after;
         let public = PublicKey::from_bytes(public_bytes).ok_or(BeaconError::Malformed)?;
         let (signature, after) = rest
-            .split_at_checked(SIGNATURE_LEN)
+            .split_first_chunk::<SIGNATURE_LEN>()
             .ok_or(BeaconError::Malformed)?;
         rest = after;
-        let (length, after) = rest.split_at_checked(4).ok_or(BeaconError::Malformed)?;
+        let (length, after) = rest
+            .split_first_chunk::<4>()
+            .ok_or(BeaconError::Malformed)?;
         rest = after;
-        let length = usize::try_from(u32::from_be_bytes([
-            length[0], length[1], length[2], length[3],
-        ]))
-        .unwrap_or(usize::MAX);
+        let length = usize::try_from(u32::from_be_bytes(*length)).unwrap_or(usize::MAX);
         check_payload_len(length)?;
         if rest.len() != length {
             return Err(BeaconError::Malformed);
         }
-        let mut signature_bytes = [0u8; SIGNATURE_LEN];
-        signature_bytes.copy_from_slice(signature);
-        let introduction = Self::new(public, to, &signature_bytes, rest.to_vec())?;
+        let introduction = Self::new(public, to, signature, rest.to_vec())?;
         if !introduction.is_authentic() {
             return Err(BeaconError::UnauthenticatedIntroduction {
                 from: introduction.from(),
@@ -410,10 +403,9 @@ impl Introduction {
 }
 
 fn take_fingerprint(rest: &mut &[u8]) -> Option<Fingerprint> {
-    let (bytes, after) = rest.split_at_checked(FINGERPRINT_LEN)?;
+    let (bytes, after) = rest.split_first_chunk::<FINGERPRINT_LEN>()?;
     *rest = after;
-    let digest: [u8; FINGERPRINT_LEN] = bytes.try_into().ok()?;
-    Some(Fingerprint::from_digest(digest))
+    Some(Fingerprint::from_digest(*bytes))
 }
 
 /// Associated data binding an envelope to its addressee.

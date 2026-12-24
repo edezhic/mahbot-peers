@@ -483,7 +483,7 @@ impl Tools {
                     if let Err(error) = self.rights.audit_refusal(
                         now,
                         Act::ListingRefused {
-                            pair: pair.clone(),
+                            pair,
                             capability: right.capability(),
                             refusal: Refusal::Product,
                         },
