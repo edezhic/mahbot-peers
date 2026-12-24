@@ -648,9 +648,9 @@ impl Messages {
     }
 
     /// Apply one offer's answer to the queue, answering whether the head left it. A queue that
-    /// be written is not a queue that lost the message, so that refusal goes to whoever started the
-    /// service; a refusal's entry is written before the message leaves, so a crash repeats it and a
-    /// log that will not take it keeps the message.
+    /// cannot be written is not a queue that lost the message, so that refusal goes to whoever
+    /// started the service; a refusal's entry is written before the message leaves, so a crash
+    /// repeats it and a log that will not take it keeps the message.
     fn settle(
         &self,
         peer: &Fingerprint,
