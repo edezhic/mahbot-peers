@@ -642,7 +642,8 @@ impl RecordStore {
 
     /// Only an expired attempt goes, and each file is re-read so an attempt another process
     /// started is kept. A record left holding nothing is removed, so `peers/` cannot grow one
-    /// file per invented identity.
+    /// file per invented identity; a held address fact keeps it, since a failed write delays the
+    /// file, never the fact.
     pub fn prune_expired(&self, now: Timestamp) -> Result<(), RecordError> {
         self.pending().retain(|_, entry| {
             if entry.attempt.is_some_and(|attempt| attempt.expired(now)) {
@@ -1060,7 +1061,8 @@ impl RecordStore {
     }
 
     /// An attempt that ended without a comparison counts against nobody and must not block a
-    /// retry; a record left holding nothing but the attempt is removed.
+    /// retry; a record left holding nothing but the attempt is removed, unless an address fact is
+    /// held for it.
     pub fn end_attempt(&self, peer: &PeerId) -> Result<(), RecordError> {
         let mut locked = self.locked(peer, Locking::Bounded)?;
         let updated = locked.change(Absent::Skip, |record, _| Ok(drop_attempt(record)))?;
@@ -1189,6 +1191,8 @@ impl Locked<'_> {
             (record, true)
         } else {
             map.remove(&peer);
+            // A missing file takes no write and keeps no fact: a held fact has no file left to be
+            // published into.
             if absent != Absent::Create {
                 self.store.discard(&peer);
             }
@@ -1204,16 +1208,16 @@ impl Locked<'_> {
         }
         let unpublished = self.store.unpublished(&peer);
         let outcome = change(&mut record, &self.store.inner.limits)?;
-        if matches!(outcome, Change::Remove) {
-            return self.remove(&mut map);
-        }
         // A write that would publish a right or a default beside the flag lost the race with a
-        // withdrawal another process published, and is refused rather than written.
+        // withdrawal another process published, and is refused rather than written. Addresses are
+        // all the absorb below changes, so this asks the record that would be written.
         if record.withdrawal_disagrees() {
             return Err(RecordError::TrustWithdrawn { peer });
         }
-        // Held facts are folded in after the change, so the record this write is making decides
-        // which of them still stands.
+        // Held facts and the stated fact are folded in before emptiness decides removal, so a
+        // failed write delays the file, never the fact: a held address fact keeps an otherwise
+        // empty unpaired record alive through `clear`, `prune_expired` and `end_attempt`, and the
+        // record is removed only when it is still empty after absorbing them.
         let carried = record.absorb(fact, &unpublished);
         if record.is_empty() {
             return self.remove(&mut map);
@@ -1316,7 +1320,7 @@ impl Locked<'_> {
             }
             *right = right.clone().ended(at);
             marked = true;
-            Ok(kept(record))
+            Ok(Change::Write)
         })?;
         Ok(marked)
     }
@@ -1334,7 +1338,7 @@ impl Locked<'_> {
             record.last_withdrawn_at = Some(record.last_withdrawn_at.map_or(at, |old| old.max(at)));
             record.rights.clear();
             record.defaults.clear();
-            Ok(kept(record))
+            Ok(Change::Write)
         })
         .map(drop)
     }
@@ -1345,13 +1349,13 @@ impl Locked<'_> {
                 return Ok(Change::Nothing);
             }
             record.withdrawn_at = None;
-            Ok(kept(record))
+            Ok(Change::Write)
         })
         .map(drop)
     }
 
     /// It does not un-pair, and a record whose only facts were the failures and the attempt is
-    /// removed rather than rewritten empty.
+    /// removed rather than rewritten empty, unless an address fact is held for it.
     pub(crate) fn clear(&mut self) -> Result<(), RecordError> {
         self.change(Absent::Skip, |record, _| {
             if record.failures == 0 && record.attempt.is_none() {
@@ -1359,7 +1363,7 @@ impl Locked<'_> {
             }
             record.failures = 0;
             record.attempt = None;
-            Ok(kept(record))
+            Ok(Change::Write)
         })
         .map(drop)
     }
@@ -1367,7 +1371,6 @@ impl Locked<'_> {
 
 enum Change {
     Write,
-    Remove,
     Nothing,
 }
 
@@ -1380,14 +1383,6 @@ enum Absent {
     Refuse(&'static str),
 }
 
-fn kept(record: &PeerRecord) -> Change {
-    if record.is_empty() {
-        Change::Remove
-    } else {
-        Change::Write
-    }
-}
-
 /// The one spelling of the rule an ending's audit row and the stamp it announces both decide
 /// by.
 fn ends_now(right: &Right, at: Timestamp) -> bool {
@@ -1398,7 +1393,7 @@ fn drop_attempt(record: &mut PeerRecord) -> Change {
     if record.attempt.take().is_none() {
         return Change::Nothing;
     }
-    kept(record)
+    Change::Write
 }
 
 impl PeerPolicy for RecordStore {
