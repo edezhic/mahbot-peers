@@ -1849,24 +1849,22 @@ impl Folders {
                 let read = timeout(runtime, FOLDER_STALL, recv.read(&mut buffer[..room])).await;
                 match read {
                     Some(Ok(Some(count))) if count > 0 => count,
-                    Some(Err(ReadError::Reset(code)))
-                        if code == VarInt::from_u32(FOLDER_FAILED_CODE) =>
-                    {
+                    other => {
                         settle_unfinished(wrote);
                         let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                        return Err(FolderError::StoreFailed);
-                    }
-                    Some(Err(ReadError::Reset(code)))
-                        if code == VarInt::from_u32(FOLDER_REFUSED_CODE) =>
-                    {
-                        settle_unfinished(wrote);
-                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                        return Err(FolderError::RefusedByProduct);
-                    }
-                    Some(Ok(None | Some(_)) | Err(_)) | None => {
-                        settle_unfinished(wrote);
-                        let _ = send.reset(VarInt::from_u32(FOLDER_STOP_CODE));
-                        return Err(FolderError::Lost);
+                        return Err(match other {
+                            Some(Err(ReadError::Reset(code)))
+                                if code == VarInt::from_u32(FOLDER_FAILED_CODE) =>
+                            {
+                                FolderError::StoreFailed
+                            }
+                            Some(Err(ReadError::Reset(code)))
+                                if code == VarInt::from_u32(FOLDER_REFUSED_CODE) =>
+                            {
+                                FolderError::RefusedByProduct
+                            }
+                            _ => FolderError::Lost,
+                        });
                     }
                 }
             };
@@ -2760,7 +2758,7 @@ impl Folders {
         send: SendStream,
         mut recv: RecvStream,
     ) -> Result<(), FolderError> {
-        let Some((pair, right, _, mut send)) = self
+        let Some((pair, right, _, send)) = self
             .admit_take(&peer, &folder, FolderRequest::Watch, now, send)
             .await?
         else {
@@ -2782,20 +2780,20 @@ impl Folders {
             .await;
             return Ok(());
         }
-        if let Err(error) = self.rights.audit().append(&Entry {
-            at: now,
-            act: Act::FolderWatched {
-                pair: pair.clone(),
-                capability: right.capability(),
-                folder: folder.clone(),
-                issuer: right.issuer().clone(),
-                expires_at: right.expires_at(),
-            },
-        }) {
-            self.release_watch(&key);
-            self.answer(send, &wire::Answer::Unauthorised).await;
-            return Err(FolderError::Audit(error));
-        }
+        let act = Act::FolderWatched {
+            pair: pair.clone(),
+            capability: right.capability(),
+            folder: folder.clone(),
+            issuer: right.issuer().clone(),
+            expires_at: right.expires_at(),
+        };
+        let mut send = match self.audit_row(now, act, send).await {
+            Ok(send) => send,
+            Err(error) => {
+                self.release_watch(&key);
+                return Err(error);
+            }
+        };
         let allowed = wire::encode_answer(&wire::Answer::Allowed);
         if !stream::write_whole(&*self.runtime, &mut send, &allowed, FOLDER_ANSWER_BUDGET).await {
             self.release_watch(&key);
