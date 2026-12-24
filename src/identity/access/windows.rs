@@ -70,9 +70,10 @@ pub(super) fn check_dir(dir: &Path) -> io::Result<Option<Insecurity>> {
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(dir)?;
-    read_dacl(&file).map(|dacl| super::dacl_writes_refusal(super::Object::Directory, &dacl))
+    read_dacl(&file).map(|dacl| super::dacl_refusal(&dacl, super::Object::Directory))
 }
 
+#[cfg(any(windows, feature = "internals"))]
 pub(super) fn check_following(
     path: &Path,
     object: super::Object,
@@ -85,17 +86,11 @@ pub(super) fn check_following(
         .read(true)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)?;
-    read_dacl(&file).map(|dacl| match object {
-        #[cfg(any(unix, feature = "internals"))]
-        super::Object::File => super::dacl_refusal(&dacl),
-        super::Object::Directory | super::Object::Holder => {
-            super::dacl_writes_refusal(object, &dacl)
-        }
-    })
+    read_dacl(&file).map(|dacl| super::dacl_refusal(&dacl, object))
 }
 
 pub(super) fn check(file: &File) -> io::Result<Option<Insecurity>> {
-    read_dacl(file).map(|dacl| super::dacl_refusal(&dacl))
+    read_dacl(file).map(|dacl| super::dacl_refusal(&dacl, super::Object::File))
 }
 
 fn read_dacl(file: &File) -> io::Result<Dacl> {

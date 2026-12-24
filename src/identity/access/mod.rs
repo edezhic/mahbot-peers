@@ -76,9 +76,9 @@ impl Insecurity {
     }
 
     /// Write the file-error form `"{path} {fault}: {fact}"`, then the repair command when the rule
-    /// has one. The command names the path: one with "it" in place of a path is not runnable. Only
-    /// the file errors use this form; `RootRefusal` and `SinkError` lead with different words and
-    /// keep their own remedy tails.
+    /// has one. The command names the path: one with "it" in place of a path is not runnable.
+    /// `RootRefusal` prefixes its own words to this form; `SinkError` keeps its own remedy tail
+    /// because its format omits [`Self::fault`].
     pub(crate) fn write_finding(&self, f: &mut fmt::Formatter<'_>, path: &Path) -> fmt::Result {
         write!(f, "{} {}: {self}", path.display(), self.fault())?;
         match self.remedy(path) {
@@ -450,17 +450,8 @@ impl fmt::Display for RootRefusal {
         } else {
             "the storage root"
         };
-        write!(
-            f,
-            "{what} {} {}: {}",
-            self.path.display(),
-            self.reason.fault(),
-            self.reason
-        )?;
-        match self.remedy() {
-            Some(command) => write!(f, "; {command}"),
-            None => Ok(()),
-        }
+        write!(f, "{what} ")?;
+        self.reason.write_finding(f, &self.path)
     }
 }
 
@@ -512,7 +503,6 @@ pub(crate) fn create_private_directory(path: &Path) -> std::io::Result<()> {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Object {
-    #[cfg(any(unix, feature = "internals"))]
     File,
     Directory,
     Holder,
@@ -613,73 +603,13 @@ pub struct Dacl {
 /// The allowed entries are the owner, `SYSTEM` and `Administrators`: requiring literally one entry
 /// would break the key file the first time a backup touched it, and teach operators to loosen the
 /// check. The owner must be this process's account, because an owner may rewrite the list of what
-/// it owns. Only an inherited list carries a command: `/inheritance:r` alone can leave the owner
-/// nothing.
+/// it owns, except for [`Object::Holder`], which owes only that no other account may write in it.
+/// A file refuses any allow entry for another account or unattributable and any inherited list; a
+/// directory and a holder refuse only write rights, since a read right is not a refusal. Only an
+/// inherited list carries a command: `/inheritance:r` alone can leave the owner nothing.
 #[must_use]
 #[cfg(any(windows, feature = "internals"))]
-pub fn dacl_refusal(dacl: &Dacl) -> Option<Insecurity> {
-    let owner = match &dacl.owner {
-        None => return Some(Insecurity::of(&Cause::NoOwner)),
-        Some(Account::Owner) => None,
-        Some(Account::System) => Some("SYSTEM".to_owned()),
-        Some(Account::Administrators) => Some("Administrators".to_owned()),
-        Some(Account::Other(name)) => Some(name.clone()),
-    };
-    if let Some(owner) = owner {
-        return Some(Insecurity::of(&Cause::ForeignWindowsOwner { owner }));
-    }
-    if !dacl.present {
-        return Some(Insecurity::of(&Cause::NoAccessList));
-    }
-    if !dacl.protected {
-        // `/reset` alone can leave an empty list, so the repair grants the owner its entry too.
-        return Some(Insecurity::of(&Cause::InheritedList));
-    }
-    // A named stranger first: one `/remove:g` acts on it, which is more use than a neighbour.
-    if let Some(name) = dacl
-        .entries
-        .iter()
-        .filter(|entry| entry.allows)
-        .find_map(|entry| match &entry.account {
-            Some(Account::Other(name)) => Some(name),
-            _ => None,
-        })
-    {
-        return Some(Insecurity::of(&Cause::NamedStranger { name: name.clone() }));
-    }
-    if dacl
-        .entries
-        .iter()
-        .any(|entry| entry.allows && entry.account.is_none())
-    {
-        return Some(Insecurity::of(&Cause::UnattributableEntry));
-    }
-    None
-}
-
-/// Windows's own access rights, written out because [`dacl_writes_refusal`] is decided as data on
-/// every host and a host that is not Windows does not compile `windows-sys`. `FILE_WRITE_DATA` and
-/// `FILE_APPEND_DATA` are also `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY` on a directory.
-#[cfg(any(windows, feature = "internals"))]
-const WRITE_RIGHTS: u32 = 0x0000_0002  // FILE_WRITE_DATA / FILE_ADD_FILE
-    | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
-    | 0x0000_0010 // FILE_WRITE_EA
-    | 0x0000_0040 // FILE_DELETE_CHILD
-    | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
-    | 0x0001_0000 // DELETE
-    | 0x0004_0000 // WRITE_DAC
-    | 0x0008_0000 // WRITE_OWNER
-    | 0x1000_0000 // GENERIC_ALL
-    | 0x4000_0000; // GENERIC_WRITE
-
-/// A directory is judged by what another account could *do*: a read right is not a refusal, a write
-/// right is. Refused: an absent list, a list still inherited that grants write past the owner,
-/// `SYSTEM` and `Administrators`, and any allow entry for another account, or unattributable, that
-/// carries write. The owner must be this process's account, except for [`Object::Holder`], which
-/// owes only that no other account may write in it.
-#[must_use]
-#[cfg(any(windows, feature = "internals"))]
-pub fn dacl_writes_refusal(object: Object, dacl: &Dacl) -> Option<Insecurity> {
+pub fn dacl_refusal(dacl: &Dacl, object: Object) -> Option<Insecurity> {
     let owner = match &dacl.owner {
         None => return Some(Insecurity::of(&Cause::NoOwner)),
         Some(Account::Owner) => None,
@@ -695,7 +625,9 @@ pub fn dacl_writes_refusal(object: Object, dacl: &Dacl) -> Option<Insecurity> {
     if !dacl.present {
         return Some(Insecurity::of(&Cause::NoAccessList));
     }
-    let writes = |entry: &DaclEntry| entry.allows && entry.mask & WRITE_RIGHTS != 0;
+    let file = object == Object::File;
+    // A file refuses every allow entry, a directory only one that grants write.
+    let reaches = |entry: &DaclEntry| entry.allows && (file || entry.mask & WRITE_RIGHTS != 0);
     let allowed = |entry: &DaclEntry| {
         matches!(
             entry.account,
@@ -703,34 +635,61 @@ pub fn dacl_writes_refusal(object: Object, dacl: &Dacl) -> Option<Insecurity> {
         )
     };
     if !dacl.protected
-        && dacl
-            .entries
-            .iter()
-            .filter(|entry| writes(entry))
-            .any(|entry| !allowed(entry))
+        && (file
+            || dacl
+                .entries
+                .iter()
+                .any(|entry| reaches(entry) && !allowed(entry)))
     {
-        return Some(Insecurity::of(&Cause::InheritedWriteList));
+        // `/reset` alone can leave an empty list, so the repair grants the owner its entry too.
+        return Some(Insecurity::of(&if file {
+            Cause::InheritedList
+        } else {
+            Cause::InheritedWriteList
+        }));
     }
     // A named stranger first: one `/remove:g` acts on it, which is more use than a neighbour.
     if let Some(name) = dacl
         .entries
         .iter()
-        .filter(|entry| writes(entry))
+        .filter(|entry| reaches(entry))
         .find_map(|entry| match &entry.account {
             Some(Account::Other(name)) => Some(name),
             _ => None,
         })
     {
-        return Some(Insecurity::of(&Cause::NamedStrangerWrite {
-            name: name.clone(),
+        let name = name.clone();
+        return Some(Insecurity::of(&if file {
+            Cause::NamedStranger { name }
+        } else {
+            Cause::NamedStrangerWrite { name }
         }));
     }
     if dacl
         .entries
         .iter()
-        .any(|entry| writes(entry) && entry.account.is_none())
+        .any(|entry| reaches(entry) && entry.account.is_none())
     {
-        return Some(Insecurity::of(&Cause::UnattributableWriteEntry));
+        return Some(Insecurity::of(&if file {
+            Cause::UnattributableEntry
+        } else {
+            Cause::UnattributableWriteEntry
+        }));
     }
     None
 }
+
+/// Windows's own access rights, written out because [`dacl_refusal`] is decided as data on every
+/// host and a host that is not Windows does not compile `windows-sys`. `FILE_WRITE_DATA` and
+/// `FILE_APPEND_DATA` are also `FILE_ADD_FILE` and `FILE_ADD_SUBDIRECTORY` on a directory.
+#[cfg(any(windows, feature = "internals"))]
+const WRITE_RIGHTS: u32 = 0x0000_0002  // FILE_WRITE_DATA / FILE_ADD_FILE
+    | 0x0000_0004 // FILE_APPEND_DATA / FILE_ADD_SUBDIRECTORY
+    | 0x0000_0010 // FILE_WRITE_EA
+    | 0x0000_0040 // FILE_DELETE_CHILD
+    | 0x0000_0100 // FILE_WRITE_ATTRIBUTES
+    | 0x0001_0000 // DELETE
+    | 0x0004_0000 // WRITE_DAC
+    | 0x0008_0000 // WRITE_OWNER
+    | 0x1000_0000 // GENERIC_ALL
+    | 0x4000_0000; // GENERIC_WRITE
