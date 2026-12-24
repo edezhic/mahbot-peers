@@ -73,6 +73,16 @@ pub(super) fn record_pair(store: &RecordStore, peer: &Machine) -> Result<(), Str
         .str_err()
 }
 
+/// A fresh simulation, two machines, and the first's one-way pairing with the second recorded.
+pub(super) fn recorded_pair() -> Result<(Sim, Machine, Machine, RecordStore), String> {
+    let sim = Sim::new().map_err(io_error)?;
+    let machine = sim.machine().map_err(io_error)?;
+    let peer = sim.machine().map_err(io_error)?;
+    let store = machine.records();
+    record_pair(&store, &peer)?;
+    Ok((sim, machine, peer, store))
+}
+
 /// Record the pairing on both machines, without an address in either record.
 pub(super) fn pair_without_address(left: &Machine, right: &Machine) -> Result<(), String> {
     record_pair(&left.records(), right)?;

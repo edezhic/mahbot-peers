@@ -15,7 +15,7 @@ use mahbot_peers::internals::net::Transport;
 use mahbot_peers::internals::peer::{MAX_EXCHANGE_BYTES, PROTOCOL_VERSION};
 use mahbot_peers::peer::{
     Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Deliveries, Executor, HeldRight,
-    HeldStatus, Label, Pair, Tool,
+    HeldStatus, Label, Pair, PersonName, Tool,
 };
 
 use super::peer::Shown;
@@ -140,6 +140,20 @@ impl HeldPair {
 
     fn receiving_pair(&self) -> Result<Pair, String> {
         self.granting_pair(Side::Right)
+    }
+
+    fn grant_receiving(
+        &self,
+        capability: Capability,
+        person: PersonName,
+        term: Option<Duration>,
+    ) -> Result<(), String> {
+        self.right_runner
+            .machine
+            .rights()
+            .grant(&self.receiving_pair()?, capability, person, term)
+            .map(drop)
+            .str_err()
     }
 
     /// The pair under which `side` grants rights to the other machine.
@@ -594,11 +608,7 @@ pub(crate) fn a_grant_and_a_withdrawal_are_pushed() -> Result<(), String> {
         .await?;
         let receiving = pair.receiving_pair()?;
         let egor = person_name("egor")?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(&receiving, Capability::WORK, egor.clone(), None)
-            .str_err()?;
+        pair.grant_receiving(Capability::WORK, egor.clone(), None)?;
         let granted = pair
             .wait_held(Side::Left, "the grant is pushed", |rows| {
                 live(rows, RIGHT_ASSISTANT, Capability::WORK)
@@ -634,18 +644,11 @@ pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
         // and change ahead of the granting machine's.
         clock.advance(Duration::from_secs(2)).await;
         clock.advance(Duration::from_secs(120)).await;
-        let receiving = pair.receiving_pair()?;
-        let egor = person_name("egor")?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &receiving,
-                Capability::WORK,
-                egor,
-                Some(Duration::from_secs(60)),
-            )
-            .str_err()?;
+        pair.grant_receiving(
+            Capability::WORK,
+            person_name("egor")?,
+            Some(Duration::from_secs(60)),
+        )?;
         let granted = pair
             .wait_held(Side::Left, "the term arrives", |rows| {
                 entry(rows, RIGHT_ASSISTANT, Capability::WORK)
@@ -690,18 +693,11 @@ pub(crate) fn the_remaining_term_is_a_relative_wait() -> Result<(), String> {
 async fn countdown_does_not_push_on_an_unrelated_wake() -> Result<(), String> {
     let left_clock = MockClock::new();
     let pair = HeldPair::paired(Catalogue::new(Vec::new()), Some(left_clock.clone())).await?;
-    let receiving = pair.receiving_pair()?;
-    let egor = person_name("egor")?;
-    pair.right_runner
-        .machine
-        .rights()
-        .grant(
-            &receiving,
-            Capability::WORK,
-            egor,
-            Some(Duration::from_secs(120)),
-        )
-        .str_err()?;
+    pair.grant_receiving(
+        Capability::WORK,
+        person_name("egor")?,
+        Some(Duration::from_secs(120)),
+    )?;
     // Only the left peer runner is active: the right machine's accept loop adopts the connection
     // and exchanges its projection, but nothing on the right pushes yet. The left clock is driven
     // because the left machine is the one dialling.
@@ -754,11 +750,7 @@ pub(crate) fn a_reconnect_resynchronises() -> Result<(), String> {
         .await?;
         let receiving = pair.receiving_pair()?;
         let egor = person_name("egor")?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(&receiving, Capability::WORK, egor.clone(), None)
-            .str_err()?;
+        pair.grant_receiving(Capability::WORK, egor.clone(), None)?;
         pair.wait_held(Side::Left, "the grant is pushed", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WORK)
         })
@@ -873,11 +865,7 @@ pub(crate) fn a_stale_projection_refuses_nothing() -> Result<(), String> {
         .await?;
         let receiving = pair.receiving_pair()?;
         let egor = person_name("egor")?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(&receiving, Capability::WORK, egor.clone(), None)
-            .str_err()?;
+        pair.grant_receiving(Capability::WORK, egor.clone(), None)?;
         pair.wait_held(Side::Left, "the grant is pushed", |rows| {
             live(rows, RIGHT_ASSISTANT, Capability::WORK)
         })
@@ -954,49 +942,29 @@ pub(crate) fn a_term_ending_is_pushed() -> Result<(), String> {
         // Let the left machine's reader notice the live connection; after this its clock stays
         // put while the granting machine's clock passes the term.
         clock.advance(Duration::from_secs(2)).await;
-        let receiving = pair.receiving_pair()?;
         let egor = person_name("egor")?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &receiving,
-                Capability::WORK,
-                egor.clone(),
-                Some(Duration::from_secs(60)),
-            )
-            .str_err()?;
+        pair.grant_receiving(
+            Capability::WORK,
+            egor.clone(),
+            Some(Duration::from_secs(60)),
+        )?;
         pair.wait_held(Side::Left, "the term arrives", |rows| {
             entry(rows, RIGHT_ASSISTANT, Capability::WORK)
                 .is_some_and(|row| row.status == HeldStatus::Live && row.remaining.is_some())
         })
         .await?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &receiving,
-                Capability::WORK,
-                egor.clone(),
-                Some(Duration::from_secs(120)),
-            )
-            .str_err()?;
+        pair.grant_receiving(
+            Capability::WORK,
+            egor.clone(),
+            Some(Duration::from_secs(120)),
+        )?;
         pair.wait_held(Side::Left, "the renewed term is pushed", |rows| {
             entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_some_and(|row| {
                 row.status == HeldStatus::Live && row.remaining == Some(Duration::from_secs(120))
             })
         })
         .await?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &receiving,
-                Capability::WORK,
-                egor,
-                Some(Duration::from_secs(30)),
-            )
-            .str_err()?;
+        pair.grant_receiving(Capability::WORK, egor, Some(Duration::from_secs(30)))?;
         pair.wait_held(Side::Left, "the shortened term is pushed", |rows| {
             entry(rows, RIGHT_ASSISTANT, Capability::WORK).is_some_and(|row| {
                 row.status == HeldStatus::Live && row.remaining == Some(Duration::from_secs(30))

@@ -58,7 +58,14 @@ impl Runner {
         executor: Arc<dyn Executor>,
         binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
-        Self::start_with_executor(sim, beacon, machine, supplies, Some(executor), binding)
+        Self::start_on_clock(
+            beacon,
+            machine,
+            supplies,
+            Some(executor),
+            binding,
+            sim.clock(),
+        )
     }
 
     /// No executor: "work on me" is refused at grant and at use.
@@ -69,18 +76,7 @@ impl Runner {
         supplies: Supplies,
         binding: Option<Binding>,
     ) -> Result<Arc<Self>, String> {
-        Self::start_with_executor(sim, beacon, machine, supplies, None, binding)
-    }
-
-    fn start_with_executor(
-        sim: &Sim,
-        beacon: Option<&TestBeacon>,
-        machine: &Machine,
-        supplies: Supplies,
-        executor: Option<Arc<dyn Executor>>,
-        binding: Option<Binding>,
-    ) -> Result<Arc<Self>, String> {
-        Self::start_on_clock(beacon, machine, supplies, executor, binding, sim.clock())
+        Self::start_on_clock(beacon, machine, supplies, None, binding, sim.clock())
     }
 
     /// A machine whose runtime and moment run on their own clock, for a case that needs two

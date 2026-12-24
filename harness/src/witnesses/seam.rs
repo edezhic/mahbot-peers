@@ -366,6 +366,20 @@ impl SeamPair {
         ))
     }
 
+    fn grant_receiving(
+        &self,
+        capability: Capability,
+        person: PersonName,
+        term: Option<Duration>,
+    ) -> Result<(), String> {
+        self.right_runner
+            .machine
+            .rights()
+            .grant(&self.receiving_pair()?, capability, person, term)
+            .map(drop)
+            .str_err()
+    }
+
     fn sending_pair(&self) -> Result<Pair, String> {
         Ok(Pair::new(
             self.right.fingerprint(),
@@ -1331,16 +1345,11 @@ pub(crate) fn the_persons_acts_through_the_seam() -> Result<(), String> {
         pair.connected().await?;
         let egor = person_name("egor")?;
         let pair_right = pair.receiving_pair()?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &pair_right,
-                Capability::WORK,
-                egor.clone(),
-                Some(Duration::from_secs(60)),
-            )
-            .str_err()?;
+        pair.grant_receiving(
+            Capability::WORK,
+            egor.clone(),
+            Some(Duration::from_secs(60)),
+        )?;
         let state = pair
             .right_runner
             .peer_state(&pair.left)
@@ -1430,16 +1439,7 @@ pub(crate) fn an_action_runs_through_the_seam() -> Result<(), String> {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
         pair.executions.run("ran through the seam");
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &pair.receiving_pair()?,
-                Capability::WORK,
-                person_name("egor")?,
-                None,
-            )
-            .str_err()?;
+        pair.grant_receiving(Capability::WORK, person_name("egor")?, None)?;
         let answer = within(&pair.sim, SEAM_BUDGET, async {
             pair.left_runner
                 .machine
@@ -1575,16 +1575,7 @@ pub(crate) fn a_product_invokes_a_named_tool_and_a_repeat_is_already_executed() 
         let pair = SeamPair::start_with_tools(Catalogue::new(Vec::new()), catalogue).await?;
         pair.connected().await?;
         pair.executions.run("ran through the seam");
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &pair.receiving_pair()?,
-                Capability::WORK,
-                person_name("egor")?,
-                None,
-            )
-            .str_err()?;
+        pair.grant_receiving(Capability::WORK, person_name("egor")?, None)?;
         let id = ActionId::from_bytes([0x21; 16]);
         let answer = within(&pair.sim, SEAM_BUDGET, async {
             pair.left_runner
@@ -1682,16 +1673,7 @@ pub(crate) fn a_file_moves_through_the_seam() -> Result<(), String> {
         )
         .await?;
         pair.connected().await?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &pair.receiving_pair()?,
-                Capability::PUT_FILES,
-                person_name("egor")?,
-                None,
-            )
-            .str_err()?;
+        pair.grant_receiving(Capability::PUT_FILES, person_name("egor")?, None)?;
         let name = TransferName::new("seam-file").str_err()?;
         let offering = source.offering();
         let transfer = pair
@@ -1784,16 +1766,7 @@ pub(crate) fn a_waiting_transfer_is_ended_by_the_machines_own_cycle() -> Result<
         )
         .await?;
         pair.connected().await?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &pair.receiving_pair()?,
-                Capability::PUT_FILES,
-                person_name("egor")?,
-                None,
-            )
-            .str_err()?;
+        pair.grant_receiving(Capability::PUT_FILES, person_name("egor")?, None)?;
         let name = TransferName::new("cadence-file").str_err()?;
         let offering = source.offering();
         let transfer = pair
@@ -1869,16 +1842,11 @@ pub(crate) fn a_right_lapses_on_time() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &pair.receiving_pair()?,
-                Capability::WORK,
-                person_name("egor")?,
-                Some(Duration::from_secs(2)),
-            )
-            .str_err()?;
+        pair.grant_receiving(
+            Capability::WORK,
+            person_name("egor")?,
+            Some(Duration::from_secs(2)),
+        )?;
         within(&pair.sim, SEAM_BUDGET, async {
             loop {
                 let state = pair
@@ -2176,18 +2144,11 @@ pub(crate) fn a_lapsed_term_is_ended_at_startup() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
-        let egor = person_name("egor")?;
-        let receiving = pair.receiving_pair()?;
-        pair.right_runner
-            .machine
-            .rights()
-            .grant(
-                &receiving,
-                Capability::WORK,
-                egor,
-                Some(Duration::from_secs(1)),
-            )
-            .str_err()?;
+        pair.grant_receiving(
+            Capability::WORK,
+            person_name("egor")?,
+            Some(Duration::from_secs(1)),
+        )?;
         let SeamPair {
             sim,
             _beacon: beacon,

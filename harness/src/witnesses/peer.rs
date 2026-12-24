@@ -31,7 +31,7 @@ use super::connection::Managed;
 use super::rights::person;
 use super::support::{
     BUDGET, StrErr, field, io_error, keep_findable, moment_now, pair_both, record_pair,
-    send_via_beacon, signed_introduction, snapshot, world,
+    recorded_pair, send_via_beacon, signed_introduction, snapshot, world,
 };
 
 pub(super) use crate::messages::NOW;
@@ -320,12 +320,8 @@ pub(super) async fn pair_with_delay(
 /// from it.
 pub(crate) fn peer_record_round_trips() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
+        let (sim, machine, peer, store) = recorded_pair()?;
         let address = std::net::SocketAddr::from(([10, 0, 0, 7], 4444));
-        let store = machine.records();
-        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), address, NOW)
             .str_err()?;
@@ -432,11 +428,7 @@ pub(crate) fn peer_record_round_trips() -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn peer_record_refuses_other_readers() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let store = machine.records();
-        record_pair(&store, &peer)?;
+        let (_sim, machine, peer, _store) = recorded_pair()?;
         machine
             .storage()
             .set_record_mode(&peer.fingerprint(), 0o644)
@@ -461,11 +453,7 @@ pub(crate) fn peer_record_refuses_other_readers() -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn peer_record_refuses_other_writers() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let store = machine.records();
-        record_pair(&store, &peer)?;
+        let (_sim, machine, peer, _store) = recorded_pair()?;
         machine
             .storage()
             .set_records_dir_mode(0o777)
@@ -587,12 +575,8 @@ pub(crate) fn a_missing_records_directory_is_a_fault_not_a_decision() -> Result<
 
 pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let first = machine.records();
+        let (_sim, machine, peer, first) = recorded_pair()?;
         let second = machine.reopen_records()?;
-        record_pair(&first, &peer)?;
         let address = SocketAddr::from(([10, 0, 0, 31], 4331));
         let wrong = SocketAddr::from(([10, 0, 0, 32], 4332));
         first
@@ -656,12 +640,8 @@ pub(crate) fn a_held_record_lock_is_a_fault_not_a_decision() -> Result<(), Strin
 
 pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let store = machine.records();
+        let (_sim, machine, peer, store) = recorded_pair()?;
         let worked = SocketAddr::from(([10, 0, 0, 51], 4_511));
-        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), worked, NOW)
             .str_err()?;
@@ -984,12 +964,8 @@ pub(crate) fn a_proof_beats_an_older_disproof() -> Result<(), String> {
 
 pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
+        let (sim, machine, peer, store) = recorded_pair()?;
         let address = SocketAddr::from(([10, 0, 0, 21], 4221));
-        let store = machine.records();
-        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), address, NOW)
             .str_err()?;
@@ -1060,13 +1036,9 @@ pub(crate) fn a_record_keeps_which_address_answered_with_another_key() -> Result
 
 pub(crate) fn a_remembered_address_carries_its_moment() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
+        let (_sim, machine, peer, store) = recorded_pair()?;
         let address = SocketAddr::from(([10, 0, 0, 11], 4111));
         let learned = NOW.plus(Duration::from_secs(30));
-        let store = machine.records();
-        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), address, learned)
             .str_err()?;
@@ -1353,11 +1325,7 @@ pub(crate) fn peer_record_refuses_garbage() -> Result<(), String> {
 
 pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let store = machine.records();
-        record_pair(&store, &peer)?;
+        let (_sim, machine, peer, _store) = recorded_pair()?;
         let storage = machine.storage();
         let written = storage.read_record(&peer.fingerprint()).map_err(io_error)?;
         let path = mahbot_peers::peer::paths::record(machine.root.path(), &peer.fingerprint());
@@ -1447,11 +1415,7 @@ pub(crate) fn a_record_of_another_version_is_refused() -> Result<(), String> {
 
 pub(crate) fn peer_record_never_unpairs() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let store = machine.records();
-        record_pair(&store, &peer)?;
+        let (_sim, _machine, peer, store) = recorded_pair()?;
         store
             .record_address(
                 &peer.fingerprint(),
@@ -1478,12 +1442,8 @@ pub(crate) fn peer_record_never_unpairs() -> Result<(), String> {
 
 pub(crate) fn peer_record_survives_restart() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let mut machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
+        let (_sim, mut machine, peer, store) = recorded_pair()?;
         let fingerprint = machine.fingerprint();
-        let store = machine.records();
-        record_pair(&store, &peer)?;
         store
             .record_address(&peer.fingerprint(), peer.addr(), NOW)
             .str_err()?;
@@ -2155,11 +2115,7 @@ pub(crate) fn pairing_flight_timeout_is_not_a_beacon_outage() -> Result<(), Stri
 
 pub(crate) fn peer_record_refuses_an_oversized_write() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let store = machine.records();
-        record_pair(&store, &peer)?;
+        let (_sim, machine, peer, _store) = recorded_pair()?;
         let mut bytes = machine
             .storage()
             .read_record(&peer.fingerprint())
@@ -2240,11 +2196,7 @@ fn pad_with_defaults(bytes: &mut Vec<u8>, room: usize) -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn peer_record_refuses_a_symlinked_directory() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let machine = sim.machine().map_err(io_error)?;
-        let peer = sim.machine().map_err(io_error)?;
-        let store = machine.records();
-        record_pair(&store, &peer)?;
+        let (_sim, machine, _peer, _store) = recorded_pair()?;
         machine
             .storage()
             .replace_records_dir_with_a_link()
