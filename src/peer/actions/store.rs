@@ -259,7 +259,7 @@ impl ActionStore {
         if cached.trimmed {
             cached.cutoff = advance_cutoff(&mut records, cached.cutoff, cutoff_for(now, since));
         }
-        put_record(&mut records, tag::EXECUTED, &entry_body(id, now));
+        tlv::put_short(&mut records, tag::EXECUTED, &entry_body(id, now));
         self.commit_kept(peer, cached, &records)?;
         Ok(Remembered::Inserted)
     }
@@ -281,7 +281,7 @@ impl ActionStore {
             cached.cutoff = advance_cutoff(&mut records, cached.cutoff, cutoff_for(now, since));
         }
         if removed {
-            put_record(&mut records, tag::RELEASED, id.as_bytes());
+            tlv::put_short(&mut records, tag::RELEASED, id.as_bytes());
         }
         if records.is_empty() {
             // A persisted cut already covers anything dropped from the view.
@@ -311,7 +311,7 @@ impl ActionStore {
         if cached.trimmed {
             cached.cutoff = advance_cutoff(&mut records, cached.cutoff, cutoff_for(now, since));
         }
-        put_record(&mut records, tag::UNKNOWN, &entry_body(id, now));
+        tlv::put_short(&mut records, tag::UNKNOWN, &entry_body(id, now));
         self.commit_kept(peer, cached, &records)
     }
 
@@ -675,7 +675,7 @@ fn advance_cutoff(
     if persisted.is_some_and(|current| current >= desired) {
         return persisted;
     }
-    put_record(records, tag::CUT, &desired.unix_seconds().to_be_bytes());
+    tlv::put_short(records, tag::CUT, &desired.unix_seconds().to_be_bytes());
     Some(desired)
 }
 
@@ -685,13 +685,13 @@ fn encode(memory: &Memory, generation: u64, cutoff: Option<Timestamp>) -> Vec<u8
     bytes.push(VERSION);
     bytes.extend_from_slice(&generation.to_be_bytes());
     for (id, at) in memory.executed.iter() {
-        put_record(&mut bytes, tag::EXECUTED, &entry_body(id, at));
+        tlv::put_short(&mut bytes, tag::EXECUTED, &entry_body(id, at));
     }
     for (id, at) in memory.unknown.iter() {
-        put_record(&mut bytes, tag::UNKNOWN, &entry_body(id, at));
+        tlv::put_short(&mut bytes, tag::UNKNOWN, &entry_body(id, at));
     }
     if let Some(cutoff) = cutoff {
-        put_record(&mut bytes, tag::CUT, &cutoff.unix_seconds().to_be_bytes());
+        tlv::put_short(&mut bytes, tag::CUT, &cutoff.unix_seconds().to_be_bytes());
     }
     bytes
 }
@@ -701,10 +701,6 @@ fn entry_body(id: ActionId, at: Timestamp) -> Vec<u8> {
     tlv::put_short(&mut body, entry_tag::ID, id.as_bytes());
     tlv::put_short(&mut body, entry_tag::AT, &at.unix_seconds().to_be_bytes());
     body
-}
-
-fn put_record(bytes: &mut Vec<u8>, tag: u8, body: &[u8]) {
-    tlv::put_short(bytes, tag, body);
 }
 
 fn read_entry(bytes: &[u8]) -> Result<(ActionId, Timestamp), ActionMalformed> {
