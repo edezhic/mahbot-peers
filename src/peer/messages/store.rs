@@ -1580,6 +1580,30 @@ fn records_fault(path: &Path, detail: &str) -> MessageError {
     field_fault(path, 0, detail)
 }
 
+/// Read a fixed-length record body, refusing any other declared length under its tag.
+fn fixed_body<const N: usize>(
+    reader: &mut impl Read,
+    path: &Path,
+    tag: u8,
+    length: u64,
+) -> Result<[u8; N], MessageError> {
+    if length != N as u64 {
+        return Err(field_fault(path, tag, format!("is not {N} bytes")));
+    }
+    let mut body = [0u8; N];
+    reader
+        .read_exact(&mut body)
+        .map_err(|source| io_fault(path, source))?;
+    Ok(body)
+}
+
+/// Decode one moment from a slice of exactly eight bytes.
+fn moment(bytes: &[u8]) -> Timestamp {
+    Timestamp::from_unix_seconds(u64::from_be_bytes(
+        bytes.try_into().expect("a moment is eight bytes"),
+    ))
+}
+
 /// Apply every complete record from `start` up to `end`; a trailing incomplete record is torn and
 /// left for the next writer, and the end of the last complete record comes back.
 #[expect(
@@ -1664,14 +1688,8 @@ fn scan_records(
                 if count == 0 {
                     return Err(field_fault(path, tag::ENQUEUED, "the count is zero"));
                 }
-                let composed_at = Timestamp::from_unix_seconds(u64::from_be_bytes(
-                    prefix[composed_at..at]
-                        .try_into()
-                        .expect("a moment is eight bytes"),
-                ));
-                let at = Timestamp::from_unix_seconds(u64::from_be_bytes(
-                    prefix[at..].try_into().expect("a moment is eight bytes"),
-                ));
+                let composed_at = moment(&prefix[composed_at..at]);
+                let at = moment(&prefix[at..]);
                 state.next_count = state.next_count.max(count.saturating_add(1));
                 if queue.alive >= MAX_QUEUE {
                     return Err(field_fault(
@@ -1697,17 +1715,7 @@ fn scan_records(
                 }
             }
             tag::TAKEN => {
-                if length != TAKEN_BODY_BYTES as u64 {
-                    return Err(field_fault(
-                        path,
-                        tag::TAKEN,
-                        format!("is not {TAKEN_BODY_BYTES} bytes"),
-                    ));
-                }
-                let mut body = [0u8; TAKEN_BODY_BYTES];
-                reader
-                    .read_exact(&mut body)
-                    .map_err(|source| io_fault(path, source))?;
+                let body = fixed_body::<TAKEN_BODY_BYTES>(&mut reader, path, tag::TAKEN, length)?;
                 let id = EnvelopeId::from_bytes(
                     body[..ENVELOPE_ID_BYTES]
                         .try_into()
@@ -1721,11 +1729,7 @@ fn scan_records(
                 if count == 0 {
                     return Err(field_fault(path, tag::TAKEN, "the count is zero"));
                 }
-                let at = Timestamp::from_unix_seconds(u64::from_be_bytes(
-                    body[ENVELOPE_ID_BYTES + MOMENT_BYTES..]
-                        .try_into()
-                        .expect("a moment is 8"),
-                ));
+                let at = moment(&body[ENVELOPE_ID_BYTES + MOMENT_BYTES..]);
                 state.last_count = state.last_count.max(count);
                 state.taken.insert(Entry { id, at, count });
                 if state.taken.len() >= MAX_TAKEN.saturating_mul(2) {
@@ -1733,25 +1737,14 @@ fn scan_records(
                 }
             }
             tag::RECEIPT => {
-                if length != RECEIPT_BODY_BYTES as u64 {
-                    return Err(field_fault(
-                        path,
-                        tag::RECEIPT,
-                        format!("is not {RECEIPT_BODY_BYTES} bytes"),
-                    ));
-                }
-                let mut body = [0u8; RECEIPT_BODY_BYTES];
-                reader
-                    .read_exact(&mut body)
-                    .map_err(|source| io_fault(path, source))?;
+                let body =
+                    fixed_body::<RECEIPT_BODY_BYTES>(&mut reader, path, tag::RECEIPT, length)?;
                 let id = EnvelopeId::from_bytes(
                     body[..ENVELOPE_ID_BYTES]
                         .try_into()
                         .expect("an identifier is sixteen bytes"),
                 );
-                let at = Timestamp::from_unix_seconds(u64::from_be_bytes(
-                    body[ENVELOPE_ID_BYTES..].try_into().expect("a moment is 8"),
-                ));
+                let at = moment(&body[ENVELOPE_ID_BYTES..]);
                 queue.remove(id);
                 state.receipts.insert(Entry { id, at, count: 0 });
                 if state.receipts.len() >= MAX_RECEIPTS.saturating_mul(2) {
@@ -1759,32 +1752,13 @@ fn scan_records(
                 }
             }
             tag::REMOVED => {
-                if length != REMOVED_BODY_BYTES as u64 {
-                    return Err(field_fault(
-                        path,
-                        tag::REMOVED,
-                        format!("is not {REMOVED_BODY_BYTES} bytes"),
-                    ));
-                }
-                let mut body = [0u8; REMOVED_BODY_BYTES];
-                reader
-                    .read_exact(&mut body)
-                    .map_err(|source| io_fault(path, source))?;
+                let body =
+                    fixed_body::<REMOVED_BODY_BYTES>(&mut reader, path, tag::REMOVED, length)?;
                 queue.remove(EnvelopeId::from_bytes(body));
             }
             tag::CUT => {
-                if length != CUT_BODY_BYTES as u64 {
-                    return Err(field_fault(
-                        path,
-                        tag::CUT,
-                        format!("is not {CUT_BODY_BYTES} bytes"),
-                    ));
-                }
-                let mut body = [0u8; CUT_BODY_BYTES];
-                reader
-                    .read_exact(&mut body)
-                    .map_err(|source| io_fault(path, source))?;
-                let at = Timestamp::from_unix_seconds(u64::from_be_bytes(body));
+                let body = fixed_body::<CUT_BODY_BYTES>(&mut reader, path, tag::CUT, length)?;
+                let at = moment(&body);
                 state.taken.cut(at);
                 state.receipts.cut(at);
             }
