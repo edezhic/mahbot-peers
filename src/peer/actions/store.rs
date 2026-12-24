@@ -583,8 +583,9 @@ fn apply_records(
     bytes: &[u8],
 ) -> Result<usize, ActionMalformed> {
     let mut offset = 0;
-    while offset < bytes.len() {
-        let Some((tag, body, used)) = next_field(&bytes[offset..]) else {
+    for field in tlv::Fields::new(bytes) {
+        // A torn trailing record is where the walk stops; keep `break` rather than propagating.
+        let Ok((tag, body)) = field else {
             break;
         };
         match tag {
@@ -617,17 +618,9 @@ fn apply_records(
             }
             _ => return Err(unknown_field(tag)),
         }
-        offset += used;
+        offset += tlv::HEADER_BYTES + body.len();
     }
     Ok(offset)
-}
-
-fn next_field(bytes: &[u8]) -> Option<(u8, &[u8], usize)> {
-    let (&tag, rest) = bytes.split_first()?;
-    let (length, rest) = rest.split_first_chunk::<2>()?;
-    let length = usize::from(u16::from_be_bytes(*length));
-    let (body, _) = rest.split_at_checked(length)?;
-    Some((tag, body, tlv::HEADER_BYTES + length))
 }
 
 fn cutoff_for(now: Timestamp, since: Option<Timestamp>) -> Option<Timestamp> {
