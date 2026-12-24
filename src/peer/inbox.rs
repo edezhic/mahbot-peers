@@ -1,8 +1,9 @@
 //! The one place a pair's connection is read: accept a stream, decide whose frame it is, and hand
 //! it to the layer that owns it. One bidirectional stream per service, so a message is never taken
 //! for an action. QUIC hands each stream to one `accept_bi` caller and two callers race, so the
-//! inbox owns every stream the connection carries. Every request magic starts with `mahbot-peer-`:
-//! the reader reads a short prefix, and anything that is not one of those magics is a message.
+//! inbox owns every stream the connection carries. Every non-message frame opens with a
+//! `mahbot-peer-` magic: the reader reads a short prefix, and anything that is not one of those
+//! magics is a message.
 
 use std::convert::Infallible;
 use std::fmt;

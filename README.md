@@ -33,13 +33,14 @@ method means the default, and `BeaconConfig`, `Limits` and `Transport` are built
 
 `Machine::run(self: &Arc<Self>)` is the accept loop and the 30-second cadence;
 `Machine::peer(&Fingerprint) -> Result<Arc<Peer>, Refusal>` hands out one runner per paired peer, and
-`Peer::run(self: Arc<Self>) -> impl Future<Output = Option<Refusal>> + Send` is that peer's keeper
-and reading service. Run each once, for every peer where `machine.peer(&peer)` answers `Ok` — not once
-per entry of `machine.state().peers`, which also lists withdrawn and closed peers whose `machine.peer`
-answers `Err`; show those `Refusal`s instead. A live runner whose peer became untrusted or unreadable
-also answers `Err`, so an `Err` does not mean the runner stopped; the same peer answers that runner
-again once it is trusted. Spawn both on the runtime you supplied. The crate
-restarts nothing: both runners are single-shot, and a future you stop stays stopped.
+`Peer::run(self: Arc<Self>) -> impl Future<Output = Option<Refusal>> + Send` is that peer's keeper,
+reading service and rights-projection pusher. Run each once, for every peer where
+`machine.peer(&peer)` answers `Ok` — not once per entry of `machine.state().peers`, which also lists
+withdrawn and closed peers whose `machine.peer` answers `Err`; show those `Refusal`s instead. A live
+runner whose peer became untrusted or unreadable also answers `Err`, so an `Err` does not mean the
+runner stopped; the same peer answers that runner again once it is trusted. Spawn both on the
+runtime you supplied. The crate restarts nothing: both runners are single-shot, and a future you
+stop stays stopped.
 
 `PeerId` is the fingerprint under its internal spelling, left in durable file names and inside the
 sealed introduction's signed transcript, never on the beacon wire; name a peer with `Fingerprint` and
@@ -70,7 +71,7 @@ wait, not an instant). Never-granted capabilities are not listed, gone rights ca
 only the connection's pair appears. The projection is informational only: the granting machine
 still checks every request against its own record, so a stale, missing or raced projection grants
 nothing, and the library never pre-refuses a request on it. It lives in memory only, adds no audit
-act and no durable format, and its push is the peer's `mahbot-peer-rights` request on the pair's
+act and no durable format, and it is pushed as a `mahbot-peer-rights` frame on the pair's
 connection. The peer protocol version is bumped with this exchange, so a peer of another build is
 refused by name rather than adopted.
 
