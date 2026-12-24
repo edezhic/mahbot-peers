@@ -682,18 +682,6 @@ impl From<RecordError> for FolderError {
     }
 }
 
-impl From<AuditError> for FolderError {
-    fn from(error: AuditError) -> Self {
-        Self::Audit(error)
-    }
-}
-
-impl From<RightsError> for FolderError {
-    fn from(error: RightsError) -> Self {
-        Self::Rights(error)
-    }
-}
-
 /// One live watch of a peer's folder. Dropping the last handle stops the watch.
 #[derive(Clone)]
 pub struct FolderWatch {

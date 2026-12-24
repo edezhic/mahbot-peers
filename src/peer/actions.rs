@@ -1192,12 +1192,6 @@ impl From<RecordError> for ActionError {
     }
 }
 
-impl From<AuditError> for ActionError {
-    fn from(error: AuditError) -> Self {
-        Self::Audit(error)
-    }
-}
-
 impl From<RightsError> for ActionError {
     fn from(error: RightsError) -> Self {
         Self::Rights(error)

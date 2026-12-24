@@ -633,12 +633,6 @@ impl From<RecordError> for TransferError {
     }
 }
 
-impl From<AuditError> for TransferError {
-    fn from(error: AuditError) -> Self {
-        Self::Audit(error)
-    }
-}
-
 impl From<RightsError> for TransferError {
     fn from(error: RightsError) -> Self {
         Self::Rights(error)

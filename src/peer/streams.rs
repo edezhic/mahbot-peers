@@ -25,7 +25,7 @@ use crate::peer::access::{Capability, Pair};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
 use crate::peer::moment::Moment;
-use crate::peer::record::{RecordError, RecordStore, Timestamp, Untrusted};
+use crate::peer::record::{RecordError, RecordStore, Timestamp};
 use crate::peer::refusal::{Refusal, Step};
 use crate::peer::rights::{Admission, Floor, Recheck, Rights, RightsError, Supplies};
 use crate::peer::stream;
@@ -234,24 +234,6 @@ impl std::error::Error for StreamError {}
 impl From<RecordError> for StreamError {
     fn from(error: RecordError) -> Self {
         Self::Record(error)
-    }
-}
-
-impl From<AuditError> for StreamError {
-    fn from(error: AuditError) -> Self {
-        Self::Audit(error)
-    }
-}
-
-impl From<RightsError> for StreamError {
-    fn from(error: RightsError) -> Self {
-        Self::Rights(error)
-    }
-}
-
-impl From<Untrusted> for StreamError {
-    fn from(why: Untrusted) -> Self {
-        Self::Refused(why.into())
     }
 }
 
