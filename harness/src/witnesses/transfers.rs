@@ -406,6 +406,35 @@ fn failed(state: TransferState, failure: TransferFailure) -> Result<(), String> 
     ended(state, TransferState::Failed { failure })
 }
 
+/// Assert the sink holds exactly `bytes` of `name` from `peer`; `what` names the case's situation.
+fn sink_holds(
+    store: &Store,
+    peer: &Fingerprint,
+    name: &TransferName,
+    bytes: u64,
+    what: &str,
+) -> Result<(), String> {
+    let held = store.held_bytes(peer, name);
+    if held != bytes {
+        return Err(format!("the sink holds {held} bytes, not {bytes}: {what}"));
+    }
+    Ok(())
+}
+
+/// Assert the sink assembled `file`'s bytes.
+fn sink_assembled(store: &Store, peer: &Fingerprint, file: &Generated) -> Result<(), String> {
+    let assembled = store
+        .assembled(peer, file.name())
+        .ok_or("the sink assembled nothing")?;
+    if assembled != file.digest() {
+        return Err(format!(
+            "the sink assembled {assembled} but the source offered {}",
+            file.digest()
+        ));
+    }
+    Ok(())
+}
+
 async fn advance_until(
     sim: &Sim,
     budget: Duration,
@@ -569,21 +598,8 @@ pub(crate) fn a_file_arrives_byte_exact() -> Result<(), String> {
         if !hashing.finished(&from, name) {
             return Err("the sink was never asked what it assembled".to_owned());
         }
-        if hashing.held_bytes(&from, name) != FILE_BYTES {
-            return Err(format!(
-                "the sink holds {} bytes of a {FILE_BYTES}-byte file",
-                hashing.held_bytes(&from, name)
-            ));
-        }
-        let assembled = hashing
-            .assembled(&from, name)
-            .ok_or("the sink assembled nothing")?;
-        if assembled != file.digest() {
-            return Err(format!(
-                "the sink assembled {assembled} but the source offered {}",
-                file.digest()
-            ));
-        }
+        sink_holds(&hashing, &from, name, FILE_BYTES, "of a 256 KiB file")?;
+        sink_assembled(&hashing, &from, &file)?;
         Ok(())
     })
 }
@@ -729,13 +745,15 @@ pub(crate) fn a_restart_forgets_the_transfer_and_the_product_offers_again() -> R
                 ));
             }
         }
-        if holding.held_bytes(&from, &name) != held_at_restart {
-            return Err(format!(
-                "the restart changed what the sink holds: {held_at_restart} bytes before it, \
-                 {} after",
-                holding.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(
+            &holding,
+            &from,
+            &name,
+            held_at_restart,
+            &format!(
+                "the restart changed what the sink holds from the {held_at_restart} bytes before it"
+            ),
+        )?;
         let _found = keep_findable(&sim, &beacon, &receiver).await?;
         let sending = wired(
             &sim,
@@ -1106,12 +1124,7 @@ pub(crate) fn a_stopped_waiting_transfer_stays_stopped() -> Result<(), String> {
         file.stall_reads(0);
         let state = drive_transfer_in(&sim, BUDGET * 3, Duration::from_secs(1), &transfer).await?;
         failed(state, TransferFailure::StoppedByReceiver)?;
-        if hashing.held_bytes(&from, &name) != 0 {
-            return Err(format!(
-                "the sink holds {} bytes of a name the receiving machine stopped",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(&hashing, &from, &name, 0, "the receiver stopped it")?;
         Ok(())
     })
 }
@@ -1280,12 +1293,13 @@ pub(crate) fn a_partial_name_with_no_digest_is_a_conflict() -> Result<(), String
                 holding.writes() - writes
             ));
         }
-        if holding.held_bytes(&from, &name) != held {
-            return Err(format!(
-                "the sink held {held} bytes and now holds {}",
-                holding.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(
+            &holding,
+            &from,
+            &name,
+            held,
+            &format!("unchanged from the {held} bytes it held before"),
+        )?;
         Ok(())
     })
 }
@@ -1754,13 +1768,7 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
         let again = offer(&duo, &file)?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &again).await?;
         ended(state, TransferState::Finished { bytes: LONG_BYTES })?;
-        if hashing.held_bytes(&from, &name) != LONG_BYTES {
-            return Err(format!(
-                "the sink holds {} bytes of a {LONG_BYTES}-byte file after the refused name was \
-                 offered again",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(&hashing, &from, &name, LONG_BYTES, "after refused reoffer")?;
         Ok(())
     })
 }
@@ -2006,11 +2014,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
         let name = file.name().clone();
         let writes = holding.writes();
         let held = holding.held_bytes(&from, &name);
-        if held != FILE_BYTES {
-            return Err(format!(
-                "the sink holds {held} bytes of a {FILE_BYTES}-byte file"
-            ));
-        }
+        sink_holds(&holding, &from, &name, FILE_BYTES, "of a 256 KiB file")?;
         let connection = duo.live(&sim).await?;
         let other = Generated::new(FILE_NAME, FILE_BYTES + 4096);
         let mut truncated = offer_fields(b"a-truncated-frame", FILE_BYTES, &file.digest());
@@ -2076,13 +2080,13 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
                 holding.writes()
             ));
         }
-        if holding.held_bytes(&from, &name) != held {
-            return Err(format!(
-                "the sink holds {} bytes of `{name}` after offers it could not take, not \
-                 the {held} it held",
-                holding.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(
+            &holding,
+            &from,
+            &name,
+            held,
+            &format!("of `{name}` after offers it could not take, not the {held} it held"),
+        )?;
         let shrunk = Generated::new(FILE_NAME, FILE_BYTES);
         let mut offering = shrunk.offering();
         offering.length = FILE_BYTES - 4096;
@@ -2488,12 +2492,7 @@ pub(crate) fn a_transfer_that_makes_progress_is_never_abandoned() -> Result<(), 
                  {TRANSFER_STALL:?} the case has to cross"
             ));
         }
-        if hashing.held_bytes(&from, &name) != length {
-            return Err(format!(
-                "the sink holds {} bytes of a two-mebibyte file",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(&hashing, &from, &name, length, "of a two-mebibyte file")?;
         Ok(())
     })
 }
@@ -2536,21 +2535,14 @@ pub(crate) fn a_slow_sink_never_makes_the_sender_abandon_the_file() -> Result<()
                 "the receiving machine reads `{arriving:?}` of a file it stored whole"
             ));
         }
-        if hashing.held_bytes(&from, &name) != PAST_A_WINDOW {
-            return Err(format!(
-                "the sink holds {} bytes of a {PAST_A_WINDOW}-byte file",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
-        let assembled = hashing
-            .assembled(&from, &name)
-            .ok_or("the sink assembled nothing")?;
-        if assembled != file.digest() {
-            return Err(format!(
-                "the sink assembled {assembled} but the source offered {}",
-                file.digest()
-            ));
-        }
+        sink_holds(
+            &hashing,
+            &from,
+            &name,
+            PAST_A_WINDOW,
+            &format!("of a {PAST_A_WINDOW}-byte file"),
+        )?;
+        sink_assembled(&hashing, &from, &file)?;
         Ok(())
     })
 }
@@ -2652,21 +2644,14 @@ pub(crate) fn a_hundred_mebibytes_arrive_within_thirty_round_trips() -> Result<(
                 bytes: HUNDRED_MEBIBYTES,
             },
         )?;
-        let assembled = hashing
-            .assembled(&from, &name)
-            .ok_or("the sink assembled nothing")?;
-        if assembled != file.digest() {
-            return Err(format!(
-                "the sink assembled {assembled} but the source offered {}",
-                file.digest()
-            ));
-        }
-        if hashing.held_bytes(&from, &name) != HUNDRED_MEBIBYTES {
-            return Err(format!(
-                "the sink holds {} bytes of a {HUNDRED_MEBIBYTES}-byte file",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_assembled(&hashing, &from, &file)?;
+        sink_holds(
+            &hashing,
+            &from,
+            &name,
+            HUNDRED_MEBIBYTES,
+            &format!("of a {HUNDRED_MEBIBYTES}-byte file"),
+        )?;
         let trips = sim.link().round_trips(0, RTT);
         if trips > ROUND_TRIPS {
             return Err(format!(
@@ -2694,21 +2679,14 @@ pub(crate) fn a_file_beyond_every_window_arrives_in_one_transfer() -> Result<(),
                 bytes: ONE_GO_BYTES,
             },
         )?;
-        let assembled = hashing
-            .assembled(&from, &name)
-            .ok_or("the sink assembled nothing")?;
-        if assembled != file.digest() {
-            return Err(format!(
-                "the sink assembled {assembled} but the source offered {}",
-                file.digest()
-            ));
-        }
-        if hashing.held_bytes(&from, &name) != ONE_GO_BYTES {
-            return Err(format!(
-                "the sink holds {} bytes of a {ONE_GO_BYTES}-byte file",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_assembled(&hashing, &from, &file)?;
+        sink_holds(
+            &hashing,
+            &from,
+            &name,
+            ONE_GO_BYTES,
+            &format!("of a {ONE_GO_BYTES}-byte file"),
+        )?;
         let writes = u64::try_from(hashing.writes()).expect("a write count is far below a u64");
         if writes < ONE_GO_BYTES / CHUNK {
             return Err(format!(
@@ -3546,12 +3524,13 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
         let transfer = offer(&third, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         failed(state, TransferFailure::SourceUnreadable)?;
-        if failing.held_bytes(&third.sender.fingerprint(), file.name()) != CHUNK {
-            return Err(format!(
-                "the sink holds {} bytes of a transfer whose source failed at {CHUNK}",
-                failing.held_bytes(&third.sender.fingerprint(), file.name())
-            ));
-        }
+        sink_holds(
+            &failing,
+            &third.sender.fingerprint(),
+            file.name(),
+            CHUNK,
+            &format!("of a transfer whose source failed at {CHUNK}"),
+        )?;
         third.disconnect()?;
         redialled_without_a_strike(&sim, &third, first.stable_id(), "a byte and then a failure")
             .await?;
@@ -3777,9 +3756,13 @@ pub(crate) fn an_oversized_offer_is_refused_before_a_byte() -> Result<(), String
         if allowed_transfers(&duo.receiver)? != allowed {
             return Err("an oversized offer was recorded as an authorised transfer".to_owned());
         }
-        if hashing.held_bytes(&from, &name) != 0 {
-            return Err("an oversized offer reached the sink".to_owned());
-        }
+        sink_holds(
+            &hashing,
+            &from,
+            &name,
+            0,
+            "an oversized offer reached the sink",
+        )?;
         let mut offering = file.offering();
         offering.length = MAX_TRANSFER_BYTES + 1;
         match transfer::send(
@@ -4523,12 +4506,7 @@ pub(crate) fn a_sink_that_refuses_is_its_own_answer() -> Result<(), String> {
                 failure: TransferFailure::RefusedByProduct,
             },
         )?;
-        if hashing.held_bytes(&from, &name) != 0 {
-            return Err(format!(
-                "a refusing sink was handed {} bytes",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(&hashing, &from, &name, 0, "a refusing sink was handed none")?;
         Ok(())
     })
 }
@@ -5040,12 +5018,13 @@ pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<
         sim.link().resume(duo.receiver.addr());
         let state = drive_transfer_in(&sim, BUDGET * 4, Duration::from_secs(1), &transfer).await?;
         ended(state, TransferState::Finished { bytes: length })?;
-        if hashing.held_bytes(&from, &name) != length {
-            return Err(format!(
-                "the sink holds {} bytes of a {length}-byte file",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(
+            &hashing,
+            &from,
+            &name,
+            length,
+            &format!("of a {length}-byte file"),
+        )?;
         Ok(())
     })
 }
@@ -5247,12 +5226,7 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
             sim.clock().elapsed() > start + Duration::from_secs(15)
         })
         .await?;
-        if hashing.held_bytes(&from, &name) != 0 {
-            return Err(format!(
-                "the sink holds {} bytes for an offer that named no pair",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(&hashing, &from, &name, 0, "for an offer that named no pair")?;
         if incoming_state(&duo, &name)?.is_some() {
             return Err(format!(
                 "the receiving machine holds a transfer under `{name}` an offer with no pair \
@@ -5285,13 +5259,7 @@ pub(crate) fn an_offer_to_an_unbound_pair_is_answered_nothing() -> Result<(), St
             .str_err()?;
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        if hashing.held_bytes(&from, &name) != FILE_BYTES {
-            return Err(format!(
-                "the sink holds {} bytes of a {FILE_BYTES}-byte file offered through the unbound \
-                 window",
-                hashing.held_bytes(&from, &name)
-            ));
-        }
+        sink_holds(&hashing, &from, &name, FILE_BYTES, "offered unbound")?;
         Ok(())
     })
 }
@@ -5312,15 +5280,11 @@ pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
         allow_files(&duo)?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
+        let from = duo.sender.fingerprint();
         let transfer = offer(&duo, &file)?;
         let state = drive_to_limit(&sim, &transfer).await?;
         failed(state, TransferFailure::NoPair)?;
-        if hashing.held_bytes(&duo.sender.fingerprint(), &name) != 0 {
-            return Err(format!(
-                "the sink holds {} bytes for a pair that never bound",
-                hashing.held_bytes(&duo.sender.fingerprint(), &name)
-            ));
-        }
+        sink_holds(&hashing, &from, &name, 0, "for a pair that never bound")?;
         Ok(())
     })
 }
@@ -5955,9 +5919,13 @@ pub(crate) fn a_product_refuses_a_transfer_offer() -> Result<(), String> {
                 failure: TransferFailure::RefusedByProduct,
             },
         )?;
-        if hashing.held_bytes(&from, panicking.name()) != 0 {
-            return Err("a panicking refusal supply moved bytes".to_owned());
-        }
+        sink_holds(
+            &hashing,
+            &from,
+            panicking.name(),
+            0,
+            "a panicking refusal supply moved bytes",
+        )?;
         hashing.panic_refuses(false);
         let acts = audit_acts(&duo.receiver.audit()?)?;
         if !acts.iter().any(|act| {
