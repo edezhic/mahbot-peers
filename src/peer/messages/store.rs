@@ -239,14 +239,7 @@ impl Entries {
     /// Drop entries past retention, then the oldest insertions past `cap`; true when retention
     /// dropped anything.
     fn trim(&mut self, now: Timestamp, cap: usize) -> bool {
-        let mut expired = false;
-        while let Some(&(at, id)) = self.by_time.first() {
-            if at.plus(TAKEN_RETENTION) > now {
-                break;
-            }
-            self.remove(&id);
-            expired = true;
-        }
+        let expired = self.cut(now);
         self.trim_cap(cap);
         expired
     }
@@ -260,14 +253,17 @@ impl Entries {
         }
     }
 
-    /// Drop entries whose retention passed at `at`.
-    fn cut(&mut self, at: Timestamp) {
+    /// Drop entries whose retention passed at `at`; true when it dropped anything.
+    fn cut(&mut self, at: Timestamp) -> bool {
+        let mut dropped = false;
         while let Some(&(entry_at, id)) = self.by_time.first() {
             if entry_at.plus(TAKEN_RETENTION) > at {
                 break;
             }
             self.remove(&id);
+            dropped = true;
         }
+        dropped
     }
 
     fn iter(&self) -> impl Iterator<Item = &Entry> + '_ {
