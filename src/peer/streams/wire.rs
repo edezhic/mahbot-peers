@@ -98,7 +98,6 @@ pub(super) fn encode_answer(answer: &Answer) -> Vec<u8> {
             status::REFUSED
         }
         Answer::SlowDown { retry_after } => {
-            let retry_after = (*retry_after).clamp(MIN_THROTTLE_WAIT, STREAM_THROTTLE_CAP);
             let seconds = u32::try_from(retry_after.as_secs()).unwrap_or(u32::MAX);
             tlv::put_short(&mut body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
             status::SLOW_DOWN

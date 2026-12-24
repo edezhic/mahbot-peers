@@ -1934,7 +1934,6 @@ impl Folders {
             self.windows
                 .admit(&peer, now, FOLDER_START_WINDOW, MAX_FOLDER_STARTS)
         {
-            let retry_after = retry_after.clamp(MIN_THROTTLE_WAIT, FOLDER_THROTTLE_CAP);
             return self
                 .answer(send, &wire::Answer::SlowDown { retry_after })
                 .await;

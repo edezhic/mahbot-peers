@@ -20,6 +20,7 @@ use quinn::{Endpoint, ReadError, RecvStream, Runtime, SendStream, VarInt, WriteE
 
 use crate::beacon::{sleep, timeout};
 use crate::identity::{Fingerprint, PeerId};
+use crate::peer::MIN_THROTTLE_WAIT;
 use crate::peer::access::{Capability, Pair};
 use crate::peer::audit::{Act, AuditError, AuditLog, Entry};
 use crate::peer::connect::{Connections, REACH_BUDGET, ReachFault, TRUST_POLL, Traffic};
@@ -41,6 +42,11 @@ pub(crate) const STREAM_START_WINDOW: Duration = Duration::from_secs(60);
 /// A delay longer than the window it is measured in would hold a start back longer than the peer's
 /// own limit, so a throttle is clamped to this.
 pub(crate) const STREAM_THROTTLE_CAP: Duration = STREAM_START_WINDOW;
+
+const _: () = assert!(
+    MIN_THROTTLE_WAIT.as_secs() <= STREAM_START_WINDOW.as_secs(),
+    "the shortest wait a stream start can name is longer than its window"
+);
 
 /// The whole start is bounded by it: the request and the answer share it.
 pub(crate) const STREAM_START_BUDGET: Duration = Duration::from_secs(15);

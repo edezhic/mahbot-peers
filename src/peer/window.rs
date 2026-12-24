@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use crate::identity::PeerId;
-use crate::peer::Timestamp;
+use crate::peer::{MIN_THROTTLE_WAIT, Timestamp};
 
 #[derive(Clone, Copy, Debug)]
 struct Window {
@@ -24,6 +24,9 @@ impl Windows {
     }
 
     /// Count one request against `peer`'s window, answering the delay when it is over `limit`.
+    ///
+    /// The delay in the `Some` branch is in `MIN_THROTTLE_WAIT..=span`; `span` must be at least
+    /// `MIN_THROTTLE_WAIT`, or `Duration::clamp` panics.
     pub(crate) fn admit(
         &self,
         peer: &PeerId,
@@ -43,7 +46,13 @@ impl Windows {
             };
         }
         if window.count >= limit {
-            return Some(window.start.plus(span).remaining(now));
+            return Some(
+                window
+                    .start
+                    .plus(span)
+                    .remaining(now)
+                    .clamp(MIN_THROTTLE_WAIT, span),
+            );
         }
         window.count += 1;
         None

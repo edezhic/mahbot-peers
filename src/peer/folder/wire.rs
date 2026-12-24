@@ -541,7 +541,6 @@ pub(super) fn encode_folders_answer(names: &[FolderName]) -> Vec<u8> {
 }
 
 fn put_retry_after(body: &mut Vec<u8>, after: Duration) {
-    let after = after.clamp(MIN_THROTTLE_WAIT, FOLDER_THROTTLE_CAP);
     let seconds = u32::try_from(after.as_secs()).unwrap_or(u32::MAX);
     tlv::put_short(body, answer_tag::RETRY_AFTER, &seconds.to_be_bytes());
 }
