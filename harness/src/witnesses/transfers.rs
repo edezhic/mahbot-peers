@@ -208,6 +208,25 @@ struct Duo {
     arriving: Wired,
 }
 
+impl Duo {
+    /// The live connection from the sending side to the receiver.
+    async fn live(&self, sim: &Sim) -> Result<quinn::Connection, String> {
+        wait_live(
+            sim,
+            &self.sending.managed.connections,
+            &self.receiver.fingerprint(),
+        )
+        .await
+    }
+
+    /// Closes the sending side's live connection to the receiver.
+    fn disconnect(&self) -> Result<(), String> {
+        self.sending
+            .managed
+            .disconnect(&self.receiver.fingerprint())
+    }
+}
+
 fn wired_pair(
     sim: &Sim,
     beacon: &TestBeacon,
@@ -282,12 +301,7 @@ async fn connect(sim: &Sim, duo: &Duo) -> Result<(), String> {
         .managed
         .dial(sim, &duo.receiver.fingerprint(), BUDGET)
         .await?;
-    wait_live(
-        sim,
-        &duo.sending.managed.connections,
-        &duo.receiver.fingerprint(),
-    )
-    .await?;
+    duo.live(sim).await?;
     wait_live(
         sim,
         &duo.arriving.managed.connections,
@@ -404,6 +418,46 @@ async fn advance_until(
             "the case's condition was not met within {budget:?} of virtual time"
         ))
     }
+}
+
+/// Waits up to [`BUDGET`] for the transfer's state to satisfy `done`, in 100 ms steps.
+async fn until(sim: &Sim, transfer: &Transfer, done: impl FnMut() -> bool) -> Result<(), String> {
+    advance_until(sim, BUDGET, Duration::from_millis(100), done)
+        .await
+        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))
+}
+
+/// Waits up to [`BUDGET`] for the sink to hold a byte of `name`, stepping by `step_millis`.
+async fn begun(
+    sim: &Sim,
+    store: &Store,
+    transfer: &Transfer,
+    from: &Fingerprint,
+    name: &TransferName,
+    step_millis: u64,
+) -> Result<(), String> {
+    advance_until(sim, BUDGET, Duration::from_millis(step_millis), || {
+        store.held_bytes(from, name) > 0
+    })
+    .await
+    .map_err(|why| {
+        format!(
+            "{why}: the sink holds {} bytes and the transfer reads `{:?}`",
+            store.held_bytes(from, name),
+            transfer.state()
+        )
+    })
+}
+
+/// Drives the transfer to [`TRANSFER_WAIT`] plus [`BUDGET`], in one-second steps.
+async fn drive_to_limit(sim: &Sim, transfer: &Transfer) -> Result<TransferState, String> {
+    drive_transfer_in(
+        sim,
+        TRANSFER_WAIT + BUDGET,
+        Duration::from_secs(1),
+        transfer,
+    )
+    .await
 }
 
 fn moved(transfer: &Transfer) -> u64 {
@@ -560,14 +614,11 @@ pub(crate) fn a_transfer_resumes_after_a_reconnect() -> Result<(), String> {
             )
         })?;
         sim.link().silence(duo.receiver.addr());
-        duo.sending
-            .managed
-            .disconnect(&duo.receiver.fingerprint())?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        duo.disconnect()?;
+        until(&sim, &transfer, || {
             transfer.state() == TransferState::Waiting
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         let held_at_break = unfinished_bytes(&received)?;
         sim.clock()
             .advance(TRANSFER_STALL + Duration::from_secs(10))
@@ -623,17 +674,7 @@ pub(crate) fn a_restart_forgets_the_transfer_and_the_product_offers_again() -> R
         allow_files(&duo)?;
         let (from, to) = (duo.sender.fingerprint(), duo.receiver.fingerprint());
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(10), || {
-            holding.held_bytes(&from, &name) > 0
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the sink holds {} bytes and the transfer reads `{:?}`",
-                holding.held_bytes(&from, &name),
-                transfer.state()
-            )
-        })?;
+        begun(&sim, &holding, &transfer, &from, &name, 10).await?;
         drive_transfer_in(
             &sim,
             TRANSFER_STALL + Duration::from_secs(30),
@@ -1258,12 +1299,7 @@ pub(crate) fn a_second_offer_of_a_running_name_is_answered_running() -> Result<(
         )
         .await
         .map_err(reads(&duo, &name))?;
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
+        let connection = duo.live(&sim).await?;
         let writes = hashing.writes();
         let bytes = offer_bytes(&name, FILE_BYTES, &file.digest());
         let answer = within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
@@ -1417,17 +1453,7 @@ pub(crate) fn an_unfinished_transfer_tells_the_sink_unfinished() -> Result<(), S
         let file = Generated::new(FILE_NAME, LONG_BYTES);
         let name = file.name().clone();
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(10), || {
-            hashing.held_bytes(&from, &name) > 0
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the sink holds {} bytes and the transfer reads `{:?}`",
-                hashing.held_bytes(&from, &name),
-                transfer.state()
-            )
-        })?;
+        begun(&sim, &hashing, &transfer, &from, &name, 10).await?;
         if !duo.arriving.transfers().stop_incoming(&from, &name) {
             return Err("the receiving machine let a running transfer be stopped".to_owned());
         }
@@ -1559,17 +1585,7 @@ pub(crate) fn a_waiting_transfer_replaced_by_another_offer_tells_the_sink() -> R
         let name = file.name().clone();
         file.stall_every(1);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            hashing.held_bytes(&from, &name) > 0
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the sink holds {} bytes and the transfer reads `{:?}`",
-                hashing.held_bytes(&from, &name),
-                transfer.state()
-            )
-        })?;
+        begun(&sim, &hashing, &transfer, &from, &name, 100).await?;
         sim.link().silence(duo.receiver.addr());
         duo.arriving.managed.disconnect(&from)?;
         advance_until(&sim, BUDGET, Duration::from_secs(1), || {
@@ -1657,11 +1673,10 @@ pub(crate) fn a_withdrawn_right_does_not_stop_a_running_transfer() -> Result<(),
         hashing.stop_accepting();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        until(&sim, &transfer, || {
             matches!(transfer.state(), TransferState::Running { .. })
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         duo.receiver
             .rights()?
             .withdraw(
@@ -1689,20 +1704,8 @@ pub(crate) fn a_moved_machine_refuses_the_resume() -> Result<(), String> {
         let from = duo.sender.fingerprint();
         hashing.accept_burst(1);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(10), || {
-            hashing.held_bytes(&from, &name) > 0
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the sink holds {} bytes and the transfer reads `{:?}`",
-                hashing.held_bytes(&from, &name),
-                transfer.state()
-            )
-        })?;
-        duo.sending
-            .managed
-            .disconnect(&duo.receiver.fingerprint())?;
+        begun(&sim, &hashing, &transfer, &from, &name, 10).await?;
+        duo.disconnect()?;
         let moved = label("another-assistant")?;
         duo.receiver
             .rights()?
@@ -1755,11 +1758,10 @@ pub(crate) fn a_withdrawn_trust_ends_the_transfer() -> Result<(), String> {
         hashing.stop_accepting();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        until(&sim, &transfer, || {
             matches!(transfer.state(), TransferState::Running { .. })
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         duo.sender
             .rights()?
             .withdraw_trust(&duo.receiver.fingerprint(), person("the operator")?)
@@ -1806,11 +1808,10 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
         let second_name = second.name().clone();
         hashing.stop_accepting();
         let transfer = offer(&duo, &second)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        until(&sim, &transfer, || {
             matches!(transfer.state(), TransferState::Running { .. })
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         if !duo
             .arriving
             .transfers()
@@ -1825,11 +1826,10 @@ pub(crate) fn a_product_stops_its_own_transfer() -> Result<(), String> {
         let third_name = third.name().clone();
         hashing.stop_accepting();
         let transfer = offer(&duo, &third)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        until(&sim, &transfer, || {
             matches!(transfer.state(), TransferState::Running { .. })
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         if !duo
             .arriving
             .transfers()
@@ -1855,11 +1855,10 @@ pub(crate) fn a_stop_during_a_stalled_write_is_stopped() -> Result<(), String> {
         let file = Generated::new(FILE_NAME, PAST_A_WINDOW);
         hashing.stop_accepting();
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        until(&sim, &transfer, || {
             matches!(transfer.state(), TransferState::Running { .. })
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         transfer.stop();
         ended(transfer.state(), TransferState::Stopped)?;
         let state = drive_transfer_in(
@@ -1893,11 +1892,7 @@ pub(crate) fn a_receiver_learns_the_senders_stop_while_its_sink_says_not_now() -
         hashing.accept_burst(1);
         file.stall_every(1);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            moved(&transfer) >= 2 * CHUNK
-        })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        until(&sim, &transfer, || moved(&transfer) >= 2 * CHUNK).await?;
         file.stall_reads(usize::MAX);
         transfer.stop();
         ended(transfer.state(), TransferState::Stopped)?;
@@ -2001,12 +1996,7 @@ pub(crate) fn a_malformed_offer_is_answered_malformed() -> Result<(), String> {
                 "the sink holds {held} bytes of a {FILE_BYTES}-byte file"
             ));
         }
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
+        let connection = duo.live(&sim).await?;
         let other = Generated::new(FILE_NAME, FILE_BYTES + 4096);
         let mut truncated = offer_fields(b"a-truncated-frame", FILE_BYTES, &file.digest());
         truncated.truncate(truncated.len() - 10);
@@ -2177,11 +2167,10 @@ pub(crate) fn a_throttle_from_the_wire_is_bounded() -> Result<(), String> {
             }
             let raw = raw_pair(&sim, &beacon, vec![answer_frame(&body)]).await?;
             let transfer = raw.offer(&Generated::new(name, FILE_BYTES))?;
-            advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+            until(&sim, &transfer, || {
                 matches!(transfer.state(), TransferState::Throttled { .. })
             })
-            .await
-            .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+            .await?;
             let TransferState::Throttled { retry_after } = transfer.state() else {
                 return Err("the transfer stopped being throttled as it was read".to_owned());
             };
@@ -2218,13 +2207,7 @@ pub(crate) fn a_peer_that_keeps_throttling_ends_the_transfer() -> Result<(), Str
         .await?;
         let transfer = raw.offer(&Generated::new(FILE_NAME, FILE_BYTES))?;
         let start = sim.clock().elapsed();
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_WAIT + BUDGET,
-            Duration::from_secs(1),
-            &transfer,
-        )
-        .await?;
+        let state = drive_to_limit(&sim, &transfer).await?;
         let spent = sim.clock().elapsed() - start;
         failed(
             state,
@@ -2259,13 +2242,7 @@ pub(crate) fn a_bound_pair_with_no_room_is_the_limit_it_met() -> Result<(), Stri
         );
         let raw = raw_pair(&sim, &beacon, vec![throttle]).await?;
         let transfer = raw.offer(&Generated::new(FILE_NAME, FILE_BYTES))?;
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_WAIT + BUDGET,
-            Duration::from_secs(1),
-            &transfer,
-        )
-        .await?;
+        let state = drive_to_limit(&sim, &transfer).await?;
         failed(
             state,
             TransferFailure::Limit {
@@ -2285,11 +2262,10 @@ pub(crate) fn a_pair_that_comes_back_and_moves_nothing_spends_the_wait() -> Resu
         let start = sim.clock().elapsed();
         sim.link().silence(raw.receiver.addr());
         raw.managed.disconnect(&raw.receiver.fingerprint())?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        until(&sim, &transfer, || {
             transfer.state() == TransferState::Waiting
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         sim.clock().advance(TRANSFER_WAIT / 2).await;
         sim.link().resume(raw.receiver.addr());
         let carried = sim.link().delivered();
@@ -2438,11 +2414,10 @@ pub(crate) fn a_slow_sink_slows_the_sender() -> Result<(), String> {
         hashing.stop_accepting();
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        until(&sim, &transfer, || {
             matches!(transfer.state(), TransferState::Running { .. })
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         let stopped = transfer.state();
         sim.clock().advance(Duration::from_secs(2)).await;
         if transfer.state() != stopped {
@@ -2624,12 +2599,7 @@ pub(crate) fn a_transfer_frame_is_not_an_action() -> Result<(), String> {
     block_on(async {
         let (sim, beacon) = world()?;
         let (_, duo) = hashing_duo(&sim, &beacon).await?;
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
+        let connection = duo.live(&sim).await?;
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let bytes = offer_bytes(file.name(), FILE_BYTES, &file.digest());
         let answer = within(&sim, BUDGET, offer_frame(&connection, &bytes, ANSWER_BYTES)).await??;
@@ -3018,12 +2988,7 @@ pub(crate) fn the_start_limit_is_checked_before_the_decision() -> Result<(), Str
         let sink: Arc<dyn Sink> = Arc::new(TakenSink);
         let duo = duo(&sim, &beacon, Files::sending(), Files::taking(sink)).await?;
         allow_files(&duo)?;
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
+        let connection = duo.live(&sim).await?;
         let before = audit_len(&duo.receiver)?;
         let template = Generated::new("a-taken-0.bin", FILE_BYTES);
         let digest = template.digest();
@@ -3078,23 +3043,8 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
         allow_files(&duo)?;
         holding.accept_burst(1);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(10), || {
-            holding.held_bytes(&from, &name) > 0
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the sink holds {} bytes and the transfer reads `{:?}`",
-                holding.held_bytes(&from, &name),
-                transfer.state()
-            )
-        })?;
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
+        begun(&sim, &holding, &transfer, &from, &name, 10).await?;
+        let connection = duo.live(&sim).await?;
         let refusals_before = refusals(&duo.receiver)?;
         transfer::seed_starts(
             duo.arriving.transfers(),
@@ -3113,14 +3063,11 @@ pub(crate) fn a_resume_does_not_count_against_the_start_limit() -> Result<(), St
                 fields.status, fields.which
             ));
         }
-        duo.sending
-            .managed
-            .disconnect(&duo.receiver.fingerprint())?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        duo.disconnect()?;
+        until(&sim, &transfer, || {
             transfer.state() == TransferState::Waiting
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         holding.accept_burst(usize::MAX);
         let state = drive_transfer_in(&sim, BUDGET, Duration::from_secs(1), &transfer).await?;
         ended(state, TransferState::Finished { bytes: LONG_BYTES })?;
@@ -3584,7 +3531,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
         let transfer = offer(&second, &file)?;
         let state = drive_transfer(&sim, BUDGET, &transfer).await?;
         ended(state, TransferState::Finished { bytes: FILE_BYTES })?;
-        second.sending.managed.disconnect(&peer)?;
+        second.disconnect()?;
         redialled_without_a_strike(&sim, &second, first.stable_id(), "a whole file").await?;
         keeper.abort();
         let failing = Store::hashing();
@@ -3607,7 +3554,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
                 failing.held_bytes(&third.sender.fingerprint(), file.name())
             ));
         }
-        third.sending.managed.disconnect(&peer)?;
+        third.disconnect()?;
         redialled_without_a_strike(&sim, &third, first.stable_id(), "a byte and then a failure")
             .await?;
         keeper.abort();
@@ -3648,7 +3595,7 @@ pub(crate) fn a_transfer_counts_as_carried_only_once_it_moved() -> Result<(), St
                 "a connection with {half} bytes of a file on the wire counted no use of the pair"
             ));
         }
-        fourth.sending.managed.disconnect(&peer)?;
+        fourth.disconnect()?;
         redialled_without_a_strike(&sim, &fourth, first.stable_id(), "a byte mid-attempt").await?;
         keeper.abort();
         transfer.stop();
@@ -4736,12 +4683,7 @@ pub(crate) fn a_full_unfinished_file_is_published_by_the_next_offer() -> Result<
                 received.names()
             ));
         }
-        let connection = wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
-        .await?;
+        let connection = duo.live(&sim).await?;
         let answer = within(
             &sim,
             BUDGET,
@@ -5098,14 +5040,11 @@ pub(crate) fn a_transfer_that_ran_past_the_wait_bound_still_resumes() -> Result<
             ));
         }
         sim.link().silence(duo.receiver.addr());
-        duo.sending
-            .managed
-            .disconnect(&duo.receiver.fingerprint())?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        duo.disconnect()?;
+        until(&sim, &transfer, || {
             transfer.state() == TransferState::Waiting
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         sim.clock()
             .advance(TRANSFER_STALL + Duration::from_secs(10))
             .await;
@@ -5138,26 +5077,13 @@ pub(crate) fn a_waiting_transfer_that_never_resumes_ends() -> Result<(), String>
         let from = duo.sender.fingerprint();
         file.stall_every(2);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(10), || {
-            hashing.held_bytes(&from, &name) > 0
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the sink holds {} bytes and the transfer reads `{:?}`",
-                hashing.held_bytes(&from, &name),
-                transfer.state()
-            )
-        })?;
+        begun(&sim, &hashing, &transfer, &from, &name, 10).await?;
         sim.link().silence(duo.receiver.addr());
-        duo.sending
-            .managed
-            .disconnect(&duo.receiver.fingerprint())?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        duo.disconnect()?;
+        until(&sim, &transfer, || {
             transfer.state() == TransferState::Waiting
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        .await?;
         advance_until(
             &sim,
             TRANSFER_WAIT + 2 * TRANSFER_STALL,
@@ -5191,17 +5117,7 @@ pub(crate) fn a_record_that_cannot_be_read_ends_the_transfer() -> Result<(), Str
         let from = duo.sender.fingerprint();
         hashing.accept_burst(1);
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(10), || {
-            hashing.held_bytes(&from, &name) > 0
-        })
-        .await
-        .map_err(|why| {
-            format!(
-                "{why}: the sink holds {} bytes and the transfer reads `{:?}`",
-                hashing.held_bytes(&from, &name),
-                transfer.state()
-            )
-        })?;
+        begun(&sim, &hashing, &transfer, &from, &name, 10).await?;
         duo.sender
             .root
             .write_record(&duo.receiver.fingerprint(), b"not a record at all")
@@ -5248,20 +5164,12 @@ pub(crate) fn a_retry_never_reports_its_own_transfer_as_running() -> Result<(), 
             )
         })?;
         sim.clock().advance(Duration::from_secs(10)).await;
-        duo.sending
-            .managed
-            .disconnect(&duo.receiver.fingerprint())?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
+        duo.disconnect()?;
+        until(&sim, &transfer, || {
             transfer.state() == TransferState::Waiting
         })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
-        wait_live(
-            &sim,
-            &duo.sending.managed.connections,
-            &duo.receiver.fingerprint(),
-        )
         .await?;
+        duo.live(&sim).await?;
         let asked = hashing.held_asks();
         sim.clock().advance(Duration::from_secs(5)).await;
         if hashing.held_asks() != asked {
@@ -5423,13 +5331,7 @@ pub(crate) fn a_pair_that_never_binds_ends_as_the_pair() -> Result<(), String> {
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         let transfer = offer(&duo, &file)?;
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_WAIT + BUDGET,
-            Duration::from_secs(1),
-            &transfer,
-        )
-        .await?;
+        let state = drive_to_limit(&sim, &transfer).await?;
         failed(state, TransferFailure::NoPair)?;
         if hashing.held_bytes(&duo.sender.fingerprint(), &name) != 0 {
             return Err(format!(
@@ -5452,11 +5354,7 @@ pub(crate) fn a_stop_during_the_tail_is_stopped() -> Result<(), String> {
         let file = Generated::new(FILE_NAME, FILE_BYTES);
         let name = file.name().clone();
         let transfer = offer(&duo, &file)?;
-        advance_until(&sim, BUDGET, Duration::from_millis(100), || {
-            moved(&transfer) == FILE_BYTES
-        })
-        .await
-        .map_err(|why| format!("{why}: the transfer reads `{:?}`", transfer.state()))?;
+        until(&sim, &transfer, || moved(&transfer) == FILE_BYTES).await?;
         if hashing.held_bytes(&duo.sender.fingerprint(), &name) >= FILE_BYTES {
             return Err("the sink stored the whole file before the tail began".to_owned());
         }
@@ -5674,13 +5572,7 @@ pub(crate) fn a_hanging_offer_spends_the_wait_bound() -> Result<(), String> {
         })
         .await?;
         let transfer = raw.offer(&Generated::new("a-hanging-offer.bin", FILE_BYTES))?;
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_WAIT + BUDGET,
-            Duration::from_secs(1),
-            &transfer,
-        )
-        .await?;
+        let state = drive_to_limit(&sim, &transfer).await?;
         failed(state, TransferFailure::NoPair)?;
         let spent = sim.clock().elapsed();
         if spent < TRANSFER_WAIT {
@@ -5783,13 +5675,7 @@ pub(crate) fn a_pair_that_answered_is_not_a_pair_that_was_not_there() -> Result<
         })
         .await?;
         let transfer = raw.offer(&Generated::new("a-answered-offer.bin", FILE_BYTES))?;
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_WAIT + BUDGET,
-            Duration::from_secs(1),
-            &transfer,
-        )
-        .await?;
+        let state = drive_to_limit(&sim, &transfer).await?;
         failed(
             state,
             TransferFailure::Limit {
@@ -5829,13 +5715,7 @@ pub(crate) fn a_pair_that_answered_and_then_went_silent_ends_as_the_pair() -> Re
         })
         .await?;
         let transfer = raw.offer(&Generated::new("answered-then-silent.bin", FILE_BYTES))?;
-        let state = drive_transfer_in(
-            &sim,
-            TRANSFER_WAIT + BUDGET,
-            Duration::from_secs(1),
-            &transfer,
-        )
-        .await?;
+        let state = drive_to_limit(&sim, &transfer).await?;
         failed(state, TransferFailure::NoPair)?;
         let spent = sim.clock().elapsed();
         if spent < TRANSFER_WAIT {
