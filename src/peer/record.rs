@@ -20,7 +20,6 @@ use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
 use crate::address;
-use crate::hex;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
@@ -1672,11 +1671,7 @@ fn list(dir: &Path) -> Result<Vec<PeerId>, RecordError> {
             .file_stem()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let key = hex::decode(&name).and_then(|bytes| {
-            <[u8; FINGERPRINT_LEN]>::try_from(bytes.as_slice())
-                .ok()
-                .map(Fingerprint::from_digest)
-        });
+        let key = Fingerprint::from_hex(&name);
         let Some(key) = key else {
             return Err(RecordError::Malformed {
                 path,

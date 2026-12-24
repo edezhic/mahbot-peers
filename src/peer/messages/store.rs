@@ -28,8 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
-use crate::hex;
-use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId};
+use crate::identity::{Fingerprint, PeerId};
 use crate::peer::messages::{
     CUT_RECORD_BYTES, Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap,
     MAX_BODY_BYTES, MAX_MESSAGES_BYTES, MAX_QUEUE, MAX_QUEUE_FILE_BYTES, MAX_RECEIPTS, MAX_TAKEN,
@@ -798,7 +797,7 @@ impl MessageStore {
                 .file_stem()
                 .map(|name| name.to_string_lossy().into_owned())
                 .unwrap_or_default();
-            let Some(peer) = peer_of_name(&name) else {
+            let Some(peer) = Fingerprint::from_hex(&name) else {
                 return Err(malformed_at(&path, MessageMalformed::Name { name }));
             };
             peers.insert(peer);
@@ -1712,14 +1711,6 @@ pub(super) fn path_in(dir: &Path, peer: &PeerId) -> PathBuf {
 
 pub(super) fn lock_in(dir: &Path, peer: &PeerId) -> PathBuf {
     store::lock_in(dir, peer)
-}
-
-fn peer_of_name(name: &str) -> Option<PeerId> {
-    hex::decode(name).and_then(|bytes| {
-        <[u8; FINGERPRINT_LEN]>::try_from(bytes.as_slice())
-            .ok()
-            .map(Fingerprint::from_digest)
-    })
 }
 
 fn random_id() -> Result<[u8; ENVELOPE_ID_BYTES], MessageError> {
