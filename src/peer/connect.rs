@@ -332,9 +332,10 @@ impl Life {
         }
     }
 
-    /// True when the manager's reader cannot be heard from: a machine that cannot measure silence
-    /// must not conclude silence, or every healthy connection would read as vanished and the pair
-    /// would redial a working peer for ever.
+    /// True while the connection shows life: a datagram arrived within `bound`, or the manager's
+    /// reader cannot be heard from (a machine that cannot measure silence must not conclude
+    /// silence, or every healthy connection would read as vanished and the pair would redial a
+    /// working peer for ever).
     fn shows_life(&self, now: Instant, bound: Duration, heard: bool) -> bool {
         !heard || now.saturating_duration_since(self.at) < bound
     }
@@ -760,6 +761,14 @@ impl Connections {
         *self.rights.lock().expect("the rights slot is not poisoned") = Some(rights);
     }
 
+    /// The rights handle attached to this machine, when one is.
+    fn attached_rights(&self) -> Option<Arc<Rights>> {
+        self.rights
+            .lock()
+            .expect("the rights slot is not poisoned")
+            .clone()
+    }
+
     pub(crate) fn exchanging(&self) -> usize {
         self.exchanges.load(Ordering::SeqCst)
     }
@@ -768,7 +777,8 @@ impl Connections {
         self.projection_sends.load(Ordering::SeqCst)
     }
 
-    /// The last refusal this pair met, kept after a connection comes up.
+    /// The last refusal this pair met, kept after a connection comes up — except a version refusal,
+    /// which [`Watched::reached`] clears once the pair reaches this build's version.
     pub(crate) fn last_failure(&self, peer: &PeerId) -> Option<ConnectFailure> {
         self.retry()
             .get(peer)
@@ -887,8 +897,9 @@ impl Connections {
         }
     }
 
-    /// Take this round's answer to whether [`Self::ensure`] has anything to do now, and claim the
-    /// dial when it does.
+    /// This round's answer to whether [`Self::ensure`] has anything to do now: updates the watch
+    /// bookkeeping and reports whether the dial is due, while [`Self::ensure`] takes the dialling
+    /// claim.
     fn take_due(&self, peer: &PeerId, now: Instant) -> bool {
         let mut retry = self.retry();
         let Some(watched) = retry.get_mut(peer) else {
@@ -1198,18 +1209,13 @@ impl Connections {
         local: Option<SocketAddr>,
         attempt: &mut Dialled,
     ) -> Result<Connection, ConnectFailure> {
+        let presence = self.presence.as_ref();
         // A ceremony with this peer is running here: the ceremony has the peer's attention, so no
         // list is sent.
-        let may_send = self
-            .presence
-            .as_ref()
-            .is_none_or(|presence| !presence.busy_with(peer));
+        let may_send = presence.is_none_or(|presence| !presence.busy_with(peer));
         // The address the beacon last observed for this machine comes first: the list is signed,
         // and the peer dials an address this machine vouched for.
-        let observed = self
-            .presence
-            .as_ref()
-            .and_then(|presence| presence.last_observed());
+        let observed = presence.and_then(|presence| presence.last_observed());
         let ours = Candidates::new(
             observed
                 .into_iter()
@@ -1218,9 +1224,7 @@ impl Connections {
         // Our candidates, and the generation to wait past. The generation is read before the
         // payload is stored, so a list that arrives in between is not waited for.
         let stored = if may_send {
-            self.presence
-                .as_ref()
-                .and_then(|presence| presence.candidates(peer))
+            presence.and_then(|presence| presence.candidates(peer))
         } else {
             None
         };
@@ -1268,7 +1272,7 @@ impl Connections {
         let theirs = if may_send {
             match stored {
                 Some((candidates, _)) => Some(candidates),
-                None => match &self.presence {
+                None => match presence {
                     Some(presence) => {
                         presence
                             .wait_for_candidates(peer, generation, PUNCH_WINDOW)
@@ -1539,11 +1543,7 @@ impl Connections {
         tunnelled: Tunnelled,
         attempt: &mut Dialled,
     ) -> Result<Connection, ConnectFailure> {
-        let started_by = if self.me < *peer {
-            Started::Here
-        } else {
-            Started::There
-        };
+        let started_by = self.preferred_starter(peer);
         let Tunnelled {
             endpoint,
             connection,
@@ -1625,8 +1625,9 @@ impl Connections {
         }
     }
 
-    /// Take one incoming connection. A record this machine could not read is not a refusal: the
-    /// connection is closed with a deferral cause.
+    /// Take one incoming connection. A record this machine could not read just now is not a
+    /// refusal: the connection is closed with a deferral cause; one whose record is unreadable is
+    /// closed with that refusal's cause.
     async fn accept(&self, incoming: Incoming) {
         let started = self.runtime.now();
         let Some(Ok(connection)) = timeout(&*self.runtime, DEFAULT_CONNECT_BUDGET, async move {
@@ -2277,21 +2278,19 @@ impl Connections {
         });
     }
 
-    /// The addresses the record remembers for `peer` that still pass the candidate filter, newest
-    /// first, and empty when it remembers none.
-    fn remembered(&self, peer: &PeerId, endpoint: &Endpoint) -> Vec<SocketAddr> {
-        let declared = self.declared();
-        let local = local_address(endpoint);
-        self.store
-            .get(peer)
-            .map(|record| accepted_addresses(&record, &declared, local).collect())
-            .unwrap_or_default()
-    }
-
     /// Whether this machine has anywhere to dial `peer`: a configured beacon, or an address the
     /// record remembers that still passes the candidate filter.
     fn somewhere_to_dial(&self, peer: &PeerId, endpoint: &Endpoint) -> bool {
-        self.beacon().is_some() || !self.remembered(peer, endpoint).is_empty()
+        if self.beacon().is_some() {
+            return true;
+        }
+        let declared = self.declared();
+        let local = local_address(endpoint);
+        self.store.get(peer).is_some_and(|record| {
+            accepted_addresses(&record, &declared, local)
+                .next()
+                .is_some()
+        })
     }
 
     /// The beacon this machine can reach, if it has one: the manager's own handle, or the one the
@@ -2303,7 +2302,6 @@ impl Connections {
     }
 
     /// When a coordination payload last made the next dial due, for the rig's witness.
-    #[cfg_attr(not(feature = "internals"), allow(dead_code))]
     pub(crate) fn rearmed_at(&self, peer: &PeerId) -> Option<Instant> {
         self.retry().get(peer).and_then(|watched| watched.rearmed)
     }
@@ -2495,12 +2493,7 @@ impl Connections {
     fn claim(&self, peer: &PeerId, fact: &[u8]) {
         let _ = self.store.record_claim(peer, fact);
         // A pair a person already made works as soon as the other side's fact arrives.
-        let rights = self
-            .rights
-            .lock()
-            .expect("the rights slot is not poisoned")
-            .clone();
-        let Some(rights) = rights else {
+        let Some(rights) = self.attached_rights() else {
             return;
         };
         if let Ok(Some(record)) = self.store.reread(peer)
@@ -2564,12 +2557,7 @@ impl Connections {
     /// Write the one `Act::VersionRefused` row this disagreement is recorded with.
     fn record_version(&self, peer: &PeerId, theirs: u8) {
         let at = self.moment.now();
-        let rights = self
-            .rights
-            .lock()
-            .expect("the rights slot is not poisoned")
-            .clone();
-        if let Some(rights) = rights {
+        if let Some(rights) = self.attached_rights() {
             let _ = rights.audit().append(&Entry {
                 at,
                 act: Act::VersionRefused {
@@ -2662,6 +2650,16 @@ impl Connections {
         Ok(connection)
     }
 
+    /// The agreed exchange role for a tunnelled connection and the tie-break preference in
+    /// [`Self::adopt`]: the machine with the smaller fingerprint starts.
+    fn preferred_starter(&self, peer: &PeerId) -> Started {
+        if self.me < *peer {
+            Started::Here
+        } else {
+            Started::There
+        }
+    }
+
     /// Keep one connection for the pair: the one the machine with the smaller fingerprint started
     /// is kept and the other is dropped, and a live direct connection always beats a tunnelled one.
     /// A connection that closed before reaching here cannot take the pair: with no existing entry
@@ -2677,11 +2675,7 @@ impl Connections {
     ) -> Option<(Connection, bool)> {
         self.start_liveness();
         let now = self.runtime.now();
-        let preferred = if self.me < peer {
-            Started::Here
-        } else {
-            Started::There
-        };
+        let preferred = self.preferred_starter(&peer);
         let mut pairs = self.pairs();
         let Some(existing) = pairs.remove(&peer) else {
             // The first connection is held to the same rule: one that died before adoption cannot
@@ -2777,7 +2771,8 @@ struct Watched {
     rearmed: Option<Instant>,
     stalls: u32,
     /// The last refusal this pair met — by a dial, or by a tunnel the beacon ended — kept even when
-    /// a connection comes up.
+    /// a connection comes up; [`Watched::reached`] clears a version refusal once the pair reaches
+    /// this build's version.
     last: Option<ConnectFailure>,
     /// When anything last asked about this pair; the entry is released after [`RECOVERY_FORGET`].
     touched: Instant,
@@ -3026,7 +3021,7 @@ fn carried(connection: &Connection, watch: &Watch) -> bool {
 /// cause, and the same text wherever the manager closes.
 fn cause_text(cause: &NotTrustedCause) -> &'static [u8] {
     match cause {
-        NotTrustedCause::Withdrawn => NOT_TRUSTED_CAUSE.as_bytes(),
+        NotTrustedCause::Withdrawn => TRUST_WITHDRAWN_CAUSE.as_bytes(),
         NotTrustedCause::Closed => b"the pair is closed on this machine until a person clears it",
         NotTrustedCause::NoRecord => b"not a paired peer",
         NotTrustedCause::Unreadable { .. } => b"the pair's record cannot be read on this machine",
@@ -3097,7 +3092,7 @@ const RECONNECT_CAUSE: &str = "the pair is reconnecting";
 pub(crate) const MACHINE_GONE_CAUSE: &str = "the machine stopped";
 
 /// What a connection is closed with when a person withdrew this machine's trust in the pair.
-const NOT_TRUSTED_CAUSE: &str = "this machine's trust in the pair is withdrawn";
+const TRUST_WITHDRAWN_CAUSE: &str = "this machine's trust in the pair is withdrawn";
 
 /// What a connection that answered with another version of the peer protocol is closed with.
 const VERSION_CAUSE: &str = "the connection speaks another version of this protocol";
@@ -3158,14 +3153,15 @@ fn beacon_failure(
         },
         _ => ConnectFailure::BeaconUnreachable {
             peer,
-            cause: cause(tried, &unreachable(error.to_string(), error)),
+            cause: cause(tried, &unreachable(error)),
         },
     }
 }
 
-/// `detail` for a beacon leg that failed, with the blocked-UDP clause added only where the error
+/// The text for a beacon leg that failed, with the blocked-UDP clause added only where the error
 /// names it.
-fn unreachable(detail: String, error: &BeaconError) -> String {
+fn unreachable(error: &BeaconError) -> String {
+    let detail = error.to_string();
     match error {
         BeaconError::Unavailable => format!("{detail}; this network may block UDP"),
         _ => detail,
