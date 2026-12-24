@@ -6,7 +6,9 @@ use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
 
-use mahbot_peers::internals::beacon::{Handle, Introduction, Session, handle_of, handles_for};
+use mahbot_peers::internals::beacon::{
+    Handle, Introduction, Session, Tunnel, handle_of, handles_for,
+};
 use mahbot_peers::internals::identity::PeerId;
 pub(crate) use mahbot_peers::internals::peer::TRANSFER_WAIT;
 #[cfg(unix)]
@@ -194,6 +196,31 @@ pub(super) async fn open_session(
     within(sim, BUDGET, beacon.client(machine)?.connect())
         .await?
         .str_err()
+}
+
+/// Both sessions ask for the other's handle and the two paired tunnels are unwrapped.
+pub(super) async fn paired_tunnels(
+    sim: &Sim,
+    first: &Session,
+    second: &Session,
+    first_handle: Handle,
+    second_handle: Handle,
+) -> Result<(Tunnel, Tunnel), String> {
+    let (first_tunnel, second_tunnel) = within(sim, BUDGET, async {
+        tokio::join!(
+            first.tunnel_within(first_handle, second_handle, BUDGET),
+            second.tunnel_within(second_handle, first_handle, BUDGET),
+        )
+    })
+    .await?;
+    Ok((
+        first_tunnel
+            .str_err()?
+            .ok_or("the beacon was silent within the tunnel budget")?,
+        second_tunnel
+            .str_err()?
+            .ok_or("the beacon was silent within the tunnel budget")?,
+    ))
 }
 
 /// Register the machine's current-epoch handle and answer it with the granted lifetime.

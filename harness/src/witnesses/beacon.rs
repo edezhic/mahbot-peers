@@ -35,8 +35,8 @@ use crate::root::detached_identity;
 use crate::sim::{Sim, within};
 
 use super::support::{
-    BUDGET, StrErr, holds_bytes, io_error, moment_now, open_session as session, record_pair,
-    register, rendered, signed_introduction, snapshot, world,
+    BUDGET, StrErr, holds_bytes, io_error, moment_now, open_session as session, paired_tunnels,
+    record_pair, register, rendered, signed_introduction, snapshot, world,
 };
 
 pub(crate) fn two_clients_find_each_other() -> Result<(), String> {
@@ -759,19 +759,14 @@ pub(crate) fn tunnel_pairing() -> Result<(), String> {
         let now = moment_now(&sim);
         let first_handle = handle_of(&first.fingerprint(), now);
         let second_handle = handle_of(&second.fingerprint(), now);
-        let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
-            tokio::join!(
-                first_session.tunnel_within(first_handle, second_handle, BUDGET),
-                second_session.tunnel_within(second_handle, first_handle, BUDGET),
-            )
-        })
+        let (first_tunnel, second_tunnel) = paired_tunnels(
+            &sim,
+            &first_session,
+            &second_session,
+            first_handle,
+            second_handle,
+        )
         .await?;
-        let first_tunnel = first_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
-        let second_tunnel = second_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut first_send, mut first_recv, _) = first_tunnel.into_parts();
         let (mut second_send, mut second_recv, _) = second_tunnel.into_parts();
         let render = rendered(&beacon, &sim);
@@ -1373,19 +1368,14 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         let now = moment_now(&sim);
         let first_handle = handle_of(&first.fingerprint(), now);
         let second_handle = handle_of(&second.fingerprint(), now);
-        let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
-            tokio::join!(
-                first_session.tunnel_within(first_handle, second_handle, BUDGET),
-                second_session.tunnel_within(second_handle, first_handle, BUDGET),
-            )
-        })
+        let (first_tunnel, second_tunnel) = paired_tunnels(
+            &sim,
+            &first_session,
+            &second_session,
+            first_handle,
+            second_handle,
+        )
         .await?;
-        let first_tunnel = first_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
-        let second_tunnel = second_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut first_send, _first_recv, _) = first_tunnel.into_parts();
         let (_second_send, mut second_recv, _) = second_tunnel.into_parts();
         let bytes = vec![0x5au8; 4096];
@@ -1420,19 +1410,14 @@ pub(crate) fn tunnel_limits() -> Result<(), String> {
         let now = moment_now(&sim);
         let third_handle = handle_of(&third.fingerprint(), now);
         let fourth_handle = handle_of(&fourth.fingerprint(), now);
-        let (third_tunnel, fourth_tunnel) = within(&sim, BUDGET, async {
-            tokio::join!(
-                third_session.tunnel_within(third_handle, fourth_handle, BUDGET),
-                fourth_session.tunnel_within(fourth_handle, third_handle, BUDGET),
-            )
-        })
+        let (third_tunnel, fourth_tunnel) = paired_tunnels(
+            &sim,
+            &third_session,
+            &fourth_session,
+            third_handle,
+            fourth_handle,
+        )
         .await?;
-        let third_tunnel = third_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
-        let fourth_tunnel = fourth_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
         let (mut third_send, _third_recv, _) = third_tunnel.into_parts();
         let (_fourth_send, mut fourth_recv, _) = fourth_tunnel.into_parts();
         let over = vec![0xa5u8; 8192];
@@ -1472,19 +1457,14 @@ pub(crate) fn tunnel_nothing_stored() -> Result<(), String> {
         let now = moment_now(&sim);
         let first_handle = handle_of(&first.fingerprint(), now);
         let second_handle = handle_of(&second.fingerprint(), now);
-        let (first_tunnel, second_tunnel) = within(&sim, BUDGET, async {
-            tokio::join!(
-                first_session.tunnel_within(first_handle, second_handle, BUDGET),
-                second_session.tunnel_within(second_handle, first_handle, BUDGET),
-            )
-        })
+        let (first_tunnel, second_tunnel) = paired_tunnels(
+            &sim,
+            &first_session,
+            &second_session,
+            first_handle,
+            second_handle,
+        )
         .await?;
-        let first_tunnel = first_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
-        let second_tunnel = second_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
         if !rendered(&beacon, &sim).contains("carried") {
             return Err("the beacon did not record the tunnel it carries".to_owned());
         }

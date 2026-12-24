@@ -22,8 +22,8 @@ use crate::sim::{Sim, within};
 
 use super::peer::{NOW, Pairing, Shown, initiate_opening, pair_together, paired};
 use super::support::{
-    BUDGET, StrErr, holds_bytes, io_error, keep_findable, moment_now, open_session, register,
-    rendered, snapshot, world,
+    BUDGET, StrErr, holds_bytes, io_error, keep_findable, moment_now, open_session, paired_tunnels,
+    register, rendered, snapshot, world,
 };
 
 /// A handle is one-way over the fingerprint, changes with the epoch, and the beacon's stored
@@ -466,19 +466,14 @@ pub(crate) fn registrations_rotate_across_an_epoch() -> Result<(), String> {
         let now = moment_now(&sim);
         let left_handles = tunnel_handles_for(&left.fingerprint(), now);
         let right_handles = tunnel_handles_for(&right.fingerprint(), now);
-        let (left_tunnel, right_tunnel) = within(&sim, BUDGET, async {
-            tokio::join!(
-                left_session.tunnel_within(left_handles[0], right_handles[0], BUDGET),
-                right_session.tunnel_within(right_handles[0], left_handles[0], BUDGET),
-            )
-        })
+        let (left_tunnel, right_tunnel) = paired_tunnels(
+            &sim,
+            &left_session,
+            &right_session,
+            left_handles[0],
+            right_handles[0],
+        )
         .await?;
-        let left_tunnel = left_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
-        let right_tunnel = right_tunnel
-            .str_err()?
-            .ok_or("the beacon was silent within the tunnel budget")?;
         let _held = (left_tunnel, right_tunnel);
         let render = rendered(&beacon, &sim);
         if render.matches("carried between").count() != 1 {
