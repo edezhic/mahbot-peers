@@ -1202,7 +1202,7 @@ async fn wait_exhausted(
 pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
     block_on(async {
         let sim = Sim::new().map_err(io_error)?;
-        let (left, right, left_store, _) = paired_machines(&sim)?;
+        let (left, right, left_store, right_store) = paired_machines(&sim)?;
         let managed_left = Managed::start_without_beacon(&sim, &left, &left_store)?;
         let keeper = spawn_keeper(&managed_left, &right);
         let (dial, failure) = poll_until(&sim, Duration::from_secs(600), || {
@@ -1361,6 +1361,70 @@ pub(crate) fn keeper_retries_a_failed_dial() -> Result<(), String> {
         if failure.is_some() {
             return Err(format!(
                 "a caller's ask on a used-up episode named `{failure:?}`, not nothing"
+            ));
+        }
+        // A request waiting through the used-up episode's pause wakes when the peer connects,
+        // without the clock reaching that pause.
+        let peer = right.fingerprint();
+        let pause = wait.saturating_duration_since(sim.clock().now());
+        sim.clock().advance(pause).await;
+        for _ in 0..32 {
+            tokio::task::yield_now().await;
+        }
+        let mut started = Duration::ZERO;
+        while !matches!(
+            managed_left.connections.recovery(&peer),
+            Recovery::Dialling { .. }
+        ) {
+            if started >= Duration::from_secs(5) {
+                return Err(format!(
+                    "the keeper never started its re-check dial: the pair reads `{}`",
+                    managed_left.connections.recovery(&peer)
+                ));
+            }
+            sim.clock().advance(Duration::from_millis(100)).await;
+            tokio::task::yield_now().await;
+            started += Duration::from_millis(100);
+        }
+        let connections = Arc::clone(&managed_left.connections);
+        let endpoint = managed_left.endpoint.clone();
+        let deadline = sim.clock().now() + REACH_BUDGET;
+        let asking =
+            tokio::spawn(async move { reach(&connections, &endpoint, &peer, deadline).await });
+        wait_exhausted(&sim, &managed_left.connections, &peer).await?;
+        sim.clock().advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        let Recovery::Exhausted { until: paused, .. } = managed_left.connections.recovery(&peer)
+        else {
+            return Err(format!(
+                "the pair left its used-up episode while the request slept: it reads `{}`",
+                managed_left.connections.recovery(&peer)
+            ));
+        };
+        if paused.saturating_duration_since(sim.clock().now()) < Duration::from_secs(10) {
+            return Err(format!(
+                "the request did not have a long pause to sleep through: the next attempt is \
+                 {paused:?} away from {:?}",
+                sim.clock().now()
+            ));
+        }
+        if asking.is_finished() {
+            return Err("the waiting request ended before the peer connected".to_owned());
+        }
+        let managed_right = Managed::start_without_beacon(&sim, &right, &right_store)?;
+        let _right_live = managed_right
+            .dial(&sim, &left.fingerprint(), Duration::from_millis(500))
+            .await?;
+        let traffic = within(&sim, Duration::from_millis(500), asking)
+            .await?
+            .str_err()?
+            .map_err(|refusal| format!("a waiting request was refused: {refusal:?}"))?;
+        if traffic.connection().close_reason().is_some()
+            || traffic.connection().remote_address() != right.addr()
+        {
+            return Err(format!(
+                "the waiting request did not use the connection the peer adopted: {:?}",
+                traffic.connection().remote_address()
             ));
         }
         keeper.abort();

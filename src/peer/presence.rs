@@ -28,6 +28,7 @@ use crate::peer::rate::{Bounded, Bucket, Rate};
 use crate::peer::record::RecordStore;
 use crate::peer::recovery::{RECOVERY_DIALS, after, recheck};
 use crate::peer::traverse::{self, Candidates};
+use crate::peer::wake::{Gate, record_waker};
 
 /// A minute: longer than any punch window and shorter than a registration's lifetime.
 const COORDINATION_FRESH: Duration = Duration::from_secs(60);
@@ -1060,14 +1061,8 @@ impl Inner {
                 return Poll::Ready(held.introduction);
             }
         }
-        listen(&mut slot.wakers, context.waker());
+        record_waker(&mut slot.wakers, context.waker());
         Poll::Pending
-    }
-}
-
-fn listen(wakers: &mut Vec<Waker>, waker: &Waker) {
-    if !wakers.iter().any(|known| known.will_wake(waker)) {
-        wakers.push(waker.clone());
     }
 }
 
@@ -1195,62 +1190,6 @@ impl Inner {
             wait,
             self.changed.wait_for(|| self.moved(token).then_some(())),
         )
-        .await;
-    }
-}
-
-/// A count rather than a flag, so one change releases every waiter that saw it.
-#[derive(Default)]
-struct Gate {
-    state: Mutex<GateState>,
-}
-
-#[derive(Default)]
-struct GateState {
-    generation: u64,
-    wakers: Vec<Waker>,
-}
-
-impl Gate {
-    fn open(&self) {
-        let wakers = {
-            let mut state = self.state.lock().expect("the gate is not poisoned");
-            state.generation = state.generation.wrapping_add(1);
-            std::mem::take(&mut state.wakers)
-        };
-        for waker in wakers {
-            waker.wake();
-        }
-    }
-
-    /// Reads the generation before checking, so a change between the two moves the gate past what
-    /// was read and the wait does not miss it.
-    async fn wait_for<T>(&self, mut ready: impl FnMut() -> Option<T>) -> T {
-        loop {
-            let seen = self.generation();
-            if let Some(value) = ready() {
-                return value;
-            }
-            self.wait_past(seen).await;
-        }
-    }
-
-    fn generation(&self) -> u64 {
-        self.state
-            .lock()
-            .expect("the gate is not poisoned")
-            .generation
-    }
-
-    async fn wait_past(&self, seen: u64) {
-        std::future::poll_fn(|context| {
-            let mut state = self.state.lock().expect("the gate is not poisoned");
-            if state.generation != seen {
-                return Poll::Ready(());
-            }
-            listen(&mut state.wakers, context.waker());
-            Poll::Pending
-        })
         .await;
     }
 }

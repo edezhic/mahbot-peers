@@ -41,6 +41,7 @@ use crate::peer::rights::Rights;
 use crate::peer::stream::{self, either};
 use crate::peer::traverse::{self, Candidates, PUNCH_DIAL_BUDGET, PUNCH_REARM, PUNCH_WINDOW};
 use crate::peer::tunnel::{self, Tunnelled};
+use crate::peer::wake::Gate;
 use crate::peer::{Act, Entry, Fact, Moment, PROTOCOL_VERSION};
 use crate::tls::PeerPolicy;
 
@@ -665,6 +666,8 @@ pub struct Connections {
     /// The slow re-check this machine waits before dialling again, spread by its own key.
     recheck: Duration,
     pairs: Arc<Mutex<BTreeMap<PeerId, Live>>>,
+    /// Opened when a live connection for a pair is adopted, waking every request waiting for one.
+    arrivals: Mutex<BTreeMap<PeerId, Arc<Gate>>>,
     /// How each pair's recovery stands, and whether a dial is in flight for it.
     retry: Mutex<BTreeMap<PeerId, Watched>>,
     /// The manager's own liveness reader; see [`Self::start_liveness`].
@@ -729,6 +732,7 @@ impl Connections {
             keep_alive: transport.keep_alive(),
             recheck: recheck(&me.fingerprint()),
             pairs: Arc::new(Mutex::new(BTreeMap::new())),
+            arrivals: Mutex::new(BTreeMap::new()),
             retry: Mutex::new(BTreeMap::new()),
             reader: Arc::new(Mutex::new(Reader {
                 started: false,
@@ -930,6 +934,21 @@ impl Connections {
     #[must_use]
     pub fn live(&self, peer: &PeerId) -> Option<Connection> {
         self.current(peer).map(|(connection, _)| connection)
+    }
+
+    /// The gate that opens when a live connection for `peer` is adopted.
+    fn arrival(&self, peer: &PeerId) -> Arc<Gate> {
+        let mut arrivals = self
+            .arrivals
+            .lock()
+            .expect("the arrival gates are not poisoned");
+        Arc::clone(arrivals.entry(*peer).or_default())
+    }
+
+    /// A live connection at this build's version was adopted for `peer`: every request waiting on
+    /// reachability wakes, without touching the recovery state or its pace.
+    fn arrived(&self, peer: &PeerId) {
+        self.arrival(peer).open();
     }
 
     #[must_use]
@@ -1969,9 +1988,13 @@ impl Connections {
     ) -> Result<Traffic, Unreached> {
         let runtime = self.runtime.as_ref();
         let left = deadline.saturating_duration_since(runtime.now());
+        let arrivals = self.arrival(peer);
         let mut asked = false;
         let traffic = timeout(runtime, left, async {
             loop {
+                // Read before the traffic check: an adoption after this moment opens the gate past
+                // `seen`, and one before it is already visible in the map.
+                let seen = arrivals.generation();
                 let Some(traffic) = self.traffic(peer) else {
                     if !asked {
                         self.wake(peer);
@@ -1993,16 +2016,17 @@ impl Connections {
                     {
                         return Err(Unreached::Named(failure));
                     }
-                    match state {
+                    let wait = match state {
                         Recovery::Waiting { until, .. } | Recovery::Exhausted { until, .. } => {
-                            sleep(runtime, until.saturating_duration_since(runtime.now())).await;
+                            until.saturating_duration_since(runtime.now())
                         }
-                        _ => sleep(runtime, REQUEST_POLL).await,
-                    }
+                        _ => REQUEST_POLL,
+                    };
+                    either(sleep(runtime, wait), arrivals.wait_past(seen)).await;
                     continue;
                 };
                 if !self.is_live(peer, &traffic) {
-                    sleep(runtime, REQUEST_POLL).await;
+                    either(sleep(runtime, REQUEST_POLL), arrivals.wait_past(seen)).await;
                     continue;
                 }
                 return Ok(traffic);
@@ -2677,7 +2701,9 @@ impl Connections {
             let live = Live::new(connection, started_by, now, carriage, theirs, ours);
             let answer = (live.connection.clone(), true);
             pairs.insert(peer, live);
+            drop(pairs);
             self.reached(&peer);
+            self.arrived(&peer);
             return Some(answer);
         };
         // A connection that died before the keeper looked is judged here, before its entry is
@@ -2724,7 +2750,11 @@ impl Connections {
         }
         let answer = (kept.connection.clone(), keep_new);
         pairs.insert(peer, kept);
+        drop(pairs);
         self.reached(&peer);
+        if keep_new {
+            self.arrived(&peer);
+        }
         Some(answer)
     }
 

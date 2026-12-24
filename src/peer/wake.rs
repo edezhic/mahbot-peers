@@ -40,6 +40,68 @@ impl Signal {
     }
 }
 
+/// A count rather than a flag, so one change releases every waiter that saw it.
+#[derive(Default)]
+pub(crate) struct Gate {
+    state: Mutex<GateState>,
+}
+
+#[derive(Default)]
+struct GateState {
+    generation: u64,
+    wakers: Vec<Waker>,
+}
+
+impl Gate {
+    pub(crate) fn open(&self) {
+        let wakers = {
+            let mut state = self.state.lock().expect("the gate is not poisoned");
+            state.generation = state.generation.wrapping_add(1);
+            std::mem::take(&mut state.wakers)
+        };
+        for waker in wakers {
+            waker.wake();
+        }
+    }
+
+    /// Reads the generation before checking, so a change between the two moves the gate past what
+    /// was read and the wait does not miss it.
+    pub(crate) async fn wait_for<T>(&self, mut ready: impl FnMut() -> Option<T>) -> T {
+        loop {
+            let seen = self.generation();
+            if let Some(value) = ready() {
+                return value;
+            }
+            self.wait_past(seen).await;
+        }
+    }
+
+    pub(crate) fn generation(&self) -> u64 {
+        self.state
+            .lock()
+            .expect("the gate is not poisoned")
+            .generation
+    }
+
+    pub(crate) async fn wait_past(&self, seen: u64) {
+        std::future::poll_fn(|context| {
+            let mut state = self.state.lock().expect("the gate is not poisoned");
+            if state.generation != seen {
+                return Poll::Ready(());
+            }
+            record_waker(&mut state.wakers, context.waker());
+            Poll::Pending
+        })
+        .await;
+    }
+}
+
+pub(crate) fn record_waker(wakers: &mut Vec<Waker>, waker: &Waker) {
+    if !wakers.iter().any(|known| known.will_wake(waker)) {
+        wakers.push(waker.clone());
+    }
+}
+
 /// This is the shape a condition needs rather than an event: the waiter checks the state and
 /// registers in one critical section, and the producer changes the state and wakes in one, so a
 /// wake cannot land between. Nothing is remembered between waits, which is why it is not a
