@@ -251,10 +251,7 @@ pub(crate) async fn exchange(
     else {
         return Exchange::NotSent;
     };
-    if !matches!(
-        timeout(runtime, left(), send.write_all(request)).await,
-        Some(Ok(()))
-    ) {
+    if !write_whole(runtime, &mut send, request, left()).await {
         return match read_answer(runtime, &mut recv, answer_cap, left().min(REQUEST_BUDGET)).await {
             Some(answer) => Exchange::Answered(answer),
             None => Exchange::NotSent,

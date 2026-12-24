@@ -292,14 +292,16 @@ pub struct Socket {
 enum Ended {
     Open,
     Beacon(&'static str),
-    /// This machine's side ended and the beacon is not the cause: the pair's connection ended here,
-    /// the other machine's connection ended, or the machine went away.
+    /// The pair's connection ended and the beacon is not the cause: it ended here, at the other
+    /// machine, or the machine went away.
     Here,
 }
 
-/// Every queue check, push and waker registration happens under that queue's own lock, and every
-/// wake under it too, so a wake cannot land between the check and the registration. A wake without
-/// the lock — the link ending — is covered by re-checking `gone` after registering.
+/// Every queue check, push and waker registration happens under that queue's own lock, and so does
+/// the wake that answers it — except `try_send`'s `queued.raise()`, which comes after the lock is
+/// dropped and cannot be lost because `Signal` remembers a raise. `end` wakes `arrived`, `room` and
+/// `drained` without those locks: the read loop re-checks `gone` after registering `room`, and both
+/// pollers answer `Pending` either way, because the watcher closes the connection on `finished`.
 struct Inner {
     /// Held so the tunnel lives exactly as long as the socket: quinn closes a connection when its
     /// last handle goes.
@@ -335,15 +337,14 @@ impl Socket {
             gone: AtomicBool::new(false),
             finished: Signal::default(),
         });
-        let writer = Arc::clone(&inner);
-        runtime.spawn(Box::pin(async move { writer.write_loop(send).await }));
-        let reader = Arc::clone(&inner);
-        runtime.spawn(Box::pin(async move { reader.read_loop(recv).await }));
+        runtime.spawn(Box::pin(Arc::clone(&inner).write_loop(send)));
+        runtime.spawn(Box::pin(Arc::clone(&inner).read_loop(recv)));
         Self { inner }
     }
 
-    /// `None` while it is up and `None` when the tunnel ended without the beacon being the cause;
-    /// written before the link reports itself gone, so a reader that learns it ended always finds
+    /// `Some(cause)` only when the beacon ended the tunnel; `None` while it is open and when the
+    /// pair's connection ended — here, at the other machine, or with this machine going away.
+    /// Written before the link reports itself gone, so a reader that learns it ended always finds
     /// the cause beside it.
     #[must_use]
     pub(crate) fn end(&self) -> Option<&'static str> {
@@ -530,7 +531,7 @@ impl AsyncUdpSocket for Socket {
         let mut framed = Vec::with_capacity(4 + contents.len());
         framed.extend_from_slice(
             &u32::try_from(contents.len())
-                .unwrap_or(u32::MAX)
+                .expect("a datagram fits a tunnel record")
                 .to_be_bytes(),
         );
         framed.extend_from_slice(contents);
@@ -632,9 +633,9 @@ fn write_ending(error: &quinn::WriteError) -> Option<&'static str> {
     }
 }
 
-/// A stream the beacon finished is a clean half-close — the pair's own end, as a reset with
-/// `TUNNEL_PEER_GONE_CODE` is; anything else is the beacon's link going away, and a beacon that cut
-/// a frame short reads the same way.
+/// A clean `FinishedEarly` — the stream ended, even mid-frame — is the pair's own end, as a reset
+/// with `TUNNEL_PEER_GONE_CODE` is; resets are classified by code, and any other read error is the
+/// beacon's link going away.
 fn read_ending(error: &quinn::ReadExactError) -> Option<&'static str> {
     match error {
         quinn::ReadExactError::FinishedEarly(_) => None,
