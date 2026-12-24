@@ -42,12 +42,7 @@ const _: () = assert!(MESSAGE_OVERHEAD + 16 + 8 + 8 <= super::MAX_MESSAGE_BYTES 
 
 pub(super) fn encode_message(message: &Message) -> Result<Vec<u8>, MessageError> {
     let body = message.body();
-    if body.len() > MAX_BODY_BYTES {
-        return Err(MessageError::Body {
-            bytes: body.len(),
-            limit: MAX_BODY_BYTES,
-        });
-    }
+    super::checked_body_len(body.len())?;
     let envelope = message.envelope();
     let mut bytes = Vec::with_capacity(MESSAGE_OVERHEAD + 16 + 8 + 8 + body.len());
     tlv::open_frame(&mut bytes, MESSAGE_MAGIC);

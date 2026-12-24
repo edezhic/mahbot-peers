@@ -206,15 +206,21 @@ pub struct Message {
     body: Vec<u8>,
 }
 
+/// Check one body against the cap, naming the cap and the size when it is over.
+fn checked_body_len(bytes: usize) -> Result<(), MessageError> {
+    if bytes > MAX_BODY_BYTES {
+        return Err(MessageError::Body {
+            bytes,
+            limit: MAX_BODY_BYTES,
+        });
+    }
+    Ok(())
+}
+
 impl Message {
     pub fn new(envelope: Envelope, body: impl Into<Vec<u8>>) -> Result<Self, MessageError> {
         let body = body.into();
-        if body.len() > MAX_BODY_BYTES {
-            return Err(MessageError::Body {
-                bytes: body.len(),
-                limit: MAX_BODY_BYTES,
-            });
-        }
+        checked_body_len(body.len())?;
         Ok(Self { envelope, body })
     }
 
@@ -420,12 +426,7 @@ impl Messages {
         if let Some(why) = self.rights.records().untrusted(peer)? {
             return Err(why.into());
         }
-        if body.len() > MAX_BODY_BYTES {
-            return Err(MessageError::Body {
-                bytes: body.len(),
-                limit: MAX_BODY_BYTES,
-            });
-        }
+        checked_body_len(body.len())?;
         let now = self.moment.now();
         self.store.enqueue(peer, now, body)
     }
