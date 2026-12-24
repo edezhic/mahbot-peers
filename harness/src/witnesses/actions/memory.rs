@@ -16,12 +16,10 @@ use mahbot_peers::peer::Moment;
 
 use crate::clock::block_on;
 use crate::messages::Messaging;
-use crate::sim::{Sim, within, within_by};
+use crate::sim::{within, within_by};
 
-#[cfg(unix)]
-use super::super::rights::paired_machines;
 use super::super::rights::{label, person};
-use super::super::support::{StrErr, field, holds_bytes, io_error, pair, world};
+use super::super::support::{StrErr, field, holds_bytes, io_error, messaging_pair, pair, world};
 use super::{
     LONG, NOW, PROMPT, RUN_STEP, Ready, id, ran_with, ready, request, wait_for_executions,
 };
@@ -768,9 +766,7 @@ pub(crate) fn an_untraceable_unknown_names_both_outcomes() -> Result<(), String>
 #[cfg(unix)]
 pub(crate) fn an_action_file_is_private_to_the_account() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let opened = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (sim, main, laptop, opened) = messaging_pair()?;
         let mode = laptop.root.action_dir_mode().map_err(io_error)?;
         if mode != 0o700 {
             return Err(format!(

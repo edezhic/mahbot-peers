@@ -15,8 +15,8 @@ use mahbot_peers::internals::peer::presence::open as open_presence;
 use mahbot_peers::internals::peer::refusal_step;
 pub(crate) use mahbot_peers::internals::peer::rights::right_standing;
 use mahbot_peers::internals::peer::{
-    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, Presence, RecordStore, Recovery, Route,
-    StopCause,
+    ConnectFailure, Connections, MAX_EXCHANGE_BYTES, NoFloor, Presence, RecordStore, Recovery,
+    Route, StopCause,
 };
 use mahbot_peers::peer::Moment;
 use mahbot_peers::peer::{
@@ -56,6 +56,14 @@ pub(super) fn world() -> Result<(Sim, TestBeacon), String> {
     let sim = Sim::new().map_err(io_error)?;
     let beacon = TestBeacon::start(&sim).map_err(io_error)?;
     Ok((sim, beacon))
+}
+
+/// A standalone pair of machines with the messaging layer opened on the laptop.
+pub(super) fn messaging_pair() -> Result<(Sim, Machine, Machine, Messaging), String> {
+    let sim = Sim::new().map_err(io_error)?;
+    let (main, laptop) = paired_machines(&sim)?;
+    let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+    Ok((sim, main, laptop, messaging))
 }
 
 /// Record the pairing of `peer` in `store`.
@@ -296,10 +304,15 @@ impl Ready {
     pub(super) async fn wait_laptop_empty(
         &self,
         sim: &Sim,
-        peer: &PeerId,
         budget: Duration,
     ) -> Result<(), String> {
-        wait_empty(sim, &self.laptop_messages.messages, peer, budget).await
+        wait_empty(
+            sim,
+            &self.laptop_messages.messages,
+            &self.main.fingerprint(),
+            budget,
+        )
+        .await
     }
 }
 

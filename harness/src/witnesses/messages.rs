@@ -29,7 +29,8 @@ use super::connection::Managed;
 use super::rights::{label, paired_machines, person};
 use super::support::{
     Ready, StrErr, binding, exchange_frame, field, holds_bytes, io_error, main_binding,
-    offer_frame, pair, pair_both, ready, single_ending, spawn_keeper, wait_live, world,
+    messaging_pair, offer_frame, pair, pair_both, ready, single_ending, spawn_keeper, wait_live,
+    world,
 };
 
 async fn offer_raw(connection: &Connection, message: &Message) -> Result<Answer, String> {
@@ -170,9 +171,7 @@ fn rewrite(
 
 pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let body = "first line\ncaf\u{e9}\tand a tab\n".as_bytes().to_vec();
         let first = messages::send(&messaging.messages, &main.fingerprint(), &body).str_err()?;
         let second = messages::send(&messaging.messages, &main.fingerprint(), &body).str_err()?;
@@ -218,9 +217,7 @@ pub(crate) fn a_message_is_queued_and_stored_as_written() -> Result<(), String> 
 
 pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let at_cap = vec![b'a'; MAX_BODY_BYTES];
         let envelope =
             messages::send(&messaging.messages, &main.fingerprint(), &at_cap).map_err(|error| {
@@ -292,9 +289,7 @@ pub(crate) fn a_body_longer_than_the_cap_is_refused() -> Result<(), String> {
 
 pub(crate) fn a_full_queue_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let header = queue_head(1, 0, 0).len() as u64;
         let queued = queued_record(&[0u8; 16], 1, NOW, b"").len() as u64 + MAX_BODY_BYTES as u64;
         let taken = queue_record(0x02, &[0u8; 32]).len() as u64;
@@ -395,9 +390,7 @@ pub(crate) fn the_queue_survives_the_senders_restart() -> Result<(), String> {
 /// without being read whole or rewritten.
 pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         let ceiling = 200u64;
@@ -442,9 +435,7 @@ pub(crate) fn a_queue_that_cannot_grow_is_refused() -> Result<(), String> {
 
 pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let envelope = messages::send(
             &messaging.messages,
             &main.fingerprint(),
@@ -530,9 +521,7 @@ pub(crate) fn an_untaken_message_is_dropped_after_retention_and_recorded() -> Re
 
 pub(crate) fn a_withdrawn_trust_drops_the_queue_and_records_it() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let envelope = messages::send(
             &messaging.messages,
             &main.fingerprint(),
@@ -639,9 +628,7 @@ pub(crate) fn the_service_sweeps_its_own_queue() -> Result<(), String> {
 
 pub(crate) fn a_message_for_a_closed_pair_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let store = laptop.records();
         for _ in 0..3 {
             store.record_failure(&main.fingerprint()).str_err()?;
@@ -949,11 +936,7 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
         )
         .await?;
         connected
-            .wait_laptop_empty(
-                &sim,
-                &connected.main.fingerprint(),
-                Duration::from_secs(120),
-            )
+            .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
         connected
             .laptop
@@ -961,11 +944,7 @@ pub(crate) fn a_message_the_receiver_took_is_never_recorded_as_a_drop() -> Resul
             .write_message(&connected.main.fingerprint(), &queue)
             .map_err(io_error)?;
         connected
-            .wait_laptop_empty(
-                &sim,
-                &connected.main.fingerprint(),
-                Duration::from_secs(120),
-            )
+            .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
         if connected.main_messages.collected.len() != 1 {
             return Err(format!(
@@ -1056,11 +1035,7 @@ pub(crate) fn a_rewound_count_is_declared_and_the_message_is_delivered() -> Resu
             return Err("a rewound message was recorded as dropped".to_owned());
         }
         connected
-            .wait_laptop_empty(
-                &sim,
-                &connected.main.fingerprint(),
-                Duration::from_secs(120),
-            )
+            .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
         Ok(())
     })
@@ -1728,11 +1703,7 @@ pub(crate) fn a_queue_that_cannot_be_written_is_retried_and_a_record_that_cannot
             .set_message_mode(&connected.main.fingerprint(), 0o600)
             .map_err(io_error)?;
         connected
-            .wait_laptop_empty(
-                &sim,
-                &connected.main.fingerprint(),
-                Duration::from_secs(120),
-            )
+            .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
         if connected.main_messages.collected.len() != 1 {
             return Err(format!(
@@ -1787,11 +1758,7 @@ pub(crate) fn the_hosts_floor_refuses_a_message_and_its_words_stay_local() -> Re
         connected.serve_laptop();
         connected.serve_main();
         connected
-            .wait_laptop_empty(
-                &sim,
-                &connected.main.fingerprint(),
-                Duration::from_secs(120),
-            )
+            .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
         if !connected.main_messages.collected.is_empty() {
             return Err(format!(
@@ -1858,11 +1825,7 @@ pub(crate) fn a_refusal_is_final_and_the_queue_moves_on() -> Result<(), String> 
         connected.serve_laptop();
         connected.serve_main();
         connected
-            .wait_laptop_empty(
-                &sim,
-                &connected.main.fingerprint(),
-                Duration::from_secs(120),
-            )
+            .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
         let refused_here = connected.laptop.audit()?.entries().str_err()?;
         for envelope in &envelopes {
@@ -2060,11 +2023,7 @@ pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
             )
             .await?;
             connected
-                .wait_laptop_empty(
-                    &sim,
-                    &connected.main.fingerprint(),
-                    Duration::from_secs(120),
-                )
+                .wait_laptop_empty(&sim, Duration::from_secs(120))
                 .await?;
 
             connected
@@ -2092,9 +2051,7 @@ pub(crate) fn a_taken_message_is_the_pairs_traffic() -> Result<(), String> {
 #[cfg(unix)]
 pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let opened = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (sim, main, laptop, opened) = messaging_pair()?;
         let mode = laptop.storage().message_dir_mode().map_err(io_error)?;
         if mode != 0o700 {
             return Err(format!(
@@ -2177,9 +2134,7 @@ pub(crate) fn a_message_file_is_private_to_the_account() -> Result<(), String> {
 /// rewritten.
 pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         messages::send(&messaging.messages, &peer, b"the first").str_err()?;
         let bytes = laptop.storage().read_message(&peer).map_err(io_error)?;
@@ -2296,9 +2251,7 @@ pub(crate) fn a_message_file_of_another_version_is_refused() -> Result<(), Strin
 /// the messages still live after its removals.
 pub(crate) fn an_alternating_journal_keeps_only_live_messages() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let pairs = 2048u64;
         let mut alternating = queue_head(pairs + 2, 0, pairs * 2);
@@ -2393,7 +2346,7 @@ async fn send_and_settle(
     )
     .await?;
     connected
-        .wait_laptop_empty(sim, peer, Duration::from_secs(60))
+        .wait_laptop_empty(sim, Duration::from_secs(60))
         .await?;
     Ok(envelope)
 }
@@ -2423,7 +2376,7 @@ pub(crate) fn a_taken_message_leaves_a_receipt() -> Result<(), String> {
         )
         .await?;
         connected
-            .wait_laptop_empty(&sim, &peer, Duration::from_secs(60))
+            .wait_laptop_empty(&sim, Duration::from_secs(60))
             .await?;
         let receipts = connected
             .laptop_messages
@@ -2482,7 +2435,7 @@ pub(crate) fn a_refused_or_dropped_message_leaves_no_receipt() -> Result<(), Str
         connected.serve_laptop();
         connected.serve_main();
         connected
-            .wait_laptop_empty(&sim, &peer, Duration::from_secs(120))
+            .wait_laptop_empty(&sim, Duration::from_secs(120))
             .await?;
         if !connected
             .laptop_messages
@@ -2641,9 +2594,7 @@ fn keeps_newest(
     read: impl Fn(&Messaging, &Fingerprint) -> Result<Vec<[u8; 16]>, String>,
 ) -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let mut bytes = queue_head(1, 0, max as u64 + 1);
         for index in 0..max as u64 + 1 {
@@ -2767,7 +2718,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
         }
         connected.serve_laptop();
         connected
-            .wait_laptop_empty(&sim, &peer, Duration::from_secs(60))
+            .wait_laptop_empty(&sim, Duration::from_secs(60))
             .await?;
         if !connected
             .laptop_messages
@@ -2871,7 +2822,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
             .map_err(io_error)?;
         connected.serve_laptop();
         connected
-            .wait_laptop_empty(&sim, &peer, Duration::from_secs(60))
+            .wait_laptop_empty(&sim, Duration::from_secs(60))
             .await?;
         let main_audit = connected.main.storage().read_audit().map_err(io_error)?;
         connected
@@ -2929,9 +2880,7 @@ pub(crate) fn a_product_refuses_a_message_and_the_sender_drops_it() -> Result<()
 /// the next write.
 pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         messages::send(&messaging.messages, &peer, b"first").str_err()?;
@@ -3009,7 +2958,7 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
         )
         .await?;
         connected
-            .wait_laptop_empty(&sim2, &taken_peer, Duration::from_secs(60))
+            .wait_laptop_empty(&sim2, Duration::from_secs(60))
             .await?;
         let after_take = std::fs::read(&taken_path).map_err(io_error)?;
         if !after_take[header..].starts_with(&before_take[header..])
@@ -3032,9 +2981,7 @@ pub(crate) fn the_queue_appends_and_cuts_a_torn_tail() -> Result<(), String> {
 /// the queue reads the same and later appends continue at the new end.
 pub(crate) fn the_queue_compacts_under_the_next_generation() -> Result<(), String> {
     block_on(async {
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         for body in [
@@ -3120,9 +3067,7 @@ pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
     block_on(async {
         let ceiling = 150u64;
         let header = queue_head(1, 0, 0).len() as u64;
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         messages::set_limits(&messaging.messages, ceiling, ceiling, u64::MAX);
@@ -3159,9 +3104,7 @@ pub(crate) fn the_queue_compacts_at_its_ceiling() -> Result<(), String> {
             return Err("the ceiling enqueue did not keep the new body".to_owned());
         }
 
-        let sim2 = Sim::new().map_err(io_error)?;
-        let (main2, laptop2) = paired_machines(&sim2)?;
-        let messaging2 = Messaging::open(&sim2, &laptop2, Arc::new(NoFloor))?;
+        let (_sim2, main2, laptop2, messaging2) = messaging_pair()?;
         let peer2 = main2.fingerprint();
         let path2 = mahbot_peers::peer::paths::message_queue(laptop2.root.path(), &peer2);
         messages::set_limits(&messaging2.messages, ceiling, ceiling, u64::MAX);
@@ -3211,9 +3154,7 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
         let live_ceiling = header + MAX_QUEUE as u64 * queued;
         let cycles = 5u64;
         let file_ceiling = live_ceiling + cycles * (queued + removed);
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         messages::set_limits(&messaging.messages, live_ceiling, file_ceiling, u64::MAX);
@@ -3283,9 +3224,7 @@ pub(crate) fn a_full_queue_churns_without_rewriting_every_message() -> Result<()
 pub(crate) fn the_queue_compacts_its_tombstones() -> Result<(), String> {
     block_on(async {
         let header = queue_head(1, 0, 0).len() as u64;
-        let sim = Sim::new().map_err(io_error)?;
-        let (main, laptop) = paired_machines(&sim)?;
-        let messaging = Messaging::open(&sim, &laptop, Arc::new(NoFloor))?;
+        let (_sim, main, laptop, messaging) = messaging_pair()?;
         let peer = main.fingerprint();
         let path = mahbot_peers::peer::paths::message_queue(laptop.root.path(), &peer);
         messages::set_limits(
@@ -3314,9 +3253,7 @@ pub(crate) fn the_queue_compacts_its_tombstones() -> Result<(), String> {
             ));
         }
 
-        let sim2 = Sim::new().map_err(io_error)?;
-        let (main2, laptop2) = paired_machines(&sim2)?;
-        let messaging2 = Messaging::open(&sim2, &laptop2, Arc::new(NoFloor))?;
+        let (_sim2, main2, laptop2, messaging2) = messaging_pair()?;
         let peer2 = main2.fingerprint();
         let path2 = mahbot_peers::peer::paths::message_queue(laptop2.root.path(), &peer2);
         messages::set_limits(
