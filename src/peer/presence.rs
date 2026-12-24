@@ -88,7 +88,7 @@ pub enum Registration {
     Unreachable {
         after: Duration,
         dials: u32,
-        /// The far side's own words, never a decision this crate makes from.
+        /// The reason as text, never a decision this crate makes from.
         last: String,
     },
     VersionMismatch {
@@ -374,15 +374,7 @@ impl Presence {
     }
 
     async fn session_wait(&self) -> Result<Session, BeaconError> {
-        loop {
-            // Read before the check, so a session installed between the two moves the gate past
-            // what was read.
-            let seen = self.inner.changed.generation();
-            if let Some(session) = self.inner.session() {
-                return Ok(session);
-            }
-            self.inner.changed.wait_past(seen).await;
-        }
+        Ok(self.inner.changed.wait_for(|| self.inner.session()).await)
     }
 
     fn timed_out(&self) -> BeaconError {
@@ -422,15 +414,14 @@ impl Presence {
         within: Duration,
     ) -> Option<Candidates> {
         timeout(&**self.runtime(), within, async {
-            loop {
-                let seen = self.inner.coord_changed.generation();
-                if let Some((candidates, generation)) = self.candidates(peer)
-                    && generation > after
-                {
-                    return candidates;
-                }
-                self.inner.coord_changed.wait_past(seen).await;
-            }
+            self.inner
+                .coord_changed
+                .wait_for(|| {
+                    self.candidates(peer)
+                        .filter(|(_, generation)| *generation > after)
+                        .map(|(candidates, _)| candidates)
+                })
+                .await
         })
         .await
     }
@@ -506,8 +497,8 @@ pub(crate) struct Looked {
     pub(crate) public_key: PublicKey,
 }
 
-/// It is the registration's claim on the peer: dropping it releases the claim and any flight
-/// waiting for it.
+/// It is the claim on a peer's flights, or an opening reader's own id: dropping it releases the
+/// claim and any flight waiting for it.
 pub struct Flights<'a> {
     inner: &'a Inner,
     wait: Wait,
@@ -636,6 +627,8 @@ impl Pools {
         strangers: MAX_STRANGER_COORDINATED,
     };
 
+    /// The incoming key must already be absent from `entries`, so a replacement does not count
+    /// itself.
     fn displaced<T: Copy>(
         self,
         entries: impl Iterator<Item = (T, bool, Instant)>,
@@ -678,8 +671,7 @@ struct Slot {
     /// sent.
     flights: VecDeque<Held>,
     wakers: Vec<Waker>,
-    /// The handles' claim: it goes with the last of them, so a second ceremony takes not the first
-    /// one's flights.
+    /// How many live handles share the slot: the claim ends when the last handle drops.
     waiters: usize,
 }
 
@@ -901,7 +893,12 @@ impl Inner {
     }
 
     fn last_observed(&self) -> Option<SocketAddr> {
-        self.attempt().as_ref().and_then(|attempt| attempt.observed)
+        let held = self.attempt();
+        let attempt = held.as_ref()?;
+        if attempt.live.as_ref().is_none_or(Session::is_closed) {
+            return None;
+        }
+        attempt.observed
     }
 
     /// A closed connection answers nothing, so reporting it as live would turn a dead beacon into a
@@ -922,6 +919,7 @@ impl Inner {
         let installed = match held.as_mut() {
             Some(attempt) if attempt.token == token => {
                 attempt.live = Some(session);
+                attempt.observed = None;
                 true
             }
             _ => {
@@ -982,19 +980,18 @@ impl Inner {
     fn route(&self, introduction: Introduction) {
         let now = self.runtime().now();
         let from = introduction.from();
-        match traverse::classify(introduction.payload()) {
-            // An unknown payload is dropped before it can spend the sender's push budget.
-            traverse::Payload::Unknown => {}
+        // An unknown payload is dropped before it can spend the sender's push budget.
+        let Some(payload) = traverse::classify(introduction.payload()) else {
+            return;
+        };
+        let Some(known) = self.admit_push(from, now) else {
+            return;
+        };
+        match payload {
             traverse::Payload::Coordination(candidates) => {
-                let Some(known) = self.admit_push(from, now) else {
-                    return;
-                };
                 self.store_coordination(from, candidates, known, now);
             }
             traverse::Payload::Ceremony { opens } => {
-                let Some(known) = self.admit_push(from, now) else {
-                    return;
-                };
                 let held = Held {
                     introduction,
                     at: now,
@@ -1005,12 +1002,12 @@ impl Inner {
         }
     }
 
-    /// The generation is taken before the entry is written, so a waiter that read the old one sees
-    /// the new entry. A stranger's entry lives in its own bounded pool and never evicts a known
-    /// peer's.
+    /// The generation is taken under the coordination lock before the entry is written, so writers
+    /// cannot insert generations out of order and a waiter that read the old one sees the new
+    /// entry. A stranger's entry lives in its own bounded pool and never evicts a known peer's.
     fn store_coordination(&self, from: PeerId, candidates: Candidates, known: bool, at: Instant) {
-        let generation = self.next_coord.fetch_add(1, Ordering::Relaxed);
         let mut coord = self.coord();
+        let generation = self.next_coord.fetch_add(1, Ordering::Relaxed);
         coord.remove(&from);
         if let Some(oldest) = Pools::COORDINATED.displaced(
             coord
@@ -1218,15 +1215,11 @@ impl Inner {
         if !reported {
             return;
         }
-        timeout(&*self.runtime(), wait, async {
-            loop {
-                let seen = self.changed.generation();
-                if self.moved(token) {
-                    return;
-                }
-                self.changed.wait_past(seen).await;
-            }
-        })
+        timeout(
+            &*self.runtime(),
+            wait,
+            self.changed.wait_for(|| self.moved(token).then_some(())),
+        )
         .await;
     }
 }
@@ -1252,6 +1245,18 @@ impl Gate {
         };
         for waker in wakers {
             waker.wake();
+        }
+    }
+
+    /// Reads the generation before checking, so a change between the two moves the gate past what
+    /// was read and the wait does not miss it.
+    async fn wait_for<T>(&self, mut ready: impl FnMut() -> Option<T>) -> T {
+        loop {
+            let seen = self.generation();
+            if let Some(value) = ready() {
+                return value;
+            }
+            self.wait_past(seen).await;
         }
     }
 

@@ -110,20 +110,16 @@ pub(crate) enum Payload {
         opens: bool,
     },
     Coordination(Candidates),
-    /// Neither; dropped without touching a ceremony or a punch.
-    Unknown,
 }
 
 /// Coordination is asked first: the magic makes the two structural, so they cannot be confused in
-/// either direction. An unrecognised payload must never be allowed to end a ceremony.
-pub(crate) fn classify(payload: &[u8]) -> Payload {
+/// either direction. `None` for an unrecognised payload, which must never be allowed to end a
+/// ceremony.
+pub(crate) fn classify(payload: &[u8]) -> Option<Payload> {
     if let Some(candidates) = Candidates::decode(payload) {
-        return Payload::Coordination(candidates);
+        return Some(Payload::Coordination(candidates));
     }
-    match pair::ceremony_flight(payload) {
-        Some(opens) => Payload::Ceremony { opens },
-        None => Payload::Unknown,
-    }
+    pair::ceremony_flight(payload).map(|opens| Payload::Ceremony { opens })
 }
 
 /// Whether an address this machine did not prove by a completed handshake may be dialled or kept.
