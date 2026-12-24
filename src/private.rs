@@ -35,9 +35,15 @@ fn held(opening: io::Result<Opening>) -> Result<Option<File>, PrivateFileError> 
         Ok(Opening::Refused(reason)) => return Err(PrivateFileError::Insecure(reason)),
         Err(source) => return Err(PrivateFileError::Io(source)),
     };
-    match access::check(&file) {
+    checked_file(&file)?;
+    Ok(Some(file))
+}
+
+/// The one place a private file's access check becomes this module's error.
+fn checked_file(file: &File) -> Result<(), PrivateFileError> {
+    match access::check(file) {
         Ok(Some(reason)) => Err(PrivateFileError::Insecure(reason)),
-        Ok(None) => Ok(Some(file)),
+        Ok(None) => Ok(()),
         Err(source) => Err(PrivateFileError::Io(source)),
     }
 }
@@ -47,11 +53,10 @@ fn held(opening: io::Result<Opening>) -> Result<Option<File>, PrivateFileError> 
 /// "already there" and the file is opened instead, so two processes hold one file at one path.
 pub(crate) fn open_or_create_private(path: &Path) -> Result<File, PrivateFileError> {
     match access::create_private_file(path) {
-        Ok(file) => match access::check(&file) {
-            Ok(Some(reason)) => Err(PrivateFileError::Insecure(reason)),
-            Ok(None) => Ok(file),
-            Err(source) => Err(PrivateFileError::Io(source)),
-        },
+        Ok(file) => {
+            checked_file(&file)?;
+            Ok(file)
+        }
         Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
             let mut options = OpenOptions::new();
             options.read(true).append(true);
@@ -81,11 +86,8 @@ pub(crate) fn private_temp(
         .prefix(prefix)
         .make_in(dir, access::create_private_file)
         .map_err(PrivateFileError::Io)?;
-    match access::check(temp.as_file()) {
-        Ok(Some(reason)) => Err(PrivateFileError::Insecure(reason)),
-        Ok(None) => Ok(temp),
-        Err(source) => Err(PrivateFileError::Io(source)),
-    }
+    checked_file(temp.as_file())?;
+    Ok(temp)
 }
 
 /// An existing directory is checked too: one another account can write lets it delete a record.
