@@ -15,6 +15,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
+use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -437,22 +438,7 @@ impl ActionStore {
                 .map_err(|source| io_fault(&path, source))?
                 == cached.boundary
         {
-            let remaining = MAX_ACTIONS_BYTES - cached.offset;
-            file.seek(SeekFrom::Start(cached.offset))
-                .map_err(|source| io_fault(&path, source))?;
-            let mut delta = Vec::new();
-            (&mut file)
-                .take(remaining + 1)
-                .read_to_end(&mut delta)
-                .map_err(|source| io_fault(&path, source))?;
-            if delta.len() as u64 > remaining {
-                return Err(malformed_at(
-                    &path,
-                    ActionMalformed::TooLarge {
-                        bytes: cached.offset + delta.len() as u64,
-                    },
-                ));
-            }
+            let delta = read_tail(&mut file, &path, cached.offset)?;
             let mut cutoff = cached.cutoff;
             let consumed = match apply_records(&mut cached.memory, &mut cutoff, &delta) {
                 Ok(consumed) => consumed,
@@ -467,22 +453,7 @@ impl ActionStore {
                 .map_err(|source| io_fault(&path, source))?;
             return Ok(());
         }
-        let remaining = MAX_ACTIONS_BYTES - HEADER_LEN as u64;
-        file.seek(SeekFrom::Start(HEADER_LEN as u64))
-            .map_err(|source| io_fault(&path, source))?;
-        let mut bytes = Vec::new();
-        (&mut file)
-            .take(remaining + 1)
-            .read_to_end(&mut bytes)
-            .map_err(|source| io_fault(&path, source))?;
-        if bytes.len() as u64 > remaining {
-            return Err(malformed_at(
-                &path,
-                ActionMalformed::TooLarge {
-                    bytes: HEADER_LEN as u64 + bytes.len() as u64,
-                },
-            ));
-        }
+        let bytes = read_tail(&mut file, &path, HEADER_LEN as u64)?;
         let mut memory = Memory::default();
         let mut cutoff = None;
         let consumed = apply_records(&mut memory, &mut cutoff, &bytes)
@@ -605,9 +576,6 @@ fn slot<'a>(memories: &'a mut Memories, peer: &PeerId) -> &'a mut Cached {
 }
 
 fn header(bytes: &[u8]) -> Result<u64, ActionMalformed> {
-    if bytes.is_empty() {
-        return Err(ActionMalformed::Empty);
-    }
     let rest = bytes
         .strip_prefix(MAGIC)
         .ok_or(framing(FramingFault::Magic))?;
@@ -680,10 +648,28 @@ fn next_field(bytes: &[u8]) -> Option<(u8, &[u8], usize)> {
 }
 
 fn cutoff_for(now: Timestamp, since: Option<Timestamp>) -> Option<Timestamp> {
-    match (retention_cutoff(now), since) {
-        (Some(retention), Some(since)) => Some(retention.max(since)),
-        (retention, since) => retention.or(since),
+    retention_cutoff(now).max(since)
+}
+
+/// Read the bytes from `start` to the end of `file`; `start` must not exceed
+/// [`MAX_ACTIONS_BYTES`].
+fn read_tail(file: &mut File, path: &Path, start: u64) -> Result<Vec<u8>, ActionError> {
+    let remaining = MAX_ACTIONS_BYTES - start;
+    file.seek(SeekFrom::Start(start))
+        .map_err(|source| io_fault(path, source))?;
+    let mut bytes = Vec::new();
+    file.take(remaining + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|source| io_fault(path, source))?;
+    if bytes.len() as u64 > remaining {
+        return Err(malformed_at(
+            path,
+            ActionMalformed::TooLarge {
+                bytes: start + bytes.len() as u64,
+            },
+        ));
     }
+    Ok(bytes)
 }
 
 fn retention_cutoff(now: Timestamp) -> Option<Timestamp> {
@@ -762,18 +748,8 @@ fn read_entry(bytes: &[u8]) -> Result<(ActionId, Timestamp), ActionMalformed> {
         }
     }
     Ok((
-        id.ok_or_else(|| {
-            field_fault(tlv::FieldError {
-                tag: entry_tag::ID,
-                detail: "is missing",
-            })
-        })?,
-        at.ok_or_else(|| {
-            field_fault(tlv::FieldError {
-                tag: entry_tag::AT,
-                detail: "is missing",
-            })
-        })?,
+        id.ok_or_else(|| missing(entry_tag::ID))?,
+        at.ok_or_else(|| missing(entry_tag::AT))?,
     ))
 }
 
@@ -799,6 +775,13 @@ fn field_fault(error: tlv::FieldError) -> ActionMalformed {
 
 fn unknown_field(tag: u8) -> ActionMalformed {
     framing(FramingFault::field(tag, "is not a field this build reads"))
+}
+
+fn missing(tag: u8) -> ActionMalformed {
+    field_fault(tlv::FieldError {
+        tag,
+        detail: "is missing",
+    })
 }
 
 fn malformed_at(path: &Path, reason: ActionMalformed) -> ActionError {
