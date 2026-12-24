@@ -4,7 +4,8 @@
 //! failures, `0x04` attempt (8 expiry, 4 lifetime), `0x05` withdrawal, `0x06` binding, `0x07`
 //! claim, `0x08` default marker, `0x09` right, `0x0a` last withdrawal, `0x0b` addresses,
 //! `0x0c` moments, `0x0d` disproved, `0x0e` composite public key (whose own first byte is
-//! `PUBLIC_KEY_VERSION` `0x01`; the record's `VERSION` is `2`).
+//! `PUBLIC_KEY_VERSION` `0x01`; the record's `VERSION` is `2`). A publish flushes the file before
+//! the rename and `peers/` after it; a removal flushes `peers/` too.
 
 // The rig reads and writes records directly; a default build reaches them through the layers.
 #![cfg_attr(not(feature = "internals"), allow(dead_code))]
@@ -20,6 +21,7 @@ use std::sync::{Arc, Mutex, RwLock, RwLockWriteGuard};
 use std::time::Duration;
 
 use crate::address;
+use crate::durable;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint, PeerId, PublicKey};
 use crate::peer::access::{
@@ -1244,6 +1246,12 @@ impl Locked<'_> {
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(source) => return Err(RecordError::Io { path, source }),
         }
+        // A file another process already removed is flushed too, so the absence is durable before
+        // this call reports the record gone.
+        durable::sync_parent(&path).map_err(|source| RecordError::Io {
+            path: path.clone(),
+            source,
+        })?;
         map.remove(&self.peer);
         self.store.discard(&self.peer);
         Ok(None)

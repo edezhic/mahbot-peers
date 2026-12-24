@@ -2,7 +2,8 @@
 //! root, at `<root>/identity.key`. Its container is this crate's own: the magic
 //! `mahbot-peer-identity`, one version byte, the signing seed, the encryption secret and the
 //! composite public key they must expand to. Fixed length, never rewritten: bytes after it, another
-//! version, or secrets that do not expand to the key beside them are refused.
+//! version, or secrets that do not expand to the key beside them are refused. A publish flushes the
+//! root after the rename, so the key's entry is durable before the identity is returned.
 
 use std::fmt;
 use std::io::{self, Write};
@@ -15,6 +16,7 @@ use super::access::{self, Insecurity, RootRefusal};
 use super::key::{
     ENCRYPTION_SECRET_LEN, MLKEM_SECRET_LEN, PUBLIC_KEY_LEN, PublicKey, SEED_LEN, X25519_KEY_LEN,
 };
+use crate::durable;
 use crate::private;
 
 /// Private, so [`file_in`] is the only way to build the key's path.
@@ -300,10 +302,17 @@ fn create(root: &Path) -> Result<Identity, KeyFileError> {
     container.zeroize();
     written?;
     match temp.persist_noclobber(&path) {
-        Ok(_) => Ok(identity),
+        Ok(_) => {
+            // The root is flushed after the publish, so the key's entry is durable before the
+            // identity is handed out.
+            durable::sync_parent(&path).map_err(io_error)?;
+            Ok(identity)
+        }
         // A racing creator published first: its key is this root's identity, and publishing over
-        // it would turn both machines into different peers.
+        // it would turn both machines into different peers. Its entry is flushed here too, so the
+        // key is durable before this machine adopts it.
         Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {
+            durable::sync_parent(&path).map_err(io_error)?;
             read(&path)?.ok_or_else(|| io_error(error.error))
         }
         Err(error) => Err(io_error(error.error)),

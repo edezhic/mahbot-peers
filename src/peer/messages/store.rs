@@ -16,7 +16,7 @@
 //! next touch, and a body is read from the file only when it is offered. A journal larger than the
 //! file bound or declaring more records than [`MAX_RECORDS`] allows is refused from its header and
 //! length before its records are decoded. Any other version or an unknown tag is refused, never
-//! rewritten.
+//! rewritten. A rewrite flushes its temporary file before the rename and `messages/` after it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
@@ -28,6 +28,7 @@ use std::sync::{Arc, Mutex};
 
 use aws_lc_rs::rand::{SecureRandom, SystemRandom};
 
+use crate::durable;
 use crate::identity::{Fingerprint, PeerId};
 use crate::peer::messages::{
     CUT_RECORD_BYTES, Delivery, ENVELOPE_ID_BYTES, Envelope, EnvelopeId, FramingFault, Gap,
@@ -1194,6 +1195,7 @@ impl MessageStore {
             store::boundary(temp.as_file_mut(), total).map_err(|source| io_fault(&path, source))?;
         temp.persist(&path)
             .map_err(|error| io_fault(&path, error.error))?;
+        durable::sync_parent(&path).map_err(|source| io_fault(&path, source))?;
         cached.generation = Some(generation);
         cached.offset = total;
         cached.records = records;

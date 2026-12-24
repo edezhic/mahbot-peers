@@ -8,6 +8,7 @@
 )]
 mod address;
 mod beacon;
+mod durable;
 mod hex;
 pub mod identity;
 mod net;

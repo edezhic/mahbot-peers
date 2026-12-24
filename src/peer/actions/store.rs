@@ -11,7 +11,8 @@
 //! identifiers and [`MAX_UNKNOWN`] unknown marks, and a trailing incomplete record is a torn
 //! append that the next write cuts. At most [`MAX_CACHED_MEMORIES`] peers' memories stay decoded
 //! in process. Any other version or an unknown tag is refused, and one lock file per peer is held
-//! over the read-modify-append.
+//! over the read-modify-append. A rewrite flushes its temporary file before the rename and
+//! `actions/` after it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;

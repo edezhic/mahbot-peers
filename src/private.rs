@@ -1,13 +1,15 @@
 //! The one way this crate publishes a private file of its own: a temporary file beside the
 //! destination, given the rule and checked, flushed, and published by one rename — private before
-//! its first byte lands, never made private afterwards. A lock file is created in place, never
-//! published by a rename: two racing processes would hold two files at one path, each locking
-//! the other's.
+//! its first byte lands, never made private afterwards. The directory holding the published file
+//! is flushed after the rename, so the entry is durable before the publish returns. A lock file is
+//! created in place, never published by a rename: two racing processes would hold two files at
+//! one path, each locking the other's.
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
+use crate::durable;
 use crate::identity::access::{self, Insecurity, Opening};
 
 pub(crate) enum PrivateFileError {
@@ -91,19 +93,24 @@ pub(crate) fn private_temp(
 }
 
 /// An existing directory is checked too: one another account can write lets it delete a record.
+/// A directory this call creates is flushed in its parent, so the new entry is durable.
 pub(crate) fn create_private_dir(dir: &Path) -> Result<(), PrivateFileError> {
+    let mut created = false;
     if !dir.is_dir() {
         match access::create_private_directory(dir) {
-            Ok(()) => {}
+            Ok(()) => created = true,
             // Something that is not a directory is refused by the check below.
             Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
             Err(source) => return Err(PrivateFileError::Io(source)),
         }
     }
-    match access::check_directory(dir).map_err(PrivateFileError::Io)? {
-        None => Ok(()),
-        Some(reason) => Err(PrivateFileError::Insecure(reason)),
+    if let Some(reason) = access::check_directory(dir).map_err(PrivateFileError::Io)? {
+        return Err(PrivateFileError::Insecure(reason));
     }
+    if created {
+        durable::sync_parent(dir).map_err(PrivateFileError::Io)?;
+    }
+    Ok(())
 }
 
 /// The length is the file's own metadata, which is more than was read when it is past the cap.
@@ -126,20 +133,23 @@ fn filled_temp(
     Ok(temp)
 }
 
-/// The publish never replaces: a file another process created first is that process's.
+/// The publish never replaces: a file another process created first is that process's. The
+/// directory is flushed after the publish, and after a file another process already published, so
+/// its entry is durable before it is used.
 pub(crate) fn create_private(
     path: &Path,
     prefix: &str,
     bytes: &[u8],
 ) -> Result<(), PrivateFileError> {
     match filled_temp(path, prefix, bytes)?.persist_noclobber(path) {
-        Ok(_) => Ok(()),
-        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(error) => Err(PrivateFileError::Io(error.error)),
+        Ok(_) => {}
+        Err(error) if error.error.kind() == io::ErrorKind::AlreadyExists => {}
+        Err(error) => return Err(PrivateFileError::Io(error.error)),
     }
+    durable::sync_parent(path).map_err(PrivateFileError::Io)
 }
 
-/// The publish replaces whatever is there: the rename is one step.
+/// The publish replaces whatever is there: the rename is one step, then its directory is flushed.
 pub(crate) fn replace_private(
     path: &Path,
     prefix: &str,
@@ -147,6 +157,6 @@ pub(crate) fn replace_private(
 ) -> Result<(), PrivateFileError> {
     filled_temp(path, prefix, bytes)?
         .persist(path)
-        .map(drop)
-        .map_err(|error| PrivateFileError::Io(error.error))
+        .map_err(|error| PrivateFileError::Io(error.error))?;
+    durable::sync_parent(path).map_err(PrivateFileError::Io)
 }

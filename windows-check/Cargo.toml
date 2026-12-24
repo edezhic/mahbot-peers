@@ -6,7 +6,7 @@ rust-version = "1.99.1"
 publish = false
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/edezhic/mahbot-peers"
-description = "Type-check of the Windows access layer (DACL reader and private file and directory writer), for both Windows targets, on a host that is not Windows."
+description = "Type-check of the Windows access layer (DACL reader, private file and directory writer, and directory flush), for both Windows targets, on a host that is not Windows."
 
 # Nothing from the library: `aws-lc-rs` compiles C, which stops a Windows check on this host.
 [dependencies]

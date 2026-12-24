@@ -1868,7 +1868,7 @@ const CAPABILITIES: &[Capability] = &[
     ),
     Capability::unproducible(
         "library.peer.record.crash_mid_publish",
-        "the suite starts no process, so it cannot kill one at the instant between the write and the rename; every publish is flushed before the rename, so what a crash can still lose is the directory entry, not the file's contents",
+        "the suite starts no process, so it cannot kill one at the instant between the write and the rename, and cannot observe a directory flush; every publish flushes the file before the rename and the record's directory after it, so a crash leaves the previous record or the new one",
         "in a scratch root, run a process that rewrites one peer record in a loop and kill it with SIGKILL at a random instant; reopen the store — the record is the previous one or the new one, never a partial file, and a leftover `.peer.` temporary file is ignored because it is not a `*.record`",
     ),
     Capability::unproducible(

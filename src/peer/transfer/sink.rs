@@ -9,6 +9,7 @@ use std::sync::{Mutex, MutexGuard};
 
 use aws_lc_rs::digest::{Context, SHA256};
 
+use crate::durable;
 use crate::hex;
 use crate::identity::Fingerprint;
 use crate::identity::access::Insecurity;
@@ -128,7 +129,9 @@ impl Published {
 /// A receive is assembled in `<dir>/.unfinished/` as `<key>.<digest>`, `key` being the SHA-256 of
 /// the peer's key and the name, so two peers offering one name never interleave and a restart can
 /// tell what it may resume.
-/// Publishing is a hard link that never replaces: FAT32 and exFAT cannot receive at all.
+/// Publishing is a hard link that never replaces: FAT32 and exFAT cannot receive at all. The
+/// partial is flushed before the link and the directory after it; a link whose directory flush
+/// fails is removed rather than reported in place.
 pub struct Directory {
     dir: PathBuf,
     unfinished_dir: PathBuf,
@@ -244,7 +247,15 @@ impl Directory {
             }
             return false;
         }
-        let published = fs::hard_link(partial, self.path_of(name)).is_ok();
+        let target = self.path_of(name);
+        let mut published = fs::hard_link(partial, &target).is_ok();
+        if published && durable::sync_parent(&target).is_err() {
+            // The link landed but could not be made durable: take it back rather than report a
+            // file in place that a power loss can remove, and leave the partial for a later offer.
+            let _ = fs::remove_file(&target);
+            let _ = durable::sync_parent(&target);
+            published = false;
+        }
         if published || self.policy == Unfinished::Remove {
             discard(partial);
         }

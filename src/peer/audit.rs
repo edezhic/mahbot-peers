@@ -10,9 +10,11 @@ use std::fmt;
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::durable;
 use crate::identity::access::Insecurity;
 use crate::identity::{FINGERPRINT_LEN, Fingerprint};
 use crate::peer::access::{Capability, Issuer, Label, Pair, PersonName};
@@ -694,6 +696,9 @@ pub struct AuditLog {
     /// A shortcut and not an authority: a walk that comes out anything but clean is thrown away
     /// and the log is walked from its header instead.
     cache: Arc<Mutex<Option<Cache>>>,
+    /// A create or compaction whose root flush failed; the next append flushes the root before it
+    /// writes the row it acknowledges.
+    unflushed: Arc<AtomicBool>,
 }
 
 impl PartialEq for AuditLog {
@@ -733,6 +738,7 @@ impl AuditLog {
             lock: Self::lock_in(root),
             budgets,
             cache: Arc::new(Mutex::new(None)),
+            unflushed: Arc::new(AtomicBool::new(false)),
         };
         let _held = log.hold(false)?;
         let mut file = log.ensure()?;
@@ -742,8 +748,9 @@ impl AuditLog {
     }
 
     /// The entry is flushed before the call returns, so it is durable before the caller goes on to
-    /// the act it describes. Room is always made: the entry's own part gives way first, and a
-    /// log over its cap is brought back under it.
+    /// the act it describes; the root is flushed when the log is created or compacted, and an
+    /// append after a failed root flush repeats it. Room is always made: the entry's own part gives
+    /// way first, and a log over its cap is brought back under it.
     pub(crate) fn append(&self, entry: &Entry) -> Result<(), AuditError> {
         let body = encode_entry(entry).map_err(|detail| malformed_fault(&self.path, detail))?;
         if body.len() > MAX_ENTRY_BYTES as usize {
@@ -762,6 +769,7 @@ impl AuditLog {
         let peer = Some(entry.act.peer());
         let _held = self.hold(false)?;
         let mut file = self.ensure()?;
+        self.flush_root()?;
         let header = self.header_of(&mut file)?;
         let mut cache = self.scan(&mut file, &header)?;
         let mut short = Shortfall::of(&header, &cache, part, peer, frame);
@@ -877,9 +885,22 @@ impl AuditLog {
             return Ok(file);
         }
         let header = Header::fresh(self.budgets).encode();
-        private::create_private(&self.path, ".audit.", &header)
-            .map_err(|error| created_error(&self.path, error))?;
+        if let Err(error) = private::create_private(&self.path, ".audit.", &header) {
+            self.unflushed.store(true, Ordering::Release);
+            return Err(created_error(&self.path, error));
+        }
+        self.unflushed.store(false, Ordering::Release);
         self.opened(private::repair_private(&self.path))
+    }
+
+    /// A create or compaction whose root flush failed left an entry the next append must make
+    /// durable before it acknowledges its own row.
+    fn flush_root(&self) -> Result<(), AuditError> {
+        if self.unflushed.load(Ordering::Acquire) {
+            durable::sync_parent(&self.path).map_err(|source| io_fault(&self.path, source))?;
+            self.unflushed.store(false, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// A file shorter than the header whose bytes are the header's own start is a create that was
@@ -1067,8 +1088,11 @@ impl AuditLog {
         // A reader that could not take the lock may be inside the old file; the rename leaves
         // it reading the file it opened, whole.
         drop(file);
-        private::replace_private(&self.path, ".audit.", &kept)
-            .map_err(|error| created_error(&self.path, error))?;
+        if let Err(error) = private::replace_private(&self.path, ".audit.", &kept) {
+            self.unflushed.store(true, Ordering::Release);
+            return Err(created_error(&self.path, error));
+        }
+        self.unflushed.store(false, Ordering::Release);
         self.forget();
         Ok(())
     }

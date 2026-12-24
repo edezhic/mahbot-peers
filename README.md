@@ -169,6 +169,26 @@ beside it. A message queue is one append-only journal per peer, rewritten when i
 dead-record threshold is crossed, so an enqueue or a take appends one record and updates the
 header's record count rather than rewriting the file.
 
+Once a call reports that a durable change happened, the change survives a sudden power loss: the
+crate flushes the file, then the directory holding its entry — after a create, a rename, a hard
+link or a removal — and flushes the parent of every directory it creates, on unix and on Windows
+(a file's own sync does not make its directory entry durable, and on macOS a full sync does not
+either). The covered changes are the key minted, a peer record written or removed, an audit row
+appended or a compaction finished, a message queued or taken, an action identifier remembered, an
+attempt in an existing record recorded or cleared, and a file the shipped sink places. The
+guarantee begins when the crate records the change: a message is durable as taken once the crate
+records the take, not when the product's delivery callback returns — at-least-once delivery
+happens before the take is recorded — and attempts for a peer with no record file stay in memory
+by design. Background writes (address facts, attempt pruning) are covered like public calls.
+Cross-file atomicity is not promised: a crash may leave an audit row for an act whose record did
+not land, as before. Only changes this build makes are covered; a file an older build created is
+not retroactively flushed. If a directory flush fails after the create, rename, link or removal
+succeeded, the call reports an error — the crate never reports success for a change it could not
+make durable, though what was written may or may not survive a crash. A later operation that
+finds the change already in place is a read of existing state and does not promise to flush it
+again. A sink publication whose flush fails takes the hard link back rather than reporting the
+file in place.
+
 There is one version per protocol and one rule for all of them: the version this build speaks is read
 and anything else is refused, naming both, with no negotiation, no downgrade and no compatibility
 path. The two sides of a pair run the same build of this crate. The peer protocol's single version
@@ -369,8 +389,8 @@ cargo clippy -p mahbot-peers --lib -- -D warnings
 RUSTDOCFLAGS="-D warnings" cargo doc --no-deps -p mahbot-peers
 ```
 
-`windows-check` type-checks and lints the Windows access layer for both Windows targets on a host
-that is not Windows. The targets must be added once:
+`windows-check` type-checks and lints the Windows access layer and directory flush for both
+Windows targets on a host that is not Windows. The targets must be added once:
 
 ```sh
 rustup target add x86_64-pc-windows-msvc x86_64-pc-windows-gnu
