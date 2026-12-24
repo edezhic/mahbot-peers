@@ -353,6 +353,11 @@ impl<'a> Storage<'a> {
         self.root.remove_audit()
     }
 
+    #[cfg(unix)]
+    pub fn set_audit_mode(&self, mode: u32) -> io::Result<()> {
+        self.root.set_audit_mode(mode)
+    }
+
     /// The record's own module names the file, so a case never spells a record's path.
     #[cfg(unix)]
     pub fn set_record_mode(&self, peer: &PeerId, mode: u32) -> io::Result<()> {

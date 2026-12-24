@@ -353,7 +353,8 @@ pub enum ViewRefusal {
     TooManyViews {
         limit: usize,
     },
-    /// The entry the view must write first could not be made, or the record is not decidable.
+    /// An audit entry the view needs could not be written, or the record is not decidable. A
+    /// fault of the moment is not this answer: the request is left unanswered.
     Unauthorised,
     Failed,
     /// Nothing came back on a live connection within the start budget.
@@ -1201,9 +1202,12 @@ impl Views {
                 expires_at: right.expires_at(),
             },
         });
-        if recorded.is_err() {
+        if let Err(error) = recorded {
             self.table().release_id(id);
             self.release_pending(key);
+            if error.deferrable() {
+                return Err(error.into());
+            }
             return Ok(Claimed::refused(Answer::Unauthorised));
         }
         self.table().commit_held(Arc::clone(&shared));

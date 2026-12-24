@@ -420,6 +420,48 @@ pub(crate) fn capture_refuses_per_peer_and_view() -> Result<(), String> {
             .map_err(|refusal| {
                 format!("the same peer was refused after the product allowed: {refusal}")
             })?;
+        // A read-only log makes the next append an I/O fault, which is the moment's and leaves
+        // the request unanswered; a malformed one is a decision and answers unauthorised.
+        #[cfg(unix)]
+        {
+            scaffold.right.storage().set_audit_mode(0o400).str_err()?;
+            let unanswered = start_view(&scaffold, &left_runner).await?;
+            if !matches!(unanswered, Err(ViewRefusal::Silent)) {
+                return Err(format!(
+                    "a view whose audit entry met a deferrable fault answered {unanswered:?}, not silent"
+                ));
+            }
+            if ViewRefusal::Silent.person_can_help() {
+                return Err("a silent view refusal claims a person can mend it".to_owned());
+            }
+            if right_runner.machine.views().running().len() != 1 {
+                return Err(
+                    "a view whose audit entry met a deferrable fault was admitted".to_owned(),
+                );
+            }
+            scaffold.right.storage().set_audit_mode(0o600).str_err()?;
+        }
+        let _ = start_view(&scaffold, &left_runner)
+            .await?
+            .map_err(|refusal| format!("the restored audit log refused a view: {refusal}"))?;
+        scaffold
+            .right
+            .storage()
+            .write_audit(b"not an audit")
+            .str_err()?;
+        let unauthorised = start_view(&scaffold, &left_runner).await?;
+        if !matches!(unauthorised, Err(ViewRefusal::Unauthorised)) {
+            return Err(format!(
+                "a view whose audit log is malformed answered {unauthorised:?}, not unauthorised"
+            ));
+        }
+        if !ViewRefusal::Unauthorised.person_can_help() {
+            return Err("an unauthorised view refusal claims a person cannot mend it".to_owned());
+        }
+        // One view from before the audit faults, one from the restored log.
+        if right_runner.machine.views().running().len() != 2 {
+            return Err("a view whose audit log is malformed was admitted".to_owned());
+        }
         Ok(())
     })
 }

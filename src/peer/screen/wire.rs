@@ -108,7 +108,7 @@ pub(super) enum Answer {
         retry_after: Duration,
     },
     TooManyViews,
-    /// The entry the view must write first could not be made, or the record is not decidable.
+    /// An audit entry the view needs could not be written, or the record is not decidable.
     Unauthorised,
     Unreadable,
     /// The screen supply panicked instead of answering; the machine itself is not at fault.

@@ -430,6 +430,12 @@ impl Root {
         self.ensure_alive()?;
         fs::remove_file(self.resolve(&self.audit_name()?)?)
     }
+    #[cfg(unix)]
+    pub(crate) fn set_audit_mode(&self, mode: u32) -> io::Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let path = self.resolve(&self.audit_name()?)?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))
+    }
 
     pub(crate) fn restore_audit(&self, bytes: &[u8]) -> io::Result<()> {
         let path = self.resolve(&self.audit_name()?)?;
