@@ -527,8 +527,8 @@ impl Recovery {
     }
 
     /// A new keeper took over from the last one: the stop is cleared and the episode starts over.
-    /// The product makes the new keeper by re-spawning the single-shot runner, which a person's act
-    /// such as restoring trust or changing the beacon configuration commonly triggers.
+    /// The product makes the new keeper by re-spawning the peer runner, which a person's act such
+    /// as restoring trust or changing the beacon configuration commonly triggers.
     pub(crate) fn restarted(&mut self, now: Instant) {
         *self = Self::waiting(now, 0, None);
     }

@@ -782,9 +782,7 @@ fn start_loops(shown: &[Shown], running: &Arc<Mutex<BTreeSet<Fingerprint>>>) {
         tokio::spawn(async move {
             match peer.run().await {
                 Some(refusal) => println!("peer {id}: loop ended: {}", console::escaped(refusal)),
-                None => println!(
-                    "peer {id}: loop ended: the machine is gone or another runner holds this peer"
-                ),
+                None => println!("peer {id}: loop ended: the machine is gone"),
             }
             loops(&set).remove(&id);
         });

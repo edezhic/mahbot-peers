@@ -262,6 +262,30 @@ impl Runner {
         self.spawn_peer(peer, None)
     }
 
+    /// A runner future that stops being polled while `paused` is set, without being dropped.
+    pub fn run_peer_pausable(
+        self: &Arc<Self>,
+        peer: &Machine,
+        paused: Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let runner = self.peer(peer)?;
+        let handle = tokio::spawn(async move {
+            let mut run = Box::pin(runner.run());
+            std::future::poll_fn(|context| {
+                if paused.load(Ordering::SeqCst) {
+                    return std::task::Poll::Pending;
+                }
+                run.as_mut().poll(context)
+            })
+            .await
+        });
+        self.endings
+            .lock()
+            .expect("the runner's endings are not poisoned")
+            .push(handle);
+        Ok(())
+    }
+
     /// As [`Self::run_peer`], returning once the runner has been polled once so its push loop has
     /// made its first attempt.
     pub async fn run_peer_polled(self: &Arc<Self>, peer: &Machine) -> Result<(), String> {
@@ -298,14 +322,24 @@ impl Runner {
         Ok(())
     }
 
-    pub fn cancel_peer(&self) {
-        if let Some(task) = self
-            .endings
+    fn take_ending(&self) -> Option<tokio::task::JoinHandle<Option<Refusal>>> {
+        self.endings
             .lock()
             .expect("the runner's endings are not poisoned")
             .pop()
-        {
+    }
+
+    pub fn cancel_peer(&self) {
+        if let Some(task) = self.take_ending() {
             task.abort();
+        }
+    }
+
+    /// Aborts the last runner and waits for its future to be dropped.
+    pub async fn cancel_peer_and_wait(&self) {
+        if let Some(task) = self.take_ending() {
+            task.abort();
+            let _ = task.await;
         }
     }
 

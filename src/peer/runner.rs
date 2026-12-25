@@ -20,7 +20,7 @@ use crate::peer::access::{Binding, Capability, Claim, Label, Right};
 use crate::peer::actions::{ActionAnswer, ActionError, ActionId, Actions, Executor};
 use crate::peer::audit::{AuditError, AuditLog};
 use crate::peer::budget::Budget;
-use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE};
+use crate::peer::connect::{Connections, MACHINE_GONE_CAUSE, OwnedConnection};
 use crate::peer::folder::{
     Fetched, FileRead, Folder, FolderChange, FolderConfigError, FolderEntry, FolderError,
     FolderName, FolderPath, FolderSink, FolderSource, FolderWatch, Folders, MAX_FETCH_DESTINATIONS,
@@ -43,6 +43,7 @@ use crate::peer::tools::{Catalogue, Listing, ToolError, Tools};
 use crate::peer::transfer::{
     Digest, Offering, Sink, Source, Transfer, TransferError, TransferName, Transfers,
 };
+use crate::peer::wake::Gate;
 
 /// How often the cadence runs: thirty seconds, so a stopped peer's queue and a lapsed right are
 /// noticed within half a minute.
@@ -978,6 +979,7 @@ impl Machine {
             machine: Arc::downgrade(&self.inner),
             id,
             claimed: AtomicBool::new(false),
+            released: Gate::default(),
         });
         peers.insert(id, Arc::downgrade(&runner));
         Ok(runner)
@@ -1433,9 +1435,10 @@ impl Machine {
 pub struct Peer {
     machine: Weak<Inner>,
     id: Fingerprint,
-    // One connection carries one keeper, one reader and one pusher, so a second concurrent call
-    // answers `None` instead of starting a second of each.
+    // One connection carries one keeper, one reader and one pusher. A second call waits for the
+    // claimed runner to finish and then runs instead of starting a second of each.
     claimed: AtomicBool,
+    released: Gate,
 }
 
 impl fmt::Debug for Peer {
@@ -1530,19 +1533,33 @@ impl Peer {
     }
 
     /// `Some` is the decision that ended the runner; `None` nothing to report about the peer. A
-    /// runner that ends closes the pair's connection and releases its claim. A peer that refuses
-    /// this machine's key is not a decision: an address taken over by another machine can change,
-    /// so the recovery policy retries it.
+    /// runner started while another runner for this peer is still claimed waits for the old one to
+    /// finish and then runs; when its turn comes and the peer is not eligible to run (withdrawn,
+    /// closed, unreadable), it returns that refusal like any runner. A runner that ends releases its
+    /// claim and closes the connection it was watching, or whatever connection is live for a pair
+    /// that is no longer trusted or whose record is unreadable; a connection a concurrent request
+    /// adopted after it stopped watching is left alone. A peer that refuses this machine's key is
+    /// not a decision: an address taken over by another machine can change, so the recovery policy
+    /// retries it.
     #[allow(
         clippy::manual_async_fn,
         reason = "an `async fn` cannot say `Send`, and the product spawns this future"
     )]
     pub fn run(self: Arc<Self>) -> impl std::future::Future<Output = Option<Refusal>> + Send {
         async move {
-            if self.claimed.swap(true, Ordering::SeqCst) {
-                return None;
-            }
-            let _running = Running(Arc::clone(&self));
+            self.released
+                .wait_for(|| {
+                    self.claimed
+                        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                        .ok()
+                })
+                .await;
+            let owned = Arc::new(Mutex::new(None));
+            let mut running = Running {
+                peer: Arc::clone(&self),
+                owned: Arc::clone(&owned),
+                close_live: false,
+            };
             let peer = self.id;
             let decision = match self.machine.upgrade() {
                 Some(machine) => {
@@ -1550,7 +1567,7 @@ impl Peer {
                     let keeper = async move {
                         let stop = keeper_machine
                             .connections
-                            .keep_connected(&keeper_machine.endpoint, &peer)
+                            .keep_connected_watched(&keeper_machine.endpoint, &peer, &owned)
                             .await;
                         Some(crate::peer::refusal::from_stop(stop))
                     };
@@ -1620,15 +1637,33 @@ impl Peer {
             {
                 return None;
             }
+            running.close_live = closes_pair(&decision);
             Some(decision)
         }
     }
 }
 
-/// Releases a peer's claim and closes its connection when the runner ends, however it ends. Closing
-/// before releasing the claim keeps a restart that begins after the claim clears from having its
-/// fresh connection closed by the runner that just ended.
-struct Running(Arc<Peer>);
+/// Whether a runner ending on this refusal closes whatever connection is live for the peer: an
+/// untrusted or unreadable pair never stays connected.
+fn closes_pair(refusal: &Refusal) -> bool {
+    matches!(
+        refusal,
+        Refusal::NotPaired
+            | Refusal::TrustWithdrawn
+            | Refusal::Closed
+            | Refusal::RecordUnusable { .. }
+    )
+}
+
+/// Releases a peer's claim and closes the connection the runner owned — or whatever connection is
+/// live for an untrusted or unreadable pair — when the runner ends, however it ends. Closing before
+/// releasing the claim keeps a restart that begins after the claim clears from having its fresh
+/// connection closed by the runner that just ended.
+struct Running {
+    peer: Arc<Peer>,
+    owned: Arc<Mutex<Option<OwnedConnection>>>,
+    close_live: bool,
+}
 
 /// Push this machine's projection whenever the pair's granted set changes or a live term ends,
 /// while the pair's connection is live; a live term's countdown alone opens no push. A connection's
@@ -1670,13 +1705,31 @@ async fn push_loop(
 
 impl Drop for Running {
     fn drop(&mut self) {
-        let peer = &self.0;
+        let peer = &self.peer;
         if let Some(machine) = peer.machine.upgrade()
             && !machine.stopped.load(Ordering::SeqCst)
         {
-            machine.connections.disconnect(&peer.id);
+            let close_live = self.close_live
+                || match machine.store.untrusted(&peer.id) {
+                    Ok(None) => false,
+                    Ok(Some(_)) => true,
+                    Err(error) => !error.deferrable(),
+                };
+            if close_live {
+                machine.connections.disconnect(&peer.id);
+            } else {
+                let owned = self
+                    .owned
+                    .lock()
+                    .expect("the runner's connection cell is not poisoned")
+                    .clone();
+                machine
+                    .connections
+                    .disconnect_owned(&peer.id, owned.as_ref());
+            }
         }
         peer.claimed.store(false, Ordering::SeqCst);
+        peer.released.open();
     }
 }
 

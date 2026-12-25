@@ -4,16 +4,18 @@
 //! only what the published crate exposes. Its text must not name `mahbot_peers::internals` as code,
 //! though the rig's fixtures are built on it.
 
+use std::future::Future as _;
 use std::sync::Arc;
 #[cfg(unix)]
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::AtomicUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use mahbot_peers::peer::{
     Account, Act, ActionAnswer, ActionId, Binding, Capability, Catalogue, Envelope, Instance,
     Issuer, Label, Listing, Listings, MAX_ACTION_BODY_BYTES, MessageError, Opening, Outcome, Pair,
-    PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError, Standing, Step, Tool,
-    Transfer, TransferFailure, TransferName, TransferOutcome, TransferState, TunnelReason,
+    Peer, PersonName, Recovery, Refusal, RefusedReason, Registration, RightsError, Standing, Step,
+    Tool, Transfer, TransferFailure, TransferName, TransferOutcome, TransferState, TunnelReason,
 };
 #[cfg(unix)]
 use mahbot_peers::peer::{Confirmation, Person};
@@ -895,27 +897,179 @@ pub(crate) fn a_peer_runner_without_a_machine_answers_nothing() -> Result<(), St
     })
 }
 
-/// A second run for the same peer answers `None` and starts no second reader.
+/// A runner started while another is claimed waits for the old one to finish and then runs; a
+/// stopping runner closes only the connection it owned, leaving a request-adopted connection alone.
 pub(crate) fn a_second_peer_runner_starts_nothing() -> Result<(), String> {
     block_on(async {
         let pair = SeamPair::start().await?;
         pair.connected().await?;
         let peer = pair.left_runner.peer(&pair.right)?;
-        let second = peer.run().await;
-        if second.is_some() {
+        let (second, polled) = spawn_observed_runner(Arc::clone(&peer));
+        while !polled.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        if second.is_finished() {
+            let answer = second.await.str_err()?;
             return Err(format!(
-                "a second concurrent run answered {second:?}, not nothing"
+                "a runner started while another was claimed answered {answer:?}, not waiting"
             ));
         }
-        let body = b"one reader is enough";
+        pair.rounds().await;
+        within(
+            &pair.sim,
+            SEAM_BUDGET,
+            pair.left_runner.cancel_peer_and_wait(),
+        )
+        .await?;
+        pair.connected().await?;
+        let body = b"the waiting runner takes over";
         pair.left_runner
             .machine
             .send(&pair.right.fingerprint(), body)
             .str_err()?;
         pair.receives(&pair.right_deliveries, &pair.left, body)
             .await?;
-        Ok(())
+        if second.is_finished() {
+            return Err("the runner that waited ended while it was still needed".to_owned());
+        }
+        let (third, third_polled) = spawn_observed_runner(Arc::clone(&peer));
+        while !third_polled.load(Ordering::SeqCst) {
+            tokio::task::yield_now().await;
+        }
+        pair.left_runner
+            .machine
+            .rights()
+            .withdraw_trust(&pair.right.fingerprint(), person_name("egor")?)
+            .str_err()?;
+        let ended = within(&pair.sim, SEAM_BUDGET, second).await?.str_err()?;
+        if ended != Some(Refusal::TrustWithdrawn) {
+            return Err(format!(
+                "the running runner ended as {ended:?}, not the withdrawal"
+            ));
+        }
+        let refused = within(&pair.sim, SEAM_BUDGET, third).await?.str_err()?;
+        if refused != Some(Refusal::TrustWithdrawn) {
+            return Err(format!(
+                "a waiting runner whose turn came on a withdrawn peer answered {refused:?}, not \
+                 the withdrawal"
+            ));
+        }
+        a_stopping_runner_keeps_an_adopted_connection().await
     })
+}
+
+fn spawn_observed_runner(
+    peer: Arc<Peer>,
+) -> (tokio::task::JoinHandle<Option<Refusal>>, Arc<AtomicBool>) {
+    let polled = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&polled);
+    let handle = tokio::spawn(async move {
+        let mut run = Box::pin(peer.run());
+        std::future::poll_fn(|context| {
+            let result = run.as_mut().poll(context);
+            flag.store(true, Ordering::SeqCst);
+            result
+        })
+        .await
+    });
+    (handle, polled)
+}
+
+/// Stopping a runner closes the connection it owns, while a fresh connection a request adopted
+/// after the runner stopped watching stays live.
+async fn a_stopping_runner_keeps_an_adopted_connection() -> Result<(), String> {
+    let pair = SeamPair::registered().await?;
+    pair.ceremony().await?;
+    let left_paused = Arc::new(AtomicBool::new(false));
+    let right_paused = Arc::new(AtomicBool::new(false));
+    pair.left_runner
+        .run_peer_pausable(&pair.right, Arc::clone(&left_paused))?;
+    pair.right_runner
+        .run_peer_pausable(&pair.left, Arc::clone(&right_paused))?;
+    pair.connected().await?;
+    // Let the left keeper watch the connection it will own.
+    pair.rounds().await;
+    left_paused.store(true, Ordering::SeqCst);
+    right_paused.store(true, Ordering::SeqCst);
+    // Stopping a runner while it owns a live connection closes that connection.
+    within(
+        &pair.sim,
+        SEAM_BUDGET,
+        pair.left_runner.cancel_peer_and_wait(),
+    )
+    .await?;
+    poll_until(&pair.sim, SEAM_BUDGET, || {
+        let left = pair.left_runner.peer_state(&pair.right);
+        let right = pair.right_runner.peer_state(&pair.left);
+        Ok((left.is_some_and(|state| state.route.is_none())
+            && right.is_some_and(|state| state.route.is_none()))
+        .then_some(()))
+    })
+    .await?;
+    // Start a fresh left runner and let it own a connection again.
+    left_paused.store(false, Ordering::SeqCst);
+    pair.left_runner
+        .run_peer_pausable(&pair.right, Arc::clone(&left_paused))?;
+    pair.connected().await?;
+    pair.rounds().await;
+    left_paused.store(true, Ordering::SeqCst);
+    // Close the owned connection; the frozen keepers dial nothing.
+    pair.left_runner.machine.network_changed();
+    poll_until(&pair.sim, SEAM_BUDGET, || {
+        let left = pair.left_runner.peer_state(&pair.right);
+        let right = pair.right_runner.peer_state(&pair.left);
+        Ok((left.is_some_and(|state| state.route.is_none())
+            && right.is_some_and(|state| state.route.is_none()))
+        .then_some(()))
+    })
+    .await?;
+    // A request adopts a fresh connection while the left runner is frozen.
+    let machine = Arc::clone(&pair.left_runner.machine);
+    let peer = pair.right.fingerprint();
+    let request = tokio::spawn(async move {
+        let _ = machine.list_tools(&peer).await;
+    });
+    poll_until(&pair.sim, SEAM_BUDGET, || {
+        let left = pair.left_runner.peer_state(&pair.right);
+        let right = pair.right_runner.peer_state(&pair.left);
+        Ok((left.is_some_and(|state| state.route.is_some())
+            && right.is_some_and(|state| state.route.is_some()))
+        .then_some(()))
+    })
+    .await?;
+    // Stopping the runner that never watched the new connection leaves it alive.
+    within(
+        &pair.sim,
+        SEAM_BUDGET,
+        pair.left_runner.cancel_peer_and_wait(),
+    )
+    .await?;
+    let left = pair
+        .left_runner
+        .peer_state(&pair.right)
+        .ok_or("the machine keeps no runner for the peer")?;
+    if left.route.is_none() {
+        return Err(
+            "a stopping runner closed a connection a request adopted after it stopped watching"
+                .to_owned(),
+        );
+    }
+    let right = pair
+        .right_runner
+        .peer_state(&pair.left)
+        .ok_or("the machine keeps no runner for the peer")?;
+    if right.route.is_none() {
+        return Err("the adopted connection ended when the old runner stopped".to_owned());
+    }
+    request.abort();
+    let _ = request.await;
+    within(
+        &pair.sim,
+        SEAM_BUDGET,
+        pair.right_runner.cancel_peer_and_wait(),
+    )
+    .await?;
+    Ok(())
 }
 
 /// A runner that ended on a decision starts again once the person has acted.

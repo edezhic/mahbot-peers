@@ -412,6 +412,10 @@ impl Frames {
     }
 }
 
+/// One connection a runner's keeper was last watching, so a stop closes only what it owned.
+#[derive(Clone)]
+pub(crate) struct OwnedConnection(Arc<Watch>);
+
 /// One pair's live connection, as the service layers see it: a handle that knows whether it is
 /// still the pair's.
 #[derive(Clone)]
@@ -1816,6 +1820,18 @@ impl Connections {
     /// [`KEEPER_SETTLE`] and not by a timeout, is a strike, bounded by `RECOVERY_DIALS`; a timeout
     /// is a stall, paced by the growing stall gap.
     pub async fn keep_connected(&self, endpoint: &Endpoint, peer: &Fingerprint) -> StopCause {
+        let owned = Mutex::new(None);
+        self.keep_connected_watched(endpoint, peer, &owned).await
+    }
+
+    /// As [`Self::keep_connected`], recording the connection the keeper is watching in `owned` so a
+    /// stopping runner closes only what it owned.
+    pub(crate) async fn keep_connected_watched(
+        &self,
+        endpoint: &Endpoint,
+        peer: &Fingerprint,
+        owned: &Mutex<Option<OwnedConnection>>,
+    ) -> StopCause {
         // For as long as this future lives the pair has a keeper, and a state that says a dial is
         // coming is one somebody will dial.
         let _kept = Kept::new(self, *peer, self.runtime.now());
@@ -1846,6 +1862,7 @@ impl Connections {
             if let Some((connection, watch)) = self.judgeable(peer)
                 && (!watch.judged.load(Ordering::SeqCst) || connection.close_reason().is_none())
             {
+                note_owned(owned, &watch);
                 self.watch(peer, &connection, &watch).await;
                 continue;
             }
@@ -1862,6 +1879,11 @@ impl Connections {
                 return StopCause::Nowhere;
             }
             let (state, _) = self.ensure(endpoint, peer).await;
+            if let Some((connection, watch)) = self.judgeable(peer)
+                && connection.close_reason().is_none()
+            {
+                note_owned(owned, &watch);
+            }
             let wait = match state {
                 // A dial is running — this call's, or one another caller took — and the round waits
                 // for it.
@@ -2713,11 +2735,27 @@ impl Connections {
 
     /// Close the pair's live connection so the keeper dials again.
     pub fn disconnect(&self, peer: &PeerId) -> bool {
+        self.close_live(peer, |_| true)
+    }
+
+    /// Close the pair's live connection only when it is still the one the runner owned; a connection
+    /// a request adopted after the runner stopped watching is left alone.
+    pub(crate) fn disconnect_owned(&self, peer: &PeerId, owned: Option<&OwnedConnection>) -> bool {
+        let Some(owned) = owned else {
+            return false;
+        };
+        self.close_live(peer, |watch| Arc::ptr_eq(watch, &owned.0))
+    }
+
+    fn close_live(&self, peer: &PeerId, matches: impl FnOnce(&Arc<Watch>) -> bool) -> bool {
         let pairs = self.pairs();
         // A connection that has already closed is not one there is to close.
         let Some(live) = open(&pairs, peer) else {
             return false;
         };
+        if !matches(&live.watch) {
+            return false;
+        }
         live.connection
             .close(0u32.into(), RECONNECT_CAUSE.as_bytes());
         true
@@ -3121,6 +3159,14 @@ impl Drop for Dialling<'_> {
             watched.dialing = None;
         }
     }
+}
+
+/// Remember the connection the keeper is watching as the one the runner owns.
+fn note_owned(owned: &Mutex<Option<OwnedConnection>>, watch: &Arc<Watch>) {
+    *owned
+        .lock()
+        .expect("the runner's connection cell is not poisoned") =
+        Some(OwnedConnection(Arc::clone(watch)));
 }
 
 /// One keeper's hold on a pair: a state that says a dial is coming is one somebody will dial.

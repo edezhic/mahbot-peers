@@ -39,8 +39,13 @@ reading service and rights-projection pusher. Run each once, for every peer wher
 withdrawn and closed peers whose `machine.peer` answers `Err`; show those `Refusal`s instead. A live
 runner whose peer became untrusted or unreadable also answers `Err`, so an `Err` does not mean the
 runner stopped; the same peer answers that runner again once it is trusted. Spawn both on the
-runtime you supplied. The crate restarts nothing: both runners are single-shot, and a future you
-stop stays stopped.
+runtime you supplied. The crate restarts nothing: a future you stop stays stopped. A `Peer::run`
+started while another runner for the peer is still claimed waits for that runner to finish and then
+runs; when its turn comes on a peer that is no longer eligible (withdrawn, closed, unreadable), it
+returns that refusal. A stopping runner closes only the connection it was watching — or, when the
+pair is no longer trusted or its record is unreadable, whatever connection is live for the peer —
+leaving a connection a concurrent request adopted after the runner stopped watching alone. The
+machine runner stays single-shot: a second concurrent `Machine::run` starts nothing.
 
 `PeerId` is the fingerprint under its internal spelling, left in durable file names and inside the
 sealed introduction's signed transcript, never on the beacon wire; name a peer with `Fingerprint` and
